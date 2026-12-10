@@ -1,7 +1,7 @@
 # F09 — macOS `launchd` Integration & Log Management
 
 - **Phase**: Phase 2 (macOS Polish)
-- **Status**: `pending`
+- **Status**: `in_progress`
 - **Dependencies**: F02
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
