@@ -124,6 +124,30 @@ pub enum CoreError {
         key: String,
     },
 
+    /// `HOME` is unset, so the default `~/Library/LaunchAgents` plist path cannot be resolved.
+    #[error("cannot resolve ~/Library/LaunchAgents: HOME is not set (pass --plist-path instead)")]
+    HomeDirUnavailable,
+
+    /// The `launchctl` executable could not be started.
+    #[error("failed to run launchctl at {program:?}: {source}")]
+    LaunchctlSpawn {
+        /// Path of the `launchctl` executable that failed to start.
+        program: PathBuf,
+        /// Underlying OS error.
+        source: std::io::Error,
+    },
+
+    /// `launchctl` exited unsuccessfully.
+    #[error("`launchctl {command}` failed ({}): {stderr}", format_exit_code(*code))]
+    LaunchctlFailed {
+        /// Space-joined `launchctl` arguments.
+        command: String,
+        /// Exit code, if the process was not killed by a signal.
+        code: Option<i32>,
+        /// Trimmed standard error output.
+        stderr: String,
+    },
+
     /// Wire protocol encoding, decoding, or validation error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -131,6 +155,13 @@ pub enum CoreError {
     /// Underlying OS I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+fn format_exit_code(code: Option<i32>) -> String {
+    match code {
+        Some(c) => format!("exit code {c}"),
+        None => "terminated by signal".to_owned(),
+    }
 }
 
 fn format_optional_pid(pid: Option<u32>) -> String {

@@ -1,7 +1,7 @@
 # F09 — macOS `launchd` Integration & Log Management
 
 - **Phase**: Phase 2 (macOS Polish)
-- **Status**: `in_progress`
+- **Status**: `done`
 - **Dependencies**: F02
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -24,4 +24,4 @@ Provide first-class macOS LaunchAgent management so `wells-core` starts reliably
   - `install-launchd --dry-run` / custom plist output verification via `plutil -lint` on macOS.
 
 ## Definition of Done
-- [ ] Validated macOS plist generation (`plutil -lint` passes) and bounded log rotation tested via `./scripts/verify.sh`.
+- [x] Validated macOS plist generation (`plutil -lint` passes) and bounded log rotation tested via `./scripts/verify.sh`.

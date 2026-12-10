@@ -1,5 +1,6 @@
 mod attach;
 mod hooks;
+mod launchd;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -331,6 +332,36 @@ enum ServerCommand {
         json: bool,
     },
 
+    /// Install and load the macOS LaunchAgent (`dev.wells.daemon`) so the daemon starts at login.
+    InstallLaunchd {
+        /// Override the plist path (defaults to ~/Library/LaunchAgents/dev.wells.daemon.plist).
+        #[arg(long, value_name = "PATH")]
+        plist_path: Option<PathBuf>,
+
+        /// Print the plist and intended launchctl commands without writing or loading anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Unload the macOS LaunchAgent (`dev.wells.daemon`) and remove its plist.
+    UninstallLaunchd {
+        /// Override the plist path (defaults to ~/Library/LaunchAgents/dev.wells.daemon.plist).
+        #[arg(long, value_name = "PATH")]
+        plist_path: Option<PathBuf>,
+
+        /// Print the intended launchctl command without unloading or deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Internal daemon entrypoint executed by `wells server start` or `launchd`.
     #[command(hide = true)]
     Run {
@@ -610,6 +641,16 @@ fn run_server_command(socket_override: Option<PathBuf>, action: ServerCommand) -
                 daemonized,
                 foreground,
             } => handle_server_run(paths, daemonized && !foreground).await,
+            ServerCommand::InstallLaunchd {
+                plist_path,
+                dry_run,
+                json,
+            } => launchd::handle_install_launchd(&paths, plist_path, dry_run, json),
+            ServerCommand::UninstallLaunchd {
+                plist_path,
+                dry_run,
+                json,
+            } => launchd::handle_uninstall_launchd(plist_path, dry_run, json),
         }
     })
 }
@@ -1670,6 +1711,47 @@ mod tests {
                 action: ServerCommand::Stop {
                     force: true,
                     json: true
+                }
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_launchd_install_and_uninstall_subcommands() {
+        let install = Cli::try_parse_from([
+            "wells",
+            "server",
+            "install-launchd",
+            "--plist-path",
+            "/tmp/x.plist",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("install-launchd");
+        match install.command {
+            Some(Commands::Server {
+                action:
+                    ServerCommand::InstallLaunchd {
+                        plist_path,
+                        dry_run,
+                        json,
+                    },
+            }) => {
+                assert_eq!(plist_path, Some(PathBuf::from("/tmp/x.plist")));
+                assert!(dry_run && json);
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+
+        let uninstall =
+            Cli::try_parse_from(["wells", "server", "uninstall-launchd"]).expect("uninstall");
+        assert!(matches!(
+            uninstall.command,
+            Some(Commands::Server {
+                action: ServerCommand::UninstallLaunchd {
+                    plist_path: None,
+                    dry_run: false,
+                    json: false
                 }
             })
         ));
