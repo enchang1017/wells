@@ -1,6 +1,7 @@
 mod attach;
 mod hooks;
 mod launchd;
+mod machine;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -18,9 +19,9 @@ use wells_core::{
 };
 use wells_protocol::{
     AgentState, DaemonEvent, EventsNotification, EventsSubscribeParams, PROTOCOL_VERSION,
-    ProcessState, ServerStatusResult, SessionInfo, SessionKillParams, SessionListParams,
-    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionSendParams,
-    SessionSpawnParams, SessionWaitParams, WaitCondition, error_code,
+    ProcessState, ServerStatusResult, SessionKillParams, SessionReadParams, SessionRemoveParams,
+    SessionReportParams, SessionSendParams, SessionSpawnParams, SessionWaitParams, WaitCondition,
+    error_code,
 };
 
 /// Standard POSIX exit code returned by `wells wait` when `--timeout` elapses.
@@ -255,6 +256,12 @@ enum Commands {
     /// Launch the interactive Terminal UI dashboard (Attention Inbox + live preview).
     #[command(visible_alias = "tui")]
     Ui,
+
+    /// Manage remote machines aggregated over SSH Unix socket forwarding.
+    Machine {
+        #[command(subcommand)]
+        action: machine::MachineCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -416,7 +423,7 @@ fn main() -> ExitCode {
         }),
         Some(Commands::Ls { running, json }) => {
             run_client_command(cli.socket, autostart, move |paths| async move {
-                handle_ls(paths, running, json).await
+                machine::handle_federated_ls(paths, running, json).await
             })
         }
         Some(Commands::Read {
@@ -424,18 +431,28 @@ fn main() -> ExitCode {
             lines,
             raw,
             json,
-        }) => run_client_command(cli.socket, autostart, move |paths| async move {
-            handle_read(paths, target, lines, raw, json).await
-        }),
+        }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                handle_read(resolved.paths, resolved.session, lines, raw, json).await
+            },
+        ),
         Some(Commands::Send {
             target,
             text,
             no_enter,
             keys,
             json,
-        }) => run_client_command(cli.socket, autostart, move |paths| async move {
-            handle_send(paths, target, text, no_enter, keys, json).await
-        }),
+        }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                handle_send(resolved.paths, resolved.session, text, no_enter, keys, json).await
+            },
+        ),
         Some(Commands::Report {
             target,
             state,
@@ -474,9 +491,21 @@ fn main() -> ExitCode {
                 }
             };
             let normalized_states = normalize_wait_states(states);
-            run_client_command(cli.socket, autostart, move |paths| async move {
-                handle_wait(paths, target, normalized_states, timeout_ms, json).await
-            })
+            machine::run_routed_client_command(
+                cli.socket,
+                autostart,
+                target,
+                move |resolved| async move {
+                    handle_wait(
+                        resolved.paths,
+                        resolved.session,
+                        normalized_states,
+                        timeout_ms,
+                        json,
+                    )
+                    .await
+                },
+            )
         }
         Some(Commands::Attach { target, detach_key }) => {
             let detach_byte = match attach::parse_detach_key(&detach_key) {
@@ -486,25 +515,40 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            run_client_command(cli.socket, autostart, move |paths| async move {
-                attach::handle_attach(paths, target, detach_byte).await
-            })
+            machine::run_routed_client_command(
+                cli.socket,
+                autostart,
+                target,
+                move |resolved| async move {
+                    attach::handle_attach(resolved.paths, resolved.session, detach_byte).await
+                },
+            )
         }
         Some(Commands::Kill {
             target,
             grace_ms,
             force,
             json,
-        }) => run_client_command(cli.socket, autostart, move |paths| async move {
-            handle_kill(paths, target, grace_ms, force, json).await
-        }),
+        }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                handle_kill(resolved.paths, resolved.session, grace_ms, force, json).await
+            },
+        ),
         Some(Commands::Rm {
             target,
             force,
             json,
-        }) => run_client_command(cli.socket, autostart, move |paths| async move {
-            handle_rm(paths, target, force, json).await
-        }),
+        }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                handle_rm(resolved.paths, resolved.session, force, json).await
+            },
+        ),
         Some(Commands::Hooks { action }) => match action {
             HooksCommand::Print { agent, wells_bin } => hooks::handle_hooks_print(agent, wells_bin),
             HooksCommand::Install {
@@ -539,6 +583,7 @@ fn main() -> ExitCode {
                 }
             }
         }),
+        Some(Commands::Machine { action }) => machine::run_machine_command(cli.socket, action),
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",
@@ -794,41 +839,6 @@ async fn handle_run(
 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-async fn handle_ls(paths: RuntimePaths, running_only: bool, as_json: bool) -> ExitCode {
-    let mut client = match DaemonClient::connect(&paths.socket_path).await {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let result = match client
-        .session_list(&SessionListParams {
-            include_exited: !running_only,
-        })
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&result).expect("session list JSON serialization")
-        );
-    } else if result.sessions.is_empty() {
-        println!("No sessions.");
-    } else {
-        print!("{}", format_sessions_table(&result.sessions));
-    }
-    ExitCode::SUCCESS
 }
 
 async fn handle_read(
@@ -1571,6 +1581,7 @@ fn signal_exit_code(signal_name: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn format_process_column(process: &ProcessState) -> String {
     match process {
         ProcessState::Starting => "starting".to_owned(),
@@ -1586,7 +1597,8 @@ fn format_process_column(process: &ProcessState) -> String {
     }
 }
 
-fn format_sessions_table(sessions: &[SessionInfo]) -> String {
+#[cfg(test)]
+fn format_sessions_table(sessions: &[wells_protocol::SessionInfo]) -> String {
     let headers = ["ID", "NAME", "STATE", "APP", "PID", "PROCESS", "COMMAND"];
     let mut rows: Vec<[String; 7]> = Vec::with_capacity(sessions.len());
     let mut widths = headers.map(str::len);
@@ -1654,7 +1666,9 @@ fn format_sessions_table(sessions: &[SessionInfo]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use wells_protocol::{AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, SessionId};
+    use wells_protocol::{
+        AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, SessionId, SessionInfo,
+    };
 
     use super::*;
 
@@ -2327,6 +2341,69 @@ mod tests {
             with_socket.socket.as_deref(),
             Some(std::path::Path::new("/tmp/custom.sock"))
         );
+    }
+
+    #[test]
+    fn parses_machine_subcommands() {
+        let add = Cli::try_parse_from([
+            "wells",
+            "machine",
+            "add",
+            "alice@gpu-01.internal",
+            "--name",
+            "gpu01",
+            "--port",
+            "2222",
+            "--remote-socket",
+            "/tmp/wells-501/daemon.sock",
+            "--local-socket",
+            "/tmp/w-test/m-gpu01.sock",
+            "--json",
+        ])
+        .expect("parse machine add");
+        assert!(matches!(
+            add.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Add {
+                    host,
+                    name: Some(alias),
+                    port: Some(2222),
+                    remote_socket: Some(remote),
+                    local_socket: Some(local),
+                    json: true,
+                }
+            }) if host == "alice@gpu-01.internal"
+                && alias == "gpu01"
+                && remote == "/tmp/wells-501/daemon.sock"
+                && local == std::path::Path::new("/tmp/w-test/m-gpu01.sock")
+        ));
+
+        let ls =
+            Cli::try_parse_from(["wells", "machine", "ls", "--json"]).expect("parse machine ls");
+        assert!(matches!(
+            ls.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Ls { json: true }
+            })
+        ));
+
+        let rm = Cli::try_parse_from(["wells", "machine", "rm", "gpu01", "--json"])
+            .expect("parse machine rm");
+        assert!(matches!(
+            rm.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Rm { alias, json: true }
+            }) if alias == "gpu01"
+        ));
+
+        let connect = Cli::try_parse_from(["wells", "machine", "connect", "gpu01"])
+            .expect("parse machine connect");
+        assert!(matches!(
+            connect.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Connect { alias }
+            }) if alias == "gpu01"
+        ));
     }
 
     #[test]

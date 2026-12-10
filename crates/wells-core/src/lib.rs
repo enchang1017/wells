@@ -7,6 +7,7 @@ pub mod error;
 pub mod keys;
 pub mod launchd;
 pub mod logrotate;
+pub mod machine;
 pub mod notify;
 pub mod osc7501;
 pub mod paths;
@@ -32,6 +33,16 @@ pub use logrotate::{
     DEFAULT_LOG_ROTATE_INTERVAL, DEFAULT_LOG_ROTATE_KEEP, DEFAULT_LOG_ROTATE_THRESHOLD_BYTES,
     LogRotationPolicy, RotationOutcome, rotate_if_needed, rotated_log_path,
     spawn_log_rotation_task,
+};
+pub use machine::{
+    DEFAULT_BACKOFF_INITIAL, DEFAULT_BACKOFF_MAX, DEFAULT_BACKOFF_MULTIPLIER,
+    DEFAULT_HEALTH_POLL_INTERVAL, DEFAULT_REMOTE_SOCKET, DEFAULT_SSH_BIN, FederatedSession,
+    FederatedSessionList, LOCAL_MACHINE_ALIAS, MACHINES_FILE_NAME, MachineConfig, MachineError,
+    MachineHealth, MachineQueryWarning, MachineRegistry, MachineStatus, MachineTarget,
+    MachineTunnelHandle, ReconnectBackoff, ResolvedMachineTarget, SshForwardSpec,
+    default_local_socket_for_alias, derive_default_alias, list_federated_sessions,
+    machines_registry_path, probe_machine_status, resolve_socket_for_target,
+    validate_machine_alias, validate_ssh_host,
 };
 pub use notify::{
     DEFAULT_NOTIFICATION_COOLDOWN, ENV_WELLS_DISABLE_NOTIFICATIONS, ENV_WELLS_NOTIFY_COOLDOWN_MS,
