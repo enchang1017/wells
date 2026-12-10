@@ -5,6 +5,7 @@ members = [
     "crates/wells-core",
     "crates/wells-cli",
     "crates/wells-tui",
+    "crates/wells-app",
     "crates/wells-test-harness",
 ]
 
@@ -17,6 +18,8 @@ license = "MIT"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 libc = "0.2"
 portable-pty = "0.8"
 ratatui = "0.29"

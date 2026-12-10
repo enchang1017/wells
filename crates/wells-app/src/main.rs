@@ -1,0 +1,59 @@
+//! Entry point for the native macOS `wells-app` GPUI desktop client.
+
+use gpui::{
+    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, point,
+    prelude::*, px, size,
+};
+use gpui_platform::application;
+use wells_app::{WellsAppView, WorkspaceLayout};
+use wells_core::RuntimePaths;
+
+actions!(wells_app, [QuitApp, CloseWindow]);
+
+fn main() {
+    let paths = RuntimePaths::resolve(None).unwrap_or_else(|err| {
+        eprintln!("wells-app: failed to resolve runtime paths: {err}");
+        std::process::exit(1);
+    });
+    let layout_path = WorkspaceLayout::default_layout_path();
+
+    application().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+        ]);
+        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.on_action(|_: &CloseWindow, cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+        });
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("wells".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.0), px(14.0))),
+            }),
+            ..Default::default()
+        };
+
+        let paths = paths.clone();
+        let layout_path = layout_path.clone();
+        cx.open_window(window_options, move |window, cx| {
+            cx.new(|cx| WellsAppView::new(paths, layout_path, window, cx))
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

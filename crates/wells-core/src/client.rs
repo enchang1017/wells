@@ -1,5 +1,6 @@
 //! Async Unix Domain Socket JSON-RPC 2.0 client and macOS detached daemon lifecycle helpers.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
@@ -14,15 +15,15 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use wells_protocol::{
     EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcMessage,
-    JsonRpcNotification, JsonRpcRequest, ServerPingParams, ServerPingResult, ServerShutdownParams,
-    ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionAttachParams,
-    SessionAttachResult, SessionGetParams, SessionGetResult, SessionId, SessionInputNotification,
-    SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
-    SessionOutputNotification, SessionReadParams, SessionReadResult, SessionRemoveParams,
-    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
-    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
-    SessionSpawnParams, SessionSpawnResult, SessionWaitParams, SessionWaitResult,
-    decode_ndjson_line, encode_ndjson_line, method, notification,
+    JsonRpcNotification, JsonRpcRequest, RequestId, ServerPingParams, ServerPingResult,
+    ServerShutdownParams, ServerShutdownResult, ServerStatusParams, ServerStatusResult,
+    SessionAttachParams, SessionAttachResult, SessionGetParams, SessionGetResult, SessionId,
+    SessionInputNotification, SessionKillParams, SessionKillResult, SessionListParams,
+    SessionListResult, SessionOutputNotification, SessionReadParams, SessionReadResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionWaitParams,
+    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::error::CoreError;
@@ -142,6 +143,17 @@ impl DaemonClient {
 
         match decode_ndjson_line(&line)? {
             JsonRpcMessage::Response(resp) => {
+                let expected = RequestId::Number(id);
+                if resp.id.as_ref() != Some(&expected) {
+                    return Err(CoreError::ResponseIdMismatch {
+                        method: rpc_method.to_owned(),
+                        expected: id,
+                        actual: resp
+                            .id
+                            .map(|found| found.to_string())
+                            .unwrap_or_else(|| "null".to_owned()),
+                    });
+                }
                 if let Some(err) = resp.error {
                     return Err(CoreError::RpcError(err));
                 }
@@ -533,6 +545,21 @@ pub async fn spawn_detached_daemon(
     socket_override: Option<&Path>,
     timeout: Duration,
 ) -> Result<ServerStatusResult, CoreError> {
+    spawn_detached_daemon_with_env(exe_path, paths, socket_override, timeout, &BTreeMap::new())
+        .await
+}
+
+/// Spawns a detached daemon and overlays `extra_env` onto the inherited environment.
+///
+/// `PATH` in `extra_env` replaces the parent `PATH` so a Finder-launched app can hand the
+/// daemon the login shell's search path.
+pub async fn spawn_detached_daemon_with_env(
+    exe_path: &Path,
+    paths: &RuntimePaths,
+    socket_override: Option<&Path>,
+    timeout: Duration,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<ServerStatusResult, CoreError> {
     paths.ensure_dirs()?;
 
     let log_path = paths.daemon_log_path();
@@ -550,6 +577,9 @@ pub async fn spawn_detached_daemon(
     cmd.env(ENV_WELLS_SOCKET, &paths.socket_path);
     cmd.env(ENV_WELLS_STATE_DIR, &paths.state_dir);
     cmd.env(ENV_WELLS_LOG_DIR, &paths.log_dir);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::from(stdout_log));
     cmd.stderr(Stdio::from(stderr_log));
@@ -607,6 +637,24 @@ pub async fn ensure_running(
     socket_override: Option<&Path>,
     autostart: bool,
 ) -> Result<ServerStatusResult, CoreError> {
+    ensure_running_with_env(
+        exe_path,
+        paths,
+        socket_override,
+        autostart,
+        &BTreeMap::new(),
+    )
+    .await
+}
+
+/// Like [`ensure_running`], overlaying `extra_env` when a daemon must be spawned.
+pub async fn ensure_running_with_env(
+    exe_path: &Path,
+    paths: &RuntimePaths,
+    socket_override: Option<&Path>,
+    autostart: bool,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<ServerStatusResult, CoreError> {
     if let Some(status) = probe_daemon(&paths.socket_path, Duration::from_millis(500)).await? {
         return Ok(status);
     }
@@ -617,7 +665,14 @@ pub async fn ensure_running(
         });
     }
 
-    spawn_detached_daemon(exe_path, paths, socket_override, DEFAULT_START_TIMEOUT).await
+    spawn_detached_daemon_with_env(
+        exe_path,
+        paths,
+        socket_override,
+        DEFAULT_START_TIMEOUT,
+        extra_env,
+    )
+    .await
 }
 
 /// Gracefully stops the daemon at `paths.socket_path` and waits for exit + socket/PID cleanup.
@@ -708,4 +763,37 @@ fn is_socket_unreachable_error(err: &std::io::Error) -> bool {
         err.raw_os_error(),
         Some(libc::ENOTSOCK | libc::EPROTOTYPE | libc::ECONNREFUSED | libc::ENOENT)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn mismatched_response_id_is_not_a_successful_ping() {
+        let (client_sock, server_sock) = UnixStream::pair().expect("socketpair");
+        let mut client =
+            DaemonClient::from_stream(client_sock).with_timeout(Duration::from_secs(2));
+        let server = tokio::spawn(async move {
+            let (read, mut write) = server_sock.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read request");
+            let body = r#"{"jsonrpc":"2.0","id":999,"result":{"pong":true,"protocol_version":"0","server_version":"0","timestamp_ms":0}}"#;
+            write
+                .write_all(format!("{body}\n").as_bytes())
+                .await
+                .expect("write mismatched response");
+            write.flush().await.expect("flush");
+        });
+
+        let err = client.ping().await.expect_err("mismatched id must fail");
+        assert!(
+            matches!(err, CoreError::ResponseIdMismatch { expected: 1, .. }),
+            "{err:?}"
+        );
+        server.await.expect("server task");
+    }
 }
