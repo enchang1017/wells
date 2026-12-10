@@ -1,5 +1,6 @@
 mod attach;
 mod hooks;
+mod launchd;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -331,6 +332,36 @@ enum ServerCommand {
         json: bool,
     },
 
+    /// Install and load the macOS LaunchAgent (`dev.wells.daemon`) so the daemon starts at login.
+    InstallLaunchd {
+        /// Override the plist path (defaults to ~/Library/LaunchAgents/dev.wells.daemon.plist).
+        #[arg(long, value_name = "PATH")]
+        plist_path: Option<PathBuf>,
+
+        /// Print the plist and intended launchctl commands without writing or loading anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Unload the macOS LaunchAgent (`dev.wells.daemon`) and remove its plist.
+    UninstallLaunchd {
+        /// Override the plist path (defaults to ~/Library/LaunchAgents/dev.wells.daemon.plist).
+        #[arg(long, value_name = "PATH")]
+        plist_path: Option<PathBuf>,
+
+        /// Print the intended launchctl command without unloading or deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Internal daemon entrypoint executed by `wells server start` or `launchd`.
     #[command(hide = true)]
     Run {
@@ -341,6 +372,10 @@ enum ServerCommand {
         /// Explicit foreground flag (accepted for `launchd` compatibility).
         #[arg(long)]
         foreground: bool,
+
+        /// Started by the `launchd` LaunchAgent: exit 0 if another daemon already owns the socket.
+        #[arg(long, hide = true)]
+        launchd: bool,
     },
 }
 
@@ -609,7 +644,18 @@ fn run_server_command(socket_override: Option<PathBuf>, action: ServerCommand) -
             ServerCommand::Run {
                 daemonized,
                 foreground,
-            } => handle_server_run(paths, daemonized && !foreground).await,
+                launchd,
+            } => handle_server_run(paths, daemonized && !foreground, launchd).await,
+            ServerCommand::InstallLaunchd {
+                plist_path,
+                dry_run,
+                json,
+            } => launchd::handle_install_launchd(&paths, plist_path, dry_run, json),
+            ServerCommand::UninstallLaunchd {
+                plist_path,
+                dry_run,
+                json,
+            } => launchd::handle_uninstall_launchd(plist_path, dry_run, json),
         }
     })
 }
@@ -1225,7 +1271,7 @@ async fn handle_server_start(
     }
 }
 
-async fn handle_server_run(paths: RuntimePaths, ignore_sighup: bool) -> ExitCode {
+async fn handle_server_run(paths: RuntimePaths, ignore_sighup: bool, launchd: bool) -> ExitCode {
     let server = match DaemonServer::bind(paths).await {
         Ok(server) => server,
         Err(CoreError::DaemonAlreadyRunning { socket_path, pid }) => {
@@ -1236,7 +1282,11 @@ async fn handle_server_run(paths: RuntimePaths, ignore_sighup: bool) -> ExitCode
                 ),
                 None => eprintln!("wells daemon already running on {}", socket_path.display()),
             }
-            return ExitCode::FAILURE;
+            return if launchd {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
         Err(err) => {
             eprintln!("error: {err}");
@@ -1657,7 +1707,8 @@ mod tests {
             Some(Commands::Server {
                 action: ServerCommand::Run {
                     daemonized: true,
-                    foreground: false
+                    foreground: false,
+                    launchd: false
                 }
             })
         ));
@@ -1670,6 +1721,61 @@ mod tests {
                 action: ServerCommand::Stop {
                     force: true,
                     json: true
+                }
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_launchd_install_and_uninstall_subcommands() {
+        let install = Cli::try_parse_from([
+            "wells",
+            "server",
+            "install-launchd",
+            "--plist-path",
+            "/tmp/x.plist",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("install-launchd");
+        match install.command {
+            Some(Commands::Server {
+                action:
+                    ServerCommand::InstallLaunchd {
+                        plist_path,
+                        dry_run,
+                        json,
+                    },
+            }) => {
+                assert_eq!(plist_path, Some(PathBuf::from("/tmp/x.plist")));
+                assert!(dry_run && json);
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+
+        let launchd_run =
+            Cli::try_parse_from(std::iter::once("wells").chain(wells_core::LAUNCHD_PROGRAM_ARGS))
+                .expect("plist ProgramArguments must parse");
+        assert!(matches!(
+            launchd_run.command,
+            Some(Commands::Server {
+                action: ServerCommand::Run {
+                    daemonized: false,
+                    foreground: true,
+                    launchd: true
+                }
+            })
+        ));
+
+        let uninstall =
+            Cli::try_parse_from(["wells", "server", "uninstall-launchd"]).expect("uninstall");
+        assert!(matches!(
+            uninstall.command,
+            Some(Commands::Server {
+                action: ServerCommand::UninstallLaunchd {
+                    plist_path: None,
+                    dry_run: false,
+                    json: false
                 }
             })
         ));

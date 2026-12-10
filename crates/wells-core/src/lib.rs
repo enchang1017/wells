@@ -5,6 +5,8 @@
 pub mod client;
 pub mod error;
 pub mod keys;
+pub mod launchd;
+pub mod logrotate;
 pub mod notify;
 pub mod osc7501;
 pub mod paths;
@@ -20,6 +22,17 @@ pub use client::{
 };
 pub use error::CoreError;
 pub use keys::{encode_named_key, encode_send_payload};
+pub use launchd::{
+    BootoutOutcome, DEFAULT_LAUNCHCTL_PATH, ENV_WELLS_LAUNCHCTL, InstallReport,
+    LAUNCHD_FALLBACK_PATH, LAUNCHD_LABEL, LAUNCHD_PROGRAM_ARGS, Launchctl, LaunchdEnv,
+    UninstallReport, bootout_args, bootstrap_args, default_plist_path, gui_domain,
+    install_launch_agent, render_plist, service_target, uninstall_launch_agent, xml_escape,
+};
+pub use logrotate::{
+    DEFAULT_LOG_ROTATE_INTERVAL, DEFAULT_LOG_ROTATE_KEEP, DEFAULT_LOG_ROTATE_THRESHOLD_BYTES,
+    LogRotationPolicy, RotationOutcome, rotate_if_needed, rotated_log_path,
+    spawn_log_rotation_task,
+};
 pub use notify::{
     DEFAULT_NOTIFICATION_COOLDOWN, ENV_WELLS_DISABLE_NOTIFICATIONS, ENV_WELLS_NOTIFY_COOLDOWN_MS,
     ENV_WELLS_NOTIFY_ON_DONE, MacOsNotifier, MockNotifier, NotificationConfig,

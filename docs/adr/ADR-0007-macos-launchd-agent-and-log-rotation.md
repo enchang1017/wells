@@ -25,18 +25,21 @@ daemon 的 stdout/stderr 由啟動方以 `O_APPEND` 開檔後導向 `~/Library/L
 ## Decision
 1. **Plist 產生（純函式，`wells-core::launchd`）**：
    - Label：`dev.wells.daemon`；預設路徑 `~/Library/LaunchAgents/dev.wells.daemon.plist`（可由 `--plist-path` 覆寫）。
-   - `ProgramArguments`：`[<current_exe 絕對路徑>, "server", "run", "--foreground"]`。
+   - `ProgramArguments`：`[<current_exe 絕對路徑>, "server", "run", "--foreground", "--launchd"]`。
    - `RunAtLoad = true`、`KeepAlive = { SuccessfulExit = false }`、`ProcessType = Background`。
    - `EnvironmentVariables`：寫入解析後的 `WELLS_SOCKET`、`WELLS_STATE_DIR`、`WELLS_LOG_DIR`，確保與 CLI 預設路徑一致。
+   - `EnvironmentVariables` 另於安裝時擷取安裝程序的 `PATH`、`LANG`，以及有設定時的 `LC_ALL` / `LC_CTYPE`（空白值視為未設定）：launchd 預設僅提供 `/usr/bin:/bin:/usr/sbin:/sbin`，daemon 衍生的 session（如 `/opt/homebrew/bin` 下的 coding agent）會找不到執行檔。若安裝時 `PATH` 未設定或為空，改寫入具名常數預設值 `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`。擷取結果以輸入結構（`LaunchdEnv`）傳入 plist 產生函式，產生器本身保持純函式、不讀取 `std::env`。
    - `StandardOutPath` / `StandardErrorPath`：`<log_dir>/daemon.log`。
    - 所有字串值皆經 XML 跳脫（`& < > " '`）。
 2. **CLI**：
-   - `wells server install-launchd [--plist-path PATH] [--dry-run] [--json]`：寫入 plist 後執行 `launchctl bootstrap gui/<uid> <plist>`；`--dry-run` 僅輸出 plist 內容，不寫檔、不呼叫 `launchctl`。若同 Label 已載入，先 `bootout` 再 `bootstrap`（冪等）。
+   - `wells server install-launchd [--plist-path PATH] [--dry-run] [--json]`：先建立 `<log_dir>`（launchd 無法開啟不存在目錄中的 `StandardOutPath`，job 會啟動失敗），寫入 plist 後執行 `launchctl bootstrap gui/<uid> <plist>`；`--dry-run` 僅輸出 plist 內容，不寫檔、不呼叫 `launchctl`。若同 Label 已載入，先 `bootout` 再 `bootstrap`（冪等）。
    - `wells server uninstall-launchd [--plist-path PATH] [--dry-run] [--json]`：`launchctl bootout gui/<uid>/dev.wells.daemon`（未載入視為成功）並刪除 plist。
    - `launchctl` 執行檔路徑可由環境變數 `WELLS_LAUNCHCTL` 覆寫，供 integration test 注入 stub，測試永不觸碰真實使用者 launchd domain。
+   - 隱藏旗標 `wells server run --launchd`：僅供 LaunchAgent 使用。若綁定 socket 時發現已有存活 daemon（`DaemonAlreadyRunning`，例如使用者先以 `wells server start` 手動啟動），將既有訊息寫入 stderr 後以 **exit 0** 結束，避免 `KeepAlive = { SuccessfulExit = false }` 每約 10 秒反覆重啟形成迴圈。未帶 `--launchd` 時行為不變（仍以非零碼退出）。
+     - Trade-off：此時 launchd 視該 job 為正常結束；若之後手動啟動的 daemon 結束或崩潰，launchd 不會自動拉起，需等到下次登入或重新執行 `install-launchd`（期間 CLI autostart 仍可啟動 daemon）。
 3. **日誌輪替（`wells-core::logrotate`）**：
    - 預設門檻 10 MiB、保留 3 份（`daemon.log.1`～`daemon.log.3`）。
-   - daemon 啟動時與每 60 秒由背景 task 檢查一次；超過門檻即執行 copy-truncate（`.2→.3`、`.1→.2`、copy `daemon.log→.1`、truncate `daemon.log`）。
+   - daemon 啟動時與每 60 秒由背景 task 檢查一次；檔案大小**嚴格大於**門檻（`size > threshold`，恰等於 10 MiB 不輪替）即執行 copy-truncate（`.2→.3`、`.1→.2`、copy `daemon.log→.1`、truncate `daemon.log`）。
    - 輪替錯誤寫入 stderr 並繼續運行，不得導致 daemon 退出。
 
 ## Consequences

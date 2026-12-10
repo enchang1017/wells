@@ -27,6 +27,7 @@ use wells_protocol::{
 
 use crate::client::{probe_daemon, probe_ping};
 use crate::error::CoreError;
+use crate::logrotate::{DEFAULT_LOG_ROTATE_INTERVAL, LogRotationPolicy, spawn_log_rotation_task};
 use crate::notify::{MacOsNotifier, NotificationConfig, NotificationDispatcher, Notifier};
 use crate::paths::{RuntimePaths, validate_socket_path};
 use crate::pid::{
@@ -483,6 +484,11 @@ impl DaemonServer {
         let mut notification_task = self
             .notifications
             .spawn(self.state.sessions_arc(), self.shutdown_rx.clone());
+        let log_rotation_task = spawn_log_rotation_task(
+            self.paths.daemon_log_path(),
+            LogRotationPolicy::default(),
+            DEFAULT_LOG_ROTATE_INTERVAL,
+        );
 
         loop {
             tokio::select! {
@@ -510,6 +516,8 @@ impl DaemonServer {
 
             while active_tasks.try_join_next().is_some() {}
         }
+
+        log_rotation_task.abort();
 
         // Wait briefly for active client tasks and the notification listener to exit cleanly.
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
