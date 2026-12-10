@@ -1,6 +1,35 @@
-//! Wire protocol, DTOs, JSON-RPC 2.0 framing, and OpenRPC schema for `wells`.
-//!
-//! Full implementation is tracked in `features/F01-protocol-and-schema.md`.
+//! Wire protocol, DTOs, JSON-RPC 2.0 NDJSON framing, and OpenRPC 1.3.2 schema for `wells`.
+
+pub mod error;
+pub mod events;
+pub mod jsonrpc;
+pub mod methods;
+pub mod schema;
+pub mod types;
 
 /// Protocol version announced by `wells-core` and checked by `wells-cli`.
 pub const PROTOCOL_VERSION: &str = "0.1.0";
+
+pub use error::{JsonRpcError, ProtocolError, error_code};
+pub use events::DaemonEvent;
+pub use jsonrpc::{
+    JSONRPC_VERSION, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    RequestId, decode_ndjson, decode_ndjson_line, encode_ndjson_line,
+};
+pub use methods::{
+    ALL_METHODS, ALL_NOTIFICATIONS, EventsNotification, EventsSubscribeParams,
+    EventsSubscribeResult, ServerPingParams, ServerPingResult, ServerShutdownParams,
+    ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionAttachParams,
+    SessionAttachResult, SessionGetParams, SessionGetResult, SessionInputNotification,
+    SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
+    SessionOutputNotification, SessionReadParams, SessionReadResult, SessionRemoveParams,
+    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
+    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
+    SessionSpawnParams, SessionSpawnResult, SessionWaitParams, SessionWaitResult, method,
+    notification,
+};
+pub use schema::{OPENRPC_VERSION, openrpc_schema};
+pub use types::{
+    AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, ParseAgentStateError,
+    ParseWaitConditionError, ProcessState, SessionId, SessionInfo, TerminalSize, WaitCondition,
+};

@@ -1,7 +1,7 @@
 # F01 — JSON-RPC 2.0 Protocol & OpenRPC Schema
 
 - **Phase**: Phase 1 (MVP)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F00
 - **Crate**: `crates/wells-protocol`
 
@@ -30,6 +30,6 @@ Define the strongly-typed wire protocol shared by `wells-core`, `wells-cli`, `we
   - OpenRPC schema validation (non-empty methods list matching all defined RPC method names).
 
 ## Definition of Done
-- [ ] All protocol types and NDJSON codec implemented in `wells-protocol`.
-- [ ] 100% of RPC variants covered by round-trip unit tests.
-- [ ] `./scripts/verify.sh` passes with zero warnings.
+- [x] All protocol types and NDJSON codec implemented in `wells-protocol`.
+- [x] 100% of RPC variants covered by round-trip unit tests.
+- [x] `./scripts/verify.sh` passes with zero warnings.

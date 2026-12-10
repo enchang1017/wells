@@ -12,7 +12,7 @@
 | ID | Feature | Phase | Dependencies | Status | Spec |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **F00** | Testing & Verification Harness (Gatekeeper) | Gate | None | `done` | [F00-test-harness.md](./F00-test-harness.md) |
-| **F01** | JSON-RPC 2.0 Protocol & OpenRPC Schema | Phase 1 (MVP) | F00 | `pending` | [F01-protocol-and-schema.md](./F01-protocol-and-schema.md) |
+| **F01** | JSON-RPC 2.0 Protocol & OpenRPC Schema | Phase 1 (MVP) | F00 | `done` | [F01-protocol-and-schema.md](./F01-protocol-and-schema.md) |
 | **F02** | macOS Background Daemon & Unix Socket Server | Phase 1 (MVP) | F00, F01 | `pending` | [F02-daemon-and-ipc.md](./F02-daemon-and-ipc.md) |
 | **F03** | macOS PTY & Session Lifecycle Manager | Phase 1 (MVP) | F02 | `pending` | [F03-pty-session-manager.md](./F03-pty-session-manager.md) |
 | **F04** | Pure-Rust VT100 Screen Engine, Read & Send | Phase 1 (MVP) | F03 | `pending` | [F04-vt-screen-and-read.md](./F04-vt-screen-and-read.md) |
