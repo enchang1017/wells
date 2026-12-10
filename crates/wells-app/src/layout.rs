@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// Default sidebar width in logical pixels.
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 270.0;
@@ -57,6 +58,9 @@ pub struct WorkspaceLayout {
     pub sidebar_width: f32,
     /// Active sidebar session filter.
     pub filter: SessionFilter,
+    /// Fields this version does not interpret. They round-trip through `layout.json`.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Default for WorkspaceLayout {
@@ -67,8 +71,20 @@ impl Default for WorkspaceLayout {
             pane_sessions: [None, None],
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             filter: SessionFilter::All,
+            extra: Map::new(),
         }
     }
+}
+
+/// Layout loaded from disk, plus whether a later save may replace that file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedLayout {
+    /// Parsed layout, or the default when the file is missing or unreadable.
+    pub layout: WorkspaceLayout,
+    /// `false` when the file exists but could not be parsed or read.
+    ///
+    /// A later click must not replace that file with defaults.
+    pub persist: bool,
 }
 
 impl WorkspaceLayout {
@@ -88,6 +104,16 @@ impl WorkspaceLayout {
             }
         } else {
             self.focused_pane = 0;
+        }
+
+        for key in [
+            "split",
+            "focused_pane",
+            "pane_sessions",
+            "sidebar_width",
+            "filter",
+        ] {
+            self.extra.remove(key);
         }
     }
 
@@ -177,18 +203,39 @@ impl WorkspaceLayout {
         )
     }
 
-    /// Loads a [`WorkspaceLayout`] from `path`, gracefully falling back to [`Self::default`]
-    /// if the file is missing, unreadable, or contains invalid JSON.
-    pub fn load_from_path(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+    /// Loads a layout from `path`.
+    ///
+    /// A missing file uses the default and may be created later (`persist = true`).
+    /// Unreadable or invalid JSON stays in memory only (`persist = false`) so the next
+    /// click does not overwrite the original bytes.
+    pub fn load_from_path(path: &Path) -> LoadedLayout {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return LoadedLayout {
+                    layout: Self::default(),
+                    persist: true,
+                };
+            }
+            Err(_) => {
+                return LoadedLayout {
+                    layout: Self::default(),
+                    persist: false,
+                };
+            }
         };
         match serde_json::from_str::<Self>(&raw) {
             Ok(mut layout) => {
                 layout.normalize();
-                layout
+                LoadedLayout {
+                    layout,
+                    persist: true,
+                }
             }
-            Err(_) => Self::default(),
+            Err(_) => LoadedLayout {
+                layout: Self::default(),
+                persist: false,
+            },
         }
     }
 
@@ -295,20 +342,22 @@ mod tests {
             pane_sessions: [Some("s-one".into()), Some("s-two".into())],
             sidebar_width: 310.0,
             filter: SessionFilter::Attention,
+            extra: Map::new(),
         };
         layout.save_to_path(&path).expect("atomic save");
         assert!(path.exists());
 
         let loaded = WorkspaceLayout::load_from_path(&path);
-        assert_eq!(loaded, layout);
+        assert!(loaded.persist);
+        assert_eq!(loaded.layout, layout);
 
         // Out-of-range values normalize cleanly on load.
         layout.sidebar_width = 9999.0;
         layout.focused_pane = 99;
         layout.save_to_path(&path).expect("save normalized");
         let loaded = WorkspaceLayout::load_from_path(&path);
-        assert_eq!(loaded.sidebar_width, MAX_SIDEBAR_WIDTH);
-        assert_eq!(loaded.focused_pane, 1);
+        assert_eq!(loaded.layout.sidebar_width, MAX_SIDEBAR_WIDTH);
+        assert_eq!(loaded.layout.focused_pane, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -317,17 +366,43 @@ mod tests {
     fn load_from_path_falls_back_gracefully_on_missing_or_corrupt_json() {
         let dir = unique_temp_dir("corrupt");
         let missing = dir.join("does-not-exist.json");
-        assert_eq!(
-            WorkspaceLayout::load_from_path(&missing),
-            WorkspaceLayout::default()
-        );
+        let missing_loaded = WorkspaceLayout::load_from_path(&missing);
+        assert!(missing_loaded.persist);
+        assert_eq!(missing_loaded.layout, WorkspaceLayout::default());
 
         let corrupt = dir.join("corrupt.json");
-        fs::write(&corrupt, "{ not valid json !!!").expect("write corrupt file");
+        let original = b"{ not valid json !!!";
+        fs::write(&corrupt, original).expect("write corrupt file");
+        let corrupt_loaded = WorkspaceLayout::load_from_path(&corrupt);
+        assert!(!corrupt_loaded.persist);
+        assert_eq!(corrupt_loaded.layout, WorkspaceLayout::default());
+        assert_eq!(fs::read(&corrupt).expect("reread"), original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_layout_fields_round_trip() {
+        let dir = unique_temp_dir("unknown");
+        let path = dir.join("layout.json");
+        let raw = r#"{"split":true,"focused_pane":0,"pane_sessions":["s-a",null],"sidebar_width":270.0,"filter":"all","theme":"midnight","future":{"n":1}}"#;
+        fs::write(&path, raw).expect("write");
+
+        let loaded = WorkspaceLayout::load_from_path(&path);
+        assert!(loaded.persist);
+        assert_eq!(loaded.layout.pane_sessions[0].as_deref(), Some("s-a"));
         assert_eq!(
-            WorkspaceLayout::load_from_path(&corrupt),
-            WorkspaceLayout::default()
+            loaded.layout.extra.get("theme").and_then(Value::as_str),
+            Some("midnight")
         );
+        assert!(loaded.layout.extra.get("split").is_none());
+
+        loaded.layout.save_to_path(&path).expect("save");
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("saved json");
+        assert_eq!(saved["theme"], "midnight");
+        assert_eq!(saved["future"]["n"], 1);
+        assert_eq!(saved["pane_sessions"][0], "s-a");
 
         let _ = fs::remove_dir_all(&dir);
     }

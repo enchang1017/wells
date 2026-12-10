@@ -24,7 +24,7 @@
 | **F10** | Coding Agent Presets & Hook Installer | Phase 2 (macOS) | F05, F06 | `done` | [F10-agent-presets-and-hooks.md](./F10-agent-presets-and-hooks.md) |
 | **F11** | Session Metadata Persistence & Safe Upgrade | Phase 2 (macOS) | F03, F06 | `pending` | [F11-session-persistence-and-upgrade.md](./F11-session-persistence-and-upgrade.md) |
 | **F12** | Terminal UI Dashboard (`wells-tui`) | Phase 3 (UI/Remote) | F06, F07 | `done` | [F12-tui-dashboard.md](./F12-tui-dashboard.md) |
-| **F13** | Native macOS Desktop Client (`wells-app` / GPUI) | Phase 3 (UI/Remote) | F06, F07 | `done` | [F13-macos-gui-app.md](./F13-macos-gui-app.md) |
+| **F13** | Native macOS Desktop Client (`wells-app` / GPUI) | Phase 3 (UI/Remote) | F06, F07 | `in_progress` | [F13-macos-gui-app.md](./F13-macos-gui-app.md) |
 | **F14** | Multi-Machine SSH Aggregation (`wells machine`) | Phase 3 (UI/Remote) | F02, F06 | `pending` | [F14-remote-ssh-machines.md](./F14-remote-ssh-machines.md) |
 
 ---

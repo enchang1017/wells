@@ -93,11 +93,47 @@ fn drain_into_state(
             BackendEvent::PaneOutput { pane, bytes, .. } if *pane == 0 => {
                 grid.feed(bytes);
             }
+            BackendEvent::Banner(message) | BackendEvent::AttachFailed { message, .. } => {
+                state.status_banner = Some(message.clone());
+            }
             _ => {}
         }
         events.push(ev);
     }
     events
+}
+
+async fn wait_for(
+    backend: &AppBackend,
+    state: &mut AppState,
+    grid: &mut TerminalGrid,
+    seen_snapshot: &mut bool,
+    description: &'static str,
+    mut pred: impl FnMut(&AppState, &TerminalGrid, bool) -> bool,
+) {
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        description,
+        || {
+            drain_into_state(backend, state, grid, seen_snapshot);
+            let ok = pred(state, grid, *seen_snapshot);
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .unwrap_or_else(|err| {
+        panic!(
+            "{err}; banner={:?}; text={:?}; sessions={:?}",
+            state.status_banner,
+            grid.plain_text(),
+            state
+                .sessions
+                .iter()
+                .map(|session| session.name.clone())
+                .collect::<Vec<_>>()
+        );
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -115,79 +151,81 @@ async fn app_backend_syncs_events_attaches_live_terminal_and_survives_client_clo
         paths: paths.clone(),
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::default();
     let mut seen_snapshot = false;
 
-    // 1. Wait for initial daemon connection.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !state.daemon_connected {
-        drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot);
-        assert!(Instant::now() < deadline, "timed out waiting for connect");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "initial daemon connection",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
 
-    // 2. Spawn interactive_echo via BackendCommand::Spawn and wait until OSC 7501 `blocked`
-    //    ranks it #1 in AppState.
     assert!(backend.send(BackendCommand::Spawn {
         name: Some("gpui-echo".into()),
         command: vec![echo_script.to_string_lossy().into_owned()],
+        cols: 80,
+        rows: 24,
     }));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let echo_id = loop {
-        drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot);
-        if let Some(top) = state.sessions.first()
-            && top.name.as_deref() == Some("gpui-echo")
-            && top.status.state == AgentState::Blocked
-        {
-            break top.id.as_str().to_owned();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for blocked gpui-echo session; sessions={:?}",
-            state.sessions
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "blocked gpui-echo session",
+        |state, _, _| {
+            state.sessions.first().is_some_and(|top| {
+                top.name.as_deref() == Some("gpui-echo") && top.status.state == AgentState::Blocked
+            })
+        },
+    )
+    .await;
+    let echo_id = state.sessions[0].id.as_str().to_owned();
 
-    // 3. Attach pane 0 and verify snapshot contains READY.
     assert!(backend.send(BackendCommand::AttachPane {
         pane: 0,
         target: echo_id.clone(),
     }));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !seen_snapshot || !grid.plain_text().contains("READY") {
-        drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot);
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for READY in pane snapshot; text={:?}",
-            grid.plain_text()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "READY in pane snapshot",
+        |_, grid, seen| seen && grid.plain_text().contains("READY"),
+    )
+    .await;
 
-    // 4. Send raw input bytes and verify live PaneOutput renders ECHO:hello-gpui in TerminalGrid.
     assert!(backend.send(BackendCommand::SendRawInput {
         pane: 0,
         bytes: b"hello-gpui\r".to_vec(),
     }));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !grid.plain_text().contains("ECHO:hello-gpui") {
-        drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot);
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for ECHO:hello-gpui; text={:?}",
-            grid.plain_text()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "ECHO:hello-gpui",
+        |_, grid, _| grid.plain_text().contains("ECHO:hello-gpui"),
+    )
+    .await;
 
-    // 5. Dropping AppBackend MUST NOT kill the daemon or the running interactive_echo session!
+    let dropped_at = Instant::now();
     drop(backend);
+    assert!(
+        dropped_at.elapsed() < Duration::from_secs(2),
+        "AppBackend::drop blocked the caller for {:?}",
+        dropped_at.elapsed()
+    );
 
     let mut verify_rpc = DaemonClient::connect(&paths.socket_path)
         .await
@@ -225,35 +263,34 @@ async fn app_backend_reconnects_and_resyncs_after_daemon_restart() {
         paths: paths.clone(),
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
     });
 
     let mut state = AppState::default();
     let mut grid = TerminalGrid::default();
     let mut seen_snapshot = false;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !state.daemon_connected {
-        drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot);
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for initial connection"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "initial connection",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
 
-    // 2. Shut down daemon #1 and confirm AppBackend reports Connected(false).
     stop_sandbox_daemon(&paths, server_task_1).await;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while state.daemon_connected {
-        drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot);
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for disconnect notification"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!state.daemon_connected);
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "disconnect notification",
+        |state, _, _| !state.daemon_connected,
+    )
+    .await;
 
     // 3. Start daemon #2 on the same Unix socket and spawn a session on it.
     let server_task_2 = start_sandbox_daemon(&paths).await;
@@ -273,27 +310,168 @@ async fn app_backend_reconnects_and_resyncs_after_daemon_restart() {
     drop(rpc);
 
     // 4. Verify AppBackend automatically reconnects (Connected(true)) and resyncs sessions.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot);
-        if state.daemon_connected
-            && state
-                .sessions
-                .iter()
-                .any(|s| s.name.as_deref() == Some("post-restart"))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for reconnect + resync; connected={}, sessions={:?}",
-            state.daemon_connected,
-            state.sessions
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "reconnect and resync post-restart",
+        |state, _, _| {
+            state.daemon_connected
+                && state
+                    .sessions
+                    .iter()
+                    .any(|session| session.name.as_deref() == Some("post-restart"))
+        },
+    )
+    .await;
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task_2).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_queued_while_daemon_is_down_runs_after_reconnect() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    assert!(backend.send(BackendCommand::Spawn {
+        name: Some("queued-sleep".into()),
+        command: vec!["/bin/sleep".into(), "30".into()],
+        cols: 40,
+        rows: 12,
+    }));
+
+    let server_task = start_sandbox_daemon(&paths).await;
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen_snapshot = false;
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "queued spawn appears after daemon start",
+        |state, _, _| {
+            state
+                .sessions
+                .iter()
+                .any(|session| session.name.as_deref() == Some("queued-sleep"))
+        },
+    )
+    .await;
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_attach_keeps_the_previous_pane_writer() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let echo_script = sandbox
+        .mock_agents()
+        .write_interactive_echo("attach-echo")
+        .expect("write interactive_echo mock agent");
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen_snapshot = false;
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "daemon connected",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::Spawn {
+        name: Some("live-echo".into()),
+        command: vec![echo_script.to_string_lossy().into_owned()],
+        cols: 80,
+        rows: 24,
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "live-echo blocked",
+        |state, _, _| {
+            state.sessions.first().is_some_and(|session| {
+                session.name.as_deref() == Some("live-echo")
+                    && session.status.state == AgentState::Blocked
+            })
+        },
+    )
+    .await;
+    let echo_id = state.sessions[0].id.as_str().to_owned();
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane: 0,
+        target: echo_id,
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "READY before failed attach",
+        |_, grid, seen| seen && grid.plain_text().contains("READY"),
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane: 0,
+        target: "missing-session".into(),
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "attach failure banner",
+        |state, _, _| {
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|banner| banner.contains("Attach failed"))
+        },
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane: 0,
+        bytes: b"still-live\r".to_vec(),
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "old pane still echoes after failed attach",
+        |_, grid, _| grid.plain_text().contains("ECHO:still-live"),
+    )
+    .await;
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero process leaks");
 }

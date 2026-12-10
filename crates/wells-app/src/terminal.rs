@@ -1,9 +1,20 @@
 //! Pure VT100 terminal grid, ANSI/TrueColor style resolver, and keyboard byte encoder.
 
+use std::collections::VecDeque;
+
 use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
 /// Scrollback history lines retained per terminal pane in `wells-app`.
 pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
+
+/// Menlo point size used by the terminal pane. Cell fitting uses the same value.
+pub const TERMINAL_FONT_PX: f32 = 12.5;
+/// Line box height in logical pixels.
+pub const TERMINAL_LINE_HEIGHT_PX: f32 = 17.0;
+/// Menlo advance width at [`TERMINAL_FONT_PX`].
+pub const TERMINAL_CELL_WIDTH_PX: f32 = 7.5;
+/// Padding inside the terminal scroll viewport, on each edge.
+pub const TERMINAL_PADDING_PX: f32 = 12.0;
 
 /// Default terminal foreground color (Zed-inspired crisp off-white).
 pub const DEFAULT_FG_RGB: u32 = 0xE6EDF3;
@@ -126,6 +137,8 @@ pub struct TerminalGrid {
     parser: vt100::Parser,
     cols: u16,
     rows: u16,
+    history: VecDeque<RenderedLine>,
+    last_window: Vec<RenderedLine>,
 }
 
 impl Default for TerminalGrid {
@@ -143,18 +156,27 @@ impl TerminalGrid {
             parser: vt100::Parser::new(safe_rows, safe_cols, TERMINAL_SCROLLBACK_LINES),
             cols: safe_cols,
             rows: safe_rows,
+            history: VecDeque::new(),
+            last_window: Vec::new(),
         }
     }
 
     /// Resets the screen contents to an empty screen while preserving current dimensions.
     pub fn reset(&mut self) {
         self.parser = vt100::Parser::new(self.rows, self.cols, TERMINAL_SCROLLBACK_LINES);
+        self.history.clear();
+        self.last_window.clear();
     }
 
     /// Feeds raw ANSI/VT100 bytes from a daemon snapshot or live output stream.
     pub fn feed(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.parser.process(bytes);
+        if bytes.is_empty() {
+            return;
+        }
+        let chunk = usize::from(self.rows).max(1);
+        for piece in bytes.chunks(chunk) {
+            self.parser.process(piece);
+            self.capture_scrolled();
         }
     }
 
@@ -162,9 +184,13 @@ impl TerminalGrid {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let safe_cols = cols.max(1);
         let safe_rows = rows.max(1);
+        if safe_cols == self.cols && safe_rows == self.rows {
+            return;
+        }
         self.cols = safe_cols;
         self.rows = safe_rows;
         self.parser.set_size(safe_rows, safe_cols);
+        self.reseed_scroll_window();
     }
 
     /// Returns `(cols, rows)` of this terminal grid.
@@ -187,96 +213,200 @@ impl TerminalGrid {
         self.parser.screen().contents()
     }
 
-    /// Converts the visible VT100 viewport into coalesced [`RenderedLine`] runs for GPUI.
+    /// Scrollback lines followed by the visible VT100 viewport.
     pub fn rendered_lines(&self) -> Vec<RenderedLine> {
-        let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
-        let (cursor_row, cursor_col) = screen.cursor_position();
-        let show_cursor = !screen.hide_cursor();
-
-        let mut lines = Vec::with_capacity(usize::from(rows));
-
-        for row in 0..rows {
-            // Find the rightmost cell that carries text, non-default background, or the cursor
-            // so we avoid generating huge trailing runs of invisible spaces.
-            let mut last_visible_col: Option<u16> = None;
-            for col in 0..cols {
-                let is_cursor = show_cursor && row == cursor_row && col == cursor_col;
-                if is_cursor {
-                    last_visible_col = Some(col);
-                    continue;
-                }
-                if let Some(cell) = screen.cell(row, col)
-                    && (cell.has_contents()
-                        || cell.bgcolor() != vt100::Color::Default
-                        || cell.inverse())
-                {
-                    last_visible_col = Some(col);
-                }
-            }
-
-            let Some(end_col) = last_visible_col else {
-                lines.push(RenderedLine::default());
-                continue;
-            };
-
-            let mut runs: Vec<StyledRun> = Vec::new();
-            for col in 0..=end_col {
-                let is_cursor = show_cursor && row == cursor_row && col == cursor_col;
-                let Some(cell) = screen.cell(row, col) else {
-                    continue;
-                };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-
-                let text = if cell.has_contents() {
-                    cell.contents()
-                } else {
-                    " ".to_owned()
-                };
-
-                let (fg, bg) = if is_cursor {
-                    (CURSOR_FG_RGB, Some(CURSOR_BG_RGB))
-                } else {
-                    let raw_fg = TerminalColor::from(cell.fgcolor()).to_fg_rgb();
-                    let raw_bg = TerminalColor::from(cell.bgcolor()).to_bg_rgb();
-                    if cell.inverse() {
-                        (raw_bg.unwrap_or(DEFAULT_BG_RGB), Some(raw_fg))
-                    } else {
-                        (raw_fg, raw_bg)
-                    }
-                };
-
-                let bold = cell.bold();
-                let dim = false;
-
-                if let Some(last) = runs.last_mut()
-                    && !is_cursor
-                    && !last.is_cursor
-                    && last.fg == fg
-                    && last.bg == bg
-                    && last.bold == bold
-                    && last.dim == dim
-                {
-                    last.text.push_str(&text);
-                } else {
-                    runs.push(StyledRun {
-                        text,
-                        fg,
-                        bg,
-                        bold,
-                        dim,
-                        is_cursor,
-                    });
-                }
-            }
-
-            lines.push(RenderedLine { runs });
+        let rows = usize::from(self.parser.screen().size().0);
+        let mut lines = Vec::with_capacity(self.history.len() + rows);
+        lines.extend(self.history.iter().cloned());
+        for row in 0..self.parser.screen().size().0 {
+            lines.push(self.render_row(row, true));
         }
-
         lines
     }
+
+    fn probe_scrollback_len(&mut self) -> usize {
+        self.parser.set_scrollback(usize::MAX);
+        let len = self.parser.screen().scrollback();
+        self.parser.set_scrollback(0);
+        len
+    }
+
+    fn capture_scrolled(&mut self) {
+        let after = self.probe_scrollback_len();
+        if after == 0 {
+            self.last_window.clear();
+            self.parser.set_scrollback(0);
+            return;
+        }
+        let window_n = after.min(usize::from(self.rows).max(1));
+        let window = self.read_scrollback_window(window_n);
+        if window != self.last_window {
+            for line in new_scroll_suffix(&self.last_window, &window) {
+                self.push_history(line);
+            }
+            self.last_window = window;
+        }
+        self.parser.set_scrollback(0);
+    }
+
+    fn reseed_scroll_window(&mut self) {
+        let after = self.probe_scrollback_len();
+        if after == 0 {
+            self.last_window.clear();
+            return;
+        }
+        let window_n = after.min(usize::from(self.rows).max(1));
+        self.last_window = self.read_scrollback_window(window_n);
+        self.parser.set_scrollback(0);
+    }
+
+    fn read_scrollback_window(&mut self, n: usize) -> Vec<RenderedLine> {
+        let n = n.min(usize::from(self.rows).max(1));
+        self.parser.set_scrollback(n);
+        let mut lines = Vec::with_capacity(n);
+        for row in 0..u16::try_from(n).unwrap_or(u16::MAX) {
+            lines.push(self.render_row(row, false));
+        }
+        self.parser.set_scrollback(0);
+        lines
+    }
+
+    fn push_history(&mut self, line: RenderedLine) {
+        self.history.push_back(line);
+        while self.history.len() > TERMINAL_SCROLLBACK_LINES {
+            self.history.pop_front();
+        }
+    }
+
+    fn render_row(&self, row: u16, highlight_cursor: bool) -> RenderedLine {
+        let screen = self.parser.screen();
+        let (_, cols) = screen.size();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let show_cursor = highlight_cursor && !screen.hide_cursor();
+
+        let mut last_visible_col: Option<u16> = None;
+        for col in 0..cols {
+            let is_cursor = show_cursor && row == cursor_row && col == cursor_col;
+            if is_cursor {
+                last_visible_col = Some(col);
+                continue;
+            }
+            if let Some(cell) = screen.cell(row, col)
+                && (cell.has_contents()
+                    || cell.bgcolor() != vt100::Color::Default
+                    || cell.inverse())
+            {
+                last_visible_col = Some(col);
+            }
+        }
+
+        let Some(end_col) = last_visible_col else {
+            return RenderedLine::default();
+        };
+
+        let mut runs: Vec<StyledRun> = Vec::new();
+        for col in 0..=end_col {
+            let is_cursor = show_cursor && row == cursor_row && col == cursor_col;
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+
+            let text = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " ".to_owned()
+            };
+
+            let (fg, bg) = if is_cursor {
+                (CURSOR_FG_RGB, Some(CURSOR_BG_RGB))
+            } else {
+                let raw_fg = TerminalColor::from(cell.fgcolor()).to_fg_rgb();
+                let raw_bg = TerminalColor::from(cell.bgcolor()).to_bg_rgb();
+                if cell.inverse() {
+                    (raw_bg.unwrap_or(DEFAULT_BG_RGB), Some(raw_fg))
+                } else {
+                    (raw_fg, raw_bg)
+                }
+            };
+
+            let bold = cell.bold();
+            let dim = false;
+
+            if let Some(last) = runs.last_mut()
+                && !is_cursor
+                && !last.is_cursor
+                && last.fg == fg
+                && last.bg == bg
+                && last.bold == bold
+                && last.dim == dim
+            {
+                last.text.push_str(&text);
+            } else {
+                runs.push(StyledRun {
+                    text,
+                    fg,
+                    bg,
+                    bold,
+                    dim,
+                    is_cursor,
+                });
+            }
+        }
+
+        RenderedLine { runs }
+    }
+}
+
+fn new_scroll_suffix(prev: &[RenderedLine], next: &[RenderedLine]) -> Vec<RenderedLine> {
+    let max = prev.len().min(next.len());
+    for overlap in (0..=max).rev() {
+        if prev[prev.len() - overlap..] == next[..overlap] {
+            return next[overlap..].to_vec();
+        }
+    }
+    next.to_vec()
+}
+
+/// Columns and rows that fit in a terminal viewport of `width_px` by `height_px`.
+///
+/// Returns `None` when the box is non-finite or smaller than one cell after padding.
+pub fn fit_terminal_cells(width_px: f32, height_px: f32) -> Option<(u16, u16)> {
+    if !width_px.is_finite() || !height_px.is_finite() {
+        return None;
+    }
+    let inner_w = width_px - TERMINAL_PADDING_PX * 2.0;
+    let inner_h = height_px - TERMINAL_PADDING_PX * 2.0;
+    if inner_w < TERMINAL_CELL_WIDTH_PX || inner_h < TERMINAL_LINE_HEIGHT_PX {
+        return None;
+    }
+    let cols = (inner_w / TERMINAL_CELL_WIDTH_PX).floor();
+    let rows = (inner_h / TERMINAL_LINE_HEIGHT_PX).floor();
+    if cols < 1.0 || rows < 1.0 || cols > f32::from(u16::MAX) || rows > f32::from(u16::MAX) {
+        return None;
+    }
+    Some((cols as u16, rows as u16))
+}
+
+/// Encodes pasted text for a PTY. Newlines become carriage returns.
+pub fn encode_paste(text: &str) -> Vec<u8> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\r');
+        } else if ch == '\n' {
+            out.push('\r');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.into_bytes()
 }
 
 /// Encodes a GPUI keystroke into raw PTY stdin bytes suitable for `session.input`.
@@ -511,5 +641,47 @@ mod tests {
         assert_eq!(encode_keystroke("n", Some("n"), false, false, true), None);
         assert_eq!(encode_keystroke("v", Some("v"), false, false, true), None);
         assert_eq!(encode_keystroke("d", None, false, false, true), None);
+    }
+
+    #[test]
+    fn scrollback_keeps_lines_above_the_viewport() {
+        let mut grid = TerminalGrid::new(20, 4);
+        for n in 1..=10 {
+            grid.feed(format!("{n}\r\n").as_bytes());
+        }
+        let transcript = line_text(&grid);
+        assert!(
+            transcript.iter().any(|line| line == "1"),
+            "missing scrolled line in {transcript:?}"
+        );
+        assert!(transcript.len() > 4, "{transcript:?}");
+        assert_eq!(grid.size(), (20, 4));
+    }
+
+    #[test]
+    fn paste_newlines_become_carriage_returns() {
+        assert_eq!(encode_paste("a\nb"), b"a\rb");
+        assert_eq!(encode_paste("a\r\nb"), b"a\rb");
+        assert_eq!(encode_paste("a\rb"), b"a\rb");
+        assert_eq!(encode_paste("plain"), b"plain");
+    }
+
+    #[test]
+    fn fit_terminal_cells_uses_font_metrics() {
+        assert_eq!(fit_terminal_cells(1000.0, 400.0), Some((130, 22)));
+        assert_ne!(
+            fit_terminal_cells(1000.0, 400.0),
+            Some((DEFAULT_COLS, DEFAULT_ROWS))
+        );
+        assert_eq!(fit_terminal_cells(f32::NAN, 400.0), None);
+        assert_eq!(fit_terminal_cells(10.0, 10.0), None);
+    }
+
+    fn line_text(grid: &TerminalGrid) -> Vec<String> {
+        grid.rendered_lines()
+            .into_iter()
+            .map(|line| line.runs.into_iter().map(|run| run.text).collect())
+            .filter(|text: &String| !text.is_empty())
+            .collect()
     }
 }

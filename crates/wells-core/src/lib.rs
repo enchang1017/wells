@@ -16,7 +16,8 @@ pub mod vt;
 pub use client::{
     AttachClient, AttachEvent, AttachReader, AttachWriter, DEFAULT_RPC_TIMEOUT,
     DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient, EventSubscription, StopOutcome,
-    ensure_running, probe_daemon, spawn_detached_daemon, stop_daemon,
+    ensure_running, ensure_running_with_env, probe_daemon, spawn_detached_daemon,
+    spawn_detached_daemon_with_env, stop_daemon,
 };
 pub use error::CoreError;
 pub use keys::{encode_named_key, encode_send_payload};

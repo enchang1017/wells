@@ -92,13 +92,84 @@ impl NewSessionDraft {
                 Some(trimmed.to_owned())
             }
         };
-        let command = self
-            .command
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        (name, command)
+        (name, split_command_line(&self.command))
     }
+}
+
+/// Splits a command line, keeping quoted strings and escaped whitespace intact.
+pub fn split_command_line(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut chars = input.chars().peekable();
+    let mut in_arg = false;
+    let mut quote: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                in_arg = true;
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                in_arg = true;
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!("only ' and \" open a quote"),
+            None => {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_arg = true;
+                    }
+                } else if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    in_arg = true;
+                } else if ch.is_whitespace() {
+                    if in_arg {
+                        args.push(std::mem::take(&mut current));
+                        in_arg = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_arg = true;
+                }
+            }
+        }
+    }
+
+    if in_arg || quote.is_some() {
+        args.push(current);
+    }
+    args
+}
+
+/// Marks `pane` live only when `session_id` is the session the layout still wants.
+pub fn note_live_pane(
+    attached: &mut [Option<String>; 2],
+    wanted: &[Option<String>; 2],
+    pane: usize,
+    session_id: &str,
+) -> bool {
+    if pane >= attached.len() || pane >= wanted.len() {
+        return false;
+    }
+    if wanted[pane].as_deref() != Some(session_id) {
+        return false;
+    }
+    attached[pane] = Some(session_id.to_owned());
+    true
 }
 
 /// Pure, window-independent UI state for `wells-app`.
@@ -476,7 +547,30 @@ mod tests {
         assert_eq!(name.as_deref(), Some("agent-1"));
         assert_eq!(cmd, vec!["claude".to_owned(), "--print".to_owned()]);
 
+        draft.command = r#"sh -c "echo hello""#.to_owned();
+        let (_, quoted) = draft.to_spawn_args();
+        assert_eq!(
+            quoted,
+            vec!["sh".to_owned(), "-c".to_owned(), "echo hello".to_owned()]
+        );
+        assert_eq!(
+            split_command_line(r#"echo 'a b' c"#),
+            vec!["echo".to_owned(), "a b".to_owned(), "c".to_owned()]
+        );
+        assert!(split_command_line("   ").is_empty());
+
         draft.close();
         assert!(!draft.open);
+    }
+
+    #[test]
+    fn live_pane_requires_the_wanted_session_id() {
+        let mut attached = [None, None];
+        let wanted = [Some("s-1".to_owned()), None];
+        assert!(!note_live_pane(&mut attached, &wanted, 0, "s-2"));
+        assert_eq!(attached[0], None);
+        assert!(note_live_pane(&mut attached, &wanted, 0, "s-1"));
+        assert_eq!(attached[0].as_deref(), Some("s-1"));
+        assert!(!note_live_pane(&mut attached, &wanted, 1, "s-1"));
     }
 }

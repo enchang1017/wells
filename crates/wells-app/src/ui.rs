@@ -4,16 +4,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Div, ElementId, FocusHandle, Focusable, FontWeight, KeyDownEvent, SharedString,
-    Task, Window, div, prelude::*, px, rgb, rgba,
+    App, Context, Div, ElementId, FocusHandle, Focusable, FontWeight, KeyDownEvent, ScrollHandle,
+    SharedString, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use wells_core::RuntimePaths;
-use wells_protocol::{AgentState, DaemonEvent, SessionInfo};
+use wells_protocol::{AgentState, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, SessionId, SessionInfo};
 
 use crate::backend::{AppBackend, BackendCommand, BackendEvent};
 use crate::layout::{SessionFilter, WorkspaceLayout};
-use crate::state::AppState;
-use crate::terminal::{DEFAULT_BG_RGB, DEFAULT_FG_RGB, TerminalGrid, encode_keystroke};
+use crate::state::{AppState, note_live_pane};
+use crate::terminal::{
+    DEFAULT_BG_RGB, DEFAULT_FG_RGB, TERMINAL_FONT_PX, TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX,
+    TerminalGrid, encode_keystroke, encode_paste, fit_terminal_cells,
+};
 
 // Zed / Herdr inspired macOS Dark Slate palette.
 const COLOR_BG_BASE: u32 = DEFAULT_BG_RGB; // #0D1117
@@ -43,8 +46,13 @@ pub struct WellsAppView {
     state: AppState,
     backend: AppBackend,
     layout_path: Option<PathBuf>,
+    persist_layout: bool,
     panes: [TerminalGrid; 2],
     attached_sessions: [Option<String>; 2],
+    pending_attach: [Option<String>; 2],
+    measured: [(u16, u16); 2],
+    scroll_handles: [ScrollHandle; 2],
+    follow_tail: [bool; 2],
     focus_handle: FocusHandle,
     _poll_task: Task<()>,
 }
@@ -58,10 +66,11 @@ impl WellsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let layout = layout_path
-            .as_deref()
-            .map(WorkspaceLayout::load_from_path)
-            .unwrap_or_default();
+        let loaded = layout_path.as_deref().map(WorkspaceLayout::load_from_path);
+        let (layout, persist_layout) = match loaded {
+            Some(loaded) => (loaded.layout, loaded.persist),
+            None => (WorkspaceLayout::default(), false),
+        };
         let state = AppState::new(layout);
         let backend = AppBackend::start(paths);
         let focus_handle = cx.focus_handle();
@@ -87,14 +96,22 @@ impl WellsAppView {
             state,
             backend,
             layout_path,
+            persist_layout,
             panes: [TerminalGrid::default(), TerminalGrid::default()],
             attached_sessions: [None, None],
+            pending_attach: [None, None],
+            measured: [(DEFAULT_COLS, DEFAULT_ROWS), (DEFAULT_COLS, DEFAULT_ROWS)],
+            scroll_handles: [ScrollHandle::new(), ScrollHandle::new()],
+            follow_tail: [true, true],
             focus_handle,
             _poll_task: poll_task,
         }
     }
 
     fn save_layout(&self) {
+        if !self.persist_layout {
+            return;
+        }
         if let Some(path) = &self.layout_path {
             let _ = self.state.layout.save_to_path(path);
         }
@@ -104,17 +121,18 @@ impl WellsAppView {
         if pane >= 2 {
             return;
         }
+        let already_live = self.attached_sessions[pane].as_deref() == Some(session_id.as_str())
+            && self.state.layout.pane_sessions[pane].as_deref() == Some(session_id.as_str());
         self.state.layout.assign_session_to_pane(pane, &session_id);
         self.save_layout();
-
-        if self.attached_sessions[pane].as_deref() != Some(session_id.as_str()) {
-            self.panes[pane].reset();
-            self.attached_sessions[pane] = Some(session_id.clone());
-            self.backend.send(BackendCommand::AttachPane {
-                pane,
-                target: session_id,
-            });
+        if already_live {
+            return;
         }
+        self.pending_attach[pane] = Some(session_id.clone());
+        self.backend.send(BackendCommand::AttachPane {
+            pane,
+            target: session_id,
+        });
     }
 
     fn sync_pane_attachments(&mut self) {
@@ -128,6 +146,7 @@ impl WellsAppView {
         let visible = self.state.layout.visible_pane_count();
         for pane in 0..2 {
             if pane >= visible {
+                self.pending_attach[pane] = None;
                 if self.attached_sessions[pane].take().is_some() {
                     self.backend.send(BackendCommand::DetachPane { pane });
                 }
@@ -136,16 +155,17 @@ impl WellsAppView {
 
             match self.state.layout.pane_sessions[pane].clone() {
                 Some(target) => {
-                    if self.attached_sessions[pane].as_deref() != Some(target.as_str()) {
-                        self.panes[pane].reset();
-                        self.attached_sessions[pane] = Some(target.clone());
+                    let live = self.attached_sessions[pane].as_deref() == Some(target.as_str());
+                    let pending = self.pending_attach[pane].as_deref() == Some(target.as_str());
+                    if !live && !pending {
+                        self.pending_attach[pane] = Some(target.clone());
                         self.backend
                             .send(BackendCommand::AttachPane { pane, target });
                     }
                 }
                 None => {
+                    self.pending_attach[pane] = None;
                     if self.attached_sessions[pane].take().is_some() {
-                        self.panes[pane].reset();
                         self.backend.send(BackendCommand::DetachPane { pane });
                     }
                 }
@@ -166,6 +186,7 @@ impl WellsAppView {
                         self.state.status_banner =
                             Some("Disconnected — reconnecting to wells daemon...".to_owned());
                         self.attached_sessions = [None, None];
+                        self.pending_attach = [None, None];
                     }
                 }
                 BackendEvent::SessionsReplaced(sessions) => {
@@ -173,6 +194,7 @@ impl WellsAppView {
                     for pane in cleared {
                         self.panes[pane].reset();
                         self.attached_sessions[pane] = None;
+                        self.pending_attach[pane] = None;
                         self.backend.send(BackendCommand::DetachPane { pane });
                     }
                     self.sync_pane_attachments();
@@ -188,6 +210,7 @@ impl WellsAppView {
                     for pane in cleared {
                         self.panes[pane].reset();
                         self.attached_sessions[pane] = None;
+                        self.pending_attach[pane] = None;
                         self.backend.send(BackendCommand::DetachPane { pane });
                     }
                     if let Some(id) = newly_spawned_id
@@ -197,15 +220,25 @@ impl WellsAppView {
                         self.assign_and_attach(focused, id);
                     }
                 }
-                BackendEvent::PaneSnapshot { pane, bytes, .. } => {
-                    if pane < 2 {
-                        self.panes[pane].reset();
-                        self.panes[pane].feed(&bytes);
-                    }
+                BackendEvent::PaneSnapshot {
+                    pane,
+                    session_id,
+                    bytes,
+                } => {
+                    self.accept_snapshot(pane, &session_id, &bytes);
                 }
-                BackendEvent::PaneOutput { pane, bytes, .. } => {
-                    if pane < 2 {
+                BackendEvent::PaneOutput {
+                    pane,
+                    session_id,
+                    bytes,
+                } => {
+                    if pane < 2
+                        && self.attached_sessions[pane].as_deref() == Some(session_id.as_str())
+                        && self.state.layout.pane_sessions[pane].as_deref()
+                            == Some(session_id.as_str())
+                    {
                         self.panes[pane].feed(&bytes);
+                        self.follow_output(pane);
                     }
                 }
                 BackendEvent::PaneDetached { pane, session_id } => {
@@ -213,6 +246,29 @@ impl WellsAppView {
                         && self.attached_sessions[pane].as_deref() == Some(session_id.as_str())
                     {
                         self.attached_sessions[pane] = None;
+                    }
+                }
+                BackendEvent::AttachFailed {
+                    pane,
+                    target,
+                    message,
+                } => {
+                    if pane < 2 {
+                        self.state.status_banner = Some(message);
+                        if let Some(live) = self.attached_sessions[pane].clone() {
+                            self.pending_attach[pane] = None;
+                            if self.state.layout.pane_sessions[pane].as_deref()
+                                != Some(live.as_str())
+                            {
+                                self.state.layout.pane_sessions[pane] = Some(live);
+                                self.save_layout();
+                            }
+                        } else if self.state.layout.pane_sessions[pane].as_deref()
+                            == Some(target.as_str())
+                            || self.pending_attach[pane].as_deref() == Some(target.as_str())
+                        {
+                            self.pending_attach[pane] = Some(target);
+                        }
                     }
                 }
                 BackendEvent::Banner(msg) => {
@@ -242,7 +298,64 @@ impl WellsAppView {
     fn submit_new_session(&mut self) {
         let (name, command) = self.state.new_session.to_spawn_args();
         self.state.new_session.close();
-        self.backend.send(BackendCommand::Spawn { name, command });
+        let pane = self.state.layout.focused_pane.min(1);
+        let (cols, rows) = self.measured[pane];
+        self.backend.send(BackendCommand::Spawn {
+            name,
+            command,
+            cols,
+            rows,
+        });
+    }
+
+    fn accept_snapshot(&mut self, pane: usize, session_id: &SessionId, bytes: &[u8]) {
+        if !note_live_pane(
+            &mut self.attached_sessions,
+            &self.state.layout.pane_sessions,
+            pane,
+            session_id.as_str(),
+        ) {
+            return;
+        }
+        self.pending_attach[pane] = None;
+        self.panes[pane].reset();
+        self.panes[pane].feed(bytes);
+        self.follow_output(pane);
+    }
+
+    fn follow_output(&mut self, pane: usize) {
+        if pane < 2 && self.follow_tail[pane] {
+            self.scroll_handles[pane].scroll_to_bottom();
+        }
+    }
+
+    fn apply_measured_size(&mut self, pane: usize, width_px: f32, height_px: f32) -> bool {
+        if pane >= 2 {
+            return false;
+        }
+        let Some((cols, rows)) = fit_terminal_cells(width_px, height_px) else {
+            return false;
+        };
+        if self.measured[pane] == (cols, rows) {
+            return false;
+        }
+        self.measured[pane] = (cols, rows);
+        self.panes[pane].resize(cols, rows);
+        self.backend
+            .send(BackendCommand::Resize { pane, cols, rows });
+        if self.follow_tail[pane] {
+            self.scroll_handles[pane].scroll_to_bottom();
+        }
+        true
+    }
+
+    fn note_scroll_position(&mut self, pane: usize) {
+        if pane >= 2 {
+            return;
+        }
+        let offset_y = self.scroll_handles[pane].offset().y.as_f32();
+        let max_y = self.scroll_handles[pane].max_offset().y.as_f32();
+        self.follow_tail[pane] = (offset_y - max_y).abs() < 4.0;
     }
 
     fn submit_quick_reply(&mut self) {
@@ -303,7 +416,7 @@ impl WellsAppView {
                             let pane = self.state.layout.focused_pane;
                             self.backend.send(BackendCommand::SendRawInput {
                                 pane,
-                                bytes: text.into_bytes(),
+                                bytes: encode_paste(&text),
                             });
                         }
                         cx.notify();
@@ -850,7 +963,7 @@ impl WellsAppView {
             && !self.state.new_session.open;
         let bound_id = self.state.layout.pane_sessions[pane].as_deref();
         let session = bound_id.and_then(|id| self.state.session_by_id(id));
-        let is_attached = self.attached_sessions[pane].is_some();
+        let is_attached = bound_id.is_some() && self.attached_sessions[pane].as_deref() == bound_id;
 
         let header = match session {
             Some(s) => {
@@ -966,6 +1079,7 @@ impl WellsAppView {
 
         let body = if session.is_some() {
             let rendered = self.panes[pane].rendered_lines();
+            let line_h = px(TERMINAL_LINE_HEIGHT_PX);
             div()
                 .id(ElementId::Name(SharedString::from(format!(
                     "term-scroll-{pane}"
@@ -974,21 +1088,25 @@ impl WellsAppView {
                 .min_h(px(0.0))
                 .min_w(px(0.0))
                 .overflow_y_scroll()
-                .p_3()
+                .track_scroll(&self.scroll_handles[pane])
+                .on_scroll(cx.listener(move |view, _: &gpui::ScrollEvent, _, _| {
+                    view.note_scroll_position(pane);
+                }))
+                .p(px(TERMINAL_PADDING_PX))
                 .bg(rgb(COLOR_BG_BASE))
                 .font_family("Menlo")
-                .text_size(px(12.5))
-                .line_height(px(17.0))
+                .text_size(px(TERMINAL_FONT_PX))
+                .line_height(line_h)
                 .flex()
                 .flex_col()
-                .children(rendered.into_iter().map(|line| {
+                .children(rendered.into_iter().map(move |line| {
                     if line.runs.is_empty() {
-                        div().h(px(17.0)).child(" ")
+                        div().h(line_h).child(" ")
                     } else {
                         div()
                             .flex()
                             .flex_row()
-                            .h(px(17.0))
+                            .h(line_h)
                             .whitespace_nowrap()
                             .children(line.runs.into_iter().map(|run| {
                                 let mut span = div()
@@ -1035,7 +1153,23 @@ impl WellsAppView {
                 )
         };
 
+        let view = cx.entity();
         div()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(body) = bounds.get(1).copied() else {
+                    return;
+                };
+                let width = body.size.width.as_f32();
+                let height = body.size.height.as_f32();
+                let view = view.clone();
+                window.defer(cx, move |_window, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.apply_measured_size(pane, width, height) {
+                            cx.notify();
+                        }
+                    });
+                });
+            })
             .id(ElementId::Name(SharedString::from(format!("pane-{pane}"))))
             .flex_1()
             .min_w(px(0.0))

@@ -97,6 +97,17 @@ pub enum CoreError {
         timeout_ms: u64,
     },
 
+    /// A response arrived on the socket, but its id does not match the in-flight request.
+    #[error("RPC call {method:?} received response id {actual}, expected {expected}")]
+    ResponseIdMismatch {
+        /// Method name that was in flight.
+        method: String,
+        /// Request id this client is waiting for.
+        expected: u64,
+        /// Id found on the response frame (`"null"` when the frame omitted it).
+        actual: String,
+    },
+
     /// Connection closed before a complete RPC response was received.
     #[error("Unix socket connection closed unexpectedly while awaiting response for {method:?}")]
     ConnectionClosed {
