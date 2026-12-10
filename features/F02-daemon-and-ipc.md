@@ -1,7 +1,7 @@
 # F02 — macOS Background Daemon & Unix Socket Server
 
 - **Phase**: Phase 1 (MVP)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F00, F01
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -36,5 +36,5 @@ Implement the persistent background daemon lifecycle and concurrent Unix Domain 
   - Zero leaked daemon processes after `TestSandbox` drop.
 
 ## Definition of Done
-- [ ] `wells server start|stop|status` and `--foreground` work end-to-end on macOS.
-- [ ] All unit & integration tests pass via `./scripts/verify.sh`.
+- [x] `wells server start|stop|status` and `--foreground` work end-to-end on macOS.
+- [x] All unit & integration tests pass via `./scripts/verify.sh`.
