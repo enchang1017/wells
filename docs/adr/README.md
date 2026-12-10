@@ -16,3 +16,4 @@
 | [ADR-0002](./ADR-0002-pure-rust-vt100-and-portable-pty.md) | 採用純 Rust VT100 與 `portable-pty` 作為 macOS 終端引擎 | Accepted | 2026-12-10 |
 | [ADR-0003](./ADR-0003-osc7501-and-out-of-band-hook-bridge.md) | 採用 OSC 7501 串流狀態協議與無 TTY Hook Bridge (`wells report`) | Accepted | 2026-12-10 |
 | [ADR-0004](./ADR-0004-cost-based-testing-and-harness-gate.md) | 成本導向測試分層策略與 Harness / Git Hooks 強制門檻 | Accepted | 2026-12-10 |
+| [ADR-0005](./ADR-0005-tui-dashboard-ratatui-and-macos-notifications.md) | `wells-tui` (`ratatui`) 儀表板與 macOS 原生通知實作策略 | Accepted | 2026-12-10 |
