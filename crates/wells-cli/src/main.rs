@@ -1,20 +1,26 @@
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
+use tokio::signal::unix::{SignalKind, signal};
 use wells_core::{
-    CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient,
-    DaemonServer, RuntimePaths, ensure_running, probe_daemon, stop_daemon,
+    CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT, DEFAULT_STOP_TIMEOUT,
+    DEFAULT_WAIT_CONDITIONS, DaemonClient, DaemonServer, RuntimePaths, ensure_running,
+    probe_daemon, stop_daemon,
 };
 use wells_protocol::{
-    AgentState, PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionInfo, SessionKillParams,
-    SessionListParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
-    SessionSendParams, SessionSpawnParams,
+    AgentState, DaemonEvent, EventsNotification, EventsSubscribeParams, PROTOCOL_VERSION,
+    ProcessState, ServerStatusResult, SessionInfo, SessionKillParams, SessionListParams,
+    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionSendParams,
+    SessionSpawnParams, SessionWaitParams, WaitCondition, error_code,
 };
+
+/// Standard POSIX exit code returned by `wells wait` when `--timeout` elapses.
+const EXIT_CODE_TIMEOUT: u8 = 124;
 
 /// `wells` — macOS-first persistent terminal runtime for AI coding agents.
 #[derive(Debug, Parser)]
@@ -159,6 +165,35 @@ enum Commands {
         /// Optional human-readable status message.
         #[arg(long, value_name = "MSG")]
         message: Option<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Stream real-time daemon lifecycle and status events.
+    Events {
+        /// Filter events to a single session name, exact ID, or unique ID prefix.
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Output machine-readable NDJSON (one event JSON object per line).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Block until a session reaches one of the target states or exits.
+    Wait {
+        /// Session name, exact ID, or unique ID prefix.
+        target: String,
+
+        /// Target wait conditions (repeatable or comma-separated; defaults to blocked,done,error,exited).
+        #[arg(long = "state", value_name = "STATE", value_delimiter = ',')]
+        states: Vec<WaitCondition>,
+
+        /// Optional timeout in seconds (e.g., 5 or 0.5). Exits with code 124 on timeout.
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<f64>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -316,6 +351,29 @@ fn main() -> ExitCode {
             };
             run_client_command(cli.socket, autostart, move |paths| async move {
                 handle_report(paths, resolved_target, state, app, message, json).await
+            })
+        }
+        Some(Commands::Events { target, json }) => {
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                handle_events(paths, target, json).await
+            })
+        }
+        Some(Commands::Wait {
+            target,
+            states,
+            timeout,
+            json,
+        }) => {
+            let timeout_ms = match parse_timeout_secs(timeout) {
+                Ok(ms) => ms,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let normalized_states = normalize_wait_states(states);
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                handle_wait(paths, target, normalized_states, timeout_ms, json).await
             })
         }
         Some(Commands::Kill {
@@ -757,6 +815,135 @@ async fn handle_report(
     ExitCode::SUCCESS
 }
 
+async fn handle_events(paths: RuntimePaths, target: Option<String>, as_json: bool) -> ExitCode {
+    let client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut sub = match client
+        .events_subscribe(&EventsSubscribeParams { target })
+        .await
+    {
+        Ok(sub) => sub,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut sigint = match signal(SignalKind::interrupt()) {
+        Ok(sig) => sig,
+        Err(err) => {
+            eprintln!("error: failed to install SIGINT handler: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(sig) => sig,
+        Err(err) => {
+            eprintln!("error: failed to install SIGTERM handler: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = sigint.recv() => return ExitCode::SUCCESS,
+            _ = sigterm.recv() => return ExitCode::SUCCESS,
+            next = sub.next_event() => match next {
+                Ok(Some(notif)) => {
+                    let line = if as_json {
+                        format_event_json(&notif)
+                    } else {
+                        format_event_human(&notif)
+                    };
+                    let write_res = {
+                        let mut stdout = std::io::stdout().lock();
+                        writeln!(stdout, "{line}").and_then(|()| stdout.flush())
+                    };
+                    if let Err(err) = write_res {
+                        if err.kind() == ErrorKind::BrokenPipe {
+                            return ExitCode::SUCCESS;
+                        }
+                        eprintln!("error: failed writing event output: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_wait(
+    paths: RuntimePaths,
+    target: String,
+    states: Vec<WaitCondition>,
+    timeout_ms: Option<u64>,
+    as_json: bool,
+) -> ExitCode {
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match client
+        .session_wait(&SessionWaitParams {
+            target,
+            states,
+            timeout_ms,
+        })
+        .await
+    {
+        Ok(result) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).expect("wait result JSON serialization")
+                );
+            } else {
+                let label = match &result.session.name {
+                    Some(name) => format!("{} ({name})", result.session.id),
+                    None => result.session.id.to_string(),
+                };
+                println!("session {label} matched {}", result.matched);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(CoreError::RpcError(ref rpc_err)) if rpc_err.code == error_code::TIMEOUT => {
+            if as_json {
+                let doc = json!({
+                    "timed_out": true,
+                    "error": rpc_err,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doc).expect("timeout JSON serialization")
+                );
+            } else {
+                eprintln!("error: {}", rpc_err.message);
+            }
+            ExitCode::from(EXIT_CODE_TIMEOUT)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn handle_kill(
     paths: RuntimePaths,
     target: String,
@@ -1045,6 +1232,118 @@ fn resolve_report_target(
         }
     }
     Err("missing session target: pass `--target <NAME|ID>` or set WELLS_SESSION_ID".to_owned())
+}
+
+fn normalize_wait_states(states: Vec<WaitCondition>) -> Vec<WaitCondition> {
+    if states.is_empty() {
+        DEFAULT_WAIT_CONDITIONS.to_vec()
+    } else {
+        states
+    }
+}
+
+fn parse_timeout_secs(timeout: Option<f64>) -> Result<Option<u64>, String> {
+    let Some(secs) = timeout else {
+        return Ok(None);
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(format!(
+            "invalid --timeout value {secs}: must be a finite non-negative number of seconds"
+        ));
+    }
+    let millis_f = secs * 1000.0;
+    if !millis_f.is_finite() || millis_f > u64::MAX as f64 {
+        return Err(format!("invalid --timeout value {secs}: value too large"));
+    }
+    let rounded = millis_f.round() as u64;
+    let clamped = if secs > 0.0 && rounded == 0 {
+        1
+    } else {
+        rounded
+    };
+    Ok(Some(clamped))
+}
+
+fn format_event_json(notif: &EventsNotification) -> String {
+    let mut value =
+        serde_json::to_value(&notif.event).expect("DaemonEvent JSON serialization must succeed");
+    if let Some(lagged) = notif.lagged
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("lagged".to_owned(), json!(lagged));
+    }
+    serde_json::to_string(&value).expect("event NDJSON serialization must succeed")
+}
+
+fn format_session_label(id: &str, name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("{id} ({n})"),
+        None => id.to_owned(),
+    }
+}
+
+fn format_event_human(notif: &EventsNotification) -> String {
+    let mut line = match &notif.event {
+        DaemonEvent::SessionSpawned {
+            session,
+            timestamp_ms,
+        } => {
+            let label = format_session_label(session.id.as_str(), session.name.as_deref());
+            format!(
+                "[{timestamp_ms}] session.spawned {label} cmd={}",
+                session.command.join(" ")
+            )
+        }
+        DaemonEvent::SessionStatusChanged {
+            session_id,
+            name,
+            previous,
+            current,
+            timestamp_ms,
+        } => {
+            let label = format_session_label(session_id.as_str(), name.as_deref());
+            let mut s = format!(
+                "[{timestamp_ms}] session.status_changed {label} {} -> {}",
+                previous.state, current.state
+            );
+            if let Some(app) = &current.app {
+                s.push_str(&format!(" app={app}"));
+            }
+            if let Some(msg) = &current.message {
+                s.push_str(&format!(" message={msg:?}"));
+            }
+            s
+        }
+        DaemonEvent::SessionExited {
+            session_id,
+            name,
+            exit_code,
+            signal,
+            timestamp_ms,
+        } => {
+            let label = format_session_label(session_id.as_str(), name.as_deref());
+            match (exit_code, signal) {
+                (Some(code), _) => format!("[{timestamp_ms}] session.exited {label} code={code}"),
+                (None, Some(sig)) => {
+                    format!("[{timestamp_ms}] session.exited {label} signal={sig}")
+                }
+                (None, None) => format!("[{timestamp_ms}] session.exited {label}"),
+            }
+        }
+        DaemonEvent::SessionRemoved {
+            session_id,
+            name,
+            timestamp_ms,
+        } => {
+            let label = format_session_label(session_id.as_str(), name.as_deref());
+            format!("[{timestamp_ms}] session.removed {label}")
+        }
+    };
+
+    if let Some(lagged) = notif.lagged {
+        line.push_str(&format!(" (lagged={lagged})"));
+    }
+    line
 }
 
 fn parse_env_arg(raw: &str) -> Result<(String, String), String> {
@@ -1539,6 +1838,151 @@ mod tests {
         assert!(lines[1].contains("5555"));
         assert!(lines[1].contains("running"));
         assert!(lines[1].contains("/bin/sh -c sleep 10"));
+    }
+
+    #[test]
+    fn parses_events_and_wait_subcommands() {
+        let ev_default = Cli::try_parse_from(["wells", "events"]).expect("parse wells events");
+        assert!(matches!(
+            ev_default.command,
+            Some(Commands::Events {
+                target: None,
+                json: false
+            })
+        ));
+
+        let ev_filtered =
+            Cli::try_parse_from(["wells", "events", "--json", "--target", "worker-1"])
+                .expect("parse wells events with target");
+        assert!(matches!(
+            ev_filtered.command,
+            Some(Commands::Events {
+                target: Some(target),
+                json: true
+            }) if target == "worker-1"
+        ));
+
+        let wait_default =
+            Cli::try_parse_from(["wells", "wait", "worker-1"]).expect("parse wells wait defaults");
+        match wait_default.command {
+            Some(Commands::Wait {
+                target,
+                states,
+                timeout,
+                json,
+            }) => {
+                assert_eq!(target, "worker-1");
+                assert!(states.is_empty());
+                assert_eq!(
+                    normalize_wait_states(states),
+                    DEFAULT_WAIT_CONDITIONS.to_vec()
+                );
+                assert_eq!(timeout, None);
+                assert!(!json);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        let wait_full = Cli::try_parse_from([
+            "wells",
+            "wait",
+            "worker-1",
+            "--state",
+            "blocked,done",
+            "--state",
+            "needs_you,exited",
+            "--timeout",
+            "1.5",
+            "--json",
+        ])
+        .expect("parse wells wait with comma and repeated states");
+        match wait_full.command {
+            Some(Commands::Wait {
+                target,
+                states,
+                timeout,
+                json,
+            }) => {
+                assert_eq!(target, "worker-1");
+                assert_eq!(
+                    states,
+                    vec![
+                        WaitCondition::Blocked,
+                        WaitCondition::Done,
+                        WaitCondition::Blocked,
+                        WaitCondition::Exited,
+                    ]
+                );
+                assert_eq!(parse_timeout_secs(timeout).expect("timeout"), Some(1_500));
+                assert!(json);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        // Invalid wait condition is rejected by clap.
+        assert!(Cli::try_parse_from(["wells", "wait", "worker-1", "--state", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn parse_timeout_secs_validates_bounds_and_converts_to_ms() {
+        assert_eq!(parse_timeout_secs(None).expect("none"), None);
+        assert_eq!(parse_timeout_secs(Some(0.0)).expect("zero"), Some(0));
+        assert_eq!(parse_timeout_secs(Some(0.4)).expect("0.4s"), Some(400));
+        assert_eq!(parse_timeout_secs(Some(5.0)).expect("5s"), Some(5_000));
+        assert_eq!(
+            parse_timeout_secs(Some(0.0001)).expect("sub-ms clamps to 1ms"),
+            Some(1)
+        );
+        assert!(parse_timeout_secs(Some(-0.5)).is_err());
+        assert!(parse_timeout_secs(Some(f64::NAN)).is_err());
+        assert!(parse_timeout_secs(Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn formats_events_as_ndjson_and_human_lines() {
+        let sid = SessionId::new("ab12cd34");
+        let notif = EventsNotification {
+            event: DaemonEvent::SessionStatusChanged {
+                session_id: sid.clone(),
+                name: Some("worker".to_owned()),
+                previous: AgentStatus {
+                    state: AgentState::Working,
+                    app: Some("claude".to_owned()),
+                    message: None,
+                    updated_at_ms: 100,
+                },
+                current: AgentStatus {
+                    state: AgentState::Blocked,
+                    app: Some("claude".to_owned()),
+                    message: Some("Approve?".to_owned()),
+                    updated_at_ms: 200,
+                },
+                timestamp_ms: 200,
+            },
+            lagged: Some(3),
+        };
+
+        let ndjson = format_event_json(&notif);
+        assert!(!ndjson.contains('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&ndjson).expect("valid event json");
+        assert_eq!(parsed["event"].as_str(), Some("session_status_changed"));
+        assert_eq!(parsed["session_id"].as_str(), Some("ab12cd34"));
+        assert_eq!(parsed["previous"]["state"].as_str(), Some("working"));
+        assert_eq!(parsed["current"]["state"].as_str(), Some("blocked"));
+        assert_eq!(parsed["lagged"].as_u64(), Some(3));
+        // Also deserializes directly back into DaemonEvent.
+        let round_trip: DaemonEvent =
+            serde_json::from_str(&ndjson).expect("deserialize DaemonEvent");
+        assert_eq!(round_trip, notif.event);
+
+        let human = format_event_human(&notif);
+        assert!(human.contains("[200]"));
+        assert!(human.contains("session.status_changed"));
+        assert!(human.contains("ab12cd34 (worker)"));
+        assert!(human.contains("working -> blocked"));
+        assert!(human.contains("app=claude"));
+        assert!(human.contains("Approve?"));
+        assert!(human.contains("(lagged=3)"));
     }
 
     #[test]

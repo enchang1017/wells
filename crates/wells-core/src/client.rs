@@ -13,13 +13,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use wells_protocol::{
-    JsonRpcMessage, JsonRpcRequest, ServerPingParams, ServerPingResult, ServerShutdownParams,
-    ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionGetParams,
-    SessionGetResult, SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
-    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
-    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
-    SessionSendParams, SessionSendResult, SessionSpawnParams, SessionSpawnResult,
-    decode_ndjson_line, encode_ndjson_line, method,
+    EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcMessage,
+    JsonRpcRequest, ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
+    ServerStatusParams, ServerStatusResult, SessionGetParams, SessionGetResult, SessionKillParams,
+    SessionKillResult, SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSpawnParams, SessionSpawnResult, SessionWaitParams, SessionWaitResult,
+    decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::error::CoreError;
@@ -73,13 +74,17 @@ impl DaemonClient {
             }
         })?;
 
+        Ok(Self::from_stream(stream))
+    }
+
+    pub(crate) fn from_stream(stream: UnixStream) -> Self {
         let (read_half, write_half) = stream.into_split();
-        Ok(Self {
+        Self {
             reader: BufReader::new(read_half),
             writer: write_half,
             next_id: 0,
             timeout: DEFAULT_RPC_TIMEOUT,
-        })
+        }
     }
 
     /// Configures the per-request response timeout for this client.
@@ -94,6 +99,20 @@ impl DaemonClient {
         P: Serialize,
         R: DeserializeOwned,
     {
+        self.call_with_timeout(rpc_method, params, Some(self.timeout))
+            .await
+    }
+
+    async fn call_with_timeout<P, R>(
+        &mut self,
+        rpc_method: &str,
+        params: &P,
+        timeout: Option<Duration>,
+    ) -> Result<R, CoreError>
+    where
+        P: Serialize,
+        R: DeserializeOwned,
+    {
         self.next_id += 1;
         let id = self.next_id;
 
@@ -103,12 +122,15 @@ impl DaemonClient {
         self.writer.flush().await?;
 
         let mut line = String::new();
-        let bytes_read = tokio::time::timeout(self.timeout, self.reader.read_line(&mut line))
-            .await
-            .map_err(|_| CoreError::RpcTimeout {
-                method: rpc_method.to_owned(),
-                timeout_ms: self.timeout.as_millis() as u64,
-            })??;
+        let bytes_read = match timeout {
+            Some(limit) => tokio::time::timeout(limit, self.reader.read_line(&mut line))
+                .await
+                .map_err(|_| CoreError::RpcTimeout {
+                    method: rpc_method.to_owned(),
+                    timeout_ms: limit.as_millis() as u64,
+                })??,
+            None => self.reader.read_line(&mut line).await?,
+        };
 
         if bytes_read == 0 {
             return Err(CoreError::ConnectionClosed {
@@ -210,6 +232,22 @@ impl DaemonClient {
         self.call(method::SESSION_REPORT, params).await
     }
 
+    /// Invokes `session.wait` without an artificial 5s client timeout.
+    ///
+    /// When `params.timeout_ms` is `Some(ms)`, the socket read timeout is extended by 5000ms of
+    /// headroom so the daemon's structured `-32005` timeout error arrives cleanly. When `None`,
+    /// the client waits indefinitely until a condition matches or the connection closes.
+    pub async fn session_wait(
+        &mut self,
+        params: &SessionWaitParams,
+    ) -> Result<SessionWaitResult, CoreError> {
+        let wait_timeout = params
+            .timeout_ms
+            .map(|ms| Duration::from_millis(ms.saturating_add(5_000)));
+        self.call_with_timeout(method::SESSION_WAIT, params, wait_timeout)
+            .await
+    }
+
     /// Invokes `session.kill`.
     pub async fn session_kill(
         &mut self,
@@ -224,6 +262,63 @@ impl DaemonClient {
         params: &SessionRemoveParams,
     ) -> Result<SessionRemoveResult, CoreError> {
         self.call(method::SESSION_REMOVE, params).await
+    }
+
+    /// Upgrades this connection into a live real-time daemon event stream via `events.subscribe`.
+    pub async fn events_subscribe(
+        mut self,
+        params: &EventsSubscribeParams,
+    ) -> Result<EventSubscription, CoreError> {
+        let result: EventsSubscribeResult = self.call(method::EVENTS_SUBSCRIBE, params).await?;
+        if !result.subscribed {
+            return Err(CoreError::Protocol(
+                wells_protocol::ProtocolError::InvalidRequest(
+                    "daemon declined events.subscribe".to_owned(),
+                ),
+            ));
+        }
+        Ok(EventSubscription {
+            reader: self.reader,
+            _writer: self.writer,
+        })
+    }
+}
+
+/// Live streaming handle returned by [`DaemonClient::events_subscribe`].
+pub struct EventSubscription {
+    reader: BufReader<OwnedReadHalf>,
+    // Keep the write half alive so the daemon observes EOF only when this handle is dropped.
+    _writer: OwnedWriteHalf,
+}
+
+impl EventSubscription {
+    /// Awaits the next `events.notification` frame from the daemon, or `Ok(None)` on clean EOF.
+    pub async fn next_event(&mut self) -> Result<Option<EventsNotification>, CoreError> {
+        let mut line = String::new();
+        let bytes_read = self.reader.read_line(&mut line).await?;
+        if bytes_read == 0 {
+            return Ok(None);
+        }
+
+        match decode_ndjson_line(&line)? {
+            JsonRpcMessage::Notification(notif)
+                if notif.method == notification::EVENTS_NOTIFICATION =>
+            {
+                let payload: EventsNotification = notif.parse_params()?;
+                Ok(Some(payload))
+            }
+            JsonRpcMessage::Notification(notif) => Err(CoreError::Protocol(
+                wells_protocol::ProtocolError::InvalidRequest(format!(
+                    "unexpected notification method {:?} on event stream",
+                    notif.method
+                )),
+            )),
+            JsonRpcMessage::Request(_) | JsonRpcMessage::Response(_) => Err(CoreError::Protocol(
+                wells_protocol::ProtocolError::InvalidRequest(
+                    "expected JSON-RPC notification frame on event stream".to_owned(),
+                ),
+            )),
+        }
     }
 }
 
