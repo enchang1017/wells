@@ -1,7 +1,7 @@
 # F05 — OSC 7501 Program Status Protocol & Hook Bridge
 
 - **Phase**: Phase 1 (MVP)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F04
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -37,5 +37,5 @@ Implement native Program Status Protocol (**OSC 7501**) parsing directly in the 
   - `no_tty_hook` spawns detached without a TTY (`setsid` / `/dev/null`), runs `wells report --state blocked --app claude`, and updates parent session status.
 
 ## Definition of Done
-- [ ] Streaming OSC 7501 parser + probe ACK + `wells report` implemented.
-- [ ] Full byte-split & edge-case unit tests + integration tests pass via `./scripts/verify.sh`.
+- [x] Streaming OSC 7501 parser + probe ACK + `wells report` implemented.
+- [x] Full byte-split & edge-case unit tests + integration tests pass via `./scripts/verify.sh`.

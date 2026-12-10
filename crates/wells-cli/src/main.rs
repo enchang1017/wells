@@ -11,9 +11,9 @@ use wells_core::{
     DaemonServer, RuntimePaths, ensure_running, probe_daemon, stop_daemon,
 };
 use wells_protocol::{
-    PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionInfo, SessionKillParams,
-    SessionListParams, SessionReadParams, SessionRemoveParams, SessionSendParams,
-    SessionSpawnParams,
+    AgentState, PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionInfo, SessionKillParams,
+    SessionListParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
+    SessionSendParams, SessionSpawnParams,
 };
 
 /// `wells` — macOS-first persistent terminal runtime for AI coding agents.
@@ -136,6 +136,29 @@ enum Commands {
         /// Named special keys to send (repeatable or comma-separated, e.g. ctrl-c, up,enter).
         #[arg(long = "keys", value_name = "KEY", value_delimiter = ',')]
         keys: Vec<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Report out-of-band semantic agent status (for detached hooks without a TTY).
+    Report {
+        /// Session name, exact ID, or unique ID prefix (defaults to $WELLS_SESSION_ID).
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Semantic agent state (idle, working, blocked/needs_you, done, error).
+        #[arg(long, value_name = "STATE")]
+        state: AgentState,
+
+        /// Optional reporting app identifier (e.g., claude, codex).
+        #[arg(long, value_name = "APP")]
+        app: Option<String>,
+
+        /// Optional human-readable status message.
+        #[arg(long, value_name = "MSG")]
+        message: Option<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -276,6 +299,25 @@ fn main() -> ExitCode {
         }) => run_client_command(cli.socket, autostart, move |paths| async move {
             handle_send(paths, target, text, no_enter, keys, json).await
         }),
+        Some(Commands::Report {
+            target,
+            state,
+            app,
+            message,
+            json,
+        }) => {
+            let env_session_id = std::env::var("WELLS_SESSION_ID").ok();
+            let resolved_target = match resolve_report_target(target, env_session_id) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                handle_report(paths, resolved_target, state, app, message, json).await
+            })
+        }
         Some(Commands::Kill {
             target,
             grace_ms,
@@ -669,6 +711,52 @@ async fn handle_send(
     ExitCode::SUCCESS
 }
 
+async fn handle_report(
+    paths: RuntimePaths,
+    target: String,
+    state: AgentState,
+    app: Option<String>,
+    message: Option<String>,
+    as_json: bool,
+) -> ExitCode {
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_report(&SessionReportParams {
+            target,
+            state,
+            app,
+            message,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("report result JSON serialization")
+        );
+    } else {
+        println!(
+            "reported {} for session {}",
+            result.status.state, result.session_id
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 async fn handle_kill(
     paths: RuntimePaths,
     target: String,
@@ -937,6 +1025,26 @@ fn print_status_table(status: &ServerStatusResult) {
         status.session_count, status.running_session_count
     );
     println!("Socket:           {}", status.socket_path);
+}
+
+fn resolve_report_target(
+    target: Option<String>,
+    env_session_id: Option<String>,
+) -> Result<String, String> {
+    if let Some(raw) = target {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("`--target` must not be empty".to_owned());
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(env_id) = env_session_id {
+        let trimmed = env_id.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err("missing session target: pass `--target <NAME|ID>` or set WELLS_SESSION_ID".to_owned())
 }
 
 fn parse_env_arg(raw: &str) -> Result<(String, String), String> {
@@ -1305,6 +1413,64 @@ mod tests {
                 json: false
             }) if target == "sleeper" && keys == vec!["up", "enter", "ctrl-c"]
         ));
+    }
+
+    #[test]
+    fn parses_report_subcommand_and_resolves_target() {
+        let explicit = Cli::try_parse_from([
+            "wells",
+            "report",
+            "--target",
+            "worker-1",
+            "--state",
+            "needs_you",
+            "--app",
+            "claude",
+            "--message",
+            "Approve rm?",
+            "--json",
+        ])
+        .expect("parse report with explicit target and needs_you alias");
+        assert!(matches!(
+            explicit.command,
+            Some(Commands::Report {
+                target: Some(target),
+                state: AgentState::Blocked,
+                app: Some(app),
+                message: Some(message),
+                json: true
+            }) if target == "worker-1" && app == "claude" && message == "Approve rm?"
+        ));
+
+        let implicit = Cli::try_parse_from(["wells", "report", "--state", "DONE"])
+            .expect("parse report without --target");
+        assert!(matches!(
+            implicit.command,
+            Some(Commands::Report {
+                target: None,
+                state: AgentState::Done,
+                app: None,
+                message: None,
+                json: false
+            })
+        ));
+
+        // Invalid state is rejected by clap via AgentState::from_str.
+        assert!(Cli::try_parse_from(["wells", "report", "--state", "invalid"]).is_err());
+
+        // Target resolution: explicit wins over env, env used when explicit omitted, empty/missing fails.
+        assert_eq!(
+            resolve_report_target(Some("worker-1".into()), Some("env-id".into()))
+                .expect("explicit"),
+            "worker-1"
+        );
+        assert_eq!(
+            resolve_report_target(None, Some("ab12cd34".into())).expect("env fallback"),
+            "ab12cd34"
+        );
+        assert!(resolve_report_target(None, None).is_err());
+        assert!(resolve_report_target(None, Some("   ".into())).is_err());
+        assert!(resolve_report_target(Some("  ".into()), Some("ab12cd34".into())).is_err());
     }
 
     #[test]

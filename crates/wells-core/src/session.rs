@@ -13,11 +13,13 @@ use wells_protocol::{
     AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, JsonRpcError, ProcessState,
     SessionGetResult, SessionId, SessionInfo, SessionKillParams, SessionKillResult,
     SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionResizeParams, SessionResizeResult,
-    SessionSendParams, SessionSendResult, SessionSpawnParams, SessionSpawnResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSpawnParams, SessionSpawnResult,
 };
 
 use crate::keys::encode_send_payload;
+use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
@@ -85,6 +87,36 @@ impl SessionEntry {
 
     fn is_fully_terminated(&self) -> bool {
         self.is_exited() && !is_process_group_alive(self.pgid)
+    }
+
+    /// Applies an OSC 7501 or `session.report` status transition uniformly:
+    /// - updates `state` and `updated_at_ms`
+    /// - replaces `app` when `Some`, otherwise preserves the existing `app`
+    /// - replaces `message` (clearing any stale message when `None`)
+    fn apply_status_update(
+        &self,
+        state: AgentState,
+        app: Option<String>,
+        message: Option<String>,
+    ) -> AgentStatus {
+        let mut guard = self.state.lock().expect("session state mutex poisoned");
+        guard.status.state = state;
+        if let Some(app) = app {
+            guard.status.app = Some(app);
+        }
+        guard.status.message = message;
+        guard.status.updated_at_ms = current_unix_ms();
+        guard.status.clone()
+    }
+
+    /// Best-effort write of [`OSC7501_PROBE_ACK`] back to the PTY master writer.
+    fn write_probe_ack(&self) {
+        if let Ok(mut pty_guard) = self.pty.lock()
+            && let Some(pty) = pty_guard.as_mut()
+        {
+            let _ = pty.writer.write_all(OSC7501_PROBE_ACK);
+            let _ = pty.writer.flush();
+        }
     }
 }
 
@@ -270,18 +302,35 @@ impl SessionManager {
 
         // Dedicated blocking reader thread continuously drains the PTY master so the child
         // can never stall on a full macOS kernel PTY buffer.
-        let reader_screen = Arc::clone(&screen);
+        let reader_entry = Arc::clone(&entry);
         let reader_done_signal = Arc::clone(&reader_done);
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-read-{}", id.as_str()))
             .spawn(move || {
+                let mut scanner = Osc7501Scanner::new();
                 let mut chunk = [0u8; 4096];
                 loop {
                     match reader.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if let Ok(mut term) = reader_screen.lock() {
-                                term.process(&chunk[..n]);
+                            let bytes = &chunk[..n];
+                            let events = scanner.feed(bytes);
+                            if let Ok(mut term) = reader_entry.screen.lock() {
+                                term.process(bytes);
+                            }
+                            for event in events {
+                                match event {
+                                    Osc7501Event::Status(update) => {
+                                        let _ = reader_entry.apply_status_update(
+                                            update.state,
+                                            update.app,
+                                            update.message,
+                                        );
+                                    }
+                                    Osc7501Event::Probe => {
+                                        reader_entry.write_probe_ack();
+                                    }
+                                }
                             }
                         }
                         Err(_) => break,
@@ -491,6 +540,29 @@ impl SessionManager {
             session_id: entry.id.clone(),
             cols: params.cols,
             rows: params.rows,
+        })
+    }
+
+    /// Updates a session's semantic [`AgentStatus`] out-of-band (used by `wells report` hooks).
+    ///
+    /// Applies the exact same semantics as OSC 7501 status updates:
+    /// - updates `state` and `updated_at_ms`
+    /// - preserves existing `app` if `params.app` is `None`
+    /// - sets `message = params.message` (clearing any stale message when `None`)
+    pub fn report(&self, params: SessionReportParams) -> Result<SessionReportResult, JsonRpcError> {
+        let entry = self.lookup_entry(&params.target)?;
+        let app = params
+            .app
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty());
+        let message = params
+            .message
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+        let status = entry.apply_status_update(params.state, app, message);
+        Ok(SessionReportResult {
+            session_id: entry.id.clone(),
+            status,
         })
     }
 
@@ -1039,6 +1111,116 @@ mod tests {
             extract_exit_status(&ExitStatus::with_signal("SIGKILL")),
             (None, Some("SIGKILL".to_owned()))
         );
+    }
+
+    #[test]
+    fn report_updates_status_preserves_app_and_clears_stale_message() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-report.sock"));
+        let now_ms = current_unix_ms();
+
+        let id1 = SessionId::new("ab120001");
+        let id2 = SessionId::new("ab129999");
+
+        for (id, name, seq) in [
+            (id1.clone(), Some("agent-1".to_owned()), 1),
+            (id2.clone(), Some("agent-2".to_owned()), 2),
+        ] {
+            let entry = Arc::new(SessionEntry {
+                id: id.clone(),
+                name,
+                command: vec!["/bin/true".to_owned()],
+                cwd: "/tmp".to_owned(),
+                created_at_ms: now_ms,
+                created_seq: seq,
+                pgid: 0,
+                state: Mutex::new(SessionMutableState {
+                    cols: DEFAULT_COLS,
+                    rows: DEFAULT_ROWS,
+                    process: ProcessState::Running {
+                        pid: 1000 + seq as u32,
+                    },
+                    status: AgentStatus {
+                        state: AgentState::Idle,
+                        app: None,
+                        message: None,
+                        updated_at_ms: 0,
+                    },
+                }),
+                pty: Mutex::new(None),
+                screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+                exit_notify: Arc::new(Notify::new()),
+            });
+            mgr.sessions.lock().expect("lock").insert(id, entry);
+        }
+
+        // First report sets state, app, and message.
+        let r1 = mgr
+            .report(SessionReportParams {
+                target: "agent-1".to_owned(),
+                state: AgentState::Blocked,
+                app: Some("claude".to_owned()),
+                message: Some("Approve command?".to_owned()),
+            })
+            .expect("first report");
+        assert_eq!(r1.session_id, id1);
+        assert_eq!(r1.status.state, AgentState::Blocked);
+        assert_eq!(r1.status.app.as_deref(), Some("claude"));
+        assert_eq!(r1.status.message.as_deref(), Some("Approve command?"));
+        assert!(r1.status.updated_at_ms > 0);
+
+        // Second report with app=None & message=None preserves app="claude" and clears stale message.
+        let r2 = mgr
+            .report(SessionReportParams {
+                target: "ab120".to_owned(), // unique prefix
+                state: AgentState::Done,
+                app: None,
+                message: None,
+            })
+            .expect("second report via unique prefix");
+        assert_eq!(r2.session_id, id1);
+        assert_eq!(r2.status.state, AgentState::Done);
+        assert_eq!(r2.status.app.as_deref(), Some("claude"));
+        assert_eq!(r2.status.message, None);
+        assert!(r2.status.updated_at_ms >= r1.status.updated_at_ms);
+
+        // Third report with explicit app replaces existing app.
+        let r3 = mgr
+            .report(SessionReportParams {
+                target: id1.as_str().to_owned(),
+                state: AgentState::Error,
+                app: Some("codex".to_owned()),
+                message: Some("boom".to_owned()),
+            })
+            .expect("third report via exact id");
+        assert_eq!(r3.status.state, AgentState::Error);
+        assert_eq!(r3.status.app.as_deref(), Some("codex"));
+        assert_eq!(r3.status.message.as_deref(), Some("boom"));
+
+        // Verify persisted via session.get.
+        let fetched = mgr.get("agent-1").expect("session.get");
+        assert_eq!(fetched.session.status, r3.status);
+
+        // Unknown target -> SESSION_NOT_FOUND (-32001)
+        let missing = mgr
+            .report(SessionReportParams {
+                target: "nonexistent".to_owned(),
+                state: AgentState::Working,
+                app: None,
+                message: None,
+            })
+            .expect_err("missing target must error");
+        assert_eq!(missing.code, error_code::SESSION_NOT_FOUND);
+
+        // Ambiguous prefix -> AMBIGUOUS_TARGET (-32006)
+        let ambig = mgr
+            .report(SessionReportParams {
+                target: "ab12".to_owned(),
+                state: AgentState::Working,
+                app: None,
+                message: None,
+            })
+            .expect_err("ambiguous prefix must error");
+        assert_eq!(ambig.code, error_code::AMBIGUOUS_TARGET);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 pub mod client;
 pub mod error;
 pub mod keys;
+pub mod osc7501;
 pub mod paths;
 pub mod pid;
 pub mod server;
@@ -17,6 +18,10 @@ pub use client::{
 };
 pub use error::CoreError;
 pub use keys::{encode_named_key, encode_send_payload};
+pub use osc7501::{
+    MAX_OSC7501_PAYLOAD_LEN, OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner, Osc7501Update,
+    parse_osc7501_payload,
+};
 pub use paths::{
     ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, MACOS_SUN_PATH_LIMIT, RuntimePaths,
     current_uid, default_socket_path_for_uid, pid_path_for_socket, validate_socket_path,

@@ -17,8 +17,9 @@ use wells_protocol::{
     ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionGetParams,
     SessionGetResult, SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
     SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
-    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSpawnParams, SessionSpawnResult, decode_ndjson_line, encode_ndjson_line, method,
+    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
+    SessionSendParams, SessionSendResult, SessionSpawnParams, SessionSpawnResult,
+    decode_ndjson_line, encode_ndjson_line, method,
 };
 
 use crate::error::CoreError;
@@ -199,6 +200,14 @@ impl DaemonClient {
         params: &SessionResizeParams,
     ) -> Result<SessionResizeResult, CoreError> {
         self.call(method::SESSION_RESIZE, params).await
+    }
+
+    /// Invokes `session.report`.
+    pub async fn session_report(
+        &mut self,
+        params: &SessionReportParams,
+    ) -> Result<SessionReportResult, CoreError> {
+        self.call(method::SESSION_REPORT, params).await
     }
 
     /// Invokes `session.kill`.
