@@ -1,0 +1,885 @@
+//! Typed JSON-RPC 2.0 method names, request/response payloads, and streaming notifications.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::events::DaemonEvent;
+use crate::types::{AgentState, AgentStatus, SessionId, SessionInfo, WaitCondition};
+
+/// RPC method name constants for all 15 request/response methods.
+pub mod method {
+    /// Health check / liveness probe.
+    pub const SERVER_PING: &str = "server.ping";
+    /// Retrieve daemon runtime status, PID, uptime, and session counts.
+    pub const SERVER_STATUS: &str = "server.status";
+    /// Gracefully shut down the daemon.
+    pub const SERVER_SHUTDOWN: &str = "server.shutdown";
+
+    /// Spawn a new managed PTY session.
+    pub const SESSION_SPAWN: &str = "session.spawn";
+    /// List managed sessions.
+    pub const SESSION_LIST: &str = "session.list";
+    /// Fetch metadata for a single session by ID, name, or unique prefix.
+    pub const SESSION_GET: &str = "session.get";
+    /// Read rendered VT100 output or raw ring-buffer bytes from a session.
+    pub const SESSION_READ: &str = "session.read";
+    /// Send text and/or named special keys to a session's PTY stdin.
+    pub const SESSION_SEND: &str = "session.send";
+    /// Resize a session's PTY and VT100 screen.
+    pub const SESSION_RESIZE: &str = "session.resize";
+    /// Report out-of-band semantic agent status (used by `wells report` hooks).
+    pub const SESSION_REPORT: &str = "session.report";
+    /// Block until a session reaches one of the requested states or exits.
+    pub const SESSION_WAIT: &str = "session.wait";
+    /// Terminate a session's process group (`SIGTERM` -> grace -> `SIGKILL`).
+    pub const SESSION_KILL: &str = "session.kill";
+    /// Remove an exited (or force-killed) session from the daemon registry.
+    pub const SESSION_REMOVE: &str = "session.remove";
+    /// Attach interactively to a session's live output/input stream.
+    pub const SESSION_ATTACH: &str = "session.attach";
+
+    /// Subscribe to real-time daemon lifecycle and status events.
+    pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+}
+
+/// Complete list of all 15 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 15] = [
+    method::SERVER_PING,
+    method::SERVER_STATUS,
+    method::SERVER_SHUTDOWN,
+    method::SESSION_SPAWN,
+    method::SESSION_LIST,
+    method::SESSION_GET,
+    method::SESSION_READ,
+    method::SESSION_SEND,
+    method::SESSION_RESIZE,
+    method::SESSION_REPORT,
+    method::SESSION_WAIT,
+    method::SESSION_KILL,
+    method::SESSION_REMOVE,
+    method::SESSION_ATTACH,
+    method::EVENTS_SUBSCRIBE,
+];
+
+/// Streaming JSON-RPC 2.0 notification method names used by attach and event streams.
+pub mod notification {
+    /// Client-to-daemon raw keystroke bytes for an attached session.
+    pub const SESSION_INPUT: &str = "session.input";
+    /// Daemon-to-client live raw PTY output bytes for an attached session.
+    pub const SESSION_OUTPUT: &str = "session.output";
+    /// Daemon-to-client initial VT100 formatted screen snapshot on attach.
+    pub const SESSION_SNAPSHOT: &str = "session.snapshot";
+    /// Daemon-to-client real-time [`DaemonEvent`] delivery for `events.subscribe`.
+    pub const EVENTS_NOTIFICATION: &str = "events.notification";
+}
+
+/// Complete list of all 4 streaming notification method names.
+pub const ALL_NOTIFICATIONS: [&str; 4] = [
+    notification::SESSION_INPUT,
+    notification::SESSION_OUTPUT,
+    notification::SESSION_SNAPSHOT,
+    notification::EVENTS_NOTIFICATION,
+];
+
+fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Server methods
+// ---------------------------------------------------------------------------
+
+/// Parameters for `server.ping`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerPingParams {}
+
+/// Result for `server.ping`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerPingResult {
+    /// Always `true` when the daemon is responsive.
+    pub pong: bool,
+    /// Protocol semantic version advertised by the daemon.
+    pub protocol_version: String,
+    /// Daemon crate/binary version string.
+    pub server_version: String,
+    /// Current daemon UNIX epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+}
+
+/// Parameters for `server.status`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStatusParams {}
+
+/// Result for `server.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStatusResult {
+    /// Protocol semantic version advertised by the daemon.
+    pub protocol_version: String,
+    /// Daemon crate/binary version string.
+    pub server_version: String,
+    /// Daemon process ID.
+    pub pid: u32,
+    /// Daemon uptime in milliseconds.
+    pub uptime_ms: u64,
+    /// Total sessions tracked in registry (running + exited).
+    pub session_count: usize,
+    /// Number of currently running sessions.
+    pub running_session_count: usize,
+    /// Path to the active Unix Domain Socket.
+    pub socket_path: String,
+}
+
+/// Parameters for `server.shutdown`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerShutdownParams {
+    /// If `true`, forcefully terminate active sessions immediately.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result for `server.shutdown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerShutdownResult {
+    /// `true` once graceful shutdown has been initiated.
+    pub shutting_down: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle & I/O methods
+// ---------------------------------------------------------------------------
+
+/// Parameters for `session.spawn`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpawnParams {
+    /// Optional human-readable unique name for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Command and arguments to execute; empty defaults to the user's `$SHELL`.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Optional working directory; defaults to daemon's current directory or `$HOME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Extra environment variables injected into the child process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Initial terminal width in columns (default 120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// Initial terminal height in rows (default 36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+/// Result for `session.spawn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpawnResult {
+    /// Newly created session metadata.
+    pub session: SessionInfo,
+}
+
+/// Parameters for `session.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListParams {
+    /// Whether to include exited sessions still retained in the registry (default `true`).
+    #[serde(default = "default_true")]
+    pub include_exited: bool,
+}
+
+impl Default for SessionListParams {
+    fn default() -> Self {
+        Self {
+            include_exited: true,
+        }
+    }
+}
+
+/// Result for `session.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListResult {
+    /// List of matching sessions.
+    pub sessions: Vec<SessionInfo>,
+}
+
+/// Parameters for `session.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGetParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+}
+
+/// Result for `session.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGetResult {
+    /// Resolved session metadata.
+    pub session: SessionInfo,
+}
+
+/// Parameters for `session.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReadParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Optional maximum number of trailing lines to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    /// If `true`, return raw ring-buffer output instead of VT100-rendered text.
+    #[serde(default)]
+    pub raw: bool,
+}
+
+/// Result for `session.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReadResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Whether `content` contains raw PTY stream data rather than rendered VT100 text.
+    pub raw: bool,
+    /// Rendered plain-text lines (newline-separated) or lossy UTF-8 raw output.
+    pub content: String,
+    /// Current terminal width in columns.
+    pub cols: u16,
+    /// Current terminal height in rows.
+    pub rows: u16,
+    /// `true` if older lines or bytes were truncated by the scrollback or ring buffer limit.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Parameters for `session.send`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSendParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Optional UTF-8 text to write to the PTY stdin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// If `true`, suppress appending `\r` after `text`.
+    #[serde(default)]
+    pub no_enter: bool,
+    /// Optional sequence of named special keys (e.g., `"ctrl-c"`, `"esc"`, `"enter"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+}
+
+/// Result for `session.send`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSendResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Total number of bytes written to the PTY master.
+    pub bytes_written: usize,
+}
+
+/// Parameters for `session.resize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionResizeParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// New terminal width in columns.
+    pub cols: u16,
+    /// New terminal height in rows.
+    pub rows: u16,
+}
+
+/// Result for `session.resize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionResizeResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Applied width in columns.
+    pub cols: u16,
+    /// Applied height in rows.
+    pub rows: u16,
+}
+
+/// Parameters for `session.report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReportParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Reported semantic agent state (supports `needs_you` / `needs-you` alias -> `blocked`).
+    pub state: AgentState,
+    /// Optional reporting app identifier (e.g., `"claude"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Optional human-readable status message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Result for `session.report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReportResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Resulting status stored on the session.
+    pub status: AgentStatus,
+}
+
+/// Parameters for `session.wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWaitParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Conditions that unblock the wait (e.g., `[Blocked, Done, Error, Exited]`).
+    #[serde(default)]
+    pub states: Vec<WaitCondition>,
+    /// Optional maximum wait duration in milliseconds before returning `-32005` Timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Result for `session.wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWaitResult {
+    /// Session metadata at the moment the wait resolved.
+    pub session: SessionInfo,
+    /// Specific condition that satisfied the wait.
+    pub matched: WaitCondition,
+}
+
+/// Parameters for `session.kill`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionKillParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Optional grace period in milliseconds between `SIGTERM` and `SIGKILL` (default 2000ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_ms: Option<u64>,
+    /// If `true`, skip `SIGTERM` grace period and send `SIGKILL` immediately.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result for `session.kill`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionKillResult {
+    /// Updated session metadata after termination.
+    pub session: SessionInfo,
+    /// `true` if termination required escalating to `SIGKILL`.
+    pub escalated_sigkill: bool,
+}
+
+/// Parameters for `session.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRemoveParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// If `true`, kill a running session before removing it.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result for `session.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRemoveResult {
+    /// Removed session ID.
+    pub session_id: SessionId,
+    /// `true` when the session was removed from the registry.
+    pub removed: bool,
+}
+
+/// Parameters for `session.attach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttachParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Attaching client terminal width in columns.
+    pub cols: u16,
+    /// Attaching client terminal height in rows.
+    pub rows: u16,
+}
+
+/// Result for `session.attach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttachResult {
+    /// Attached session metadata.
+    pub session: SessionInfo,
+    /// Negotiated terminal width in columns.
+    pub cols: u16,
+    /// Negotiated terminal height in rows.
+    pub rows: u16,
+}
+
+// ---------------------------------------------------------------------------
+// Event subscription
+// ---------------------------------------------------------------------------
+
+/// Parameters for `events.subscribe`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsSubscribeParams {
+    /// Optional session target filter; `None` subscribes to all sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Result for `events.subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsSubscribeResult {
+    /// `true` once event streaming is active on this connection.
+    pub subscribed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Streaming notification payloads
+// ---------------------------------------------------------------------------
+
+/// Client-to-daemon notification payload for `session.input`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInputNotification {
+    /// Attached session ID.
+    pub session_id: SessionId,
+    /// Raw stdin bytes to forward to the PTY master.
+    pub data: Vec<u8>,
+}
+
+/// Daemon-to-client notification payload for `session.output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOutputNotification {
+    /// Attached session ID.
+    pub session_id: SessionId,
+    /// Raw PTY output bytes emitted by the child process.
+    pub data: Vec<u8>,
+}
+
+/// Daemon-to-client notification payload for `session.snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshotNotification {
+    /// Attached session ID.
+    pub session_id: SessionId,
+    /// Snapshot screen width in columns.
+    pub cols: u16,
+    /// Snapshot screen height in rows.
+    pub rows: u16,
+    /// Zero-based cursor row.
+    pub cursor_row: u16,
+    /// Zero-based cursor column.
+    pub cursor_col: u16,
+    /// Whether the terminal cursor is currently hidden.
+    #[serde(default)]
+    pub cursor_hidden: bool,
+    /// ANSI-formatted screen snapshot bytes (`vt100::Screen::contents_formatted()`).
+    pub data: Vec<u8>,
+}
+
+/// Daemon-to-client notification payload for `events.notification`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsNotification {
+    /// Lifecycle or status event.
+    pub event: DaemonEvent,
+    /// Optional count of dropped events if a slow subscriber lagged behind the broadcast ring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lagged: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fmt::Debug;
+
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+    use crate::jsonrpc::{
+        JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, decode_ndjson_line,
+        encode_ndjson_line,
+    };
+    use crate::types::{DEFAULT_COLS, DEFAULT_ROWS, ProcessState};
+
+    fn sample_session() -> SessionInfo {
+        SessionInfo {
+            id: SessionId::new("01sess01"),
+            name: Some("worker-1".into()),
+            command: vec!["claude".into(), "--continue".into()],
+            cwd: "/tmp/repo".into(),
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            created_at_ms: 1_700_000_000_000,
+            process: ProcessState::Running { pid: 12345 },
+            status: AgentStatus {
+                state: AgentState::Working,
+                app: Some("claude".into()),
+                message: Some("Running tests".into()),
+                updated_at_ms: 1_700_000_000_500,
+            },
+        }
+    }
+
+    fn assert_rpc_round_trip<P, R>(id: u64, rpc_method: &str, params: P, result: R)
+    where
+        P: Serialize + DeserializeOwned + PartialEq + Debug,
+        R: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        let req = JsonRpcRequest::typed(id, rpc_method, &params).expect("build typed request");
+        let req_line = encode_ndjson_line(&req).expect("encode request ndjson");
+        let decoded_req = match decode_ndjson_line(&req_line).expect("decode request ndjson") {
+            JsonRpcMessage::Request(r) => r,
+            other => panic!("expected Request, got {other:?}"),
+        };
+        assert_eq!(decoded_req.method, rpc_method);
+        let parsed_params: P = decoded_req.parse_params().expect("parse typed params");
+        assert_eq!(parsed_params, params);
+
+        let resp = JsonRpcResponse::typed_ok(id, &result).expect("build typed response");
+        let resp_line = encode_ndjson_line(&resp).expect("encode response ndjson");
+        let decoded_resp = match decode_ndjson_line(&resp_line).expect("decode response ndjson") {
+            JsonRpcMessage::Response(r) => r,
+            other => panic!("expected Response, got {other:?}"),
+        };
+        let parsed_result: R = decoded_resp.parse_result().expect("parse typed result");
+        assert_eq!(parsed_result, result);
+    }
+
+    fn assert_notification_round_trip<P>(notif_method: &str, payload: P)
+    where
+        P: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        let notif =
+            JsonRpcNotification::typed(notif_method, &payload).expect("build typed notification");
+        let line = encode_ndjson_line(&notif).expect("encode notification ndjson");
+        let decoded = match decode_ndjson_line(&line).expect("decode notification ndjson") {
+            JsonRpcMessage::Notification(n) => n,
+            other => panic!("expected Notification, got {other:?}"),
+        };
+        assert_eq!(decoded.method, notif_method);
+        let parsed: P = decoded.parse_params().expect("parse notification params");
+        assert_eq!(parsed, payload);
+    }
+
+    #[test]
+    fn all_15_rpc_methods_round_trip_over_ndjson() {
+        let session = sample_session();
+
+        // 1. server.ping
+        assert_rpc_round_trip(
+            1,
+            method::SERVER_PING,
+            ServerPingParams {},
+            ServerPingResult {
+                pong: true,
+                protocol_version: crate::PROTOCOL_VERSION.into(),
+                server_version: "0.1.0".into(),
+                timestamp_ms: 1_700_000_001_000,
+            },
+        );
+
+        // 2. server.status
+        assert_rpc_round_trip(
+            2,
+            method::SERVER_STATUS,
+            ServerStatusParams {},
+            ServerStatusResult {
+                protocol_version: crate::PROTOCOL_VERSION.into(),
+                server_version: "0.1.0".into(),
+                pid: 999,
+                uptime_ms: 42_000,
+                session_count: 3,
+                running_session_count: 2,
+                socket_path: "/tmp/wells-501/daemon.sock".into(),
+            },
+        );
+
+        // 3. server.shutdown
+        assert_rpc_round_trip(
+            3,
+            method::SERVER_SHUTDOWN,
+            ServerShutdownParams { force: true },
+            ServerShutdownResult {
+                shutting_down: true,
+            },
+        );
+
+        // 4. session.spawn
+        let mut env = BTreeMap::new();
+        env.insert("RUST_LOG".into(), "info".into());
+        assert_rpc_round_trip(
+            4,
+            method::SESSION_SPAWN,
+            SessionSpawnParams {
+                name: Some("worker-1".into()),
+                command: vec!["claude".into(), "--continue".into()],
+                cwd: Some("/tmp/repo".into()),
+                env,
+                cols: Some(120),
+                rows: Some(36),
+            },
+            SessionSpawnResult {
+                session: session.clone(),
+            },
+        );
+
+        // 5. session.list
+        assert_rpc_round_trip(
+            5,
+            method::SESSION_LIST,
+            SessionListParams {
+                include_exited: false,
+            },
+            SessionListResult {
+                sessions: vec![session.clone()],
+            },
+        );
+
+        // 6. session.get
+        assert_rpc_round_trip(
+            6,
+            method::SESSION_GET,
+            SessionGetParams {
+                target: "worker-1".into(),
+            },
+            SessionGetResult {
+                session: session.clone(),
+            },
+        );
+
+        // 7. session.read
+        assert_rpc_round_trip(
+            7,
+            method::SESSION_READ,
+            SessionReadParams {
+                target: "worker-1".into(),
+                lines: Some(40),
+                raw: false,
+            },
+            SessionReadResult {
+                session_id: session.id.clone(),
+                raw: false,
+                content: "hello world\nready> ".into(),
+                cols: 120,
+                rows: 36,
+                truncated: false,
+            },
+        );
+
+        // 8. session.send
+        assert_rpc_round_trip(
+            8,
+            method::SESSION_SEND,
+            SessionSendParams {
+                target: "worker-1".into(),
+                text: Some("y".into()),
+                no_enter: false,
+                keys: vec!["ctrl-c".into()],
+            },
+            SessionSendResult {
+                session_id: session.id.clone(),
+                bytes_written: 3,
+            },
+        );
+
+        // 9. session.resize
+        assert_rpc_round_trip(
+            9,
+            method::SESSION_RESIZE,
+            SessionResizeParams {
+                target: "worker-1".into(),
+                cols: 100,
+                rows: 30,
+            },
+            SessionResizeResult {
+                session_id: session.id.clone(),
+                cols: 100,
+                rows: 30,
+            },
+        );
+
+        // 10. session.report
+        assert_rpc_round_trip(
+            10,
+            method::SESSION_REPORT,
+            SessionReportParams {
+                target: "worker-1".into(),
+                state: AgentState::Blocked,
+                app: Some("claude".into()),
+                message: Some("Approve command?".into()),
+            },
+            SessionReportResult {
+                session_id: session.id.clone(),
+                status: AgentStatus {
+                    state: AgentState::Blocked,
+                    app: Some("claude".into()),
+                    message: Some("Approve command?".into()),
+                    updated_at_ms: 1_700_000_002_000,
+                },
+            },
+        );
+
+        // 11. session.wait
+        assert_rpc_round_trip(
+            11,
+            method::SESSION_WAIT,
+            SessionWaitParams {
+                target: "worker-1".into(),
+                states: vec![
+                    WaitCondition::Blocked,
+                    WaitCondition::Done,
+                    WaitCondition::Exited,
+                ],
+                timeout_ms: Some(30_000),
+            },
+            SessionWaitResult {
+                session: session.clone(),
+                matched: WaitCondition::Blocked,
+            },
+        );
+
+        // 12. session.kill
+        assert_rpc_round_trip(
+            12,
+            method::SESSION_KILL,
+            SessionKillParams {
+                target: "worker-1".into(),
+                grace_ms: Some(2_000),
+                force: false,
+            },
+            SessionKillResult {
+                session: session.clone(),
+                escalated_sigkill: true,
+            },
+        );
+
+        // 13. session.remove
+        assert_rpc_round_trip(
+            13,
+            method::SESSION_REMOVE,
+            SessionRemoveParams {
+                target: "worker-1".into(),
+                force: true,
+            },
+            SessionRemoveResult {
+                session_id: session.id.clone(),
+                removed: true,
+            },
+        );
+
+        // 14. session.attach
+        assert_rpc_round_trip(
+            14,
+            method::SESSION_ATTACH,
+            SessionAttachParams {
+                target: "worker-1".into(),
+                cols: 120,
+                rows: 40,
+            },
+            SessionAttachResult {
+                session: session.clone(),
+                cols: 120,
+                rows: 40,
+            },
+        );
+
+        // 15. events.subscribe
+        assert_rpc_round_trip(
+            15,
+            method::EVENTS_SUBSCRIBE,
+            EventsSubscribeParams {
+                target: Some("worker-1".into()),
+            },
+            EventsSubscribeResult { subscribed: true },
+        );
+    }
+
+    #[test]
+    fn all_4_streaming_notifications_round_trip_over_ndjson() {
+        let sid = SessionId::new("01sess01");
+
+        assert_notification_round_trip(
+            notification::SESSION_INPUT,
+            SessionInputNotification {
+                session_id: sid.clone(),
+                data: b"ls -la\r".to_vec(),
+            },
+        );
+
+        assert_notification_round_trip(
+            notification::SESSION_OUTPUT,
+            SessionOutputNotification {
+                session_id: sid.clone(),
+                data: b"\x1b[32mok\x1b[0m\r\n".to_vec(),
+            },
+        );
+
+        assert_notification_round_trip(
+            notification::SESSION_SNAPSHOT,
+            SessionSnapshotNotification {
+                session_id: sid.clone(),
+                cols: 120,
+                rows: 36,
+                cursor_row: 4,
+                cursor_col: 12,
+                cursor_hidden: false,
+                data: b"\x1b[2J\x1b[Hprompt> ".to_vec(),
+            },
+        );
+
+        assert_notification_round_trip(
+            notification::EVENTS_NOTIFICATION,
+            EventsNotification {
+                event: DaemonEvent::SessionRemoved {
+                    session_id: sid,
+                    name: Some("worker-1".into()),
+                    timestamp_ms: 1_700_000_005_000,
+                },
+                lagged: Some(2),
+            },
+        );
+    }
+
+    #[test]
+    fn default_params_deserialize_from_empty_json_object() {
+        let list: SessionListParams = serde_json::from_str("{}").expect("default list params");
+        assert!(list.include_exited);
+
+        let shutdown: ServerShutdownParams =
+            serde_json::from_str("{}").expect("default shutdown params");
+        assert!(!shutdown.force);
+
+        let spawn: SessionSpawnParams = serde_json::from_str("{}").expect("default spawn params");
+        assert!(spawn.command.is_empty());
+        assert!(spawn.env.is_empty());
+
+        let sub: EventsSubscribeParams =
+            serde_json::from_str("{}").expect("default subscribe params");
+        assert!(sub.target.is_none());
+    }
+
+    #[test]
+    fn rpc_params_normalize_aliases_and_reject_missing_required_fields() {
+        let report_req = JsonRpcRequest::new(
+            100_u64,
+            method::SESSION_REPORT,
+            Some(serde_json::json!({
+                "target": "worker-1",
+                "state": "NEEDS_YOU",
+                "app": "claude",
+                "message": "Need approval"
+            })),
+        );
+        let parsed: SessionReportParams = report_req.parse_params().expect("parse report alias");
+        assert_eq!(parsed.state, AgentState::Blocked);
+
+        let wait_req = JsonRpcRequest::new(
+            101_u64,
+            method::SESSION_WAIT,
+            Some(serde_json::json!({
+                "target": "worker-1",
+                "states": ["needs-you", "EXITED"]
+            })),
+        );
+        let wait_parsed: SessionWaitParams = wait_req.parse_params().expect("parse wait aliases");
+        assert_eq!(
+            wait_parsed.states,
+            vec![WaitCondition::Blocked, WaitCondition::Exited]
+        );
+
+        let bad_resize = JsonRpcRequest::new(
+            102_u64,
+            method::SESSION_RESIZE,
+            Some(serde_json::json!({ "target": "worker-1", "cols": 80 })),
+        );
+        assert!(bad_resize.parse_params::<SessionResizeParams>().is_err());
+    }
+}

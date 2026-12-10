@@ -1,0 +1,673 @@
+//! Machine-readable OpenRPC 1.3.2 schema builder for `wells`.
+
+use serde_json::{Value, json};
+
+use crate::PROTOCOL_VERSION;
+use crate::error::error_code;
+use crate::methods::{method, notification};
+
+/// OpenRPC specification version emitted by [`openrpc_schema`].
+pub const OPENRPC_VERSION: &str = "1.3.2";
+
+fn param(name: &str, required: bool, description: &str, schema: Value) -> Value {
+    json!({
+        "name": name,
+        "required": required,
+        "description": description,
+        "schema": schema,
+    })
+}
+
+fn error_ref(name: &str) -> Value {
+    json!({ "$ref": format!("#/components/errors/{name}") })
+}
+
+struct MethodSpec<'a> {
+    name: &'a str,
+    summary: &'a str,
+    description: &'a str,
+    params: Value,
+    result_name: &'a str,
+    result_desc: &'a str,
+    result_schema: Value,
+    errors: Value,
+}
+
+fn rpc_method(spec: MethodSpec<'_>) -> Value {
+    json!({
+        "name": spec.name,
+        "summary": spec.summary,
+        "description": spec.description,
+        "paramStructure": "by-name",
+        "params": spec.params,
+        "result": {
+            "name": spec.result_name,
+            "description": spec.result_desc,
+            "schema": spec.result_schema,
+        },
+        "errors": spec.errors,
+    })
+}
+
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 15 `wells` RPC methods,
+/// domain types, error codes, and streaming notifications.
+pub fn openrpc_schema() -> Value {
+    json!({
+        "openrpc": OPENRPC_VERSION,
+        "info": {
+            "title": "wells JSON-RPC 2.0 API",
+            "version": PROTOCOL_VERSION,
+            "description": "Unix Domain Socket NDJSON JSON-RPC 2.0 control plane for persistent macOS PTY sessions and AI coding agents.",
+            "license": {
+                "name": "MIT"
+            }
+        },
+        "methods": [
+            rpc_method(MethodSpec {
+                name: method::SERVER_PING,
+                summary: "Check daemon liveness",
+                description: "Verifies the background daemon is responsive and returns protocol and server version info.",
+                params: json!([]),
+                result_name: "pingResult",
+                result_desc: "Daemon liveness and version response.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["pong", "protocol_version", "server_version", "timestamp_ms"],
+                    "properties": {
+                        "pong": { "type": "boolean" },
+                        "protocol_version": { "type": "string" },
+                        "server_version": { "type": "string" },
+                        "timestamp_ms": { "type": "integer", "minimum": 0 }
+                    }
+                }),
+                errors: json!([error_ref("InternalError")]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SERVER_STATUS,
+                summary: "Inspect daemon runtime status",
+                description: "Returns daemon PID, uptime, active socket path, and session counts.",
+                params: json!([]),
+                result_name: "statusResult",
+                result_desc: "Daemon status summary.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": [
+                        "protocol_version",
+                        "server_version",
+                        "pid",
+                        "uptime_ms",
+                        "session_count",
+                        "running_session_count",
+                        "socket_path"
+                    ],
+                    "properties": {
+                        "protocol_version": { "type": "string" },
+                        "server_version": { "type": "string" },
+                        "pid": { "type": "integer", "minimum": 0 },
+                        "uptime_ms": { "type": "integer", "minimum": 0 },
+                        "session_count": { "type": "integer", "minimum": 0 },
+                        "running_session_count": { "type": "integer", "minimum": 0 },
+                        "socket_path": { "type": "string" }
+                    }
+                }),
+                errors: json!([error_ref("InternalError")]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SERVER_SHUTDOWN,
+                summary: "Shut down the daemon",
+                description: "Initiates graceful daemon shutdown and socket cleanup.",
+                params: json!([
+                    param("force", false, "Forcefully terminate running sessions immediately.", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "shutdownResult",
+                result_desc: "Shutdown acknowledgement.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["shutting_down"],
+                    "properties": {
+                        "shutting_down": { "type": "boolean" }
+                    }
+                }),
+                errors: json!([error_ref("InternalError")]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_SPAWN,
+                summary: "Spawn a persistent PTY session",
+                description: "Creates a new managed macOS PTY session with optional name, command, working directory, environment, and viewport dimensions.",
+                params: json!([
+                    param("name", false, "Optional human-readable unique session name.", json!({ "type": "string" })),
+                    param("command", false, "Command and arguments to execute; empty defaults to $SHELL.", json!({ "type": "array", "items": { "type": "string" } })),
+                    param("cwd", false, "Working directory for the child process.", json!({ "type": "string" })),
+                    param("env", false, "Additional environment variables injected into the child process.", json!({ "type": "object", "additionalProperties": { "type": "string" } })),
+                    param("cols", false, "Initial terminal width in columns (default 120).", json!({ "type": "integer", "minimum": 1 })),
+                    param("rows", false, "Initial terminal height in rows (default 36).", json!({ "type": "integer", "minimum": 1 }))
+                ]),
+                result_name: "spawnResult",
+                result_desc: "Metadata of the newly spawned session.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session"],
+                    "properties": {
+                        "session": { "$ref": "#/components/schemas/SessionInfo" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("DuplicateSessionName"),
+                    error_ref("InternalError")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_LIST,
+                summary: "List managed sessions",
+                description: "Returns metadata for all sessions in the daemon registry.",
+                params: json!([
+                    param("include_exited", false, "Include exited sessions retained in the registry (default true).", json!({ "type": "boolean", "default": true }))
+                ]),
+                result_name: "listResult",
+                result_desc: "List of session metadata records.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["sessions"],
+                    "properties": {
+                        "sessions": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/SessionInfo" }
+                        }
+                    }
+                }),
+                errors: json!([error_ref("InternalError")]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_GET,
+                summary: "Get session metadata",
+                description: "Looks up a single session by exact name, exact ID, or unique ID prefix.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" }))
+                ]),
+                result_name: "getResult",
+                result_desc: "Resolved session metadata.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session"],
+                    "properties": {
+                        "session": { "$ref": "#/components/schemas/SessionInfo" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_READ,
+                summary: "Read terminal screen or raw output",
+                description: "Reads VT100-rendered plain text (scrollback + active viewport) or raw ring-buffer bytes from a session.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("lines", false, "Maximum number of trailing lines to return.", json!({ "type": "integer", "minimum": 1 })),
+                    param("raw", false, "Return raw ring-buffer output instead of rendered VT100 text.", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "readResult",
+                result_desc: "Rendered or raw terminal output.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "raw", "content", "cols", "rows", "truncated"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "raw": { "type": "boolean" },
+                        "content": { "type": "string" },
+                        "cols": { "type": "integer", "minimum": 1 },
+                        "rows": { "type": "integer", "minimum": 1 },
+                        "truncated": { "type": "boolean" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_SEND,
+                summary: "Send input to a session",
+                description: "Writes text (with optional trailing CR) and/or named special keys to a running session's PTY stdin.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("text", false, "UTF-8 text to send to PTY stdin.", json!({ "type": "string" })),
+                    param("no_enter", false, "Suppress appending CR after text.", json!({ "type": "boolean", "default": false })),
+                    param("keys", false, "Named special keys (e.g., enter, ctrl-c, ctrl-d, esc, tab, up, down).", json!({ "type": "array", "items": { "type": "string" } }))
+                ]),
+                result_name: "sendResult",
+                result_desc: "Number of bytes written to the PTY.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "bytes_written"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "bytes_written": { "type": "integer", "minimum": 0 }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("SessionAlreadyExited")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_RESIZE,
+                summary: "Resize a session PTY",
+                description: "Synchronizes both the macOS PTY master and VT100 emulator dimensions.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("cols", true, "New terminal width in columns.", json!({ "type": "integer", "minimum": 1 })),
+                    param("rows", true, "New terminal height in rows.", json!({ "type": "integer", "minimum": 1 }))
+                ]),
+                result_name: "resizeResult",
+                result_desc: "Applied terminal dimensions.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "cols", "rows"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "cols": { "type": "integer", "minimum": 1 },
+                        "rows": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("SessionAlreadyExited")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_REPORT,
+                summary: "Report out-of-band agent status",
+                description: "Updates a session's semantic AgentStatus without requiring a controlling TTY (used by `wells report` hooks).",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("state", true, "Semantic agent state (idle, working, blocked/needs_you, done, error).", json!({ "$ref": "#/components/schemas/AgentState" })),
+                    param("app", false, "Optional reporting app name (e.g., claude).", json!({ "type": "string" })),
+                    param("message", false, "Optional human-readable status message.", json!({ "type": "string" }))
+                ]),
+                result_name: "reportResult",
+                result_desc: "Updated AgentStatus for the session.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "status"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "status": { "$ref": "#/components/schemas/AgentStatus" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("InvalidState")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_WAIT,
+                summary: "Wait for session state transition",
+                description: "Race-free blocking wait that resolves when a session enters one of the requested states or exits.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("states", false, "List of wait conditions (idle, working, blocked, done, error, exited).", json!({ "type": "array", "items": { "$ref": "#/components/schemas/WaitCondition" } })),
+                    param("timeout_ms", false, "Optional timeout in milliseconds.", json!({ "type": "integer", "minimum": 0 }))
+                ]),
+                result_name: "waitResult",
+                result_desc: "Session metadata and matched wait condition.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session", "matched"],
+                    "properties": {
+                        "session": { "$ref": "#/components/schemas/SessionInfo" },
+                        "matched": { "$ref": "#/components/schemas/WaitCondition" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("Timeout")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_KILL,
+                summary: "Terminate a session process group",
+                description: "Sends SIGTERM to the session's process group, waits for grace_ms, then escalates to SIGKILL.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("grace_ms", false, "Grace period in milliseconds before SIGKILL escalation.", json!({ "type": "integer", "minimum": 0 })),
+                    param("force", false, "Send SIGKILL immediately without waiting.", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "killResult",
+                result_desc: "Updated session metadata and whether SIGKILL escalation occurred.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session", "escalated_sigkill"],
+                    "properties": {
+                        "session": { "$ref": "#/components/schemas/SessionInfo" },
+                        "escalated_sigkill": { "type": "boolean" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("SessionAlreadyExited")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_REMOVE,
+                summary: "Remove a session from registry",
+                description: "Deletes an exited session record, or kills and removes a running session when force=true.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("force", false, "Force kill if the session is still running.", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "removeResult",
+                result_desc: "Removal confirmation.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "removed"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "removed": { "type": "boolean" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("InvalidState")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_ATTACH,
+                summary: "Attach interactively to a session",
+                description: "Resizes the session, sends an initial `session.snapshot` notification, and streams bidirectional `session.output` / `session.input` notifications.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("cols", true, "Client terminal width in columns.", json!({ "type": "integer", "minimum": 1 })),
+                    param("rows", true, "Client terminal height in rows.", json!({ "type": "integer", "minimum": 1 }))
+                ]),
+                result_name: "attachResult",
+                result_desc: "Attached session metadata and negotiated terminal size.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session", "cols", "rows"],
+                    "properties": {
+                        "session": { "$ref": "#/components/schemas/SessionInfo" },
+                        "cols": { "type": "integer", "minimum": 1 },
+                        "rows": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("SessionAlreadyExited")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::EVENTS_SUBSCRIBE,
+                summary: "Subscribe to real-time daemon events",
+                description: "Streams `events.notification` JSON-RPC notifications for session lifecycle and status changes.",
+                params: json!([
+                    param("target", false, "Optional session name, ID, or prefix filter.", json!({ "type": "string" }))
+                ]),
+                result_name: "subscribeResult",
+                result_desc: "Subscription confirmation.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["subscribed"],
+                    "properties": {
+                        "subscribed": { "type": "boolean" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget")
+                ]),
+            }),
+        ],
+        "components": {
+            "errors": {
+                "ParseError": { "code": error_code::PARSE_ERROR, "message": "Parse error" },
+                "InvalidRequest": { "code": error_code::INVALID_REQUEST, "message": "Invalid Request" },
+                "MethodNotFound": { "code": error_code::METHOD_NOT_FOUND, "message": "Method not found" },
+                "InvalidParams": { "code": error_code::INVALID_PARAMS, "message": "Invalid params" },
+                "InternalError": { "code": error_code::INTERNAL_ERROR, "message": "Internal error" },
+                "SessionNotFound": { "code": error_code::SESSION_NOT_FOUND, "message": "Session not found" },
+                "DuplicateSessionName": { "code": error_code::DUPLICATE_SESSION_NAME, "message": "Duplicate session name" },
+                "SessionAlreadyExited": { "code": error_code::SESSION_ALREADY_EXITED, "message": "Session already exited" },
+                "InvalidState": { "code": error_code::INVALID_STATE, "message": "Invalid state" },
+                "Timeout": { "code": error_code::TIMEOUT, "message": "Operation timed out" },
+                "AmbiguousTarget": { "code": error_code::AMBIGUOUS_TARGET, "message": "Ambiguous session target" }
+            },
+            "schemas": {
+                "SessionId": {
+                    "type": "string",
+                    "description": "Opaque unique identifier assigned to each session."
+                },
+                "AgentState": {
+                    "type": "string",
+                    "enum": ["idle", "working", "blocked", "done", "error"],
+                    "description": "Semantic agent state; inputs normalize 'needs_you' / 'needs-you' (case-insensitive) to 'blocked'."
+                },
+                "WaitCondition": {
+                    "type": "string",
+                    "enum": ["idle", "working", "blocked", "done", "error", "exited"]
+                },
+                "AgentStatus": {
+                    "type": "object",
+                    "required": ["state", "updated_at_ms"],
+                    "properties": {
+                        "state": { "$ref": "#/components/schemas/AgentState" },
+                        "app": { "type": "string" },
+                        "message": { "type": "string" },
+                        "updated_at_ms": { "type": "integer", "minimum": 0 }
+                    }
+                },
+                "ProcessState": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["kind"],
+                            "properties": { "kind": { "const": "starting" } }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["kind", "pid"],
+                            "properties": {
+                                "kind": { "const": "running" },
+                                "pid": { "type": "integer", "minimum": 0 }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["kind", "exited_at_ms"],
+                            "properties": {
+                                "kind": { "const": "exited" },
+                                "exit_code": { "type": "integer" },
+                                "signal": { "type": "string" },
+                                "exited_at_ms": { "type": "integer", "minimum": 0 }
+                            }
+                        }
+                    ]
+                },
+                "SessionInfo": {
+                    "type": "object",
+                    "required": ["id", "command", "cwd", "cols", "rows", "created_at_ms", "process", "status"],
+                    "properties": {
+                        "id": { "$ref": "#/components/schemas/SessionId" },
+                        "name": { "type": "string" },
+                        "command": { "type": "array", "items": { "type": "string" } },
+                        "cwd": { "type": "string" },
+                        "cols": { "type": "integer", "minimum": 1 },
+                        "rows": { "type": "integer", "minimum": 1 },
+                        "created_at_ms": { "type": "integer", "minimum": 0 },
+                        "process": { "$ref": "#/components/schemas/ProcessState" },
+                        "status": { "$ref": "#/components/schemas/AgentStatus" }
+                    }
+                },
+                "DaemonEvent": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["event", "session", "timestamp_ms"],
+                            "properties": {
+                                "event": { "const": "session_spawned" },
+                                "session": { "$ref": "#/components/schemas/SessionInfo" },
+                                "timestamp_ms": { "type": "integer", "minimum": 0 }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["event", "session_id", "previous", "current", "timestamp_ms"],
+                            "properties": {
+                                "event": { "const": "session_status_changed" },
+                                "session_id": { "$ref": "#/components/schemas/SessionId" },
+                                "name": { "type": "string" },
+                                "previous": { "$ref": "#/components/schemas/AgentStatus" },
+                                "current": { "$ref": "#/components/schemas/AgentStatus" },
+                                "timestamp_ms": { "type": "integer", "minimum": 0 }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["event", "session_id", "timestamp_ms"],
+                            "properties": {
+                                "event": { "const": "session_exited" },
+                                "session_id": { "$ref": "#/components/schemas/SessionId" },
+                                "name": { "type": "string" },
+                                "exit_code": { "type": "integer" },
+                                "signal": { "type": "string" },
+                                "timestamp_ms": { "type": "integer", "minimum": 0 }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["event", "session_id", "timestamp_ms"],
+                            "properties": {
+                                "event": { "const": "session_removed" },
+                                "session_id": { "$ref": "#/components/schemas/SessionId" },
+                                "name": { "type": "string" },
+                                "timestamp_ms": { "type": "integer", "minimum": 0 }
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        "x-notifications": [
+            {
+                "name": notification::SESSION_INPUT,
+                "direction": "client-to-server",
+                "description": "Raw stdin bytes sent from an attached client to the session PTY."
+            },
+            {
+                "name": notification::SESSION_OUTPUT,
+                "direction": "server-to-client",
+                "description": "Live raw PTY output bytes streamed from daemon to attached clients."
+            },
+            {
+                "name": notification::SESSION_SNAPSHOT,
+                "direction": "server-to-client",
+                "description": "Initial formatted VT100 screen snapshot sent immediately after session.attach."
+            },
+            {
+                "name": notification::EVENTS_NOTIFICATION,
+                "direction": "server-to-client",
+                "description": "Real-time DaemonEvent delivery streamed after events.subscribe."
+            }
+        ]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::methods::{ALL_METHODS, ALL_NOTIFICATIONS};
+
+    #[test]
+    fn openrpc_schema_matches_all_defined_methods_without_duplicates() {
+        let doc = openrpc_schema();
+
+        assert_eq!(doc["openrpc"].as_str(), Some(OPENRPC_VERSION));
+        assert_eq!(doc["info"]["version"].as_str(), Some(PROTOCOL_VERSION));
+        assert!(doc["info"]["title"].as_str().is_some());
+
+        let methods = doc["methods"].as_array().expect("methods array");
+        assert_eq!(methods.len(), ALL_METHODS.len());
+
+        let mut seen = BTreeSet::new();
+        for m in methods {
+            let name = m["name"].as_str().expect("method name string");
+            assert!(seen.insert(name), "duplicate method in schema: {name}");
+            assert!(
+                m["summary"].as_str().is_some_and(|s| !s.is_empty()),
+                "missing summary for {name}"
+            );
+            assert!(
+                m["description"].as_str().is_some_and(|s| !s.is_empty()),
+                "missing description for {name}"
+            );
+            assert!(m["params"].is_array(), "params must be array for {name}");
+            assert!(m["result"].is_object(), "result must be object for {name}");
+        }
+
+        let expected: BTreeSet<&str> = ALL_METHODS.into_iter().collect();
+        assert_eq!(seen, expected, "schema methods must match ALL_METHODS");
+    }
+
+    #[test]
+    fn openrpc_schema_declares_all_standard_and_domain_errors_and_notifications() {
+        let doc = openrpc_schema();
+
+        let errors = doc["components"]["errors"]
+            .as_object()
+            .expect("components.errors object");
+        let codes: BTreeSet<i32> = errors
+            .values()
+            .map(|entry| entry["code"].as_i64().expect("error code integer") as i32)
+            .collect();
+
+        for expected_code in [
+            error_code::PARSE_ERROR,
+            error_code::INVALID_REQUEST,
+            error_code::METHOD_NOT_FOUND,
+            error_code::INVALID_PARAMS,
+            error_code::INTERNAL_ERROR,
+            error_code::SESSION_NOT_FOUND,
+            error_code::DUPLICATE_SESSION_NAME,
+            error_code::SESSION_ALREADY_EXITED,
+            error_code::INVALID_STATE,
+            error_code::TIMEOUT,
+            error_code::AMBIGUOUS_TARGET,
+        ] {
+            assert!(
+                codes.contains(&expected_code),
+                "missing error code {expected_code} in schema"
+            );
+        }
+
+        let notifications = doc["x-notifications"]
+            .as_array()
+            .expect("x-notifications array");
+        let notif_names: BTreeSet<&str> = notifications
+            .iter()
+            .map(|n| n["name"].as_str().expect("notification name"))
+            .collect();
+        let expected_notifs: BTreeSet<&str> = ALL_NOTIFICATIONS.into_iter().collect();
+        assert_eq!(notif_names, expected_notifs);
+    }
+}
