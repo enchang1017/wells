@@ -1,7 +1,7 @@
 # F13 — Native macOS Desktop Client (`wells-app` / GPUI)
 
 - **Phase**: Phase 3 (UI & Remote)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F06, F07
 - **Crate**: `crates/wells-app`
 
@@ -21,4 +21,4 @@ Build a native macOS desktop client using Rust + GPUI (mirroring `herdr-app`) th
   - Client-daemon reconnection and state resync after daemon/client restart.
 
 ## Definition of Done
-- [ ] macOS `.app` bundle builds cleanly on Apple Silicon and passes layout/sync tests.
+- [x] macOS `.app` bundle builds cleanly on Apple Silicon and passes layout/sync tests.

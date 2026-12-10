@@ -1,0 +1,515 @@
+//! Pure VT100 terminal grid, ANSI/TrueColor style resolver, and keyboard byte encoder.
+
+use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
+
+/// Scrollback history lines retained per terminal pane in `wells-app`.
+pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
+
+/// Default terminal foreground color (Zed-inspired crisp off-white).
+pub const DEFAULT_FG_RGB: u32 = 0xE6EDF3;
+/// Default terminal background color (deep dark slate).
+pub const DEFAULT_BG_RGB: u32 = 0x0D1117;
+/// Cursor block background highlight color (sky blue accent).
+pub const CURSOR_BG_RGB: u32 = 0x38BDF8;
+/// Cursor block foreground color (high-contrast dark text).
+pub const CURSOR_FG_RGB: u32 = 0x0D1117;
+
+/// Standard 16-color ANSI palette tuned for a dark macOS terminal theme.
+const ANSI_16_PALETTE: [u32; 16] = [
+    0x484F58, // 0: black (bright enough on #0D1117)
+    0xFF7B72, // 1: red
+    0x3FB950, // 2: green
+    0xD29922, // 3: yellow
+    0x58A6FF, // 4: blue
+    0xBC8CFF, // 5: magenta
+    0x39C5CF, // 6: cyan
+    0xB1BAC4, // 7: white
+    0x6E7681, // 8: bright black
+    0xFFA198, // 9: bright red
+    0x56D364, // 10: bright green
+    0xE3B341, // 11: bright yellow
+    0x79C0FF, // 12: bright blue
+    0xD2A8FF, // 13: bright magenta
+    0x56D4DD, // 14: bright cyan
+    0xF0F6FC, // 15: bright white
+];
+
+/// Terminal cell color resolved from `vt100::Color`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalColor {
+    /// Inherit the theme's default foreground or background.
+    Default,
+    /// 8-bit xterm-256 palette index (`0..=255`).
+    Indexed(u8),
+    /// 24-bit TrueColor RGB triplet.
+    Rgb(u8, u8, u8),
+}
+
+impl From<vt100::Color> for TerminalColor {
+    fn from(color: vt100::Color) -> Self {
+        match color {
+            vt100::Color::Default => Self::Default,
+            vt100::Color::Idx(idx) => Self::Indexed(idx),
+            vt100::Color::Rgb(r, g, b) => Self::Rgb(r, g, b),
+        }
+    }
+}
+
+impl TerminalColor {
+    /// Maps a `TerminalColor` into a packed `0xRRGGBB` foreground value.
+    pub fn to_fg_rgb(self) -> u32 {
+        match self {
+            Self::Default => DEFAULT_FG_RGB,
+            Self::Indexed(idx) => indexed_color_to_rgb(idx),
+            Self::Rgb(r, g, b) => pack_rgb(r, g, b),
+        }
+    }
+
+    /// Maps a `TerminalColor` into an optional packed `0xRRGGBB` background value.
+    pub fn to_bg_rgb(self) -> Option<u32> {
+        match self {
+            Self::Default => None,
+            Self::Indexed(idx) => Some(indexed_color_to_rgb(idx)),
+            Self::Rgb(r, g, b) => Some(pack_rgb(r, g, b)),
+        }
+    }
+}
+
+/// Converts an xterm 256-color index into a `0xRRGGBB` hex integer.
+pub fn indexed_color_to_rgb(idx: u8) -> u32 {
+    if idx < 16 {
+        return ANSI_16_PALETTE[usize::from(idx)];
+    }
+    if idx < 232 {
+        let cube = idx - 16;
+        let r = cube / 36;
+        let g = (cube % 36) / 6;
+        let b = cube % 6;
+        let scale = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+        return pack_rgb(scale(r), scale(g), scale(b));
+    }
+    let gray = 8 + (idx - 232) * 10;
+    pack_rgb(gray, gray, gray)
+}
+
+#[inline]
+fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+/// A contiguous horizontal span of terminal cells sharing identical visual styling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledRun {
+    /// UTF-8 cell text content for this run.
+    pub text: String,
+    /// Packed `0xRRGGBB` foreground color.
+    pub fg: u32,
+    /// Optional packed `0xRRGGBB` cell background color.
+    pub bg: Option<u32>,
+    /// Bold text attribute.
+    pub bold: bool,
+    /// Dim/faint text attribute (emulated via muted foreground in GPUI).
+    pub dim: bool,
+    /// Whether this run represents the active terminal cursor cell.
+    pub is_cursor: bool,
+}
+
+/// A single rendered row of styled terminal spans.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenderedLine {
+    /// Ordered styled runs composing this terminal row.
+    pub runs: Vec<StyledRun>,
+}
+
+/// Pure local VT100 terminal screen model backing a GPUI terminal pane.
+pub struct TerminalGrid {
+    parser: vt100::Parser,
+    cols: u16,
+    rows: u16,
+}
+
+impl Default for TerminalGrid {
+    fn default() -> Self {
+        Self::new(DEFAULT_COLS, DEFAULT_ROWS)
+    }
+}
+
+impl TerminalGrid {
+    /// Creates a new [`TerminalGrid`] with the given dimensions and 2,000-line scrollback.
+    pub fn new(cols: u16, rows: u16) -> Self {
+        let safe_cols = cols.max(1);
+        let safe_rows = rows.max(1);
+        Self {
+            parser: vt100::Parser::new(safe_rows, safe_cols, TERMINAL_SCROLLBACK_LINES),
+            cols: safe_cols,
+            rows: safe_rows,
+        }
+    }
+
+    /// Resets the screen contents to an empty screen while preserving current dimensions.
+    pub fn reset(&mut self) {
+        self.parser = vt100::Parser::new(self.rows, self.cols, TERMINAL_SCROLLBACK_LINES);
+    }
+
+    /// Feeds raw ANSI/VT100 bytes from a daemon snapshot or live output stream.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.parser.process(bytes);
+        }
+    }
+
+    /// Resizes the virtual terminal screen dimensions.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let safe_cols = cols.max(1);
+        let safe_rows = rows.max(1);
+        self.cols = safe_cols;
+        self.rows = safe_rows;
+        self.parser.set_size(safe_rows, safe_cols);
+    }
+
+    /// Returns `(cols, rows)` of this terminal grid.
+    pub const fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    /// Returns the zero-based `(row, col)` cursor position.
+    pub fn cursor_pos(&self) -> (u16, u16) {
+        self.parser.screen().cursor_position()
+    }
+
+    /// Returns `true` if the application explicitly hid the cursor.
+    pub fn cursor_hidden(&self) -> bool {
+        self.parser.screen().hide_cursor()
+    }
+
+    /// Returns plain rendered screen text without ANSI escape sequences.
+    pub fn plain_text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    /// Converts the visible VT100 viewport into coalesced [`RenderedLine`] runs for GPUI.
+    pub fn rendered_lines(&self) -> Vec<RenderedLine> {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let show_cursor = !screen.hide_cursor();
+
+        let mut lines = Vec::with_capacity(usize::from(rows));
+
+        for row in 0..rows {
+            // Find the rightmost cell that carries text, non-default background, or the cursor
+            // so we avoid generating huge trailing runs of invisible spaces.
+            let mut last_visible_col: Option<u16> = None;
+            for col in 0..cols {
+                let is_cursor = show_cursor && row == cursor_row && col == cursor_col;
+                if is_cursor {
+                    last_visible_col = Some(col);
+                    continue;
+                }
+                if let Some(cell) = screen.cell(row, col)
+                    && (cell.has_contents()
+                        || cell.bgcolor() != vt100::Color::Default
+                        || cell.inverse())
+                {
+                    last_visible_col = Some(col);
+                }
+            }
+
+            let Some(end_col) = last_visible_col else {
+                lines.push(RenderedLine::default());
+                continue;
+            };
+
+            let mut runs: Vec<StyledRun> = Vec::new();
+            for col in 0..=end_col {
+                let is_cursor = show_cursor && row == cursor_row && col == cursor_col;
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+
+                let text = if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " ".to_owned()
+                };
+
+                let (fg, bg) = if is_cursor {
+                    (CURSOR_FG_RGB, Some(CURSOR_BG_RGB))
+                } else {
+                    let raw_fg = TerminalColor::from(cell.fgcolor()).to_fg_rgb();
+                    let raw_bg = TerminalColor::from(cell.bgcolor()).to_bg_rgb();
+                    if cell.inverse() {
+                        (raw_bg.unwrap_or(DEFAULT_BG_RGB), Some(raw_fg))
+                    } else {
+                        (raw_fg, raw_bg)
+                    }
+                };
+
+                let bold = cell.bold();
+                let dim = false;
+
+                if let Some(last) = runs.last_mut()
+                    && !is_cursor
+                    && !last.is_cursor
+                    && last.fg == fg
+                    && last.bg == bg
+                    && last.bold == bold
+                    && last.dim == dim
+                {
+                    last.text.push_str(&text);
+                } else {
+                    runs.push(StyledRun {
+                        text,
+                        fg,
+                        bg,
+                        bold,
+                        dim,
+                        is_cursor,
+                    });
+                }
+            }
+
+            lines.push(RenderedLine { runs });
+        }
+
+        lines
+    }
+}
+
+/// Encodes a GPUI keystroke into raw PTY stdin bytes suitable for `session.input`.
+///
+/// Returns `None` for macOS `Cmd` shortcuts (`cmd == true`) and unhandled non-printable keys.
+pub fn encode_keystroke(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    cmd: bool,
+) -> Option<Vec<u8>> {
+    if cmd {
+        return None;
+    }
+
+    let lower = key.to_ascii_lowercase();
+
+    if ctrl {
+        if lower == "space" || lower == " " {
+            return Some(vec![0x00]);
+        }
+        if lower.len() == 1 {
+            let b = lower.as_bytes()[0];
+            return match b {
+                b'a'..=b'z' => Some(vec![b - b'a' + 1]),
+                b'[' => Some(vec![0x1b]),
+                b'\\' => Some(vec![0x1c]),
+                b']' => Some(vec![0x1d]),
+                b'^' | b'6' => Some(vec![0x1e]),
+                b'_' | b'-' => Some(vec![0x1f]),
+                _ => None,
+            };
+        }
+        return None;
+    }
+
+    match lower.as_str() {
+        "enter" | "return" => return Some(b"\r".to_vec()),
+        "backspace" => return Some(b"\x7f".to_vec()),
+        "delete" => return Some(b"\x1b[3~".to_vec()),
+        "tab" => return Some(b"\t".to_vec()),
+        "escape" => return Some(b"\x1b".to_vec()),
+        "up" => return Some(b"\x1b[A".to_vec()),
+        "down" => return Some(b"\x1b[B".to_vec()),
+        "right" => return Some(b"\x1b[C".to_vec()),
+        "left" => return Some(b"\x1b[D".to_vec()),
+        "home" => return Some(b"\x1b[H".to_vec()),
+        "end" => return Some(b"\x1b[F".to_vec()),
+        "pageup" => return Some(b"\x1b[5~".to_vec()),
+        "pagedown" => return Some(b"\x1b[6~".to_vec()),
+        "space" => return Some(b" ".to_vec()),
+        _ => {}
+    }
+
+    if alt {
+        if key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if b.is_ascii_graphic() || b == b' ' {
+                return Some(vec![0x1b, b]);
+            }
+        }
+        if let Some(ch) = key_char
+            && !ch.is_empty()
+            && !ch.chars().all(char::is_control)
+        {
+            return Some(ch.as_bytes().to_vec());
+        }
+        return None;
+    }
+
+    if let Some(ch) = key_char
+        && !ch.is_empty()
+        && !ch.chars().all(char::is_control)
+    {
+        return Some(ch.as_bytes().to_vec());
+    }
+
+    if key.chars().count() == 1 && !key.chars().all(char::is_control) {
+        return Some(key.as_bytes().to_vec());
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_grid_renders_plain_text_ansi_16_256_truecolor_bold_and_cursor() {
+        let mut grid = TerminalGrid::new(40, 6);
+        grid.feed(
+            b"plain \x1b[1;31mbold-red\x1b[0m \x1b[38;5;196mx256\x1b[0m \x1b[38;2;10;200;150;48;2;1;2;3mrgb\x1b[0m",
+        );
+
+        assert!(grid.plain_text().contains("plain bold-red x256 rgb"));
+        let (crow, ccol) = grid.cursor_pos();
+        assert_eq!(crow, 0);
+        assert_eq!(ccol, 23);
+
+        let lines = grid.rendered_lines();
+        assert_eq!(lines.len(), 6);
+        let row0 = &lines[0].runs;
+
+        // Verify styled runs exist for plain, bold-red, x256, truecolor rgb, and cursor cell.
+        let bold_red = row0
+            .iter()
+            .find(|r| r.text == "bold-red")
+            .expect("bold-red run");
+        assert!(bold_red.bold);
+        assert_eq!(bold_red.fg, ANSI_16_PALETTE[1]);
+        assert_eq!(bold_red.bg, None);
+
+        let x256 = row0.iter().find(|r| r.text == "x256").expect("x256 run");
+        assert_eq!(x256.fg, indexed_color_to_rgb(196));
+
+        let rgb_run = row0.iter().find(|r| r.text == "rgb").expect("rgb run");
+        assert_eq!(rgb_run.fg, 0x0AC896);
+        assert_eq!(rgb_run.bg, Some(0x010203));
+
+        let cursor_run = row0.iter().find(|r| r.is_cursor).expect("cursor cell");
+        assert_eq!(cursor_run.fg, CURSOR_FG_RGB);
+        assert_eq!(cursor_run.bg, Some(CURSOR_BG_RGB));
+    }
+
+    #[test]
+    fn terminal_grid_resize_and_reset_work() {
+        let mut grid = TerminalGrid::new(80, 24);
+        grid.feed(b"hello world");
+        assert!(grid.plain_text().contains("hello world"));
+
+        grid.resize(100, 30);
+        assert_eq!(grid.size(), (100, 30));
+        assert_eq!(grid.rendered_lines().len(), 30);
+
+        grid.reset();
+        assert_eq!(grid.plain_text().trim(), "");
+        assert_eq!(grid.cursor_pos(), (0, 0));
+    }
+
+    #[test]
+    fn indexed_color_palette_covers_ansi_cube_and_grayscale() {
+        assert_eq!(indexed_color_to_rgb(0), ANSI_16_PALETTE[0]);
+        assert_eq!(indexed_color_to_rgb(15), ANSI_16_PALETTE[15]);
+        // Color cube index 16 is pure black (0, 0, 0), 231 is pure white (255, 255, 255).
+        assert_eq!(indexed_color_to_rgb(16), 0x000000);
+        assert_eq!(indexed_color_to_rgb(231), 0xFFFFFF);
+        // Grayscale ramp starts at 232 (#080808) and ends at 255 (#EEEEEE).
+        assert_eq!(indexed_color_to_rgb(232), 0x080808);
+        assert_eq!(indexed_color_to_rgb(255), 0xEEEEEE);
+    }
+
+    #[test]
+    fn encode_keystroke_handles_special_keys_ctrl_utf8_and_ignores_cmd() {
+        assert_eq!(
+            encode_keystroke("enter", None, false, false, false),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("backspace", None, false, false, false),
+            Some(b"\x7f".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("tab", None, false, false, false),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("escape", None, false, false, false),
+            Some(b"\x1b".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("up", None, false, false, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("down", None, false, false, false),
+            Some(b"\x1b[B".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("right", None, false, false, false),
+            Some(b"\x1b[C".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("left", None, false, false, false),
+            Some(b"\x1b[D".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("space", Some(" "), false, false, false),
+            Some(b" ".to_vec())
+        );
+
+        // Ctrl+A..Z control codes
+        assert_eq!(
+            encode_keystroke("a", None, true, false, false),
+            Some(vec![0x01])
+        );
+        assert_eq!(
+            encode_keystroke("c", None, true, false, false),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            encode_keystroke("d", None, true, false, false),
+            Some(vec![0x04])
+        );
+        assert_eq!(
+            encode_keystroke("l", None, true, false, false),
+            Some(vec![0x0c])
+        );
+        assert_eq!(
+            encode_keystroke("z", None, true, false, false),
+            Some(vec![0x1a])
+        );
+
+        // Printable ASCII & UTF-8 characters
+        assert_eq!(
+            encode_keystroke("a", Some("A"), false, false, false),
+            Some(b"A".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("q", Some("你"), false, false, false),
+            Some("你".as_bytes().to_vec())
+        );
+
+        // Alt+key meta prefix
+        assert_eq!(
+            encode_keystroke("b", None, false, true, false),
+            Some(b"\x1bb".to_vec())
+        );
+
+        // Cmd shortcuts are ignored by terminal encoder
+        assert_eq!(encode_keystroke("n", Some("n"), false, false, true), None);
+        assert_eq!(encode_keystroke("v", Some("v"), false, false, true), None);
+        assert_eq!(encode_keystroke("d", None, false, false, true), None);
+    }
+}
