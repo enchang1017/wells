@@ -7,6 +7,7 @@ pub mod error;
 pub mod paths;
 pub mod pid;
 pub mod server;
+pub mod session;
 
 pub use client::{
     DEFAULT_RPC_TIMEOUT, DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient, StopOutcome,
@@ -22,4 +23,8 @@ pub use pid::{
     remove_pid_file, remove_pid_file_if_matches, write_pid_file,
 };
 pub use server::{DaemonServer, DaemonState, DispatchOutcome, ShutdownHandle};
+pub use session::{
+    DEFAULT_KILL_GRACE_MS, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, SessionManager,
+    is_process_group_alive, resolve_target_in,
+};
 pub use wells_protocol::PROTOCOL_VERSION;

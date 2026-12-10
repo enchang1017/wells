@@ -1,13 +1,19 @@
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use wells_core::{
-    CoreError, DEFAULT_RPC_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonServer, RuntimePaths,
-    ensure_running, probe_daemon, stop_daemon,
+    CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient,
+    DaemonServer, RuntimePaths, ensure_running, probe_daemon, stop_daemon,
 };
-use wells_protocol::{PROTOCOL_VERSION, ServerStatusResult};
+use wells_protocol::{
+    PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionInfo, SessionKillParams,
+    SessionListParams, SessionReadParams, SessionRemoveParams, SessionSpawnParams,
+};
 
 /// `wells` — macOS-first persistent terminal runtime for AI coding agents.
 #[derive(Debug, Parser)]
@@ -48,6 +54,84 @@ enum Commands {
     Server {
         #[command(subcommand)]
         action: ServerCommand,
+    },
+
+    /// Spawn a managed PTY session (foreground by default, or detached with --bg).
+    Run {
+        /// Run the session in the background and print its ID immediately.
+        #[arg(long)]
+        bg: bool,
+
+        /// Optional human-readable unique name for the session.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+
+        /// Working directory for the spawned process.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+
+        /// Extra environment variables in KEY=VALUE format (repeatable).
+        #[arg(long = "env", short = 'e', value_name = "K=V")]
+        env: Vec<String>,
+
+        /// Initial terminal width in columns (default 120).
+        #[arg(long)]
+        cols: Option<u16>,
+
+        /// Initial terminal height in rows (default 36).
+        #[arg(long)]
+        rows: Option<u16>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+
+        /// Command and arguments to execute (defaults to $SHELL).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// List managed sessions.
+    Ls {
+        /// Only show currently running sessions (omit exited sessions).
+        #[arg(long)]
+        running: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Terminate a running session's process group (SIGTERM -> grace -> SIGKILL).
+    Kill {
+        /// Session name, exact ID, or unique ID prefix.
+        target: String,
+
+        /// Grace period in milliseconds between SIGTERM and SIGKILL (default 2000).
+        #[arg(long, value_name = "MS")]
+        grace_ms: Option<u64>,
+
+        /// Skip SIGTERM grace period and send SIGKILL immediately.
+        #[arg(long)]
+        force: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove an exited session from the daemon registry (or kill and remove with --force).
+    Rm {
+        /// Session name, exact ID, or unique ID prefix.
+        target: String,
+
+        /// Terminate the session first if it is still running.
+        #[arg(long)]
+        force: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -103,8 +187,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Read flag so global `--no-autostart` stays wired for F03+ client commands.
-    let _autostart = cli.autostart_enabled();
+    let autostart = cli.autostart_enabled();
 
     match cli.command {
         Some(Commands::Schema { compact }) => {
@@ -119,6 +202,38 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Server { action }) => run_server_command(cli.socket, action),
+        Some(Commands::Run {
+            bg,
+            name,
+            cwd,
+            env,
+            cols,
+            rows,
+            json,
+            command,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            handle_run(paths, bg, name, cwd, env, cols, rows, json, command).await
+        }),
+        Some(Commands::Ls { running, json }) => {
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                handle_ls(paths, running, json).await
+            })
+        }
+        Some(Commands::Kill {
+            target,
+            grace_ms,
+            force,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            handle_kill(paths, target, grace_ms, force, json).await
+        }),
+        Some(Commands::Rm {
+            target,
+            force,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            handle_rm(paths, target, force, json).await
+        }),
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",
@@ -128,6 +243,54 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn run_client_command<F, Fut>(
+    socket_override: Option<PathBuf>,
+    autostart: bool,
+    handler: F,
+) -> ExitCode
+where
+    F: FnOnce(RuntimePaths) -> Fut,
+    Fut: std::future::Future<Output = ExitCode>,
+{
+    let paths = match RuntimePaths::resolve(socket_override.as_deref()) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    runtime.block_on(async move {
+        let exe_path = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("error: failed to locate current `wells` executable: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        if let Err(err) =
+            ensure_running(&exe_path, &paths, socket_override.as_deref(), autostart).await
+        {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+
+        handler(paths).await
+    })
 }
 
 fn run_server_command(socket_override: Option<PathBuf>, action: ServerCommand) -> ExitCode {
@@ -179,6 +342,269 @@ fn run_server_command(socket_override: Option<PathBuf>, action: ServerCommand) -
             } => handle_server_run(paths, daemonized && !foreground).await,
         }
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_run(
+    paths: RuntimePaths,
+    bg: bool,
+    name: Option<String>,
+    cwd: Option<PathBuf>,
+    env_args: Vec<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    as_json: bool,
+    command: Vec<String>,
+) -> ExitCode {
+    let mut env = BTreeMap::new();
+    for raw in &env_args {
+        match parse_env_arg(raw) {
+            Ok((k, v)) => {
+                env.insert(k, v);
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let resolved_cwd = match cwd {
+        Some(dir) if dir.is_absolute() => Some(dir.to_string_lossy().into_owned()),
+        Some(dir) => match std::env::current_dir() {
+            Ok(base) => Some(base.join(dir).to_string_lossy().into_owned()),
+            Err(_) => Some(dir.to_string_lossy().into_owned()),
+        },
+        None => std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let params = SessionSpawnParams {
+        name,
+        command,
+        cwd: resolved_cwd,
+        env,
+        cols,
+        rows,
+    };
+
+    let spawned = match client.session_spawn(&params).await {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if bg {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&spawned).expect("spawn result JSON serialization")
+            );
+        } else {
+            match &spawned.session.name {
+                Some(session_name) => println!("{} ({})", spawned.session.id, session_name),
+                None => println!("{}", spawned.session.id),
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    // Foreground mode: stream output until the child exits and propagate its exact exit code.
+    let session_id = spawned.session.id.as_str().to_owned();
+    let mut emitted_bytes = 0usize;
+
+    loop {
+        if !as_json {
+            match client
+                .session_read(&SessionReadParams {
+                    target: session_id.clone(),
+                    lines: None,
+                    raw: true,
+                })
+                .await
+            {
+                Ok(read) => {
+                    if let Err(err) = emit_new_output(&read.content, &mut emitted_bytes) {
+                        eprintln!("error: failed writing session output: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+
+        let current = match client.session_get(&session_id).await {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        if current.session.process.is_exited() {
+            if !as_json {
+                if let Ok(final_read) = client
+                    .session_read(&SessionReadParams {
+                        target: session_id.clone(),
+                        lines: None,
+                        raw: true,
+                    })
+                    .await
+                {
+                    let _ = emit_new_output(&final_read.content, &mut emitted_bytes);
+                }
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&current).expect("session JSON serialization")
+                );
+            }
+            return exit_code_from_process(&current.session.process);
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn handle_ls(paths: RuntimePaths, running_only: bool, as_json: bool) -> ExitCode {
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_list(&SessionListParams {
+            include_exited: !running_only,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("session list JSON serialization")
+        );
+    } else if result.sessions.is_empty() {
+        println!("No sessions.");
+    } else {
+        print!("{}", format_sessions_table(&result.sessions));
+    }
+    ExitCode::SUCCESS
+}
+
+async fn handle_kill(
+    paths: RuntimePaths,
+    target: String,
+    grace_ms: Option<u64>,
+    force: bool,
+    as_json: bool,
+) -> ExitCode {
+    let timeout_ms = if force {
+        5_000
+    } else {
+        grace_ms
+            .unwrap_or(DEFAULT_KILL_GRACE_MS)
+            .saturating_add(5_000)
+    };
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client.with_timeout(Duration::from_millis(timeout_ms)),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_kill(&SessionKillParams {
+            target,
+            grace_ms,
+            force,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("kill result JSON serialization")
+        );
+    } else {
+        let label = match &result.session.name {
+            Some(name) => format!("{} ({name})", result.session.id),
+            None => result.session.id.to_string(),
+        };
+        if result.escalated_sigkill {
+            println!("killed session {label} (escalated to SIGKILL)");
+        } else {
+            println!("killed session {label}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+async fn handle_rm(paths: RuntimePaths, target: String, force: bool, as_json: bool) -> ExitCode {
+    let timeout = if force {
+        Duration::from_millis(DEFAULT_KILL_GRACE_MS.saturating_add(5_000))
+    } else {
+        DEFAULT_RPC_TIMEOUT
+    };
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client.with_timeout(timeout),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_remove(&SessionRemoveParams { target, force })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("remove result JSON serialization")
+        );
+    } else {
+        println!("removed session {}", result.session_id);
+    }
+    ExitCode::SUCCESS
 }
 
 async fn handle_server_start(
@@ -359,8 +785,153 @@ fn print_status_table(status: &ServerStatusResult) {
     println!("Socket:           {}", status.socket_path);
 }
 
+fn parse_env_arg(raw: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(format!("invalid --env value {raw:?}: expected KEY=VALUE"));
+    };
+    if key.is_empty() {
+        return Err(format!(
+            "invalid --env value {raw:?}: environment variable key must not be empty"
+        ));
+    }
+    if key.contains('\0') || value.contains('\0') {
+        return Err(format!(
+            "invalid --env value {raw:?}: NUL bytes are not allowed"
+        ));
+    }
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+fn emit_new_output(content: &str, emitted_bytes: &mut usize) -> std::io::Result<()> {
+    let bytes = content.as_bytes();
+    if bytes.len() > *emitted_bytes {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&bytes[*emitted_bytes..])?;
+        stdout.flush()?;
+        *emitted_bytes = bytes.len();
+    }
+    Ok(())
+}
+
+fn exit_code_from_process(process: &ProcessState) -> ExitCode {
+    match process {
+        ProcessState::Exited {
+            exit_code: Some(code),
+            ..
+        } => ExitCode::from((*code & 0xff) as u8),
+        ProcessState::Exited {
+            exit_code: None,
+            signal: Some(sig),
+            ..
+        } => ExitCode::from(signal_exit_code(sig)),
+        _ => ExitCode::FAILURE,
+    }
+}
+
+fn signal_exit_code(signal_name: &str) -> u8 {
+    let trimmed = signal_name.trim();
+    if let Some((_, num_str)) = trimmed.rsplit_once(':')
+        && let Ok(sig_num) = num_str.trim().parse::<u8>()
+        && sig_num > 0
+        && sig_num < 128
+    {
+        return 128 + sig_num;
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "SIGHUP" => 129,
+        "SIGINT" => 130,
+        "SIGQUIT" => 131,
+        "SIGKILL" => 137,
+        "SIGTERM" => 143,
+        _ => 1,
+    }
+}
+
+fn format_process_column(process: &ProcessState) -> String {
+    match process {
+        ProcessState::Starting => "starting".to_owned(),
+        ProcessState::Running { .. } => "running".to_owned(),
+        ProcessState::Exited {
+            exit_code: Some(code),
+            ..
+        } => format!("exited({code})"),
+        ProcessState::Exited {
+            signal: Some(sig), ..
+        } => format!("signal({sig})"),
+        ProcessState::Exited { .. } => "exited".to_owned(),
+    }
+}
+
+fn format_sessions_table(sessions: &[SessionInfo]) -> String {
+    let headers = ["ID", "NAME", "STATE", "APP", "PID", "PROCESS", "COMMAND"];
+    let mut rows: Vec<[String; 7]> = Vec::with_capacity(sessions.len());
+    let mut widths = headers.map(str::len);
+
+    for s in sessions {
+        let row = [
+            s.id.to_string(),
+            s.name.clone().unwrap_or_else(|| "-".to_owned()),
+            s.status.state.to_string(),
+            s.status.app.clone().unwrap_or_else(|| "-".to_owned()),
+            s.process
+                .pid()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            format_process_column(&s.process),
+            s.command.join(" "),
+        ];
+        for (i, cell) in row.iter().enumerate() {
+            if cell.len() > widths[i] {
+                widths[i] = cell.len();
+            }
+        }
+        rows.push(row);
+    }
+
+    let mut out = String::new();
+    // Header
+    out.push_str(&format!(
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {}\n",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        headers[6],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+        w4 = widths[4],
+        w5 = widths[5],
+    ));
+    // Rows
+    for row in rows {
+        out.push_str(&format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {}\n",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+            w5 = widths[5],
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use wells_protocol::{AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, SessionId};
+
     use super::*;
 
     #[test]
@@ -428,6 +999,163 @@ mod tests {
                 }
             })
         ));
+    }
+
+    #[test]
+    fn parses_session_subcommands_run_ls_kill_rm() {
+        let run = Cli::try_parse_from([
+            "wells",
+            "run",
+            "--bg",
+            "--name",
+            "worker-1",
+            "--cwd",
+            "/tmp",
+            "--env",
+            "FOO=bar",
+            "-e",
+            "NESTED=a=b",
+            "--cols",
+            "100",
+            "--rows",
+            "40",
+            "--json",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi; exit 42",
+        ])
+        .expect("parse wells run");
+        match run.command {
+            Some(Commands::Run {
+                bg,
+                name,
+                cwd,
+                env,
+                cols,
+                rows,
+                json,
+                command,
+            }) => {
+                assert!(bg);
+                assert_eq!(name.as_deref(), Some("worker-1"));
+                assert_eq!(cwd, Some(PathBuf::from("/tmp")));
+                assert_eq!(env, vec!["FOO=bar", "NESTED=a=b"]);
+                assert_eq!(cols, Some(100));
+                assert_eq!(rows, Some(40));
+                assert!(json);
+                assert_eq!(command, vec!["/bin/sh", "-c", "echo hi; exit 42"]);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let ls = Cli::try_parse_from(["wells", "ls", "--running", "--json"]).expect("parse ls");
+        assert!(matches!(
+            ls.command,
+            Some(Commands::Ls {
+                running: true,
+                json: true
+            })
+        ));
+
+        let kill = Cli::try_parse_from([
+            "wells",
+            "kill",
+            "worker-1",
+            "--grace-ms",
+            "250",
+            "--force",
+            "--json",
+        ])
+        .expect("parse kill");
+        assert!(matches!(
+            kill.command,
+            Some(Commands::Kill {
+                target,
+                grace_ms: Some(250),
+                force: true,
+                json: true
+            }) if target == "worker-1"
+        ));
+
+        let rm = Cli::try_parse_from(["wells", "rm", "worker-1", "--force", "--json"])
+            .expect("parse rm");
+        assert!(matches!(
+            rm.command,
+            Some(Commands::Rm {
+                target,
+                force: true,
+                json: true
+            }) if target == "worker-1"
+        ));
+    }
+
+    #[test]
+    fn parse_env_arg_validates_key_value_pairs() {
+        assert_eq!(
+            parse_env_arg("FOO=bar").expect("valid pair"),
+            ("FOO".to_owned(), "bar".to_owned())
+        );
+        assert_eq!(
+            parse_env_arg("URL=https://a.test?x=1&y=2").expect("value containing ="),
+            ("URL".to_owned(), "https://a.test?x=1&y=2".to_owned())
+        );
+        assert_eq!(
+            parse_env_arg("EMPTY=").expect("empty value allowed"),
+            ("EMPTY".to_owned(), String::new())
+        );
+
+        assert!(parse_env_arg("MISSING_EQUALS").is_err());
+        assert!(parse_env_arg("=value_without_key").is_err());
+        assert!(parse_env_arg("").is_err());
+        assert!(parse_env_arg("BAD\0KEY=1").is_err());
+        assert!(parse_env_arg("KEY=BAD\0VAL").is_err());
+    }
+
+    #[test]
+    fn signal_exit_code_handles_names_and_macos_strsignal() {
+        assert_eq!(signal_exit_code("SIGKILL"), 137);
+        assert_eq!(signal_exit_code("Killed: 9"), 137);
+        assert_eq!(signal_exit_code("SIGTERM"), 143);
+        assert_eq!(signal_exit_code("Terminated: 15"), 143);
+        assert_eq!(signal_exit_code("SIGINT"), 130);
+        assert_eq!(signal_exit_code("UnknownSignal"), 1);
+    }
+
+    #[test]
+    fn formats_aligned_sessions_table() {
+        let sessions = vec![SessionInfo {
+            id: SessionId::new("ab12cd34"),
+            name: Some("worker".to_owned()),
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 10".to_owned()],
+            cwd: "/tmp".to_owned(),
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            created_at_ms: 1_700_000_000_000,
+            process: ProcessState::Running { pid: 5555 },
+            status: AgentStatus {
+                state: AgentState::Idle,
+                app: None,
+                message: None,
+                updated_at_ms: 1_700_000_000_000,
+            },
+        }];
+
+        let rendered = format_sessions_table(&sessions);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("ID"));
+        assert!(lines[0].contains("NAME"));
+        assert!(lines[0].contains("STATE"));
+        assert!(lines[0].contains("APP"));
+        assert!(lines[0].contains("PID"));
+        assert!(lines[0].contains("PROCESS"));
+        assert!(lines[0].contains("COMMAND"));
+        assert!(lines[1].contains("ab12cd34"));
+        assert!(lines[1].contains("worker"));
+        assert!(lines[1].contains("5555"));
+        assert!(lines[1].contains("running"));
+        assert!(lines[1].contains("/bin/sh -c sleep 10"));
     }
 
     #[test]

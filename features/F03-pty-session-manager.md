@@ -1,7 +1,7 @@
 # F03 — macOS PTY & Session Lifecycle Manager
 
 - **Phase**: Phase 1 (MVP)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F02
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -38,6 +38,6 @@ Manage persistent macOS PTY sessions inside the daemon so programs and coding ag
   - `wells rm` refuses running session without `--force`, succeeds after exit or with `--force`.
 
 ## Definition of Done
-- [ ] Full session lifecycle works over Unix socket & CLI.
-- [ ] Leak guard verifies zero orphaned processes after kill/shutdown.
-- [ ] `./scripts/verify.sh` passes.
+- [x] Full session lifecycle works over Unix socket & CLI.
+- [x] Leak guard verifies zero orphaned processes after kill/shutdown.
+- [x] `./scripts/verify.sh` passes.

@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -15,7 +16,9 @@ use tokio::task::JoinSet;
 use wells_protocol::{
     JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
-    ServerStatusParams, ServerStatusResult, decode_ndjson_line, encode_ndjson_line, method,
+    ServerStatusParams, ServerStatusResult, SessionGetParams, SessionKillParams, SessionListParams,
+    SessionReadParams, SessionRemoveParams, SessionSpawnParams, decode_ndjson_line,
+    encode_ndjson_line, method,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -25,6 +28,7 @@ use crate::pid::{
     PidStatus, inspect_pid_file, read_pid_file, remove_pid_file, remove_pid_file_if_matches,
     write_pid_file,
 };
+use crate::session::SessionManager;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -58,7 +62,9 @@ pub struct DaemonState {
     pid: u32,
     socket_path: PathBuf,
     server_version: String,
+    sessions: SessionManager,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_force: AtomicBool,
 }
 
 impl DaemonState {
@@ -69,14 +75,27 @@ impl DaemonState {
         server_version: impl Into<String>,
     ) -> (Self, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sessions = SessionManager::new(socket_path.clone());
         let state = Self {
             started_at: Instant::now(),
             pid,
             socket_path,
             server_version: server_version.into(),
+            sessions,
             shutdown_tx,
+            shutdown_force: AtomicBool::new(false),
         };
         (state, shutdown_rx)
+    }
+
+    /// Returns the managed PTY [`SessionManager`].
+    pub fn sessions(&self) -> &SessionManager {
+        &self.sessions
+    }
+
+    /// Returns whether force-shutdown was requested via `server.shutdown`.
+    pub fn shutdown_force(&self) -> bool {
+        self.shutdown_force.load(Ordering::SeqCst)
     }
 
     /// Returns a cloneable handle that triggers graceful shutdown.
@@ -92,7 +111,7 @@ impl DaemonState {
     }
 
     /// Parses and dispatches a single NDJSON frame according to JSON-RPC 2.0 rules.
-    pub fn dispatch_line(&self, line: &str) -> DispatchOutcome {
+    pub async fn dispatch_line(&self, line: &str) -> DispatchOutcome {
         let message = match decode_ndjson_line(line) {
             Ok(msg) => msg,
             Err(err) => {
@@ -104,7 +123,7 @@ impl DaemonState {
         };
 
         match message {
-            JsonRpcMessage::Request(req) => self.dispatch_request(req),
+            JsonRpcMessage::Request(req) => self.dispatch_request(req).await,
             JsonRpcMessage::Notification(_) => DispatchOutcome {
                 response: None,
                 trigger_shutdown: false,
@@ -120,7 +139,7 @@ impl DaemonState {
     }
 
     /// Dispatches a validated JSON-RPC 2.0 request.
-    pub fn dispatch_request(&self, req: JsonRpcRequest) -> DispatchOutcome {
+    pub async fn dispatch_request(&self, req: JsonRpcRequest) -> DispatchOutcome {
         match req.method.as_str() {
             method::SERVER_PING => match req.parse_params::<ServerPingParams>() {
                 Ok(_) => {
@@ -136,13 +155,14 @@ impl DaemonState {
             },
             method::SERVER_STATUS => match req.parse_params::<ServerStatusParams>() {
                 Ok(_) => {
+                    let (session_count, running_session_count) = self.sessions.counts();
                     let result = ServerStatusResult {
                         protocol_version: PROTOCOL_VERSION.to_owned(),
                         server_version: self.server_version.clone(),
                         pid: self.pid,
                         uptime_ms: self.started_at.elapsed().as_millis() as u64,
-                        session_count: 0,
-                        running_session_count: 0,
+                        session_count,
+                        running_session_count,
                         socket_path: self.socket_path.to_string_lossy().into_owned(),
                     };
                     typed_ok_outcome(req.id, &result, false)
@@ -150,12 +170,57 @@ impl DaemonState {
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
             method::SERVER_SHUTDOWN => match req.parse_params::<ServerShutdownParams>() {
-                Ok(_params) => {
+                Ok(params) => {
+                    if params.force {
+                        self.shutdown_force.store(true, Ordering::SeqCst);
+                    }
                     let result = ServerShutdownResult {
                         shutting_down: true,
                     };
                     typed_ok_outcome(req.id, &result, true)
                 }
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_SPAWN => match req.parse_params::<SessionSpawnParams>() {
+                Ok(params) => match self.sessions.spawn(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_LIST => match req.parse_params::<SessionListParams>() {
+                Ok(params) => {
+                    let result = self.sessions.list(params);
+                    typed_ok_outcome(req.id, &result, false)
+                }
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_GET => match req.parse_params::<SessionGetParams>() {
+                Ok(params) => match self.sessions.get(&params.target) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_READ => match req.parse_params::<SessionReadParams>() {
+                Ok(params) => match self.sessions.read(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_KILL => match req.parse_params::<SessionKillParams>() {
+                Ok(params) => match self.sessions.kill(params).await {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_REMOVE => match req.parse_params::<SessionRemoveParams>() {
+                Ok(params) => match self.sessions.remove(params).await {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
             unknown => error_outcome(req.id, JsonRpcError::method_not_found(unknown)),
@@ -312,6 +377,10 @@ impl DaemonServer {
         .await;
         active_tasks.abort_all();
 
+        // Terminate all active managed session process groups cleanly so zero orphans survive.
+        let force_shutdown = self.state.shutdown_force();
+        self.state.sessions().shutdown_all(force_shutdown).await;
+
         // Explicit drop order: close listener before unlinking socket & PID files.
         let DaemonServer {
             listener,
@@ -446,7 +515,7 @@ async fn handle_connection(
             break;
         }
 
-        let outcome = state.dispatch_line(&line);
+        let outcome = state.dispatch_line(&line).await;
         if let Some(resp) = outcome.response {
             match encode_ndjson_line(&resp) {
                 Ok(encoded) => {
@@ -495,12 +564,14 @@ mod tests {
         DaemonState::new(PathBuf::from("/tmp/wells-test/daemon.sock"), 4242, "0.1.0")
     }
 
-    #[test]
-    fn router_dispatches_ping_status_and_shutdown() {
+    #[tokio::test]
+    async fn router_dispatches_ping_status_and_shutdown() {
         let (state, shutdown_rx) = test_state();
 
         // server.ping (no params field)
-        let ping_out = state.dispatch_line(r#"{"jsonrpc":"2.0","id":1,"method":"server.ping"}"#);
+        let ping_out = state
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":1,"method":"server.ping"}"#)
+            .await;
         assert!(!ping_out.trigger_shutdown);
         let ping_resp = ping_out.response.expect("ping response");
         assert_eq!(ping_resp.id, Some(RequestId::Number(1)));
@@ -511,9 +582,11 @@ mod tests {
         assert!(ping_res.timestamp_ms > 0);
 
         // server.status (empty object params)
-        let status_out = state.dispatch_line(
-            r#"{"jsonrpc":"2.0","id":"req-status","method":"server.status","params":{}}"#,
-        );
+        let status_out = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":"req-status","method":"server.status","params":{}}"#,
+            )
+            .await;
         assert!(!status_out.trigger_shutdown);
         let status_resp = status_out.response.expect("status response");
         assert_eq!(status_resp.id, Some(RequestId::String("req-status".into())));
@@ -526,11 +599,41 @@ mod tests {
         assert_eq!(status_res.running_session_count, 0);
         assert_eq!(status_res.socket_path, "/tmp/wells-test/daemon.sock");
 
-        // server.shutdown triggers shutdown flag without firing channel prematurely
-        let shutdown_out = state.dispatch_line(
-            r#"{"jsonrpc":"2.0","id":3,"method":"server.shutdown","params":{"force":true}}"#,
+        // session.list on empty daemon
+        let list_out = state
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":2,"method":"session.list"}"#)
+            .await;
+        let list_res: wells_protocol::SessionListResult = list_out
+            .response
+            .expect("list response")
+            .parse_result()
+            .expect("parse list result");
+        assert!(list_res.sessions.is_empty());
+
+        // session.get on nonexistent target returns SESSION_NOT_FOUND (-32001)
+        let missing_out = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":22,"method":"session.get","params":{"target":"nope"}}"#,
+            )
+            .await;
+        assert_eq!(
+            missing_out
+                .response
+                .expect("missing response")
+                .error
+                .expect("error")
+                .code,
+            error_code::SESSION_NOT_FOUND
         );
+
+        // server.shutdown triggers shutdown flag without firing channel prematurely
+        let shutdown_out = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"server.shutdown","params":{"force":true}}"#,
+            )
+            .await;
         assert!(shutdown_out.trigger_shutdown);
+        assert!(state.shutdown_force());
         assert!(
             !*shutdown_rx.borrow(),
             "shutdown channel must only fire after caller flushes response"
@@ -541,12 +644,12 @@ mod tests {
         assert!(shutdown_res.shutting_down);
     }
 
-    #[test]
-    fn router_returns_standard_jsonrpc_errors() {
+    #[tokio::test]
+    async fn router_returns_standard_jsonrpc_errors() {
         let (state, _) = test_state();
 
         // Parse error (-32700)
-        let bad_json = state.dispatch_line("{not valid json\n");
+        let bad_json = state.dispatch_line("{not valid json\n").await;
         assert!(!bad_json.trigger_shutdown);
         let err = bad_json
             .response
@@ -556,7 +659,9 @@ mod tests {
         assert_eq!(err.code, error_code::PARSE_ERROR);
 
         // Invalid request (-32600)
-        let bad_ver = state.dispatch_line(r#"{"jsonrpc":"1.0","id":1,"method":"server.ping"}"#);
+        let bad_ver = state
+            .dispatch_line(r#"{"jsonrpc":"1.0","id":1,"method":"server.ping"}"#)
+            .await;
         let err = bad_ver
             .response
             .expect("invalid request response")
@@ -565,7 +670,9 @@ mod tests {
         assert_eq!(err.code, error_code::INVALID_REQUEST);
 
         // Method not found (-32601)
-        let unknown = state.dispatch_line(r#"{"jsonrpc":"2.0","id":7,"method":"foo.bar"}"#);
+        let unknown = state
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":7,"method":"foo.bar"}"#)
+            .await;
         let resp = unknown.response.expect("method not found response");
         assert_eq!(resp.id, Some(RequestId::Number(7)));
         assert_eq!(
@@ -574,7 +681,9 @@ mod tests {
         );
 
         // Unimplemented future RPC method also returns MethodNotFound (-32601)
-        let unimpl = state.dispatch_line(r#"{"jsonrpc":"2.0","id":8,"method":"session.list"}"#);
+        let unimpl = state
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":8,"method":"events.subscribe"}"#)
+            .await;
         let resp = unimpl.response.expect("unimplemented method response");
         assert_eq!(resp.id, Some(RequestId::Number(8)));
         assert_eq!(
@@ -589,30 +698,33 @@ mod tests {
             Some(json!({ "force": "yes" })),
         );
         let bad_params_line = encode_ndjson_line(&bad_params_req).expect("encode");
-        let bad_params = state.dispatch_line(&bad_params_line);
+        let bad_params = state.dispatch_line(&bad_params_line).await;
         assert!(!bad_params.trigger_shutdown);
         let resp = bad_params.response.expect("invalid params response");
         assert_eq!(resp.id, Some(RequestId::Number(9)));
         assert_eq!(resp.error.expect("error").code, error_code::INVALID_PARAMS);
 
         // Non-object params on server.ping -> Invalid params (-32602)
-        let array_params =
-            state.dispatch_line(r#"{"jsonrpc":"2.0","id":10,"method":"server.ping","params":[1]}"#);
+        let array_params = state
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":10,"method":"server.ping","params":[1]}"#)
+            .await;
         let resp = array_params.response.expect("array params response");
         assert_eq!(resp.error.expect("error").code, error_code::INVALID_PARAMS);
     }
 
-    #[test]
-    fn router_ignores_notifications_and_rejects_client_responses() {
+    #[tokio::test]
+    async fn router_ignores_notifications_and_rejects_client_responses() {
         let (state, _) = test_state();
 
         let notif_out = state
-            .dispatch_line(r#"{"jsonrpc":"2.0","method":"session.input","params":{"data":[]}}"#);
+            .dispatch_line(r#"{"jsonrpc":"2.0","method":"session.input","params":{"data":[]}}"#)
+            .await;
         assert!(notif_out.response.is_none());
         assert!(!notif_out.trigger_shutdown);
 
-        let unexpected_resp =
-            state.dispatch_line(r#"{"jsonrpc":"2.0","id":5,"result":{"ok":true}}"#);
+        let unexpected_resp = state
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":5,"result":{"ok":true}}"#)
+            .await;
         let resp = unexpected_resp
             .response
             .expect("client response frame must return invalid request error");
