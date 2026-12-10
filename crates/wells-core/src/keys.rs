@@ -7,7 +7,8 @@ use crate::error::CoreError;
 /// Supported key names:
 /// - Navigation / editing: `enter` (`return`), `tab`, `esc` (`escape`), `backspace` (`bs`),
 ///   `space`, `up`, `down`, `right`, `left`
-/// - Control chords: `ctrl-a`..`ctrl-z` (`0x01`..`0x1a`), `ctrl-\` (`ctrl-backslash`, `0x1c`)
+/// - Control chords: `ctrl-a`..`ctrl-z` (`0x01`..`0x1a`), `ctrl-\` (`ctrl-backslash`, `0x1c`),
+///   `ctrl-]` (`0x1d`)
 pub fn encode_named_key(name: &str) -> Result<Vec<u8>, CoreError> {
     let normalized = name.trim().to_ascii_lowercase();
     match normalized.as_str() {
@@ -21,6 +22,7 @@ pub fn encode_named_key(name: &str) -> Result<Vec<u8>, CoreError> {
         "right" => Ok(b"\x1b[C".to_vec()),
         "left" => Ok(b"\x1b[D".to_vec()),
         "ctrl-\\" | "ctrl-backslash" => Ok(vec![0x1c]),
+        "ctrl-]" => Ok(vec![0x1d]),
         other => {
             if let Some(ch) = other.strip_prefix("ctrl-")
                 && ch.len() == 1
@@ -90,6 +92,8 @@ mod tests {
             ("ctrl-z", b"\x1a"),
             ("ctrl-\\", b"\x1c"),
             ("ctrl-backslash", b"\x1c"),
+            ("ctrl-]", b"\x1d"),
+            ("CTRL-]", b"\x1d"),
             ("  ctrl-c  ", b"\x03"),
         ];
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,11 +11,12 @@ use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_sy
 use tokio::sync::{Notify, broadcast};
 use wells_protocol::{
     AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, JsonRpcError, ProcessState,
-    SessionGetResult, SessionId, SessionInfo, SessionKillParams, SessionKillResult,
-    SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
+    SessionAttachParams, SessionGetResult, SessionId, SessionInfo, SessionKillParams,
+    SessionKillResult, SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
     SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
     SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSpawnParams, SessionSpawnResult, SessionWaitParams, SessionWaitResult, WaitCondition,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionWaitParams,
+    SessionWaitResult, WaitCondition,
 };
 
 use crate::keys::encode_send_payload;
@@ -28,6 +29,9 @@ pub const DEFAULT_KILL_GRACE_MS: u64 = 2_000;
 
 /// Broadcast ring buffer capacity for the daemon real-time event bus.
 pub const EVENT_BUS_CAPACITY: usize = 512;
+
+/// Broadcast ring buffer capacity for per-session live PTY attach output streams.
+pub const ATTACH_OUTPUT_CAPACITY: usize = 512;
 
 /// Default wait conditions used by `session.wait` when `params.states` is empty.
 pub const DEFAULT_WAIT_CONDITIONS: [WaitCondition; 4] = [
@@ -61,6 +65,48 @@ struct SessionMutableState {
     status: AgentStatus,
 }
 
+struct AttachClientGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for AttachClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Active interactive attach handle returned by [`SessionManager::attach`].
+///
+/// Holds the initial ANSI-formatted VT100 snapshot, live raw PTY output broadcast receiver,
+/// daemon lifecycle event receiver, and an RAII guard decrementing `attached_clients` on drop.
+pub struct AttachSession {
+    /// Session metadata captured at attach time.
+    pub session: SessionInfo,
+    /// Negotiated terminal width in columns.
+    pub cols: u16,
+    /// Negotiated terminal height in rows.
+    pub rows: u16,
+    /// Initial formatted VT100 screen snapshot synchronized with `output_rx`.
+    pub snapshot: SessionSnapshotNotification,
+    /// Live raw PTY output stream starting strictly after `snapshot`.
+    pub output_rx: broadcast::Receiver<Vec<u8>>,
+    /// Daemon lifecycle event stream subscribed before inspecting session state.
+    pub event_rx: broadcast::Receiver<DaemonEvent>,
+    _guard: AttachClientGuard,
+}
+
+impl AttachSession {
+    /// Returns the attached session's unique [`SessionId`].
+    pub fn session_id(&self) -> &SessionId {
+        &self.session.id
+    }
+
+    /// Returns `true` if the session had already exited when attach completed.
+    pub fn is_exited(&self) -> bool {
+        self.session.process.is_exited()
+    }
+}
+
 struct SessionEntry {
     id: SessionId,
     name: Option<String>,
@@ -72,6 +118,8 @@ struct SessionEntry {
     state: Mutex<SessionMutableState>,
     pty: Mutex<Option<PtyHandles>>,
     screen: Arc<Mutex<TerminalScreen>>,
+    output_tx: broadcast::Sender<Vec<u8>>,
+    attached_clients: Arc<AtomicUsize>,
     exit_notify: Arc<Notify>,
 }
 
@@ -131,6 +179,16 @@ impl SessionEntry {
         {
             let _ = pty.writer.write_all(OSC7501_PROBE_ACK);
             let _ = pty.writer.flush();
+        }
+    }
+
+    /// Feeds raw PTY output bytes into the VT100 screen engine and broadcasts them atomically
+    /// under the screen mutex so newly attached clients observe zero dropped or duplicated bytes
+    /// across the snapshot-to-live-stream boundary.
+    fn process_output_chunk(&self, bytes: &[u8]) {
+        if let Ok(mut term) = self.screen.lock() {
+            term.process(bytes);
+            let _ = self.output_tx.send(bytes.to_vec());
         }
     }
 }
@@ -286,6 +344,8 @@ impl SessionManager {
         let now_ms = current_unix_ms();
         let created_seq = SESSION_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
         let screen = Arc::new(Mutex::new(TerminalScreen::new(cols, rows)));
+        let (output_tx, _) = broadcast::channel(ATTACH_OUTPUT_CAPACITY);
+        let attached_clients = Arc::new(AtomicUsize::new(0));
         let exit_notify = Arc::new(Notify::new());
 
         let entry = Arc::new(SessionEntry {
@@ -312,6 +372,8 @@ impl SessionManager {
                 writer,
             })),
             screen: Arc::clone(&screen),
+            output_tx,
+            attached_clients,
             exit_notify: Arc::clone(&exit_notify),
         });
 
@@ -356,9 +418,7 @@ impl SessionManager {
                         Ok(n) => {
                             let bytes = &chunk[..n];
                             let events = scanner.feed(bytes);
-                            if let Ok(mut term) = reader_entry.screen.lock() {
-                                term.process(bytes);
-                            }
+                            reader_entry.process_output_chunk(bytes);
                             for event in events {
                                 match event {
                                     Osc7501Event::Status(update) => {
@@ -603,6 +663,142 @@ impl SessionManager {
             cols: params.cols,
             rows: params.rows,
         })
+    }
+
+    /// Attaches an interactive client to a session, synchronizing dimensions if running,
+    /// capturing an atomic VT100 formatted screen snapshot, and subscribing to live raw output.
+    ///
+    /// Multiple clients may attach concurrently; all receive broadcast PTY output chunks and
+    /// `attached_clients` is automatically decremented when the returned [`AttachSession`] drops.
+    pub fn attach(&self, params: SessionAttachParams) -> Result<AttachSession, JsonRpcError> {
+        if params.cols == 0 || params.rows == 0 {
+            return Err(JsonRpcError::invalid_params(format!(
+                "terminal dimensions must be non-zero (got {}x{})",
+                params.cols, params.rows
+            )));
+        }
+
+        // Subscribe to lifecycle events BEFORE inspecting session state so exit/remove events
+        // occurring during attach setup can never be missed.
+        let event_rx = self.subscribe_events();
+        let entry = self.lookup_entry(&params.target)?;
+
+        // Resize the live PTY and VT100 viewport if the session is currently running.
+        if !entry.is_exited() {
+            let resized_pty = {
+                let pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
+                if let Some(pty) = pty_guard.as_ref() {
+                    pty.master
+                        .resize(PtySize {
+                            rows: params.rows,
+                            cols: params.cols,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        })
+                        .map_err(|err| {
+                            JsonRpcError::internal_error(format!("failed to resize PTY: {err}"))
+                        })?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if resized_pty {
+                {
+                    let mut screen = entry.screen.lock().expect("session screen mutex poisoned");
+                    screen.resize(params.cols, params.rows);
+                }
+                {
+                    let mut state = entry.state.lock().expect("session state mutex poisoned");
+                    state.cols = params.cols;
+                    state.rows = params.rows;
+                }
+            }
+        }
+
+        // Subscribe to `output_tx` and capture the formatted snapshot under the same screen lock
+        // so live output chunks start strictly after the snapshot with zero lost or duplicated bytes.
+        let (output_rx, snapshot, cols, rows) = {
+            let screen = entry.screen.lock().expect("session screen mutex poisoned");
+            let output_rx = entry.output_tx.subscribe();
+            let cols = screen.cols();
+            let rows = screen.rows();
+            let (cursor_row, cursor_col) = screen.cursor_position();
+            let cursor_hidden = screen.hide_cursor();
+            let data = screen.formatted_snapshot();
+            let snapshot = SessionSnapshotNotification {
+                session_id: entry.id.clone(),
+                cols,
+                rows,
+                cursor_row,
+                cursor_col,
+                cursor_hidden,
+                data,
+            };
+            (output_rx, snapshot, cols, rows)
+        };
+
+        let session = entry.snapshot_info();
+        entry.attached_clients.fetch_add(1, Ordering::SeqCst);
+        let guard = AttachClientGuard {
+            counter: Arc::clone(&entry.attached_clients),
+        };
+
+        Ok(AttachSession {
+            session,
+            cols,
+            rows,
+            snapshot,
+            output_rx,
+            event_rx,
+            _guard: guard,
+        })
+    }
+
+    /// Writes raw stdin bytes directly to a running session's PTY master without key encoding.
+    pub fn write_raw_input(&self, id: &SessionId, bytes: &[u8]) -> Result<(), JsonRpcError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let entry = {
+            let guard = self.sessions.lock().expect("sessions mutex poisoned");
+            guard
+                .get(id)
+                .cloned()
+                .ok_or_else(|| JsonRpcError::session_not_found(id.as_str()))?
+        };
+        if entry.is_exited() {
+            return Err(JsonRpcError::session_already_exited(id.as_str()));
+        }
+
+        let mut pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
+        let Some(pty) = pty_guard.as_mut() else {
+            return Err(JsonRpcError::session_already_exited(id.as_str()));
+        };
+
+        pty.writer.write_all(bytes).map_err(|err| {
+            if entry.is_exited() {
+                JsonRpcError::session_already_exited(id.as_str())
+            } else {
+                JsonRpcError::internal_error(format!("failed to write raw PTY input: {err}"))
+            }
+        })?;
+        pty.writer.flush().map_err(|err| {
+            if entry.is_exited() {
+                JsonRpcError::session_already_exited(id.as_str())
+            } else {
+                JsonRpcError::internal_error(format!("failed to flush raw PTY input: {err}"))
+            }
+        })?;
+
+        Ok(())
+    }
+
+    /// Returns the number of currently attached interactive clients for `target`.
+    pub fn attached_client_count(&self, target: &str) -> Result<usize, JsonRpcError> {
+        let entry = self.lookup_entry(target)?;
+        Ok(entry.attached_clients.load(Ordering::SeqCst))
     }
 
     /// Updates a session's semantic [`AgentStatus`] out-of-band (used by `wells report` hooks).
@@ -899,6 +1095,8 @@ impl SessionManager {
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+            output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
+            attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_notify: Arc::new(Notify::new()),
         });
         self.sessions
@@ -906,6 +1104,33 @@ impl SessionManager {
             .expect("sessions lock")
             .insert(sid.clone(), entry);
         sid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_output(&self, target: &str, bytes: &[u8]) {
+        let entry = self.lookup_entry(target).expect("lookup test session");
+        entry.process_output_chunk(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_test_session_exited(&self, target: &str, exit_code: i32) {
+        let entry = self.lookup_entry(target).expect("lookup test session");
+        let exited_at_ms = current_unix_ms();
+        {
+            let mut st = entry.state.lock().expect("state lock");
+            st.process = ProcessState::Exited {
+                exit_code: Some(exit_code),
+                signal: None,
+                exited_at_ms,
+            };
+        }
+        self.emit_event(DaemonEvent::SessionExited {
+            session_id: entry.id.clone(),
+            name: entry.name.clone(),
+            exit_code: Some(exit_code),
+            signal: None,
+            timestamp_ms: exited_at_ms,
+        });
     }
 }
 
@@ -1236,6 +1461,8 @@ mod tests {
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+            output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
+            attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -1307,6 +1534,8 @@ mod tests {
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+            output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
+            attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -1419,6 +1648,8 @@ mod tests {
                 }),
                 pty: Mutex::new(None),
                 screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+                output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
+                attached_clients: Arc::new(AtomicUsize::new(0)),
                 exit_notify: Arc::new(Notify::new()),
             });
             mgr.sessions.lock().expect("lock").insert(id, entry);
@@ -1539,6 +1770,8 @@ mod tests {
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+            output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
+            attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -1865,5 +2098,139 @@ mod tests {
         assert_eq!(res.session.id, target_id);
         assert_eq!(res.matched, WaitCondition::Done);
         assert_eq!(res.session.status.state, AgentState::Done);
+    }
+
+    #[tokio::test]
+    async fn attach_delivers_snapshot_broadcasts_live_output_and_tracks_client_count() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-attach.sock"));
+        let sid = insert_synthetic_session(
+            &mgr,
+            "ff000001",
+            Some("interactive"),
+            ProcessState::Running { pid: 5001 },
+            AgentState::Working,
+        );
+
+        // Push initial screen output before any client attaches.
+        {
+            let entry = mgr.lookup_entry("interactive").expect("lookup session");
+            entry.process_output_chunk(b"\x1b[32mREADY_BEFORE_ATTACH\x1b[0m\r\n");
+        }
+        assert_eq!(
+            mgr.attached_client_count("interactive")
+                .expect("client count"),
+            0
+        );
+
+        // Zero dimensions are rejected cleanly with INVALID_PARAMS.
+        let bad_dims = mgr.attach(SessionAttachParams {
+            target: "interactive".to_owned(),
+            cols: 0,
+            rows: 24,
+        });
+        assert!(
+            matches!(bad_dims, Err(ref err) if err.code == error_code::INVALID_PARAMS),
+            "expected INVALID_PARAMS for 0x24 attach"
+        );
+
+        // Attach client #1 and verify initial snapshot + client count.
+        let mut client1 = mgr
+            .attach(SessionAttachParams {
+                target: "interactive".to_owned(),
+                cols: 80,
+                rows: 24,
+            })
+            .expect("attach client 1");
+        assert_eq!(client1.session_id(), &sid);
+        assert!(!client1.is_exited());
+        assert_eq!(client1.snapshot.session_id, sid);
+        assert_eq!(client1.snapshot.cols, DEFAULT_COLS);
+        assert_eq!(client1.snapshot.rows, DEFAULT_ROWS);
+        let snap1 = String::from_utf8_lossy(&client1.snapshot.data);
+        assert!(
+            snap1.contains("READY_BEFORE_ATTACH"),
+            "snapshot must contain prior output, got: {snap1:?}"
+        );
+        assert_eq!(
+            mgr.attached_client_count("interactive")
+                .expect("client count"),
+            1
+        );
+
+        // Attach client #2 concurrently and verify count == 2.
+        let mut client2 = mgr
+            .attach(SessionAttachParams {
+                target: sid.as_str().to_owned(),
+                cols: 80,
+                rows: 24,
+            })
+            .expect("attach client 2");
+        assert_eq!(
+            mgr.attached_client_count("interactive")
+                .expect("client count"),
+            2
+        );
+
+        // Broadcast live PTY output: BOTH attached clients must receive the exact chunk.
+        {
+            let entry = mgr.lookup_entry("interactive").expect("lookup session");
+            entry.process_output_chunk(b"LIVE_CHUNK_1\r\n");
+        }
+        let chunk1 = client1.output_rx.recv().await.expect("client 1 chunk");
+        let chunk2 = client2.output_rx.recv().await.expect("client 2 chunk");
+        assert_eq!(chunk1, b"LIVE_CHUNK_1\r\n");
+        assert_eq!(chunk2, b"LIVE_CHUNK_1\r\n");
+
+        // Dropping client #1 decrements attached_clients to 1 while client #2 still receives output.
+        drop(client1);
+        assert_eq!(
+            mgr.attached_client_count("interactive")
+                .expect("client count after client 1 drop"),
+            1
+        );
+        {
+            let entry = mgr.lookup_entry("interactive").expect("lookup session");
+            entry.process_output_chunk(b"LIVE_CHUNK_2\r\n");
+        }
+        let chunk2_next = client2.output_rx.recv().await.expect("client 2 next chunk");
+        assert_eq!(chunk2_next, b"LIVE_CHUNK_2\r\n");
+
+        // Dropping client #2 returns attached_clients to 0.
+        drop(client2);
+        assert_eq!(
+            mgr.attached_client_count("interactive")
+                .expect("client count after all dropped"),
+            0
+        );
+
+        // Attaching to an already-exited session still delivers its final snapshot cleanly.
+        let exited_id = insert_synthetic_session(
+            &mgr,
+            "ff000002",
+            Some("done-session"),
+            ProcessState::Exited {
+                exit_code: Some(0),
+                signal: None,
+                exited_at_ms: 999,
+            },
+            AgentState::Done,
+        );
+        {
+            let entry = mgr.lookup_entry("done-session").expect("lookup exited");
+            entry.process_output_chunk(b"FINAL_OUTPUT\r\n");
+        }
+        let exited_attach = mgr
+            .attach(SessionAttachParams {
+                target: "done-session".to_owned(),
+                cols: 80,
+                rows: 24,
+            })
+            .expect("attach to exited session");
+        assert_eq!(exited_attach.session_id(), &exited_id);
+        assert!(exited_attach.is_exited());
+        assert!(String::from_utf8_lossy(&exited_attach.snapshot.data).contains("FINAL_OUTPUT"));
+        assert_eq!(mgr.attached_client_count("done-session").expect("count"), 1);
+        drop(exited_attach);
+        assert_eq!(mgr.attached_client_count("done-session").expect("count"), 0);
     }
 }

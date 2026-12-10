@@ -18,7 +18,7 @@
 | **F04** | Pure-Rust VT100 Screen Engine, Read & Send | Phase 1 (MVP) | F03 | `done` | [F04-vt-screen-and-read.md](./F04-vt-screen-and-read.md) |
 | **F05** | OSC 7501 Program Status Protocol & Hook Bridge | Phase 1 (MVP) | F04 | `done` | [F05-osc7501-and-hooks.md](./F05-osc7501-and-hooks.md) |
 | **F06** | Real-Time Event Bus & Blocking Wait Primitives | Phase 1 (MVP) | F05 | `done` | [F06-event-bus-and-wait.md](./F06-event-bus-and-wait.md) |
-| **F07** | Interactive Raw-Mode Attach & Resize Sync | Phase 1 (MVP) | F04, F06 | `pending` | [F07-interactive-attach.md](./F07-interactive-attach.md) |
+| **F07** | Interactive Raw-Mode Attach & Resize Sync | Phase 1 (MVP) | F04, F06 | `done` | [F07-interactive-attach.md](./F07-interactive-attach.md) |
 | **F08** | macOS Native Attention Notifications | Phase 2 (macOS) | F06 | `pending` | [F08-macos-notifications.md](./F08-macos-notifications.md) |
 | **F09** | macOS `launchd` Integration & Log Rotation | Phase 2 (macOS) | F02 | `pending` | [F09-macos-launchd.md](./F09-macos-launchd.md) |
 | **F10** | Coding Agent Presets & Hook Installer | Phase 2 (macOS) | F05, F06 | `pending` | [F10-agent-presets-and-hooks.md](./F10-agent-presets-and-hooks.md) |

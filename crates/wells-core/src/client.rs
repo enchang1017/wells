@@ -14,11 +14,13 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use wells_protocol::{
     EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcMessage,
-    JsonRpcRequest, ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
-    ServerStatusParams, ServerStatusResult, SessionGetParams, SessionGetResult, SessionKillParams,
-    SessionKillResult, SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
-    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    JsonRpcNotification, JsonRpcRequest, ServerPingParams, ServerPingResult, ServerShutdownParams,
+    ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionAttachParams,
+    SessionAttachResult, SessionGetParams, SessionGetResult, SessionId, SessionInputNotification,
+    SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
+    SessionOutputNotification, SessionReadParams, SessionReadResult, SessionRemoveParams,
+    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
+    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
     SessionSpawnParams, SessionSpawnResult, SessionWaitParams, SessionWaitResult,
     decode_ndjson_line, encode_ndjson_line, method, notification,
 };
@@ -264,6 +266,26 @@ impl DaemonClient {
         self.call(method::SESSION_REMOVE, params).await
     }
 
+    /// Upgrades this connection into a full-duplex interactive attach stream via `session.attach`.
+    pub async fn session_attach(
+        mut self,
+        params: &SessionAttachParams,
+    ) -> Result<AttachClient, CoreError> {
+        let info: SessionAttachResult = self.call(method::SESSION_ATTACH, params).await?;
+        let session_id = info.session.id.clone();
+        Ok(AttachClient {
+            info,
+            reader: AttachReader {
+                reader: self.reader,
+                line_buf: String::new(),
+            },
+            writer: AttachWriter {
+                session_id,
+                writer: self.writer,
+            },
+        })
+    }
+
     /// Upgrades this connection into a live real-time daemon event stream via `events.subscribe`.
     pub async fn events_subscribe(
         mut self,
@@ -281,6 +303,157 @@ impl DaemonClient {
             reader: self.reader,
             _writer: self.writer,
         })
+    }
+}
+
+/// Incoming frame received on an attached session stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachEvent {
+    /// Initial VT100 formatted screen snapshot and cursor state.
+    Snapshot(SessionSnapshotNotification),
+    /// Live raw PTY output chunk.
+    Output(Vec<u8>),
+    /// The daemon closed the attach stream cleanly (e.g., session exited or daemon stopped).
+    Closed,
+}
+
+/// Full-duplex interactive attach handle returned by [`DaemonClient::session_attach`].
+///
+/// Can be used directly or split via [`AttachClient::split`] into independent read and write
+/// halves for deadlock-free concurrent stdin/SIGWINCH forwarding and stdout rendering.
+pub struct AttachClient {
+    info: SessionAttachResult,
+    reader: AttachReader,
+    writer: AttachWriter,
+}
+
+impl AttachClient {
+    /// Returns the negotiated [`SessionAttachResult`] metadata.
+    pub fn info(&self) -> &SessionAttachResult {
+        &self.info
+    }
+
+    /// Splits this attach client into `(info, reader, writer)` for concurrent bidirectional I/O.
+    pub fn split(self) -> (SessionAttachResult, AttachReader, AttachWriter) {
+        (self.info, self.reader, self.writer)
+    }
+
+    /// Reads the next snapshot/output notification from the daemon, or [`AttachEvent::Closed`] on EOF.
+    pub async fn next_event(&mut self) -> Result<AttachEvent, CoreError> {
+        self.reader.next_event().await
+    }
+
+    /// Forwards raw stdin bytes to the attached session via a `session.input` notification.
+    pub async fn send_input(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        self.writer.send_input(bytes).await
+    }
+
+    /// Sends a non-blocking `session.resize` notification with updated terminal dimensions.
+    pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<(), CoreError> {
+        self.writer.resize(cols, rows).await
+    }
+}
+
+/// Read half of an interactive [`AttachClient`] stream.
+pub struct AttachReader {
+    reader: BufReader<OwnedReadHalf>,
+    // Preserved across calls so `next_event()` is cancel-safe inside `tokio::select!`.
+    line_buf: String,
+}
+
+impl AttachReader {
+    /// Awaits the next `session.snapshot` or `session.output` notification, or [`AttachEvent::Closed`].
+    pub async fn next_event(&mut self) -> Result<AttachEvent, CoreError> {
+        loop {
+            let bytes_read = self.reader.read_line(&mut self.line_buf).await?;
+            if bytes_read == 0 {
+                self.line_buf.clear();
+                return Ok(AttachEvent::Closed);
+            }
+
+            let line = std::mem::take(&mut self.line_buf);
+            match decode_ndjson_line(&line)? {
+                JsonRpcMessage::Notification(notif)
+                    if notif.method == notification::SESSION_SNAPSHOT =>
+                {
+                    let payload: SessionSnapshotNotification = notif.parse_params()?;
+                    return Ok(AttachEvent::Snapshot(payload));
+                }
+                JsonRpcMessage::Notification(notif)
+                    if notif.method == notification::SESSION_OUTPUT =>
+                {
+                    let payload: SessionOutputNotification = notif.parse_params()?;
+                    return Ok(AttachEvent::Output(payload.data));
+                }
+                JsonRpcMessage::Response(_) => {
+                    // Ignore optional ack responses (e.g., if a peer sent `session.resize` as a request).
+                    continue;
+                }
+                JsonRpcMessage::Notification(notif) => {
+                    return Err(CoreError::Protocol(
+                        wells_protocol::ProtocolError::InvalidRequest(format!(
+                            "unexpected notification method {:?} on attach stream",
+                            notif.method
+                        )),
+                    ));
+                }
+                JsonRpcMessage::Request(_) => {
+                    return Err(CoreError::Protocol(
+                        wells_protocol::ProtocolError::InvalidRequest(
+                            "unexpected JSON-RPC request frame on attach stream".to_owned(),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Write half of an interactive [`AttachClient`] stream.
+pub struct AttachWriter {
+    session_id: SessionId,
+    writer: OwnedWriteHalf,
+}
+
+impl AttachWriter {
+    /// Forwards raw stdin bytes to the attached session via a `session.input` notification.
+    pub async fn send_input(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let notif = JsonRpcNotification::typed(
+            notification::SESSION_INPUT,
+            &SessionInputNotification {
+                session_id: self.session_id.clone(),
+                data: bytes.to_vec(),
+            },
+        )?;
+        let frame = encode_ndjson_line(&notif)?;
+        self.writer.write_all(frame.as_bytes()).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
+    /// Sends a non-blocking `session.resize` notification with updated terminal dimensions.
+    pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<(), CoreError> {
+        let notif = JsonRpcNotification::typed(
+            method::SESSION_RESIZE,
+            &SessionResizeParams {
+                target: self.session_id.as_str().to_owned(),
+                cols,
+                rows,
+            },
+        )?;
+        let frame = encode_ndjson_line(&notif)?;
+        self.writer.write_all(frame.as_bytes()).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
+    /// Cleanly shuts down the write half of the Unix socket to signal detach EOF.
+    pub async fn shutdown(&mut self) -> Result<(), CoreError> {
+        self.writer.shutdown().await?;
+        Ok(())
     }
 }
 

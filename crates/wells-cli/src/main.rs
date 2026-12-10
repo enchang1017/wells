@@ -1,3 +1,5 @@
+mod attach;
+
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -200,6 +202,16 @@ enum Commands {
         json: bool,
     },
 
+    /// Attach interactively to a running session's terminal (detach with Ctrl+\).
+    Attach {
+        /// Session name, exact ID, or unique ID prefix.
+        target: String,
+
+        /// Key combination used to detach without stopping the session (default: ctrl-\).
+        #[arg(long, value_name = "KEY", default_value = attach::DEFAULT_DETACH_KEY)]
+        detach_key: String,
+    },
+
     /// Terminate a running session's process group (SIGTERM -> grace -> SIGKILL).
     Kill {
         /// Session name, exact ID, or unique ID prefix.
@@ -374,6 +386,18 @@ fn main() -> ExitCode {
             let normalized_states = normalize_wait_states(states);
             run_client_command(cli.socket, autostart, move |paths| async move {
                 handle_wait(paths, target, normalized_states, timeout_ms, json).await
+            })
+        }
+        Some(Commands::Attach { target, detach_key }) => {
+            let detach_byte = match attach::parse_detach_key(&detach_key) {
+                Ok(byte) => byte,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                attach::handle_attach(paths, target, detach_byte).await
             })
         }
         Some(Commands::Kill {
@@ -1983,6 +2007,29 @@ mod tests {
         assert!(human.contains("app=claude"));
         assert!(human.contains("Approve?"));
         assert!(human.contains("(lagged=3)"));
+    }
+
+    #[test]
+    fn parses_attach_subcommand() {
+        let default_attach =
+            Cli::try_parse_from(["wells", "attach", "agent1"]).expect("parse default attach");
+        assert!(matches!(
+            default_attach.command,
+            Some(Commands::Attach { target, detach_key })
+                if target == "agent1" && detach_key == attach::DEFAULT_DETACH_KEY
+        ));
+
+        let custom_attach =
+            Cli::try_parse_from(["wells", "attach", "agent1", "--detach-key", "ctrl-]"])
+                .expect("parse attach with custom detach key");
+        assert!(matches!(
+            custom_attach.command,
+            Some(Commands::Attach { target, detach_key })
+                if target == "agent1" && detach_key == "ctrl-]"
+        ));
+
+        // Target is required.
+        assert!(Cli::try_parse_from(["wells", "attach"]).is_err());
     }
 
     #[test]

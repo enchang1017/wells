@@ -1,7 +1,7 @@
 # F07 — Interactive Raw-Mode Attach & Resize Sync
 
 - **Phase**: Phase 1 (MVP)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F04, F06
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -33,5 +33,5 @@ Allow users to seamlessly attach to any live background session (`wells attach <
     - Re-attach a second time and verify continuity.
 
 ## Definition of Done
-- [ ] `wells attach` works cleanly on macOS terminals (Ghostty, iTerm2, Terminal.app, real PTY harness).
-- [ ] Full real-PTY attach/resize/detach/re-attach integration tests pass via `./scripts/verify.sh`.
+- [x] `wells attach` works cleanly on macOS terminals (Ghostty, iTerm2, Terminal.app, real PTY harness).
+- [x] Full real-PTY attach/resize/detach/re-attach integration tests pass via `./scripts/verify.sh`.
