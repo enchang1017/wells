@@ -27,6 +27,7 @@ use wells_protocol::{
 
 use crate::client::{probe_daemon, probe_ping};
 use crate::error::CoreError;
+use crate::notify::{MacOsNotifier, NotificationConfig, NotificationDispatcher, Notifier};
 use crate::paths::{RuntimePaths, validate_socket_path};
 use crate::pid::{
     PidStatus, inspect_pid_file, read_pid_file, remove_pid_file, remove_pid_file_if_matches,
@@ -78,7 +79,7 @@ pub struct DaemonState {
     pid: u32,
     socket_path: PathBuf,
     server_version: String,
-    sessions: SessionManager,
+    sessions: Arc<SessionManager>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_force: AtomicBool,
 }
@@ -91,7 +92,7 @@ impl DaemonState {
         server_version: impl Into<String>,
     ) -> (Self, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let sessions = SessionManager::new(socket_path.clone());
+        let sessions = Arc::new(SessionManager::new(socket_path.clone()));
         let state = Self {
             started_at: Instant::now(),
             pid,
@@ -107,6 +108,11 @@ impl DaemonState {
     /// Returns the managed PTY [`SessionManager`].
     pub fn sessions(&self) -> &SessionManager {
         &self.sessions
+    }
+
+    /// Returns a shared handle to the managed PTY [`SessionManager`].
+    pub fn sessions_arc(&self) -> Arc<SessionManager> {
+        Arc::clone(&self.sessions)
     }
 
     /// Returns whether force-shutdown was requested via `server.shutdown`.
@@ -406,13 +412,29 @@ pub struct DaemonServer {
     paths: RuntimePaths,
     state: Arc<DaemonState>,
     shutdown_rx: watch::Receiver<bool>,
+    notifications: NotificationDispatcher,
     cleanup: SocketCleanupGuard,
 }
 
 impl DaemonServer {
     /// Safely prepares directories, recovers stale sockets if dead, binds the Unix socket,
-    /// and writes the daemon PID file.
+    /// writes the daemon PID file, and attaches the default macOS notification dispatcher
+    /// configured from environment variables.
     pub async fn bind(paths: RuntimePaths) -> Result<Self, CoreError> {
+        Self::bind_with_notifier(
+            paths,
+            NotificationConfig::from_env(),
+            Arc::new(MacOsNotifier),
+        )
+        .await
+    }
+
+    /// Binds the daemon server with an explicit [`NotificationConfig`] and pluggable [`Notifier`].
+    pub async fn bind_with_notifier(
+        paths: RuntimePaths,
+        notification_config: NotificationConfig,
+        notifier: Arc<dyn Notifier>,
+    ) -> Result<Self, CoreError> {
         validate_socket_path(&paths.socket_path)?;
         paths.ensure_dirs()?;
 
@@ -434,6 +456,7 @@ impl DaemonServer {
             paths,
             state: Arc::new(state),
             shutdown_rx,
+            notifications: NotificationDispatcher::new(notification_config, notifier),
             cleanup,
         })
     }
@@ -441,6 +464,11 @@ impl DaemonServer {
     /// Returns the resolved runtime paths for this server.
     pub fn paths(&self) -> &RuntimePaths {
         &self.paths
+    }
+
+    /// Returns a shared handle to the managed PTY [`SessionManager`].
+    pub fn sessions(&self) -> Arc<SessionManager> {
+        self.state.sessions_arc()
     }
 
     /// Returns a handle to trigger graceful shutdown programmatically.
@@ -452,6 +480,9 @@ impl DaemonServer {
     /// or [`ShutdownHandle::trigger`].
     pub async fn run(mut self) -> Result<(), CoreError> {
         let mut active_tasks: JoinSet<()> = JoinSet::new();
+        let mut notification_task = self
+            .notifications
+            .spawn(self.state.sessions_arc(), self.shutdown_rx.clone());
 
         loop {
             tokio::select! {
@@ -480,12 +511,19 @@ impl DaemonServer {
             while active_tasks.try_join_next().is_some() {}
         }
 
-        // Wait briefly for active client tasks to finish flushing responses and exit cleanly.
+        // Wait briefly for active client tasks and the notification listener to exit cleanly.
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
             while active_tasks.join_next().await.is_some() {}
         })
         .await;
         active_tasks.abort_all();
+
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut notification_task)
+            .await
+            .is_err()
+        {
+            notification_task.abort();
+        }
 
         // Terminate all active managed session process groups cleanly so zero orphans survive.
         let force_shutdown = self.state.shutdown_force();

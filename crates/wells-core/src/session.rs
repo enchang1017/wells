@@ -801,6 +801,15 @@ impl SessionManager {
         Ok(entry.attached_clients.load(Ordering::SeqCst))
     }
 
+    /// Returns the number of currently attached interactive clients for `id`, or `0` if unknown.
+    pub fn attached_client_count_by_id(&self, id: &SessionId) -> usize {
+        let guard = self.sessions.lock().expect("sessions mutex poisoned");
+        guard
+            .get(id)
+            .map(|entry| entry.attached_clients.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
     /// Updates a session's semantic [`AgentStatus`] out-of-band (used by `wells report` hooks).
     ///
     /// Applies the exact same semantics as OSC 7501 status updates:
