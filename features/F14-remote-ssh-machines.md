@@ -1,7 +1,7 @@
 # F14 — Multi-Machine SSH Aggregation (`wells machine`)
 
 - **Phase**: Phase 3 (UI & Remote)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F02, F06
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -21,4 +21,4 @@ Allow local `wells` clients and dashboards to aggregate and control `wells-core`
   - Simulated multi-daemon federation using two isolated `TestSandbox` daemons registered under distinct machine aliases.
 
 ## Definition of Done
-- [ ] Multi-daemon routing and reconnect tests pass via `./scripts/verify.sh`.
+- [x] Multi-daemon routing and reconnect tests pass via `./scripts/verify.sh`.

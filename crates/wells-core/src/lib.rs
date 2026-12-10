@@ -8,6 +8,7 @@ pub mod handshake;
 pub mod keys;
 pub mod launchd;
 pub mod logrotate;
+pub mod machine;
 pub mod notify;
 pub mod osc7501;
 pub mod paths;
@@ -40,6 +41,23 @@ pub use logrotate::{
     DEFAULT_LOG_ROTATE_INTERVAL, DEFAULT_LOG_ROTATE_KEEP, DEFAULT_LOG_ROTATE_THRESHOLD_BYTES,
     LogRotationPolicy, RotationOutcome, rotate_if_needed, rotated_log_path,
     spawn_log_rotation_task,
+};
+pub use machine::{
+    DEFAULT_BACKOFF_INITIAL, DEFAULT_BACKOFF_MAX, DEFAULT_BACKOFF_MULTIPLIER,
+    DEFAULT_HEALTH_POLL_INTERVAL, DEFAULT_LS_TUNNEL_TIMEOUT, DEFAULT_REMOTE_SOCKET,
+    DEFAULT_SSH_BIN, DEFAULT_TUNNEL_ENSURE_TIMEOUT, ENV_WELLS_SSH_BIN,
+    ENV_WELLS_TUNNEL_BACKOFF_INITIAL_MS, ENV_WELLS_TUNNEL_BACKOFF_MAX_MS,
+    ENV_WELLS_TUNNEL_CONNECT_TIMEOUT_MS, ENV_WELLS_TUNNEL_HEALTH_MS, FederatedSession,
+    FederatedSessionList, LOCAL_MACHINE_ALIAS, MACHINES_FILE_NAME, MachineConfig, MachineError,
+    MachineHealth, MachineQueryWarning, MachineRegistry, MachineStatus, MachineTarget,
+    MachineTunnelHandle, ReconnectBackoff, ResolvedMachineTarget, SshForwardSpec,
+    default_local_socket_for_alias, derive_default_alias, ensure_machine_tunnel,
+    list_federated_sessions, list_federated_sessions_with_exe, machines_registry_path,
+    normalize_path_for_compare, probe_machine_status, resolve_socket_for_target,
+    safe_remove_stale_socket, stop_machine_tunnel, tunnel_backoff_from_env,
+    tunnel_connect_timeout_from_env, tunnel_health_interval_from_env, tunnel_log_path,
+    tunnel_pid_path, validate_local_socket_not_reserved, validate_local_socket_path,
+    validate_machine_alias, validate_remote_socket, validate_ssh_host,
 };
 pub use notify::{
     DEFAULT_NOTIFICATION_COOLDOWN, ENV_WELLS_DISABLE_NOTIFICATIONS, ENV_WELLS_NOTIFY_COOLDOWN_MS,
