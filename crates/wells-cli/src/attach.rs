@@ -1,4 +1,5 @@
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
 
 use tokio::signal::unix::{SignalKind, signal};
@@ -124,6 +125,91 @@ fn write_stdout_bytes(bytes: &[u8]) -> io::Result<()> {
     stdout.flush()
 }
 
+struct StdinReaderGuard {
+    cancel_write: Option<OwnedFd>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StdinReaderGuard {
+    fn drop(&mut self) {
+        // Closing the write end immediately wakes `poll()` on the read end with POLLHUP.
+        drop(self.cancel_write.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_cancelable_stdin_reader(
+    stdin_tx: mpsc::UnboundedSender<io::Result<Vec<u8>>>,
+) -> io::Result<StdinReaderGuard> {
+    let mut fds = [0 as libc::c_int; 2];
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let cancel_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let cancel_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    let handle = std::thread::Builder::new()
+        .name("wells-attach-stdin".to_owned())
+        .spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0u8; 4096];
+            let cancel_fd = cancel_read.as_raw_fd();
+            loop {
+                let mut poll_fds = [
+                    libc::pollfd {
+                        fd: libc::STDIN_FILENO,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: cancel_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    let _ = stdin_tx.send(Err(err));
+                    break;
+                }
+                if poll_fds[1].revents != 0 {
+                    break;
+                }
+                if poll_fds[0].revents & libc::POLLNVAL != 0 {
+                    break;
+                }
+                if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if stdin_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            let _ = stdin_tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(cancel_read);
+        })?;
+
+    Ok(StdinReaderGuard {
+        cancel_write: Some(cancel_write),
+        handle: Some(handle),
+    })
+}
+
 /// Runs the interactive `wells attach` session loop.
 pub async fn handle_attach(paths: RuntimePaths, target: String, detach_byte: u8) -> ExitCode {
     // Register signal listeners before querying initial terminal size so an early SIGWINCH
@@ -181,35 +267,18 @@ pub async fn handle_attach(paths: RuntimePaths, target: String, detach_byte: u8)
         }
     };
 
-    // Use a dedicated OS thread (NOT `tokio::io::stdin()` / `spawn_blocking`) so exiting on
-    // detach or remote session exit never stalls `tokio::Runtime::drop` waiting on stdin.
+    // Use a dedicated OS thread (NOT `tokio::io::stdin()` / `spawn_blocking`) paired with a
+    // cancelable self-pipe so exiting on detach or remote session exit never stalls
+    // `tokio::Runtime::drop` and never steals subsequent keystrokes when returning to `wells ui`.
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<io::Result<Vec<u8>>>();
-    if let Err(err) = std::thread::Builder::new()
-        .name("wells-attach-stdin".to_owned())
-        .spawn(move || {
-            let mut stdin = io::stdin();
-            let mut buf = [0u8; 4096];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if stdin_tx.send(Ok(buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        let _ = stdin_tx.send(Err(err));
-                        break;
-                    }
-                }
-            }
-        })
-    {
-        raw_guard.restore();
-        eprintln!("error: failed to start stdin reader thread: {err}");
-        return ExitCode::FAILURE;
-    }
+    let stdin_guard = match spawn_cancelable_stdin_reader(stdin_tx) {
+        Ok(guard) => guard,
+        Err(err) => {
+            raw_guard.restore();
+            eprintln!("error: failed to start stdin reader thread: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let is_tty = raw_guard.is_active();
     let mut stdin_open = true;
@@ -299,6 +368,8 @@ pub async fn handle_attach(paths: RuntimePaths, target: String, detach_byte: u8)
             }
         }
     }
+
+    drop(stdin_guard);
 
     if cursor_hidden && is_tty {
         let _ = write_stdout_bytes(b"\x1b[?25h");
