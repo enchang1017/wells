@@ -5,6 +5,7 @@
 pub mod client;
 pub mod error;
 pub mod keys;
+pub mod notify;
 pub mod osc7501;
 pub mod paths;
 pub mod pid;
@@ -19,6 +20,12 @@ pub use client::{
 };
 pub use error::CoreError;
 pub use keys::{encode_named_key, encode_send_payload};
+pub use notify::{
+    DEFAULT_NOTIFICATION_COOLDOWN, ENV_WELLS_DISABLE_NOTIFICATIONS, ENV_WELLS_NOTIFY_COOLDOWN_MS,
+    ENV_WELLS_NOTIFY_ON_DONE, MacOsNotifier, MockNotifier, NotificationConfig,
+    NotificationDispatcher, NotificationFilter, NotificationPayload, Notifier,
+    escape_applescript_string, format_osascript_command, spawn_notification_listener,
+};
 pub use osc7501::{
     MAX_OSC7501_PAYLOAD_LEN, OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner, Osc7501Update,
     parse_osc7501_payload,

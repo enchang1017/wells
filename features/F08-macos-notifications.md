@@ -1,7 +1,7 @@
 # F08 — macOS Native Attention Notifications
 
 - **Phase**: Phase 2 (macOS Polish)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F06
 - **Crate**: `crates/wells-core`
 
@@ -26,4 +26,4 @@ Alert the user via macOS Notification Center whenever a background coding agent 
   - Inject `MockNotifier` in daemon tests and assert exact notification count/payload across `working` -> `blocked` -> `blocked` (cooldown) -> `done`.
 
 ## Definition of Done
-- [ ] `Notifier` trait + macOS implementation + full unit & integration tests passing.
+- [x] `Notifier` trait + macOS implementation + full unit & integration tests passing.
