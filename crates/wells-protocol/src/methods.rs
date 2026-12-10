@@ -116,8 +116,11 @@ pub struct ServerStatusParams {}
 pub struct ServerStatusResult {
     /// Protocol semantic version advertised by the daemon.
     pub protocol_version: String,
-    /// Daemon crate/binary version string.
+    /// Daemon crate/binary version string (kept for compatibility; equals `binary_version`).
     pub server_version: String,
+    /// Version of the running daemon binary. Empty when an older daemon omits it.
+    #[serde(default)]
+    pub binary_version: String,
     /// Daemon process ID.
     pub pid: u32,
     /// Daemon uptime in milliseconds.
@@ -574,6 +577,7 @@ mod tests {
             ServerStatusResult {
                 protocol_version: crate::PROTOCOL_VERSION.into(),
                 server_version: "0.1.0".into(),
+                binary_version: "0.1.0".into(),
                 pid: 999,
                 uptime_ms: 42_000,
                 session_count: 3,

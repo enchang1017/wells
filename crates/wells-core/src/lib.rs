@@ -4,15 +4,18 @@
 
 pub mod client;
 pub mod error;
+pub mod handshake;
 pub mod keys;
 pub mod launchd;
 pub mod logrotate;
 pub mod notify;
 pub mod osc7501;
 pub mod paths;
+pub mod persist;
 pub mod pid;
 pub mod server;
 pub mod session;
+pub mod statefile;
 pub mod vt;
 
 pub use client::{
@@ -21,6 +24,10 @@ pub use client::{
     ensure_running, probe_daemon, spawn_detached_daemon, stop_daemon,
 };
 pub use error::CoreError;
+pub use handshake::{
+    BINARY_VERSION, DAEMON_RESTART_HINT, VersionCheck, VersionInfo, check_daemon_version,
+    compare_versions, format_version_warning,
+};
 pub use keys::{encode_named_key, encode_send_payload};
 pub use launchd::{
     BootoutOutcome, DEFAULT_LAUNCHCTL_PATH, ENV_WELLS_LAUNCHCTL, InstallReport,
@@ -47,6 +54,11 @@ pub use paths::{
     ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, MACOS_SUN_PATH_LIMIT, RuntimePaths,
     current_uid, default_socket_path_for_uid, pid_path_for_socket, validate_socket_path,
 };
+pub use persist::{
+    AuditEntry, AuditKind, LOST_ON_RESTART_REASON, MAX_RECORD_EVENTS, RecordScan,
+    SESSION_RECORD_SCHEMA_VERSION, SESSIONS_DIR_NAME, SessionRecord, SessionStore, record_path,
+    resolve_record, scan_records, sessions_dir,
+};
 pub use pid::{
     PidStatus, classify_pid_content, inspect_pid_file, is_process_alive, read_pid_file,
     remove_pid_file, remove_pid_file_if_matches, write_pid_file,
@@ -57,5 +69,6 @@ pub use session::{
     EVENT_BUS_CAPACITY, SessionManager, event_matches_filter, is_process_group_alive,
     match_wait_conditions, resolve_target_in,
 };
+pub use statefile::{is_temp_state_file, read_json, write_json_atomic};
 pub use vt::{DEFAULT_SCROLLBACK_LINES, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, TerminalScreen};
 pub use wells_protocol::PROTOCOL_VERSION;

@@ -27,9 +27,11 @@ use wells_protocol::{
 
 use crate::client::{probe_daemon, probe_ping};
 use crate::error::CoreError;
+use crate::handshake::BINARY_VERSION;
 use crate::logrotate::{DEFAULT_LOG_ROTATE_INTERVAL, LogRotationPolicy, spawn_log_rotation_task};
 use crate::notify::{MacOsNotifier, NotificationConfig, NotificationDispatcher, Notifier};
 use crate::paths::{RuntimePaths, validate_socket_path};
+use crate::persist::SessionStore;
 use crate::pid::{
     PidStatus, inspect_pid_file, read_pid_file, remove_pid_file, remove_pid_file_if_matches,
     write_pid_file,
@@ -92,8 +94,18 @@ impl DaemonState {
         pid: u32,
         server_version: impl Into<String>,
     ) -> (Self, watch::Receiver<bool>) {
+        Self::with_session_store(socket_path, pid, server_version, None)
+    }
+
+    /// Constructs daemon state whose sessions persist metadata and audit events to `store`.
+    pub fn with_session_store(
+        socket_path: PathBuf,
+        pid: u32,
+        server_version: impl Into<String>,
+        store: Option<Arc<SessionStore>>,
+    ) -> (Self, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let sessions = Arc::new(SessionManager::new(socket_path.clone()));
+        let sessions = Arc::new(SessionManager::with_store(socket_path.clone(), store));
         let state = Self {
             started_at: Instant::now(),
             pid,
@@ -207,6 +219,7 @@ impl DaemonState {
                     let result = ServerStatusResult {
                         protocol_version: PROTOCOL_VERSION.to_owned(),
                         server_version: self.server_version.clone(),
+                        binary_version: self.server_version.clone(),
                         pid: self.pid,
                         uptime_ms: self.started_at.elapsed().as_millis() as u64,
                         session_count,
@@ -406,6 +419,26 @@ impl Drop for SocketCleanupGuard {
     }
 }
 
+fn open_session_store(paths: &RuntimePaths) -> Option<Arc<SessionStore>> {
+    match SessionStore::open(&paths.state_dir, current_unix_ms()) {
+        Ok((store, reconciled)) => {
+            if reconciled > 0 {
+                eprintln!(
+                    "wells: marked {reconciled} session record(s) from a previous daemon as lost"
+                );
+            }
+            Some(Arc::new(store))
+        }
+        Err(err) => {
+            eprintln!(
+                "wells: session persistence disabled; cannot open {:?}: {err}",
+                paths.state_dir
+            );
+            None
+        }
+    }
+}
+
 /// Bound Unix Domain Socket daemon server accepting concurrent JSON-RPC 2.0 clients.
 pub struct DaemonServer {
     // `listener` is declared before `cleanup` so it is always dropped before files are unlinked.
@@ -449,8 +482,9 @@ impl DaemonServer {
             SocketCleanupGuard::new(paths.socket_path.clone(), paths.pid_path.clone(), pid);
         write_pid_file(&paths.pid_path, pid)?;
 
+        let store = open_session_store(&paths);
         let (state, shutdown_rx) =
-            DaemonState::new(paths.socket_path.clone(), pid, env!("CARGO_PKG_VERSION"));
+            DaemonState::with_session_store(paths.socket_path.clone(), pid, BINARY_VERSION, store);
 
         Ok(Self {
             listener,
@@ -1035,6 +1069,7 @@ mod tests {
         assert_eq!(status_res.pid, 4242);
         assert_eq!(status_res.protocol_version, PROTOCOL_VERSION);
         assert_eq!(status_res.server_version, "0.1.0");
+        assert_eq!(status_res.binary_version, "0.1.0");
         assert_eq!(status_res.session_count, 0);
         assert_eq!(status_res.running_session_count, 0);
         assert_eq!(status_res.socket_path, "/tmp/wells-test/daemon.sock");

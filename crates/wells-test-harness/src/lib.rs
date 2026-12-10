@@ -7,10 +7,14 @@
 //! - [`PtyTestDriver`]: Drives real macOS PTYs (`portable-pty`) with resize, raw keystrokes, `Ctrl+\`, and output waits.
 //! - [`RawSocketClient`]: Async NDJSON / JSON-RPC 2.0 Unix socket client with strict timeouts.
 //! - [`RecordingStub`]: Executable shell stub that records argv and returns scripted exit codes.
+//! - [`MockDaemon`]: Scripted NDJSON JSON-RPC daemon on a real Unix socket (e.g., version skew).
+//! - `TestSandbox::{run_wells, start_wells_daemon, stop_wells_daemon}`: shared CLI/daemon setup.
 //! - [`asserts`]: Async polling and macOS socket path assertions.
 
 pub mod asserts;
+mod daemon_cli;
 pub mod mock_agents;
+pub mod mock_daemon;
 pub mod process;
 pub mod pty_driver;
 pub mod sandbox;
@@ -19,6 +23,7 @@ pub mod stub_exec;
 
 pub use asserts::{MACOS_SUN_PATH_LIMIT, assert_valid_macos_socket_path, wait_until};
 pub use mock_agents::{MockAgentFactory, OscStep, OscTerminator};
+pub use mock_daemon::MockDaemon;
 pub use process::{ProcessGuard, is_process_alive, kill_process_group};
 pub use pty_driver::PtyTestDriver;
 pub use sandbox::TestSandbox;

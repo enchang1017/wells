@@ -21,6 +21,7 @@ use wells_protocol::{
 
 use crate::keys::encode_send_payload;
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
+use crate::persist::SessionStore;
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
@@ -193,31 +194,59 @@ impl SessionEntry {
     }
 }
 
+/// Single emission path for [`DaemonEvent`]s: persists to the optional [`SessionStore`] first,
+/// then broadcasts, so audit trails never depend on broadcast subscribers keeping up.
+#[derive(Clone)]
+struct EventSink {
+    tx: broadcast::Sender<DaemonEvent>,
+    store: Option<Arc<SessionStore>>,
+}
+
+impl EventSink {
+    fn emit(&self, event: DaemonEvent) {
+        if let Some(store) = &self.store
+            && let Err(err) = store.record_event(&event)
+        {
+            eprintln!(
+                "wells: failed to persist {} for session {}: {err}",
+                event.event_name(),
+                event.session_id()
+            );
+        }
+        let _ = self.tx.send(event);
+    }
+}
+
 /// Registry and lifecycle manager for persistent macOS PTY sessions inside the daemon.
 pub struct SessionManager {
     socket_path: PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<SessionEntry>>>,
-    events_tx: broadcast::Sender<DaemonEvent>,
+    sink: EventSink,
 }
 
 impl SessionManager {
-    /// Creates an empty [`SessionManager`] bound to the given daemon Unix socket path.
+    /// Creates an empty in-memory [`SessionManager`] bound to the given daemon Unix socket path.
     pub fn new(socket_path: PathBuf) -> Self {
-        let (events_tx, _) = broadcast::channel(EVENT_BUS_CAPACITY);
+        Self::with_store(socket_path, None)
+    }
+
+    /// Creates an empty [`SessionManager`] that persists every lifecycle event to `store`.
+    pub fn with_store(socket_path: PathBuf, store: Option<Arc<SessionStore>>) -> Self {
+        let (tx, _) = broadcast::channel(EVENT_BUS_CAPACITY);
         Self {
             socket_path,
             sessions: Mutex::new(HashMap::new()),
-            events_tx,
+            sink: EventSink { tx, store },
         }
     }
 
     /// Subscribes a new receiver to the daemon real-time [`DaemonEvent`] broadcast bus.
     pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
-        self.events_tx.subscribe()
+        self.sink.tx.subscribe()
     }
 
     fn emit_event(&self, event: DaemonEvent) {
-        let _ = self.events_tx.send(event);
+        self.sink.emit(event);
     }
 
     fn contains_session(&self, id: &SessionId) -> bool {
@@ -406,7 +435,7 @@ impl SessionManager {
         // can never stall on a full macOS kernel PTY buffer.
         let reader_entry = Arc::clone(&entry);
         let reader_done_signal = Arc::clone(&reader_done);
-        let reader_events_tx = self.events_tx.clone();
+        let reader_sink = self.sink.clone();
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-read-{}", id.as_str()))
             .spawn(move || {
@@ -428,15 +457,13 @@ impl SessionManager {
                                             update.message,
                                         );
                                         let timestamp_ms = current.updated_at_ms;
-                                        let _ = reader_events_tx.send(
-                                            DaemonEvent::SessionStatusChanged {
-                                                session_id: reader_entry.id.clone(),
-                                                name: reader_entry.name.clone(),
-                                                previous,
-                                                current,
-                                                timestamp_ms,
-                                            },
-                                        );
+                                        reader_sink.emit(DaemonEvent::SessionStatusChanged {
+                                            session_id: reader_entry.id.clone(),
+                                            name: reader_entry.name.clone(),
+                                            previous,
+                                            current,
+                                            timestamp_ms,
+                                        });
                                     }
                                     Osc7501Event::Probe => {
                                         reader_entry.write_probe_ack();
@@ -457,7 +484,7 @@ impl SessionManager {
         // Dedicated blocking waiter thread reaps the child and records exit status.
         let waiter_entry = Arc::clone(&entry);
         let waiter_reader_done = Arc::clone(&reader_done);
-        let waiter_events_tx = self.events_tx.clone();
+        let waiter_sink = self.sink.clone();
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-wait-{}", id.as_str()))
             .spawn(move || {
@@ -498,7 +525,7 @@ impl SessionManager {
                 // Broadcast `SessionExited` before notifying `exit_notify` so callers that wait
                 // for termination and then immediately call `remove` observe `SessionExited`
                 // strictly prior to `SessionRemoved`.
-                let _ = waiter_events_tx.send(DaemonEvent::SessionExited {
+                waiter_sink.emit(DaemonEvent::SessionExited {
                     session_id: waiter_entry.id.clone(),
                     name: waiter_entry.name.clone(),
                     exit_code,

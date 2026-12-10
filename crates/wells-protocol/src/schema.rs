@@ -85,7 +85,7 @@ pub fn openrpc_schema() -> Value {
             rpc_method(MethodSpec {
                 name: method::SERVER_STATUS,
                 summary: "Inspect daemon runtime status",
-                description: "Returns daemon PID, uptime, active socket path, and session counts.",
+                description: "Returns protocol and binary versions, daemon PID, uptime, active socket path, and session counts.",
                 params: json!([]),
                 result_name: "statusResult",
                 result_desc: "Daemon status summary.",
@@ -94,6 +94,7 @@ pub fn openrpc_schema() -> Value {
                     "required": [
                         "protocol_version",
                         "server_version",
+                        "binary_version",
                         "pid",
                         "uptime_ms",
                         "session_count",
@@ -103,6 +104,7 @@ pub fn openrpc_schema() -> Value {
                     "properties": {
                         "protocol_version": { "type": "string" },
                         "server_version": { "type": "string" },
+                        "binary_version": { "type": "string" },
                         "pid": { "type": "integer", "minimum": 0 },
                         "uptime_ms": { "type": "integer", "minimum": 0 },
                         "session_count": { "type": "integer", "minimum": 0 },

@@ -1,7 +1,7 @@
 # F11 — Session Metadata Persistence & Safe Upgrade
 
 - **Phase**: Phase 2 (macOS Polish)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F03, F06
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -23,4 +23,4 @@ Persist session metadata and audit events cleanly to disk, and define a clear ve
   - Persist session audit trail, verify `wells logs` output, verify version mismatch warning formatting.
 
 ## Definition of Done
-- [ ] Persistence & version handshake tests pass via `./scripts/verify.sh`.
+- [x] Persistence & version handshake tests pass via `./scripts/verify.sh`.
