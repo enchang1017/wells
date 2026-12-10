@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "error: cargo not found on PATH." >&2
+  exit 127
+fi
+
+echo "==> [pre-commit 1/6] Shell static syntax check"
+bash -n scripts/*.sh .githooks/pre-commit .githooks/pre-push
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck scripts/*.sh .githooks/pre-commit .githooks/pre-push
+fi
+
+echo "==> [pre-commit 2/6] Rust formatting check (cargo fmt)"
+cargo fmt --all -- --check
+
+echo "==> [pre-commit 3/6] Rust static analysis (cargo clippy + rustc -D warnings)"
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> [pre-commit 4/6] Unit tests (lib + bins)"
+cargo test --workspace --lib --bins
+
+echo "==> [pre-commit 5/6] Integration tests (harness + OS boundaries)"
+cargo test --workspace --test '*'
+
+echo "==> [pre-commit 6/6] Checking for leaked sandbox directories (/tmp/w-*)"
+leftover=$(find /tmp -maxdepth 1 -name 'w-*' -user "$(id -un)" -mmin -5 2>/dev/null || true)
+if [ -n "$leftover" ]; then
+  echo "error: detected leftover sandbox temp directories:" >&2
+  echo "$leftover" >&2
+  exit 1
+fi
+
+echo "==> [pre-commit] All checks passed!"

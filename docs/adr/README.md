@@ -1,0 +1,18 @@
+# Architecture Decision Records (ADR)
+
+本目錄記錄 `wells` 所有重大架構、協議、平台與測試工程決策。
+
+## 規則
+- 凡涉及 **IPC 協議變更、Crate 邊界調整、核心外部依賴選擇、macOS 系統層機制、測試策略變更**，動工前必須先新增或更新 ADR。
+- 命名格式：`ADR-XXXX-short-kebab-title.md`（四位數遞增）。
+- 狀態：`Proposed` | `Accepted` | `Deprecated` | `Superseded by ADR-XXXX`。
+- 範本：[template.md](./template.md)
+
+## ADR 索引
+
+| ID | Title | Status | Date |
+| :--- | :--- | :--- | :--- |
+| [ADR-0001](./ADR-0001-client-server-unix-socket-jsonrpc.md) | Client-Server 分離、Unix Domain Socket 與 JSON-RPC 2.0 | Accepted | 2026-12-10 |
+| [ADR-0002](./ADR-0002-pure-rust-vt100-and-portable-pty.md) | 採用純 Rust VT100 與 `portable-pty` 作為 macOS 終端引擎 | Accepted | 2026-12-10 |
+| [ADR-0003](./ADR-0003-osc7501-and-out-of-band-hook-bridge.md) | 採用 OSC 7501 串流狀態協議與無 TTY Hook Bridge (`wells report`) | Accepted | 2026-12-10 |
+| [ADR-0004](./ADR-0004-cost-based-testing-and-harness-gate.md) | 成本導向測試分層策略與 Harness / Git Hooks 強制門檻 | Accepted | 2026-12-10 |

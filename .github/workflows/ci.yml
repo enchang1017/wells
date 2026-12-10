@@ -1,0 +1,67 @@
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  WELLS_DISABLE_NOTIFICATIONS: "1"
+
+jobs:
+  verify:
+    name: Verify on macOS (fmt, clippy, unit, integration, build)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Shell static syntax check
+        run: |
+          bash -n scripts/*.sh .githooks/pre-commit .githooks/pre-push
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/*.sh .githooks/pre-commit .githooks/pre-push
+          fi
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Rust static analysis (cargo clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests (lib + bins)
+        run: cargo test --workspace --lib --bins
+
+      - name: Run integration tests (tests/*)
+        run: cargo test --workspace --test '*'
+
+      - name: Run doc-tests
+        run: cargo test --workspace --doc
+
+      - name: Full workspace build
+        run: cargo build --workspace --all-targets
+
+      - name: Check for leftover sandbox temp directories
+        run: |
+          leftover=$(find /tmp -maxdepth 1 -name 'w-*' -user "$(id -un)" -mmin -10 2>/dev/null || true)
+          if [ -n "$leftover" ]; then
+            echo "error: leftover sandbox directories detected:" >&2
+            echo "$leftover" >&2
+            exit 1
+          fi

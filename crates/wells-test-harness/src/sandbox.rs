@@ -1,0 +1,150 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use crate::asserts::assert_valid_macos_socket_path;
+use crate::mock_agents::MockAgentFactory;
+use crate::process::ProcessGuard;
+
+static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Isolated macOS test environment with short Unix socket path, dedicated state/log dirs,
+/// deterministic env variables, and automatic process/file cleanup on `Drop`.
+pub struct TestSandbox {
+    root_dir: PathBuf,
+    socket_path: PathBuf,
+    state_dir: PathBuf,
+    log_dir: PathBuf,
+    bin_dir: PathBuf,
+    process_guard: ProcessGuard,
+    keep_on_drop: bool,
+}
+
+impl TestSandbox {
+    /// Creates a new isolated sandbox under `/tmp/w-<pid>-<seq>` with `0700` permissions.
+    pub fn new() -> Result<Self> {
+        let seq = SANDBOX_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root_dir = PathBuf::from(format!("/tmp/w-{pid}-{seq}"));
+
+        if root_dir.exists() {
+            fs::remove_dir_all(&root_dir)
+                .with_context(|| format!("failed to clear previous sandbox {:?}", root_dir))?;
+        }
+
+        let state_dir = root_dir.join("st");
+        let log_dir = root_dir.join("lg");
+        let bin_dir = root_dir.join("bin");
+        let socket_path = root_dir.join("d.sock");
+
+        for dir in [&root_dir, &state_dir, &log_dir, &bin_dir] {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create sandbox dir {:?}", dir))?;
+        }
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to chmod 0700 {:?}", root_dir))?;
+
+        assert_valid_macos_socket_path(&socket_path)?;
+
+        Ok(Self {
+            root_dir,
+            socket_path,
+            state_dir,
+            log_dir,
+            bin_dir,
+            process_guard: ProcessGuard::new(),
+            keep_on_drop: false,
+        })
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn log_dir(&self) -> &Path {
+        &self.log_dir
+    }
+
+    pub fn bin_dir(&self) -> &Path {
+        &self.bin_dir
+    }
+
+    /// Returns a factory for creating executable mock agent scripts inside this sandbox.
+    pub fn mock_agents(&self) -> MockAgentFactory<'_> {
+        MockAgentFactory::new(&self.bin_dir)
+    }
+
+    /// Standard isolated environment variables passed to daemons, CLIs, and child processes.
+    pub fn env_vars(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "WELLS_SOCKET".to_string(),
+            self.socket_path.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "WELLS_STATE_DIR".to_string(),
+            self.state_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "WELLS_LOG_DIR".to_string(),
+            self.log_dir.to_string_lossy().into_owned(),
+        );
+        env.insert("WELLS_DISABLE_NOTIFICATIONS".to_string(), "1".to_string());
+        env
+    }
+
+    /// Builds a [`Command`] pre-configured with this sandbox's isolated environment variables.
+    pub fn command(&self, program: impl AsRef<Path>) -> Command {
+        let mut cmd = Command::new(program.as_ref());
+        cmd.envs(self.env_vars());
+        cmd
+    }
+
+    /// Spawns a command in its own process group tracked by this sandbox's leak guard.
+    pub fn spawn_tracked(&mut self, cmd: Command) -> Result<u32> {
+        self.process_guard.spawn_in_group(cmd)
+    }
+
+    /// Registers an externally spawned PID/PGID with the sandbox's leak guard.
+    pub fn track_pgid(&mut self, pgid: u32) {
+        self.process_guard.track_pgid(pgid);
+    }
+
+    /// Terminates all tracked processes and verifies zero process-group leaks.
+    pub fn cleanup_processes(&mut self, grace: Duration) -> Result<()> {
+        self.process_guard.cleanup_all(grace)
+    }
+
+    /// Asserts that no tracked process groups are still alive.
+    pub fn assert_no_leaks(&mut self) -> Result<()> {
+        self.process_guard.assert_no_leaks()
+    }
+
+    /// Optionally preserves the temp directory after drop (useful when debugging a failing test).
+    pub fn keep_on_drop(&mut self, keep: bool) {
+        self.keep_on_drop = keep;
+    }
+}
+
+impl Drop for TestSandbox {
+    fn drop(&mut self) {
+        let _ = self.process_guard.cleanup_all(Duration::from_millis(300));
+        if !self.keep_on_drop && self.root_dir.exists() {
+            let _ = fs::remove_dir_all(&self.root_dir);
+        }
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "wells-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wells"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+wells-protocol.workspace = true

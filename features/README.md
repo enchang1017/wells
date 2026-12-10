@@ -1,0 +1,58 @@
+# `wells` Feature Backlog & Item Board
+
+> **規則（Rule of Engagement）**
+> 1. **`F00-test-harness` 是所有開發的前置 Gate**：必須先把測試 harness 建置完成並通過自測，才能開始實作 `F01+`。
+> 2. **領取 Item 流程**：挑一個所有前置依賴皆為 `done` 的 item，將狀態改為 `in_progress`，照規格實作並補齊對應測試，最後跑完 `./scripts/verify.sh` 全數通過後才標記為 `done`。
+> 3. **每個 Item 都必須附帶完整測試**（Unit + Integration + Edge Cases），不可跳過。
+
+---
+
+## Feature Board
+
+| ID | Feature | Phase | Dependencies | Status | Spec |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F00** | Testing & Verification Harness (Gatekeeper) | Gate | None | `done` | [F00-test-harness.md](./F00-test-harness.md) |
+| **F01** | JSON-RPC 2.0 Protocol & OpenRPC Schema | Phase 1 (MVP) | F00 | `pending` | [F01-protocol-and-schema.md](./F01-protocol-and-schema.md) |
+| **F02** | macOS Background Daemon & Unix Socket Server | Phase 1 (MVP) | F00, F01 | `pending` | [F02-daemon-and-ipc.md](./F02-daemon-and-ipc.md) |
+| **F03** | macOS PTY & Session Lifecycle Manager | Phase 1 (MVP) | F02 | `pending` | [F03-pty-session-manager.md](./F03-pty-session-manager.md) |
+| **F04** | Pure-Rust VT100 Screen Engine, Read & Send | Phase 1 (MVP) | F03 | `pending` | [F04-vt-screen-and-read.md](./F04-vt-screen-and-read.md) |
+| **F05** | OSC 7501 Program Status Protocol & Hook Bridge | Phase 1 (MVP) | F04 | `pending` | [F05-osc7501-and-hooks.md](./F05-osc7501-and-hooks.md) |
+| **F06** | Real-Time Event Bus & Blocking Wait Primitives | Phase 1 (MVP) | F05 | `pending` | [F06-event-bus-and-wait.md](./F06-event-bus-and-wait.md) |
+| **F07** | Interactive Raw-Mode Attach & Resize Sync | Phase 1 (MVP) | F04, F06 | `pending` | [F07-interactive-attach.md](./F07-interactive-attach.md) |
+| **F08** | macOS Native Attention Notifications | Phase 2 (macOS) | F06 | `pending` | [F08-macos-notifications.md](./F08-macos-notifications.md) |
+| **F09** | macOS `launchd` Integration & Log Rotation | Phase 2 (macOS) | F02 | `pending` | [F09-macos-launchd.md](./F09-macos-launchd.md) |
+| **F10** | Coding Agent Presets & Hook Installer | Phase 2 (macOS) | F05, F06 | `pending` | [F10-agent-presets-and-hooks.md](./F10-agent-presets-and-hooks.md) |
+| **F11** | Session Metadata Persistence & Safe Upgrade | Phase 2 (macOS) | F03, F06 | `pending` | [F11-session-persistence-and-upgrade.md](./F11-session-persistence-and-upgrade.md) |
+| **F12** | Terminal UI Dashboard (`wells-tui`) | Phase 3 (UI/Remote) | F06, F07 | `pending` | [F12-tui-dashboard.md](./F12-tui-dashboard.md) |
+| **F13** | Native macOS Desktop Client (`wells-app` / GPUI) | Phase 3 (UI/Remote) | F06, F07 | `pending` | [F13-macos-gui-app.md](./F13-macos-gui-app.md) |
+| **F14** | Multi-Machine SSH Aggregation (`wells machine`) | Phase 3 (UI/Remote) | F02, F06 | `pending` | [F14-remote-ssh-machines.md](./F14-remote-ssh-machines.md) |
+
+---
+
+## Dependency Graph
+
+```mermaid
+flowchart LR
+    F00[F00 Test Harness] --> F01[F01 Protocol & Schema]
+    F01 --> F02[F02 Daemon & Unix Socket]
+    F02 --> F03[F03 PTY & Sessions]
+    F03 --> F04[F04 VT100 Read & Send]
+    F04 --> F05[F05 OSC 7501 & Hooks]
+    F05 --> F06[F06 Event Bus & Wait]
+    F04 --> F07[F07 Interactive Attach]
+    F06 --> F07
+
+    F06 --> F08[F08 macOS Notifications]
+    F02 --> F09[F09 macOS launchd]
+    F05 --> F10[F10 Agent Hook Presets]
+    F06 --> F10
+    F03 --> F11[F11 Persistence & Upgrade]
+    F06 --> F11
+
+    F06 --> F12[F12 TUI Dashboard]
+    F07 --> F12
+    F06 --> F13[F13 macOS GPUI App]
+    F07 --> F13
+    F02 --> F14[F14 Remote SSH Machines]
+    F06 --> F14
+```

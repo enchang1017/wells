@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+echo "==> [pre-push 1/3] Running full verification suite (scripts/verify.sh)"
+./scripts/verify.sh
+
+echo "==> [pre-push 2/3] Running doc-tests (cargo test --workspace --doc)"
+cargo test --workspace --doc
+
+echo "==> [pre-push 3/3] Full workspace build check (RUSTFLAGS=-D warnings)"
+RUSTFLAGS="-D warnings" cargo build --workspace --all-targets
+
+echo "==> [pre-push] All push gates passed!"
