@@ -17,6 +17,7 @@ use wells_protocol::{
     ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionGetParams,
     SessionGetResult, SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
     SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
     SessionSpawnParams, SessionSpawnResult, decode_ndjson_line, encode_ndjson_line, method,
 };
 
@@ -182,6 +183,22 @@ impl DaemonClient {
         params: &SessionReadParams,
     ) -> Result<SessionReadResult, CoreError> {
         self.call(method::SESSION_READ, params).await
+    }
+
+    /// Invokes `session.send`.
+    pub async fn session_send(
+        &mut self,
+        params: &SessionSendParams,
+    ) -> Result<SessionSendResult, CoreError> {
+        self.call(method::SESSION_SEND, params).await
+    }
+
+    /// Invokes `session.resize`.
+    pub async fn session_resize(
+        &mut self,
+        params: &SessionResizeParams,
+    ) -> Result<SessionResizeResult, CoreError> {
+        self.call(method::SESSION_RESIZE, params).await
     }
 
     /// Invokes `session.kill`.

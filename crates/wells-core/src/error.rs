@@ -117,6 +117,13 @@ pub enum CoreError {
         detail: String,
     },
 
+    /// Unknown or unsupported named terminal key in `session.send`.
+    #[error("unknown named key {key:?}")]
+    InvalidKey {
+        /// The unrecognized key name.
+        key: String,
+    },
+
     /// Wire protocol encoding, decoding, or validation error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),

@@ -4,16 +4,19 @@
 
 pub mod client;
 pub mod error;
+pub mod keys;
 pub mod paths;
 pub mod pid;
 pub mod server;
 pub mod session;
+pub mod vt;
 
 pub use client::{
     DEFAULT_RPC_TIMEOUT, DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient, StopOutcome,
     ensure_running, probe_daemon, spawn_detached_daemon, stop_daemon,
 };
 pub use error::CoreError;
+pub use keys::{encode_named_key, encode_send_payload};
 pub use paths::{
     ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, MACOS_SUN_PATH_LIMIT, RuntimePaths,
     current_uid, default_socket_path_for_uid, pid_path_for_socket, validate_socket_path,
@@ -24,7 +27,7 @@ pub use pid::{
 };
 pub use server::{DaemonServer, DaemonState, DispatchOutcome, ShutdownHandle};
 pub use session::{
-    DEFAULT_KILL_GRACE_MS, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, SessionManager,
-    is_process_group_alive, resolve_target_in,
+    DEFAULT_KILL_GRACE_MS, SessionManager, is_process_group_alive, resolve_target_in,
 };
+pub use vt::{DEFAULT_SCROLLBACK_LINES, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, TerminalScreen};
 pub use wells_protocol::PROTOCOL_VERSION;
