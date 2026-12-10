@@ -17,8 +17,8 @@ use wells_protocol::{
     JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
     ServerStatusParams, ServerStatusResult, SessionGetParams, SessionKillParams, SessionListParams,
-    SessionReadParams, SessionRemoveParams, SessionSpawnParams, decode_ndjson_line,
-    encode_ndjson_line, method,
+    SessionReadParams, SessionRemoveParams, SessionResizeParams, SessionSendParams,
+    SessionSpawnParams, decode_ndjson_line, encode_ndjson_line, method,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -204,6 +204,20 @@ impl DaemonState {
             },
             method::SESSION_READ => match req.parse_params::<SessionReadParams>() {
                 Ok(params) => match self.sessions.read(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_SEND => match req.parse_params::<SessionSendParams>() {
+                Ok(params) => match self.sessions.send(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_RESIZE => match req.parse_params::<SessionResizeParams>() {
+                Ok(params) => match self.sessions.resize(params) {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
                     Err(err) => error_outcome(req.id, err),
                 },
@@ -620,6 +634,37 @@ mod tests {
             missing_out
                 .response
                 .expect("missing response")
+                .error
+                .expect("error")
+                .code,
+            error_code::SESSION_NOT_FOUND
+        );
+
+        // session.send and session.resize are wired into the router
+        let missing_send = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":23,"method":"session.send","params":{"target":"nope","text":"hi"}}"#,
+            )
+            .await;
+        assert_eq!(
+            missing_send
+                .response
+                .expect("missing send response")
+                .error
+                .expect("error")
+                .code,
+            error_code::SESSION_NOT_FOUND
+        );
+
+        let missing_resize = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":24,"method":"session.resize","params":{"target":"nope","cols":100,"rows":30}}"#,
+            )
+            .await;
+        assert_eq!(
+            missing_resize
+                .response
+                .expect("missing resize response")
                 .error
                 .expect("error")
                 .code,

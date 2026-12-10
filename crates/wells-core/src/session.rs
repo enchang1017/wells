@@ -1,6 +1,6 @@
 //! macOS PTY session lifecycle manager, target resolution, and process-group cleanup.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,14 +13,16 @@ use wells_protocol::{
     AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, JsonRpcError, ProcessState,
     SessionGetResult, SessionId, SessionInfo, SessionKillParams, SessionKillResult,
     SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionSpawnParams, SessionSpawnResult,
+    SessionRemoveParams, SessionRemoveResult, SessionResizeParams, SessionResizeResult,
+    SessionSendParams, SessionSendResult, SessionSpawnParams, SessionSpawnResult,
 };
+
+use crate::keys::encode_send_payload;
+use crate::vt::TerminalScreen;
+pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
 /// Default grace period (in milliseconds) between `SIGTERM` and `SIGKILL` escalation.
 pub const DEFAULT_KILL_GRACE_MS: u64 = 2_000;
-
-/// Default capacity (in bytes) of each session's raw PTY output ring buffer (256 KiB).
-pub const RAW_RING_BUFFER_CAPACITY: usize = 256 * 1024;
 
 const READER_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const SIGKILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -29,87 +31,14 @@ const SHUTDOWN_GRACEFUL_MS: u64 = 1_000;
 static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static SESSION_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Bounded FIFO ring buffer storing raw PTY output bytes for a session.
-#[derive(Debug, Clone)]
-pub struct RawRingBuffer {
-    buf: VecDeque<u8>,
-    capacity: usize,
-    truncated: bool,
-}
-
-impl RawRingBuffer {
-    /// Creates a new empty ring buffer with the specified maximum byte capacity.
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            buf: VecDeque::with_capacity(capacity.min(64 * 1024)),
-            capacity,
-            truncated: false,
-        }
-    }
-
-    /// Appends `bytes` to the buffer, evicting oldest bytes if capacity would be exceeded.
-    pub fn push(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if self.capacity == 0 {
-            self.truncated = true;
-            return;
-        }
-        if bytes.len() >= self.capacity {
-            self.buf.clear();
-            let start = bytes.len() - self.capacity;
-            self.buf.extend(&bytes[start..]);
-            self.truncated = true;
-            return;
-        }
-
-        let new_len = self.buf.len() + bytes.len();
-        if new_len > self.capacity {
-            let to_drop = new_len - self.capacity;
-            self.buf.drain(..to_drop);
-            self.truncated = true;
-        }
-        self.buf.extend(bytes);
-    }
-
-    /// Returns a contiguous copy of the buffered bytes along with whether older bytes were dropped.
-    pub fn snapshot(&self) -> (Vec<u8>, bool) {
-        let mut out = Vec::with_capacity(self.buf.len());
-        let (front, back) = self.buf.as_slices();
-        out.extend_from_slice(front);
-        out.extend_from_slice(back);
-        (out, self.truncated)
-    }
-
-    /// Returns the number of bytes currently buffered.
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// Returns `true` if the buffer contains no bytes.
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    /// Returns `true` if older bytes have been evicted due to capacity limits.
-    pub fn is_truncated(&self) -> bool {
-        self.truncated
-    }
-
-    /// Returns the maximum byte capacity of the ring buffer.
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-}
-
 /// Live PTY master handles held while a session process is active.
 ///
-/// Retained in an `Option` so F04/F07 can write/resize while running, and dropped once the
-/// child exits and the reader drains so exited sessions do not consume macOS `/dev/ttys*` slots.
+/// Retained in an `Option` for `session.send`, `session.resize`, and interactive attach while
+/// running, and dropped once the child exits and the reader drains so exited sessions do not
+/// consume macOS `/dev/ttys*` slots.
 struct PtyHandles {
-    _master: Box<dyn MasterPty + Send>,
-    _writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
 }
 
 struct SessionMutableState {
@@ -129,7 +58,7 @@ struct SessionEntry {
     pgid: u32,
     state: Mutex<SessionMutableState>,
     pty: Mutex<Option<PtyHandles>>,
-    output: Arc<Mutex<RawRingBuffer>>,
+    screen: Arc<Mutex<TerminalScreen>>,
     exit_notify: Arc<Notify>,
 }
 
@@ -292,7 +221,7 @@ impl SessionManager {
 
         let now_ms = current_unix_ms();
         let created_seq = SESSION_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let output = Arc::new(Mutex::new(RawRingBuffer::new(RAW_RING_BUFFER_CAPACITY)));
+        let screen = Arc::new(Mutex::new(TerminalScreen::new(cols, rows)));
         let exit_notify = Arc::new(Notify::new());
 
         let entry = Arc::new(SessionEntry {
@@ -315,10 +244,10 @@ impl SessionManager {
                 },
             }),
             pty: Mutex::new(Some(PtyHandles {
-                _master: pair.master,
-                _writer: writer,
+                master: pair.master,
+                writer,
             })),
-            output: Arc::clone(&output),
+            screen: Arc::clone(&screen),
             exit_notify: Arc::clone(&exit_notify),
         });
 
@@ -341,7 +270,7 @@ impl SessionManager {
 
         // Dedicated blocking reader thread continuously drains the PTY master so the child
         // can never stall on a full macOS kernel PTY buffer.
-        let reader_output = Arc::clone(&output);
+        let reader_screen = Arc::clone(&screen);
         let reader_done_signal = Arc::clone(&reader_done);
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-read-{}", id.as_str()))
@@ -351,8 +280,8 @@ impl SessionManager {
                     match reader.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if let Ok(mut buf) = reader_output.lock() {
-                                buf.push(&chunk[..n]);
+                            if let Ok(mut term) = reader_screen.lock() {
+                                term.process(&chunk[..n]);
                             }
                         }
                         Err(_) => break,
@@ -446,34 +375,122 @@ impl SessionManager {
         })
     }
 
-    /// Reads captured output from the session's raw ring buffer.
-    ///
-    /// Note: F04 upgrades non-raw reads to full `vt100` rendered screen + scrollback.
+    /// Reads rendered VT100 plain text (default) or raw ring-buffer bytes (`raw == true`)
+    /// from the target session.
     pub fn read(&self, params: SessionReadParams) -> Result<SessionReadResult, JsonRpcError> {
         let entry = self.lookup_entry(&params.target)?;
         let info = entry.snapshot_info();
-        let (bytes, mut truncated) = {
-            let buf = entry.output.lock().expect("session output mutex poisoned");
-            buf.snapshot()
-        };
-
-        let raw_text = String::from_utf8_lossy(&bytes).into_owned();
-        let content = match params.lines {
-            Some(max_lines) => {
-                let (sliced, line_truncated) = tail_lines(&raw_text, max_lines);
-                truncated |= line_truncated;
-                sliced
+        let (content, _line_count, truncated) = {
+            let mut screen = entry.screen.lock().expect("session screen mutex poisoned");
+            if params.raw {
+                screen.read_raw(params.lines)
+            } else {
+                screen.read_plain(params.lines)
             }
-            None => raw_text,
         };
 
         Ok(SessionReadResult {
             session_id: info.id,
-            raw: true,
+            raw: params.raw,
             content,
             cols: info.cols,
             rows: info.rows,
             truncated,
+        })
+    }
+
+    /// Writes encoded UTF-8 text and/or named special keys directly to a running session's PTY.
+    ///
+    /// Returns [`wells_protocol::error_code::SESSION_ALREADY_EXITED`] (`-32003`) if the session
+    /// has already exited, or [`wells_protocol::error_code::INVALID_PARAMS`] (`-32602`) if
+    /// neither `text` nor `keys` is supplied or an unknown key name is given.
+    pub fn send(&self, params: SessionSendParams) -> Result<SessionSendResult, JsonRpcError> {
+        if params.text.is_none() && params.keys.is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "session.send requires at least `text` or `keys`",
+            ));
+        }
+
+        let payload = encode_send_payload(params.text.as_deref(), &params.keys, !params.no_enter)
+            .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?;
+
+        let entry = self.lookup_entry(&params.target)?;
+        if entry.is_exited() {
+            return Err(JsonRpcError::session_already_exited(&params.target));
+        }
+
+        let mut pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
+        let Some(pty) = pty_guard.as_mut() else {
+            return Err(JsonRpcError::session_already_exited(&params.target));
+        };
+
+        pty.writer.write_all(&payload).map_err(|err| {
+            if entry.is_exited() {
+                JsonRpcError::session_already_exited(&params.target)
+            } else {
+                JsonRpcError::internal_error(format!("failed to write to PTY stdin: {err}"))
+            }
+        })?;
+        pty.writer.flush().map_err(|err| {
+            if entry.is_exited() {
+                JsonRpcError::session_already_exited(&params.target)
+            } else {
+                JsonRpcError::internal_error(format!("failed to flush PTY stdin: {err}"))
+            }
+        })?;
+
+        Ok(SessionSendResult {
+            session_id: entry.id.clone(),
+            bytes_written: payload.len(),
+        })
+    }
+
+    /// Resizes both the live macOS PTY and the session's VT100 screen engine.
+    pub fn resize(&self, params: SessionResizeParams) -> Result<SessionResizeResult, JsonRpcError> {
+        if params.cols == 0 || params.rows == 0 {
+            return Err(JsonRpcError::invalid_params(format!(
+                "terminal dimensions must be non-zero (got {}x{})",
+                params.cols, params.rows
+            )));
+        }
+
+        let entry = self.lookup_entry(&params.target)?;
+        if entry.is_exited() {
+            return Err(JsonRpcError::session_already_exited(&params.target));
+        }
+
+        {
+            let pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
+            let Some(pty) = pty_guard.as_ref() else {
+                return Err(JsonRpcError::session_already_exited(&params.target));
+            };
+            pty.master
+                .resize(PtySize {
+                    rows: params.rows,
+                    cols: params.cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|err| {
+                    JsonRpcError::internal_error(format!("failed to resize PTY: {err}"))
+                })?;
+        }
+
+        {
+            let mut screen = entry.screen.lock().expect("session screen mutex poisoned");
+            screen.resize(params.cols, params.rows);
+        }
+
+        {
+            let mut state = entry.state.lock().expect("session state mutex poisoned");
+            state.cols = params.cols;
+            state.rows = params.rows;
+        }
+
+        Ok(SessionResizeResult {
+            session_id: entry.id.clone(),
+            cols: params.cols,
+            rows: params.rows,
         })
     }
 
@@ -774,23 +791,6 @@ fn extract_exit_status(status: &ExitStatus) -> (Option<i32>, Option<String>) {
     }
 }
 
-fn tail_lines(text: &str, max_lines: usize) -> (String, bool) {
-    if max_lines == 0 {
-        return (String::new(), !text.is_empty());
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max_lines {
-        (text.to_owned(), false)
-    } else {
-        let start = lines.len() - max_lines;
-        let mut out = lines[start..].join("\n");
-        if text.ends_with('\n') {
-            out.push('\n');
-        }
-        (out, true)
-    }
-}
-
 fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -892,7 +892,7 @@ mod tests {
                 status: AgentStatus::default(),
             }),
             pty: Mutex::new(None),
-            output: Arc::new(Mutex::new(RawRingBuffer::new(1024))),
+            screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -940,23 +940,89 @@ mod tests {
     }
 
     #[test]
-    fn raw_ring_buffer_bounds_capacity_and_tracks_truncation() {
-        let mut ring = RawRingBuffer::new(8);
-        assert!(ring.is_empty());
-        assert!(!ring.is_truncated());
-        assert_eq!(ring.capacity(), 8);
+    fn send_and_resize_reject_invalid_params_and_exited_sessions() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-send.sock"));
+        let existing_id = SessionId::new("aabbccdd");
+        let now_ms = current_unix_ms();
+        let entry = Arc::new(SessionEntry {
+            id: existing_id.clone(),
+            name: Some("done-worker".to_owned()),
+            command: vec!["/bin/true".to_owned()],
+            cwd: "/tmp".to_owned(),
+            created_at_ms: now_ms,
+            created_seq: 1,
+            pgid: 0,
+            state: Mutex::new(SessionMutableState {
+                cols: DEFAULT_COLS,
+                rows: DEFAULT_ROWS,
+                process: ProcessState::Exited {
+                    exit_code: Some(0),
+                    signal: None,
+                    exited_at_ms: now_ms,
+                },
+                status: AgentStatus::default(),
+            }),
+            pty: Mutex::new(None),
+            screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+            exit_notify: Arc::new(Notify::new()),
+        });
+        mgr.sessions
+            .lock()
+            .expect("lock")
+            .insert(existing_id, entry);
 
-        ring.push(b"hello");
-        assert_eq!(ring.len(), 5);
-        assert_eq!(ring.snapshot(), (b"hello".to_vec(), false));
+        // Sending neither text nor keys -> INVALID_PARAMS (-32602)
+        let empty_send = mgr
+            .send(SessionSendParams {
+                target: "done-worker".to_owned(),
+                text: None,
+                no_enter: false,
+                keys: vec![],
+            })
+            .expect_err("empty send must fail");
+        assert_eq!(empty_send.code, error_code::INVALID_PARAMS);
 
-        ring.push(b"world!");
-        assert_eq!(ring.len(), 8);
-        assert_eq!(ring.snapshot(), (b"loworld!".to_vec(), true));
+        // Sending unknown key -> INVALID_PARAMS (-32602)
+        let bad_key = mgr
+            .send(SessionSendParams {
+                target: "done-worker".to_owned(),
+                text: None,
+                no_enter: false,
+                keys: vec!["not-a-key".to_owned()],
+            })
+            .expect_err("unknown key must fail");
+        assert_eq!(bad_key.code, error_code::INVALID_PARAMS);
 
-        // Pushing a chunk larger than capacity retains the trailing `capacity` bytes.
-        ring.push(b"0123456789abcdef");
-        assert_eq!(ring.snapshot(), (b"89abcdef".to_vec(), true));
+        // Sending to exited session -> SESSION_ALREADY_EXITED (-32003)
+        let exited_send = mgr
+            .send(SessionSendParams {
+                target: "done-worker".to_owned(),
+                text: Some("hello".to_owned()),
+                no_enter: false,
+                keys: vec![],
+            })
+            .expect_err("send to exited session must fail");
+        assert_eq!(exited_send.code, error_code::SESSION_ALREADY_EXITED);
+
+        // Resizing to zero dimensions -> INVALID_PARAMS (-32602)
+        let bad_resize = mgr
+            .resize(SessionResizeParams {
+                target: "done-worker".to_owned(),
+                cols: 0,
+                rows: 24,
+            })
+            .expect_err("zero cols resize must fail");
+        assert_eq!(bad_resize.code, error_code::INVALID_PARAMS);
+
+        // Resizing exited session -> SESSION_ALREADY_EXITED (-32003)
+        let exited_resize = mgr
+            .resize(SessionResizeParams {
+                target: "done-worker".to_owned(),
+                cols: 100,
+                rows: 30,
+            })
+            .expect_err("resize exited session must fail");
+        assert_eq!(exited_resize.code, error_code::SESSION_ALREADY_EXITED);
     }
 
     #[test]
@@ -973,15 +1039,6 @@ mod tests {
             extract_exit_status(&ExitStatus::with_signal("SIGKILL")),
             (None, Some("SIGKILL".to_owned()))
         );
-    }
-
-    #[test]
-    fn tail_lines_slices_cleanly() {
-        let sample = "line1\nline2\nline3\n";
-        assert_eq!(tail_lines(sample, 10), (sample.to_owned(), false));
-        assert_eq!(tail_lines(sample, 2), ("line2\nline3\n".to_owned(), true));
-        assert_eq!(tail_lines(sample, 0), (String::new(), true));
-        assert_eq!(tail_lines("", 0), (String::new(), false));
     }
 
     #[test]

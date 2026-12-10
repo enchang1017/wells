@@ -12,7 +12,8 @@ use wells_core::{
 };
 use wells_protocol::{
     PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionInfo, SessionKillParams,
-    SessionListParams, SessionReadParams, SessionRemoveParams, SessionSpawnParams,
+    SessionListParams, SessionReadParams, SessionRemoveParams, SessionSendParams,
+    SessionSpawnParams,
 };
 
 /// `wells` — macOS-first persistent terminal runtime for AI coding agents.
@@ -96,6 +97,45 @@ enum Commands {
         /// Only show currently running sessions (omit exited sessions).
         #[arg(long)]
         running: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read rendered VT100 output (or raw ring-buffer bytes) from a session.
+    Read {
+        /// Session name, exact ID, or unique ID prefix.
+        target: String,
+
+        /// Maximum number of trailing lines to return.
+        #[arg(long, short = 'n', value_name = "N")]
+        lines: Option<usize>,
+
+        /// Return raw PTY output bytes from the ring buffer instead of VT100-rendered text.
+        #[arg(long)]
+        raw: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send text and/or named special keys to a running session's PTY stdin.
+    Send {
+        /// Session name, exact ID, or unique ID prefix.
+        target: String,
+
+        /// Optional UTF-8 text to write to the session's PTY stdin.
+        text: Option<String>,
+
+        /// Do not append a carriage return (\r) after TEXT.
+        #[arg(long)]
+        no_enter: bool,
+
+        /// Named special keys to send (repeatable or comma-separated, e.g. ctrl-c, up,enter).
+        #[arg(long = "keys", value_name = "KEY", value_delimiter = ',')]
+        keys: Vec<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -219,6 +259,23 @@ fn main() -> ExitCode {
                 handle_ls(paths, running, json).await
             })
         }
+        Some(Commands::Read {
+            target,
+            lines,
+            raw,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            handle_read(paths, target, lines, raw, json).await
+        }),
+        Some(Commands::Send {
+            target,
+            text,
+            no_enter,
+            keys,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            handle_send(paths, target, text, no_enter, keys, json).await
+        }),
         Some(Commands::Kill {
             target,
             grace_ms,
@@ -511,6 +568,103 @@ async fn handle_ls(paths: RuntimePaths, running_only: bool, as_json: bool) -> Ex
         println!("No sessions.");
     } else {
         print!("{}", format_sessions_table(&result.sessions));
+    }
+    ExitCode::SUCCESS
+}
+
+async fn handle_read(
+    paths: RuntimePaths,
+    target: String,
+    lines: Option<usize>,
+    raw: bool,
+    as_json: bool,
+) -> ExitCode {
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_read(&SessionReadParams { target, lines, raw })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("read result JSON serialization")
+        );
+    } else if raw {
+        let mut stdout = std::io::stdout().lock();
+        if let Err(err) = stdout
+            .write_all(result.content.as_bytes())
+            .and_then(|()| stdout.flush())
+        {
+            eprintln!("error: failed writing raw session output: {err}");
+            return ExitCode::FAILURE;
+        }
+    } else if !result.content.is_empty() {
+        println!("{}", result.content);
+    }
+    ExitCode::SUCCESS
+}
+
+async fn handle_send(
+    paths: RuntimePaths,
+    target: String,
+    text: Option<String>,
+    no_enter: bool,
+    keys: Vec<String>,
+    as_json: bool,
+) -> ExitCode {
+    if text.is_none() && keys.is_empty() {
+        eprintln!("error: `wells send` requires TEXT or at least one --keys value");
+        return ExitCode::FAILURE;
+    }
+
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_send(&SessionSendParams {
+            target,
+            text,
+            no_enter,
+            keys,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("send result JSON serialization")
+        );
+    } else {
+        println!(
+            "sent {} bytes to session {}",
+            result.bytes_written, result.session_id
+        );
     }
     ExitCode::SUCCESS
 }
@@ -1087,6 +1241,69 @@ mod tests {
                 force: true,
                 json: true
             }) if target == "worker-1"
+        ));
+    }
+
+    #[test]
+    fn parses_read_and_send_subcommands() {
+        let read =
+            Cli::try_parse_from(["wells", "read", "echo", "--lines", "20", "--raw", "--json"])
+                .expect("parse read");
+        assert!(matches!(
+            read.command,
+            Some(Commands::Read {
+                target,
+                lines: Some(20),
+                raw: true,
+                json: true
+            }) if target == "echo"
+        ));
+
+        let read_short = Cli::try_parse_from(["wells", "read", "abc123", "-n", "5"])
+            .expect("parse read short -n");
+        assert!(matches!(
+            read_short.command,
+            Some(Commands::Read {
+                target,
+                lines: Some(5),
+                raw: false,
+                json: false
+            }) if target == "abc123"
+        ));
+
+        let send_text = Cli::try_parse_from([
+            "wells",
+            "send",
+            "echo",
+            "hello world",
+            "--no-enter",
+            "--json",
+        ])
+        .expect("parse send text");
+        assert!(matches!(
+            send_text.command,
+            Some(Commands::Send {
+                target,
+                text: Some(text),
+                no_enter: true,
+                keys,
+                json: true
+            }) if target == "echo" && text == "hello world" && keys.is_empty()
+        ));
+
+        let send_comma_keys = Cli::try_parse_from([
+            "wells", "send", "sleeper", "--keys", "up,enter", "--keys", "ctrl-c",
+        ])
+        .expect("parse send keys");
+        assert!(matches!(
+            send_comma_keys.command,
+            Some(Commands::Send {
+                target,
+                text: None,
+                no_enter: false,
+                keys,
+                json: false
+            }) if target == "sleeper" && keys == vec!["up", "enter", "ctrl-c"]
         ));
     }
 

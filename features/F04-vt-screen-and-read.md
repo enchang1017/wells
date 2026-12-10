@@ -1,7 +1,7 @@
 # F04 — Pure-Rust VT100 Screen Engine, Read & Send
 
 - **Phase**: Phase 1 (MVP)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F03
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -33,5 +33,5 @@ Feed PTY output into a pure-Rust VT100 terminal emulator with scrollback and a r
   - Stress test high-throughput output (e.g., 10,000 lines) and verify daemon memory stays bounded and `read --lines 20` returns the tail accurately.
 
 ## Definition of Done
-- [ ] `wells read` and `wells send` work reliably with interactive processes.
-- [ ] All unit & stress/integration tests pass via `./scripts/verify.sh`.
+- [x] `wells read` and `wells send` work reliably with interactive processes.
+- [x] All unit & stress/integration tests pass via `./scripts/verify.sh`.
