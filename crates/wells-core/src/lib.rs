@@ -13,9 +13,9 @@ pub mod session;
 pub mod vt;
 
 pub use client::{
-    DEFAULT_RPC_TIMEOUT, DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient,
-    EventSubscription, StopOutcome, ensure_running, probe_daemon, spawn_detached_daemon,
-    stop_daemon,
+    AttachClient, AttachEvent, AttachReader, AttachWriter, DEFAULT_RPC_TIMEOUT,
+    DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient, EventSubscription, StopOutcome,
+    ensure_running, probe_daemon, spawn_detached_daemon, stop_daemon,
 };
 pub use error::CoreError;
 pub use keys::{encode_named_key, encode_send_payload};
@@ -33,8 +33,9 @@ pub use pid::{
 };
 pub use server::{DaemonServer, DaemonState, DispatchOutcome, ShutdownHandle};
 pub use session::{
-    DEFAULT_KILL_GRACE_MS, DEFAULT_WAIT_CONDITIONS, EVENT_BUS_CAPACITY, SessionManager,
-    event_matches_filter, is_process_group_alive, match_wait_conditions, resolve_target_in,
+    ATTACH_OUTPUT_CAPACITY, AttachSession, DEFAULT_KILL_GRACE_MS, DEFAULT_WAIT_CONDITIONS,
+    EVENT_BUS_CAPACITY, SessionManager, event_matches_filter, is_process_group_alive,
+    match_wait_conditions, resolve_target_in,
 };
 pub use vt::{DEFAULT_SCROLLBACK_LINES, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, TerminalScreen};
 pub use wells_protocol::PROTOCOL_VERSION;

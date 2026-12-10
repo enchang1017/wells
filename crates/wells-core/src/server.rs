@@ -18,8 +18,9 @@ use wells_protocol::{
     DaemonEvent, EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcError,
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
-    ServerStatusParams, ServerStatusResult, SessionGetParams, SessionId, SessionKillParams,
-    SessionListParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
+    ServerStatusParams, ServerStatusResult, SessionAttachParams, SessionAttachResult,
+    SessionGetParams, SessionId, SessionInputNotification, SessionKillParams, SessionListParams,
+    SessionOutputNotification, SessionReadParams, SessionRemoveParams, SessionReportParams,
     SessionResizeParams, SessionSendParams, SessionSpawnParams, SessionWaitParams,
     decode_ndjson_line, encode_ndjson_line, method, notification,
 };
@@ -31,7 +32,7 @@ use crate::pid::{
     PidStatus, inspect_pid_file, read_pid_file, remove_pid_file, remove_pid_file_if_matches,
     write_pid_file,
 };
-use crate::session::{SessionManager, event_matches_filter};
+use crate::session::{AttachSession, SessionManager, event_matches_filter};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -63,6 +64,12 @@ impl ShutdownHandle {
 struct EventStreamSpec {
     rx: broadcast::Receiver<DaemonEvent>,
     target_filter: Option<SessionId>,
+}
+
+/// Connection protocol upgrade initiated by `events.subscribe` or `session.attach`.
+enum ConnectionUpgrade {
+    Events(EventStreamSpec),
+    Attach(Box<AttachSession>),
 }
 
 /// Shared runtime state backing the JSON-RPC 2.0 dispatcher.
@@ -127,7 +134,7 @@ impl DaemonState {
     async fn dispatch_line_internal(
         &self,
         line: &str,
-    ) -> (DispatchOutcome, Option<EventStreamSpec>) {
+    ) -> (DispatchOutcome, Option<ConnectionUpgrade>) {
         let message = match decode_ndjson_line(line) {
             Ok(msg) => msg,
             Err(err) => {
@@ -173,7 +180,7 @@ impl DaemonState {
     async fn dispatch_request_internal(
         &self,
         req: JsonRpcRequest,
-    ) -> (DispatchOutcome, Option<EventStreamSpec>) {
+    ) -> (DispatchOutcome, Option<ConnectionUpgrade>) {
         let outcome = match req.method.as_str() {
             method::SERVER_PING => match req.parse_params::<ServerPingParams>() {
                 Ok(_) => {
@@ -285,6 +292,23 @@ impl DaemonState {
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            method::SESSION_ATTACH => match req.parse_params::<SessionAttachParams>() {
+                Ok(params) => match self.sessions.attach(params) {
+                    Ok(attach_session) => {
+                        let result = SessionAttachResult {
+                            session: attach_session.session.clone(),
+                            cols: attach_session.cols,
+                            rows: attach_session.rows,
+                        };
+                        return (
+                            typed_ok_outcome(req.id, &result, false),
+                            Some(ConnectionUpgrade::Attach(Box::new(attach_session))),
+                        );
+                    }
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
             method::EVENTS_SUBSCRIBE => match req.parse_params::<EventsSubscribeParams>() {
                 Ok(params) => {
                     // Subscribe before sending the ack response so events emitted immediately
@@ -300,7 +324,10 @@ impl DaemonState {
                     let result = EventsSubscribeResult { subscribed: true };
                     return (
                         typed_ok_outcome(req.id, &result, false),
-                        Some(EventStreamSpec { rx, target_filter }),
+                        Some(ConnectionUpgrade::Events(EventStreamSpec {
+                            rx,
+                            target_filter,
+                        })),
                     );
                 }
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
@@ -608,7 +635,7 @@ async fn handle_connection(
             }
             res = state.dispatch_line_internal(&line) => res,
         };
-        let (outcome, event_stream) = dispatch_res;
+        let (outcome, upgrade) = dispatch_res;
 
         if let Some(resp) = outcome.response {
             match encode_ndjson_line(&resp) {
@@ -624,8 +651,22 @@ async fn handle_connection(
             }
         }
 
-        if let Some(spec) = event_stream {
-            stream_events(spec, &mut reader, &mut write_half, &mut shutdown_rx).await;
+        if let Some(upgrade) = upgrade {
+            match upgrade {
+                ConnectionUpgrade::Events(spec) => {
+                    stream_events(spec, &mut reader, &mut write_half, &mut shutdown_rx).await;
+                }
+                ConnectionUpgrade::Attach(attach) => {
+                    stream_attach(
+                        *attach,
+                        &state,
+                        &mut reader,
+                        &mut write_half,
+                        &mut shutdown_rx,
+                    )
+                    .await;
+                }
+            }
             break;
         }
 
@@ -688,6 +729,201 @@ async fn stream_events(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         pending_lagged = pending_lagged.saturating_add(skipped);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn write_ndjson_frame<T: serde::Serialize>(
+    write_half: &mut OwnedWriteHalf,
+    frame: &T,
+) -> bool {
+    let Ok(encoded) = encode_ndjson_line(frame) else {
+        return false;
+    };
+    if write_half.write_all(encoded.as_bytes()).await.is_err() {
+        return false;
+    }
+    write_half.flush().await.is_ok()
+}
+
+async fn send_attach_output(
+    write_half: &mut OwnedWriteHalf,
+    session_id: &SessionId,
+    data: Vec<u8>,
+) -> bool {
+    let payload = SessionOutputNotification {
+        session_id: session_id.clone(),
+        data,
+    };
+    let Ok(notif) = JsonRpcNotification::typed(notification::SESSION_OUTPUT, &payload) else {
+        return false;
+    };
+    write_ndjson_frame(write_half, &notif).await
+}
+
+async fn drain_attach_output(
+    output_rx: &mut broadcast::Receiver<Vec<u8>>,
+    session_id: &SessionId,
+    write_half: &mut OwnedWriteHalf,
+) {
+    loop {
+        match output_rx.try_recv() {
+            Ok(chunk) => {
+                if !send_attach_output(write_half, session_id, chunk).await {
+                    break;
+                }
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break;
+            }
+        }
+    }
+}
+
+async fn stream_attach(
+    mut attach: AttachSession,
+    state: &DaemonState,
+    reader: &mut BufReader<OwnedReadHalf>,
+    write_half: &mut OwnedWriteHalf,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let session_id = attach.session_id().clone();
+
+    // Send the initial VT100 formatted screen snapshot immediately after `SessionAttachResult`.
+    let Ok(snapshot_notif) =
+        JsonRpcNotification::typed(notification::SESSION_SNAPSHOT, &attach.snapshot)
+    else {
+        return;
+    };
+    if !write_ndjson_frame(write_half, &snapshot_notif).await {
+        return;
+    }
+
+    // If the session was already exited at attach time, close cleanly after flushing snapshot.
+    if attach.is_exited() {
+        return;
+    }
+
+    // NOTE: Do NOT clear `client_line` at the top of the loop; `AsyncBufReadExt::read_line` is
+    // cancel-safe only when its buffer is preserved across cancelled `tokio::select!` branches.
+    let mut client_line = String::new();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            out_res = attach.output_rx.recv() => {
+                match out_res {
+                    Ok(chunk) => {
+                        if !send_attach_output(write_half, &session_id, chunk).await {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Recover cleanly from slow-consumer broadcast lag without dropping attach.
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            read_res = reader.read_line(&mut client_line) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = std::mem::take(&mut client_line);
+                        match decode_ndjson_line(&line) {
+                            Ok(JsonRpcMessage::Notification(notif)) => {
+                                if notif.method == notification::SESSION_INPUT {
+                                    if let Ok(input) = notif.parse_params::<SessionInputNotification>() {
+                                        let _ = state
+                                            .sessions()
+                                            .write_raw_input(&session_id, &input.data);
+                                    }
+                                } else if notif.method == method::SESSION_RESIZE
+                                    && let Ok(mut resize) = notif.parse_params::<SessionResizeParams>()
+                                {
+                                    if resize.target.is_empty() {
+                                        resize.target = session_id.as_str().to_owned();
+                                    }
+                                    let _ = state.sessions().resize(resize);
+                                }
+                            }
+                            Ok(JsonRpcMessage::Request(req)) => {
+                                let resp = if req.method == method::SESSION_RESIZE {
+                                    match req.parse_params::<SessionResizeParams>() {
+                                        Ok(mut resize) => {
+                                            if resize.target.is_empty() {
+                                                resize.target = session_id.as_str().to_owned();
+                                            }
+                                            match state.sessions().resize(resize) {
+                                                Ok(result) => {
+                                                    match JsonRpcResponse::typed_ok(req.id.clone(), &result) {
+                                                        Ok(ok_resp) => ok_resp,
+                                                        Err(err) => JsonRpcResponse::err(
+                                                            Some(req.id),
+                                                            JsonRpcError::internal_error(err.to_string()),
+                                                        ),
+                                                    }
+                                                }
+                                                Err(err) => JsonRpcResponse::err(Some(req.id), err),
+                                            }
+                                        }
+                                        Err(err) => JsonRpcResponse::err(
+                                            Some(req.id),
+                                            err.to_jsonrpc_error(),
+                                        ),
+                                    }
+                                } else {
+                                    JsonRpcResponse::err(
+                                        Some(req.id),
+                                        JsonRpcError::invalid_state(
+                                            "connection is currently in session.attach streaming mode",
+                                        ),
+                                    )
+                                };
+                                if !write_ndjson_frame(write_half, &resp).await {
+                                    break;
+                                }
+                            }
+                            Ok(JsonRpcMessage::Response(_)) | Err(_) => {}
+                        }
+                    }
+                }
+            }
+            ev_res = attach.event_rx.recv() => {
+                match ev_res {
+                    Ok(
+                        DaemonEvent::SessionExited {
+                            session_id: ev_sid, ..
+                        }
+                        | DaemonEvent::SessionRemoved {
+                            session_id: ev_sid, ..
+                        },
+                    ) if ev_sid == session_id => {
+                        drain_attach_output(&mut attach.output_rx, &session_id, write_half).await;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let still_running = matches!(
+                            state.sessions().get(session_id.as_str()),
+                            Ok(res) if !res.session.process.is_exited()
+                        );
+                        if !still_running {
+                            drain_attach_output(&mut attach.output_rx, &session_id, write_half).await;
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -899,15 +1135,28 @@ mod tests {
             error_code::METHOD_NOT_FOUND
         );
 
-        // Unimplemented future RPC method also returns MethodNotFound (-32601)
-        let unimpl = state
+        // session.attach with missing params -> INVALID_PARAMS (-32602)
+        let bad_attach = state
             .dispatch_line(r#"{"jsonrpc":"2.0","id":8,"method":"session.attach"}"#)
             .await;
-        let resp = unimpl.response.expect("unimplemented method response");
+        let resp = bad_attach.response.expect("bad attach params response");
         assert_eq!(resp.id, Some(RequestId::Number(8)));
+        assert_eq!(resp.error.expect("error").code, error_code::INVALID_PARAMS);
+
+        // session.attach on nonexistent target -> SESSION_NOT_FOUND (-32001)
+        let missing_attach = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":14,"method":"session.attach","params":{"target":"nope","cols":80,"rows":24}}"#,
+            )
+            .await;
         assert_eq!(
-            resp.error.expect("error").code,
-            error_code::METHOD_NOT_FOUND
+            missing_attach
+                .response
+                .expect("missing attach response")
+                .error
+                .expect("error")
+                .code,
+            error_code::SESSION_NOT_FOUND
         );
 
         // session.wait on nonexistent target -> SESSION_NOT_FOUND (-32001)
@@ -1121,5 +1370,191 @@ mod tests {
         drop(sub);
         sub_task.await.expect("sub_task join");
         wait_conn_task.await.expect("wait_conn_task join");
+    }
+
+    #[tokio::test]
+    async fn handle_connection_streams_attach_snapshot_broadcast_and_clean_exit() {
+        use wells_protocol::{AgentState, ProcessState};
+
+        use crate::client::{AttachEvent, DaemonClient};
+
+        let (raw_state, shutdown_rx) = test_state();
+        let state = Arc::new(raw_state);
+
+        let sid = state.sessions().insert_test_session(
+            "cc330001",
+            Some("shared"),
+            ProcessState::Running { pid: 6001 },
+            AgentState::Working,
+        );
+        state
+            .sessions()
+            .push_test_output("shared", b"\x1b[32mREADY_IN_SNAPSHOT\x1b[0m\r\n");
+
+        // Attach client #1 over UnixStream::pair().
+        let (srv1, cli1) = UnixStream::pair().expect("unix pair 1");
+        let task1 = tokio::spawn(handle_connection(
+            srv1,
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+        ));
+        let mut attach1 = DaemonClient::from_stream(cli1)
+            .session_attach(&SessionAttachParams {
+                target: "shared".to_owned(),
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("attach client 1");
+        assert_eq!(attach1.info().session.id, sid);
+
+        // First frame must be Snapshot containing prior screen text.
+        match tokio::time::timeout(Duration::from_secs(2), attach1.next_event())
+            .await
+            .expect("snapshot 1 timeout")
+            .expect("snapshot 1 ok")
+        {
+            AttachEvent::Snapshot(snap) => {
+                assert_eq!(snap.session_id, sid);
+                assert!(
+                    String::from_utf8_lossy(&snap.data).contains("READY_IN_SNAPSHOT"),
+                    "snapshot 1 must contain prior output"
+                );
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        // Attach client #2 concurrently over UnixStream::pair().
+        let (srv2, cli2) = UnixStream::pair().expect("unix pair 2");
+        let task2 = tokio::spawn(handle_connection(
+            srv2,
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+        ));
+        let mut attach2 = DaemonClient::from_stream(cli2)
+            .session_attach(&SessionAttachParams {
+                target: "shared".to_owned(),
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("attach client 2");
+
+        match tokio::time::timeout(Duration::from_secs(2), attach2.next_event())
+            .await
+            .expect("snapshot 2 timeout")
+            .expect("snapshot 2 ok")
+        {
+            AttachEvent::Snapshot(snap) => {
+                assert!(String::from_utf8_lossy(&snap.data).contains("READY_IN_SNAPSHOT"));
+            }
+            other => panic!("expected Snapshot 2, got {other:?}"),
+        }
+
+        assert_eq!(
+            state
+                .sessions()
+                .attached_client_count("shared")
+                .expect("client count"),
+            2
+        );
+
+        // Broadcast live output chunk: BOTH clients must receive it.
+        state
+            .sessions()
+            .push_test_output("shared", b"BROADCAST_LIVE\r\n");
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), attach1.next_event())
+            .await
+            .expect("output 1 timeout")
+            .expect("output 1 ok");
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), attach2.next_event())
+            .await
+            .expect("output 2 timeout")
+            .expect("output 2 ok");
+        assert_eq!(ev1, AttachEvent::Output(b"BROADCAST_LIVE\r\n".to_vec()));
+        assert_eq!(ev2, AttachEvent::Output(b"BROADCAST_LIVE\r\n".to_vec()));
+
+        // Client #1 detaches cleanly -> server task exits and decrements attached_clients to 1.
+        drop(attach1);
+        task1.await.expect("task1 join");
+        assert_eq!(
+            state
+                .sessions()
+                .attached_client_count("shared")
+                .expect("client count after detach"),
+            1
+        );
+
+        // Push trailing output and immediately mark session exited -> client #2 drains output then gets Closed.
+        state.sessions().push_test_output("shared", b"BYE_TAIL\r\n");
+        state.sessions().mark_test_session_exited("shared", 0);
+
+        let mut saw_tail = false;
+        let mut saw_closed = false;
+        for _ in 0..4 {
+            match tokio::time::timeout(Duration::from_secs(2), attach2.next_event())
+                .await
+                .expect("exit drain timeout")
+                .expect("exit drain ok")
+            {
+                AttachEvent::Output(bytes) if bytes == b"BYE_TAIL\r\n" => saw_tail = true,
+                AttachEvent::Closed => {
+                    saw_closed = true;
+                    break;
+                }
+                other => panic!("unexpected attach2 event: {other:?}"),
+            }
+        }
+        assert!(
+            saw_tail,
+            "client #2 must receive trailing output before EOF"
+        );
+        assert!(saw_closed, "client #2 must receive clean Closed on exit");
+
+        drop(attach2);
+        task2.await.expect("task2 join");
+        assert_eq!(
+            state
+                .sessions()
+                .attached_client_count("shared")
+                .expect("client count after exit"),
+            0
+        );
+
+        // Attaching to an already-exited session returns Snapshot followed immediately by Closed.
+        let (srv3, cli3) = UnixStream::pair().expect("unix pair 3");
+        let task3 = tokio::spawn(handle_connection(
+            srv3,
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+        ));
+        let mut attach3 = DaemonClient::from_stream(cli3)
+            .session_attach(&SessionAttachParams {
+                target: "shared".to_owned(),
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("attach to exited session");
+        assert!(attach3.info().session.process.is_exited());
+        match tokio::time::timeout(Duration::from_secs(2), attach3.next_event())
+            .await
+            .expect("exited snapshot timeout")
+            .expect("exited snapshot ok")
+        {
+            AttachEvent::Snapshot(snap) => {
+                assert!(String::from_utf8_lossy(&snap.data).contains("BYE_TAIL"));
+            }
+            other => panic!("expected Snapshot on exited session, got {other:?}"),
+        }
+        let closed3 = tokio::time::timeout(Duration::from_secs(2), attach3.next_event())
+            .await
+            .expect("exited close timeout")
+            .expect("exited close ok");
+        assert_eq!(closed3, AttachEvent::Closed);
+
+        drop(attach3);
+        task3.await.expect("task3 join");
     }
 }
