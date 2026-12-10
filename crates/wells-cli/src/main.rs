@@ -1,4 +1,5 @@
 mod attach;
+mod hooks;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -243,6 +244,56 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Print, install, and verify coding-agent status hooks (e.g., Claude Code).
+    Hooks {
+        #[command(subcommand)]
+        action: HooksCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HooksCommand {
+    /// Print ready-to-use hook configuration JSON for a supported coding agent.
+    Print {
+        /// Coding agent preset (e.g., claude).
+        #[arg(value_enum)]
+        agent: hooks::AgentPreset,
+
+        /// Override the `wells` binary path embedded in generated hook commands.
+        #[arg(long, value_name = "PATH")]
+        wells_bin: Option<String>,
+    },
+
+    /// Safely merge `wells` hooks into a coding agent's settings file (atomic write + backup).
+    Install {
+        /// Coding agent preset (e.g., claude).
+        #[arg(value_enum)]
+        agent: hooks::AgentPreset,
+
+        /// Override the agent settings file path (defaults to ~/.claude/settings.json for claude).
+        #[arg(long, value_name = "PATH")]
+        settings_path: Option<PathBuf>,
+
+        /// Override the `wells` binary path embedded in generated hook commands.
+        #[arg(long, value_name = "PATH")]
+        wells_bin: Option<String>,
+
+        /// Preview merged settings without modifying any files on disk.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run an end-to-end self-check for PTY OSC 7501 and detached no-TTY `wells report` hooks.
+    Test {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -415,6 +466,21 @@ fn main() -> ExitCode {
         }) => run_client_command(cli.socket, autostart, move |paths| async move {
             handle_rm(paths, target, force, json).await
         }),
+        Some(Commands::Hooks { action }) => match action {
+            HooksCommand::Print { agent, wells_bin } => hooks::handle_hooks_print(agent, wells_bin),
+            HooksCommand::Install {
+                agent,
+                settings_path,
+                wells_bin,
+                dry_run,
+                json,
+            } => hooks::handle_hooks_install(agent, settings_path, wells_bin, dry_run, json),
+            HooksCommand::Test { json } => {
+                run_client_command(cli.socket, autostart, move |paths| async move {
+                    hooks::handle_hooks_test(paths, json).await
+                })
+            }
+        },
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",
@@ -2030,6 +2096,88 @@ mod tests {
 
         // Target is required.
         assert!(Cli::try_parse_from(["wells", "attach"]).is_err());
+    }
+
+    #[test]
+    fn parses_hooks_subcommands() {
+        let print_default =
+            Cli::try_parse_from(["wells", "hooks", "print", "claude"]).expect("parse hooks print");
+        assert!(matches!(
+            print_default.command,
+            Some(Commands::Hooks {
+                action: HooksCommand::Print {
+                    agent: hooks::AgentPreset::Claude,
+                    wells_bin: None,
+                }
+            })
+        ));
+
+        let print_custom = Cli::try_parse_from([
+            "wells",
+            "hooks",
+            "print",
+            "claude",
+            "--wells-bin",
+            "/usr/local/bin/wells",
+        ])
+        .expect("parse hooks print with --wells-bin");
+        assert!(matches!(
+            print_custom.command,
+            Some(Commands::Hooks {
+                action: HooksCommand::Print {
+                    agent: hooks::AgentPreset::Claude,
+                    wells_bin: Some(bin),
+                }
+            }) if bin == "/usr/local/bin/wells"
+        ));
+
+        let install = Cli::try_parse_from([
+            "wells",
+            "hooks",
+            "install",
+            "claude",
+            "--settings-path",
+            "/tmp/claude/settings.json",
+            "--wells-bin",
+            "/opt/wells",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("parse hooks install");
+        assert!(matches!(
+            install.command,
+            Some(Commands::Hooks {
+                action: HooksCommand::Install {
+                    agent: hooks::AgentPreset::Claude,
+                    settings_path: Some(path),
+                    wells_bin: Some(bin),
+                    dry_run: true,
+                    json: true,
+                }
+            }) if path == std::path::Path::new("/tmp/claude/settings.json") && bin == "/opt/wells"
+        ));
+
+        let test_default =
+            Cli::try_parse_from(["wells", "hooks", "test"]).expect("parse hooks test");
+        assert!(matches!(
+            test_default.command,
+            Some(Commands::Hooks {
+                action: HooksCommand::Test { json: false }
+            })
+        ));
+
+        let test_json = Cli::try_parse_from(["wells", "hooks", "test", "--json"])
+            .expect("parse hooks test --json");
+        assert!(matches!(
+            test_json.command,
+            Some(Commands::Hooks {
+                action: HooksCommand::Test { json: true }
+            })
+        ));
+
+        // Unknown agent preset is rejected by clap.
+        assert!(Cli::try_parse_from(["wells", "hooks", "print", "unknown-agent"]).is_err());
+        assert!(Cli::try_parse_from(["wells", "hooks", "install", "unknown-agent"]).is_err());
     }
 
     #[test]

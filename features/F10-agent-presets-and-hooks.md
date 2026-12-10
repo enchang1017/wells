@@ -1,7 +1,7 @@
 # F10 — Coding Agent Presets & Hook Installer
 
 - **Phase**: Phase 2 (macOS Polish)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F05, F06
 - **Crate**: `crates/wells-cli`
 
@@ -21,4 +21,4 @@ Make `wells` work seamlessly out-of-the-box with popular AI coding agents (Claud
   - Run `wells hooks install claude --settings-path <sandbox>/settings.json`, verify valid JSON and round-trip hook command execution against a live daemon.
 
 ## Definition of Done
-- [ ] Idempotent hook installer and end-to-end verification tests pass.
+- [x] Idempotent hook installer and end-to-end verification tests pass.
