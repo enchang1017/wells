@@ -1,7 +1,7 @@
 # F11 — Session Metadata Persistence & Safe Upgrade
 
 - **Phase**: Phase 2 (macOS Polish)
-- **Status**: `in_progress`
+- **Status**: `done`
 - **Dependencies**: F03, F06
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 

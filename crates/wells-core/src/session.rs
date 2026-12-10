@@ -19,6 +19,7 @@ use wells_protocol::{
     SessionWaitResult, WaitCondition,
 };
 
+use crate::error::CoreError;
 use crate::keys::encode_send_payload;
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
 use crate::persist::SessionStore;
@@ -122,6 +123,7 @@ struct SessionEntry {
     output_tx: broadcast::Sender<Vec<u8>>,
     attached_clients: Arc<AtomicUsize>,
     exit_persisted: Arc<AtomicBool>,
+    exit_persist_failed: AtomicBool,
     exit_notify: Arc<Notify>,
 }
 
@@ -150,6 +152,29 @@ impl SessionEntry {
         self.is_exited()
             && self.exit_persisted.load(Ordering::Acquire)
             && !is_process_group_alive(self.pgid)
+    }
+
+    fn commit_persisted_exit(
+        &self,
+        persist_result: Result<(), CoreError>,
+        exit_code: Option<i32>,
+        signal: Option<String>,
+        exited_at_ms: u64,
+    ) -> Result<(), CoreError> {
+        if let Err(err) = persist_result {
+            self.exit_persist_failed.store(true, Ordering::Release);
+            return Err(err);
+        }
+        self.exit_persisted.store(true, Ordering::Release);
+        self.exit_persist_failed.store(false, Ordering::Release);
+        if let Ok(mut state) = self.state.lock() {
+            state.process = ProcessState::Exited {
+                exit_code,
+                signal,
+                exited_at_ms,
+            };
+        }
+        Ok(())
     }
 
     /// Applies an OSC 7501 or `session.report` status transition uniformly:
@@ -206,20 +231,23 @@ struct EventSink {
 }
 
 impl EventSink {
-    fn persist_only(&self, event: &DaemonEvent) {
-        if let Some(store) = &self.store
-            && let Err(err) = store.record_event(event)
-        {
+    fn persist_only(&self, event: &DaemonEvent) -> Result<(), CoreError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if let Err(err) = store.record_event(event) {
             eprintln!(
                 "wells: failed to persist {} for session {}: {err}",
                 event.event_name(),
                 event.session_id()
             );
+            return Err(err);
         }
+        Ok(())
     }
 
     fn emit(&self, event: DaemonEvent) {
-        self.persist_only(&event);
+        let _ = self.persist_only(&event);
         let _ = self.tx.send(event);
     }
 }
@@ -411,6 +439,7 @@ impl SessionManager {
             output_tx,
             attached_clients,
             exit_persisted: Arc::new(AtomicBool::new(false)),
+            exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::clone(&exit_notify),
         });
 
@@ -533,16 +562,15 @@ impl SessionManager {
                 // Persist `SessionExited` strictly BEFORE flipping in-memory `Exited` state or
                 // broadcasting the event, so `wells server stop` (`shutdown_all`), `wells wait`,
                 // and `wells rm` never observe `Exited` before the record is durably on disk.
-                waiter_sink.persist_only(&exit_event);
-                waiter_entry.exit_persisted.store(true, Ordering::Release);
-                if let Ok(mut state) = waiter_entry.state.lock() {
-                    state.process = ProcessState::Exited {
-                        exit_code,
-                        signal,
-                        exited_at_ms,
-                    };
+                let committed = waiter_entry.commit_persisted_exit(
+                    waiter_sink.persist_only(&exit_event),
+                    exit_code,
+                    signal,
+                    exited_at_ms,
+                );
+                if committed.is_ok() {
+                    let _ = waiter_sink.tx.send(exit_event);
                 }
-                let _ = waiter_sink.tx.send(exit_event);
                 waiter_entry.exit_notify.notify_waiters();
             });
 
@@ -1050,7 +1078,7 @@ impl SessionManager {
     ///
     /// Sends `SIGTERM` to all live process groups concurrently, waits up to the grace window,
     /// and escalates any stubborn process groups to `SIGKILL` so zero orphan children survive.
-    pub async fn shutdown_all(&self, force: bool) {
+    pub async fn shutdown_all(&self, force: bool) -> Result<(), CoreError> {
         let active: Vec<Arc<SessionEntry>> = {
             let guard = self.sessions.lock().expect("sessions mutex poisoned");
             guard
@@ -1061,7 +1089,11 @@ impl SessionManager {
         };
 
         if active.is_empty() {
-            return;
+            return Ok(());
+        }
+
+        if any_exit_persist_failed(&active) {
+            return Err(CoreError::ExitNotPersisted);
         }
 
         if force {
@@ -1080,7 +1112,10 @@ impl SessionManager {
             let grace_deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACEFUL_MS);
             while Instant::now() < grace_deadline {
                 if active.iter().all(|entry| entry.is_fully_terminated()) {
-                    return;
+                    return Ok(());
+                }
+                if any_exit_persist_failed(&active) {
+                    return Err(CoreError::ExitNotPersisted);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -1095,10 +1130,18 @@ impl SessionManager {
         let kill_deadline = Instant::now() + SIGKILL_REAP_TIMEOUT;
         while Instant::now() < kill_deadline {
             if active.iter().all(|entry| entry.is_fully_terminated()) {
-                break;
+                return Ok(());
+            }
+            if any_exit_persist_failed(&active) {
+                return Err(CoreError::ExitNotPersisted);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        if any_exit_persist_failed(&active) {
+            return Err(CoreError::ExitNotPersisted);
+        }
+        Ok(())
     }
 
     fn lookup_entry(&self, target: &str) -> Result<Arc<SessionEntry>, JsonRpcError> {
@@ -1150,6 +1193,7 @@ impl SessionManager {
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_persisted: Arc::new(AtomicBool::new(already_exited)),
+            exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
         });
         self.sessions
@@ -1271,6 +1315,12 @@ pub fn resolve_target_in<'a>(
             prefix_matches.into_iter().map(|id| id.0).collect(),
         )),
     }
+}
+
+fn any_exit_persist_failed(entries: &[Arc<SessionEntry>]) -> bool {
+    entries.iter().any(|entry| {
+        entry.exit_persist_failed.load(Ordering::Acquire) && !entry.is_fully_terminated()
+    })
 }
 
 /// Returns `true` if any process in process group `pgid` still exists (`kill(-pgid, 0)`).
@@ -1518,6 +1568,7 @@ mod tests {
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_persisted: Arc::new(AtomicBool::new(true)),
+            exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -1592,6 +1643,7 @@ mod tests {
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_persisted: Arc::new(AtomicBool::new(true)),
+            exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -1707,6 +1759,7 @@ mod tests {
                 output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
                 attached_clients: Arc::new(AtomicUsize::new(0)),
                 exit_persisted: Arc::new(AtomicBool::new(false)),
+                exit_persist_failed: AtomicBool::new(false),
                 exit_notify: Arc::new(Notify::new()),
             });
             mgr.sessions.lock().expect("lock").insert(id, entry);
@@ -1831,6 +1884,7 @@ mod tests {
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
             exit_persisted: Arc::new(AtomicBool::new(already_exited)),
+            exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -2291,5 +2345,81 @@ mod tests {
         assert_eq!(mgr.attached_client_count("done-session").expect("count"), 1);
         drop(exited_attach);
         assert_eq!(mgr.attached_client_count("done-session").expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_exit_persist_leaves_exit_persisted_false() {
+        let tmp = crate::statefile::test_support::TempDir::new("exit-persist");
+        let (store, _) = SessionStore::open(tmp.path(), 1).expect("open store");
+        let id = SessionId::new("ab1200ee");
+        store
+            .record_event(&DaemonEvent::SessionSpawned {
+                session: SessionInfo {
+                    id: id.clone(),
+                    name: Some("persist-fail".to_owned()),
+                    command: vec!["/bin/true".to_owned()],
+                    cwd: "/tmp".to_owned(),
+                    cols: DEFAULT_COLS,
+                    rows: DEFAULT_ROWS,
+                    created_at_ms: 10,
+                    process: ProcessState::Running { pid: 4242 },
+                    status: AgentStatus {
+                        state: AgentState::Working,
+                        app: None,
+                        message: None,
+                        updated_at_ms: 10,
+                    },
+                },
+                timestamp_ms: 10,
+            })
+            .expect("spawn record");
+
+        let record = crate::persist::record_path(tmp.path(), &id).expect("record path");
+        std::fs::remove_file(&record).expect("remove record");
+        std::fs::create_dir_all(record.join("blocker")).expect("block rename");
+
+        let sink = EventSink {
+            tx: broadcast::channel(4).0,
+            store: Some(Arc::new(store)),
+        };
+        let exit_event = DaemonEvent::SessionExited {
+            session_id: id.clone(),
+            name: Some("persist-fail".to_owned()),
+            exit_code: Some(0),
+            signal: None,
+            timestamp_ms: 20,
+        };
+        let persist_result = sink.persist_only(&exit_event);
+        assert!(
+            persist_result.is_err(),
+            "replacing the record with a directory must make the exit write fail"
+        );
+
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-exit-persist.sock"));
+        insert_synthetic_session(
+            &mgr,
+            "ab1200ee",
+            Some("persist-fail"),
+            ProcessState::Running { pid: 4242 },
+            AgentState::Working,
+        );
+        let entry = mgr.lookup_entry("ab1200ee").expect("entry");
+        assert!(
+            entry
+                .commit_persisted_exit(persist_result, Some(0), None, 20)
+                .is_err()
+        );
+        assert!(
+            !entry.exit_persisted.load(Ordering::Acquire),
+            "a failed exit write must not be marked persisted"
+        );
+        assert!(entry.exit_persist_failed.load(Ordering::Acquire));
+        assert!(!entry.is_exited(), "session must stay running");
+        assert!(!entry.is_fully_terminated());
+
+        let shutdown = mgr.shutdown_all(false).await;
+        assert!(matches!(shutdown, Err(CoreError::ExitNotPersisted)));
+        assert!(!entry.exit_persisted.load(Ordering::Acquire));
+        assert!(!entry.is_exited());
     }
 }

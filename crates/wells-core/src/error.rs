@@ -164,6 +164,10 @@ pub enum CoreError {
         id: String,
     },
 
+    /// The child exited, but `SessionExited` was not written. The session stays running.
+    #[error("failed to persist session exit; leaving sessions running")]
+    ExitNotPersisted,
+
     /// Wire protocol encoding, decoding, or validation error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),

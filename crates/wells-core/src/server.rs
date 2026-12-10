@@ -145,6 +145,11 @@ impl DaemonState {
         let _ = self.shutdown_tx.send(true);
     }
 
+    fn cancel_shutdown(&self) {
+        self.shutdown_force.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(false);
+    }
+
     /// Parses and dispatches a single NDJSON frame according to JSON-RPC 2.0 rules.
     pub async fn dispatch_line(&self, line: &str) -> DispatchOutcome {
         self.dispatch_line_internal(line).await.0
@@ -525,30 +530,58 @@ impl DaemonServer {
         );
 
         loop {
-            tokio::select! {
-                biased;
-                changed = self.shutdown_rx.changed() => {
-                    if changed.is_err() || *self.shutdown_rx.borrow() {
-                        break;
+            let mut sender_dropped = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = self.shutdown_rx.changed() => {
+                        if changed.is_err() {
+                            sender_dropped = true;
+                            break;
+                        }
+                        if *self.shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = self.listener.accept() => {
+                        match accept_res {
+                            Ok((stream, _addr)) => {
+                                let state = Arc::clone(&self.state);
+                                let conn_shutdown = self.shutdown_rx.clone();
+                                active_tasks.spawn(async move {
+                                    handle_connection(stream, state, conn_shutdown).await;
+                                });
+                            }
+                            Err(err) => {
+                                eprintln!("wells-core: UnixListener accept error: {err}");
+                            }
+                        }
                     }
                 }
-                accept_res = self.listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _addr)) => {
-                            let state = Arc::clone(&self.state);
-                            let conn_shutdown = self.shutdown_rx.clone();
-                            active_tasks.spawn(async move {
-                                handle_connection(stream, state, conn_shutdown).await;
-                            });
-                        }
-                        Err(err) => {
-                            eprintln!("wells-core: UnixListener accept error: {err}");
-                        }
-                    }
+
+                while active_tasks.try_join_next().is_some() {}
+            }
+
+            if !sender_dropped {
+                let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+                    while active_tasks.join_next().await.is_some() {}
+                })
+                .await;
+                active_tasks.abort_all();
+
+                let force_shutdown = self.state.shutdown_force();
+                if let Err(err) = self.state.sessions().shutdown_all(force_shutdown).await {
+                    eprintln!("wells: {err}");
+                    self.state.cancel_shutdown();
+                    notification_task.abort();
+                    notification_task = self
+                        .notifications
+                        .spawn(self.state.sessions_arc(), self.shutdown_rx.clone());
+                    continue;
                 }
             }
 
-            while active_tasks.try_join_next().is_some() {}
+            break;
         }
 
         log_rotation_task.abort();
@@ -566,10 +599,6 @@ impl DaemonServer {
         {
             notification_task.abort();
         }
-
-        // Terminate all active managed session process groups cleanly so zero orphans survive.
-        let force_shutdown = self.state.shutdown_force();
-        self.state.sessions().shutdown_all(force_shutdown).await;
 
         // Explicit drop order: close listener before unlinking socket & PID files.
         let DaemonServer {
