@@ -23,10 +23,10 @@ pub use client::{
 pub use error::CoreError;
 pub use keys::{encode_named_key, encode_send_payload};
 pub use launchd::{
-    BootoutOutcome, DEFAULT_LAUNCHCTL_PATH, ENV_WELLS_LAUNCHCTL, InstallReport, LAUNCHD_LABEL,
-    LAUNCHD_PROGRAM_ARGS, Launchctl, UninstallReport, bootout_args, bootstrap_args,
-    default_plist_path, gui_domain, install_launch_agent, render_plist, service_target,
-    uninstall_launch_agent, xml_escape,
+    BootoutOutcome, DEFAULT_LAUNCHCTL_PATH, ENV_WELLS_LAUNCHCTL, InstallReport,
+    LAUNCHD_FALLBACK_PATH, LAUNCHD_LABEL, LAUNCHD_PROGRAM_ARGS, Launchctl, LaunchdEnv,
+    UninstallReport, bootout_args, bootstrap_args, default_plist_path, gui_domain,
+    install_launch_agent, render_plist, service_target, uninstall_launch_agent, xml_escape,
 };
 pub use logrotate::{
     DEFAULT_LOG_ROTATE_INTERVAL, DEFAULT_LOG_ROTATE_KEEP, DEFAULT_LOG_ROTATE_THRESHOLD_BYTES,

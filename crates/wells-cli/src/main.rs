@@ -372,6 +372,10 @@ enum ServerCommand {
         /// Explicit foreground flag (accepted for `launchd` compatibility).
         #[arg(long)]
         foreground: bool,
+
+        /// Started by the `launchd` LaunchAgent: exit 0 if another daemon already owns the socket.
+        #[arg(long, hide = true)]
+        launchd: bool,
     },
 }
 
@@ -640,7 +644,8 @@ fn run_server_command(socket_override: Option<PathBuf>, action: ServerCommand) -
             ServerCommand::Run {
                 daemonized,
                 foreground,
-            } => handle_server_run(paths, daemonized && !foreground).await,
+                launchd,
+            } => handle_server_run(paths, daemonized && !foreground, launchd).await,
             ServerCommand::InstallLaunchd {
                 plist_path,
                 dry_run,
@@ -1266,7 +1271,7 @@ async fn handle_server_start(
     }
 }
 
-async fn handle_server_run(paths: RuntimePaths, ignore_sighup: bool) -> ExitCode {
+async fn handle_server_run(paths: RuntimePaths, ignore_sighup: bool, launchd: bool) -> ExitCode {
     let server = match DaemonServer::bind(paths).await {
         Ok(server) => server,
         Err(CoreError::DaemonAlreadyRunning { socket_path, pid }) => {
@@ -1277,7 +1282,11 @@ async fn handle_server_run(paths: RuntimePaths, ignore_sighup: bool) -> ExitCode
                 ),
                 None => eprintln!("wells daemon already running on {}", socket_path.display()),
             }
-            return ExitCode::FAILURE;
+            return if launchd {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
         Err(err) => {
             eprintln!("error: {err}");
@@ -1698,7 +1707,8 @@ mod tests {
             Some(Commands::Server {
                 action: ServerCommand::Run {
                     daemonized: true,
-                    foreground: false
+                    foreground: false,
+                    launchd: false
                 }
             })
         ));
@@ -1742,6 +1752,20 @@ mod tests {
             }
             other => panic!("unexpected parse: {other:?}"),
         }
+
+        let launchd_run =
+            Cli::try_parse_from(std::iter::once("wells").chain(wells_core::LAUNCHD_PROGRAM_ARGS))
+                .expect("plist ProgramArguments must parse");
+        assert!(matches!(
+            launchd_run.command,
+            Some(Commands::Server {
+                action: ServerCommand::Run {
+                    daemonized: false,
+                    foreground: true,
+                    launchd: true
+                }
+            })
+        ));
 
         let uninstall =
             Cli::try_parse_from(["wells", "server", "uninstall-launchd"]).expect("uninstall");

@@ -19,7 +19,14 @@ pub const ENV_WELLS_LAUNCHCTL: &str = "WELLS_LAUNCHCTL";
 pub const DEFAULT_LAUNCHCTL_PATH: &str = "/bin/launchctl";
 
 /// Arguments appended after the `wells` executable in `ProgramArguments`.
-pub const LAUNCHD_PROGRAM_ARGS: [&str; 3] = ["server", "run", "--foreground"];
+pub const LAUNCHD_PROGRAM_ARGS: [&str; 4] = ["server", "run", "--foreground", "--launchd"];
+
+/// `PATH` written into the plist when the installing process has no usable `PATH`.
+pub const LAUNCHD_FALLBACK_PATH: &str =
+    "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+const ENV_PATH: &str = "PATH";
+const ENV_LOCALE_KEYS: [&str; 3] = ["LANG", "LC_ALL", "LC_CTYPE"];
 
 const LAUNCHD_PROCESS_TYPE: &str = "Background";
 const PLIST_FILE_MODE: u32 = 0o644;
@@ -74,15 +81,61 @@ fn program_arguments_entry(exe_path: &Path) -> String {
     format!("\t<key>ProgramArguments</key>\n\t<array>\n{items}\t</array>\n")
 }
 
-fn environment_entry(paths: &RuntimePaths) -> String {
-    let vars = [
+/// Login-session environment captured at install time and forwarded to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchdEnv {
+    /// `PATH` for the daemon and the sessions it spawns.
+    pub path: String,
+    /// Locale variables (`LANG`, `LC_ALL`, `LC_CTYPE`) that were set and non-blank.
+    pub locale: Vec<(String, String)>,
+}
+
+impl LaunchdEnv {
+    /// Captures `PATH` and locale variables from an environment lookup.
+    pub fn from_lookup<F>(get_env: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_blank = |key: &str| get_env(key).filter(|v| !v.trim().is_empty());
+        let locale = ENV_LOCALE_KEYS
+            .iter()
+            .filter_map(|key| non_blank(key).map(|value| ((*key).to_owned(), value)))
+            .collect();
+        Self {
+            path: non_blank(ENV_PATH).unwrap_or_else(|| LAUNCHD_FALLBACK_PATH.to_owned()),
+            locale,
+        }
+    }
+
+    /// Captures `PATH` and locale variables from the current process environment.
+    pub fn capture() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+}
+
+fn environment_vars(paths: &RuntimePaths, env: &LaunchdEnv) -> Vec<(String, String)> {
+    let wells = [
         (ENV_WELLS_LOG_DIR, &paths.log_dir),
         (ENV_WELLS_SOCKET, &paths.socket_path),
         (ENV_WELLS_STATE_DIR, &paths.state_dir),
-    ];
-    let items: String = vars
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), path_str(value)));
+    let mut vars: Vec<(String, String)> = env
+        .locale
         .iter()
-        .map(|(key, value)| string_entry("\t\t", key, &path_str(value)))
+        .cloned()
+        .chain(std::iter::once((ENV_PATH.to_owned(), env.path.clone())))
+        .chain(wells)
+        .collect();
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    vars
+}
+
+fn environment_entry(paths: &RuntimePaths, env: &LaunchdEnv) -> String {
+    let items: String = environment_vars(paths, env)
+        .iter()
+        .map(|(key, value)| string_entry("\t\t", key, value))
         .collect();
     format!("\t<key>EnvironmentVariables</key>\n\t<dict>\n{items}\t</dict>\n")
 }
@@ -94,8 +147,8 @@ const KEEP_ALIVE_ENTRY: &str = concat!(
     "\t</dict>\n",
 );
 
-/// Renders the LaunchAgent property list XML for `exe_path` and the resolved runtime paths.
-pub fn render_plist(exe_path: &Path, paths: &RuntimePaths) -> String {
+/// Renders the LaunchAgent property list XML for `exe_path`, runtime paths, and captured env.
+pub fn render_plist(exe_path: &Path, paths: &RuntimePaths, env: &LaunchdEnv) -> String {
     let log_path = path_str(&paths.daemon_log_path());
     [
         PLIST_HEADER.to_owned(),
@@ -103,7 +156,7 @@ pub fn render_plist(exe_path: &Path, paths: &RuntimePaths) -> String {
         program_arguments_entry(exe_path),
         KEEP_ALIVE_ENTRY.to_owned(),
         string_entry("\t", "ProcessType", LAUNCHD_PROCESS_TYPE),
-        environment_entry(paths),
+        environment_entry(paths, env),
         string_entry("\t", "StandardOutPath", &log_path),
         string_entry("\t", "StandardErrorPath", &log_path),
         PLIST_FOOTER.to_owned(),
@@ -348,8 +401,28 @@ mod tests {
         }
     }
 
+    fn sample_env() -> LaunchdEnv {
+        LaunchdEnv {
+            path: "/opt/homebrew/bin:/usr/bin:/bin".to_owned(),
+            locale: vec![("LANG".to_owned(), "en_US.UTF-8".to_owned())],
+        }
+    }
+
     fn sample_plist() -> String {
-        render_plist(Path::new("/opt/wells/bin/wells"), &sample_paths())
+        render_plist(
+            Path::new("/opt/wells/bin/wells"),
+            &sample_paths(),
+            &sample_env(),
+        )
+    }
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
     }
 
     #[test]
@@ -398,6 +471,7 @@ mod tests {
             "\t\t<string>server</string>\n",
             "\t\t<string>run</string>\n",
             "\t\t<string>--foreground</string>\n",
+            "\t\t<string>--launchd</string>\n",
             "\t</array>\n",
         );
         assert!(sample_plist().contains(expected));
@@ -418,6 +492,8 @@ mod tests {
         let plist = sample_plist();
         let expected = concat!(
             "\t<key>EnvironmentVariables</key>\n\t<dict>\n",
+            "\t\t<key>LANG</key>\n\t\t<string>en_US.UTF-8</string>\n",
+            "\t\t<key>PATH</key>\n\t\t<string>/opt/homebrew/bin:/usr/bin:/bin</string>\n",
             "\t\t<key>WELLS_LOG_DIR</key>\n\t\t<string>/Users/alice/Library/Logs/wells</string>\n",
             "\t\t<key>WELLS_SOCKET</key>\n\t\t<string>/tmp/wells-501/daemon.sock</string>\n",
             "\t\t<key>WELLS_STATE_DIR</key>\n",
@@ -447,13 +523,64 @@ mod tests {
             state_dir: PathBuf::from("/tmp/<state>"),
             log_dir: PathBuf::from("/tmp/\"logs'"),
         };
-        let plist = render_plist(Path::new("/opt/we<ll>s & co/wells"), &paths);
+        let env = LaunchdEnv {
+            path: "/a&b:<bin>".to_owned(),
+            locale: vec![("LC_ALL".to_owned(), "\"x'y\"".to_owned())],
+        };
+        let plist = render_plist(Path::new("/opt/we<ll>s & co/wells"), &paths, &env);
+        assert!(plist.contains("<string>/a&amp;b:&lt;bin&gt;</string>"));
+        assert!(plist.contains("<string>&quot;x&apos;y&quot;</string>"));
         assert!(plist.contains("<string>/opt/we&lt;ll&gt;s &amp; co/wells</string>"));
         assert!(plist.contains("<string>/tmp/a&amp;b/d.sock</string>"));
         assert!(plist.contains("<string>/tmp/&lt;state&gt;</string>"));
         assert!(plist.contains("<string>/tmp/&quot;logs&apos;/daemon.log</string>"));
         assert!(!plist.contains("a&b"));
         assert!(!plist.contains("<state>"));
+    }
+
+    #[test]
+    fn launchd_env_captures_present_path_and_locale_vars() {
+        let env = LaunchdEnv::from_lookup(lookup(&[
+            ("PATH", "/custom/bin:/usr/bin"),
+            ("LANG", "zh_TW.UTF-8"),
+            ("LC_ALL", "C"),
+            ("LC_CTYPE", "UTF-8"),
+            ("HOME", "/Users/alice"),
+        ]));
+        assert_eq!(env.path, "/custom/bin:/usr/bin");
+        assert_eq!(
+            env.locale,
+            vec![
+                ("LANG".to_owned(), "zh_TW.UTF-8".to_owned()),
+                ("LC_ALL".to_owned(), "C".to_owned()),
+                ("LC_CTYPE".to_owned(), "UTF-8".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn launchd_env_falls_back_when_path_absent_or_blank() {
+        let absent = LaunchdEnv::from_lookup(lookup(&[]));
+        assert_eq!(absent.path, LAUNCHD_FALLBACK_PATH);
+        assert!(absent.locale.is_empty());
+        let blank = LaunchdEnv::from_lookup(lookup(&[("PATH", "  "), ("LANG", "")]));
+        assert_eq!(blank.path, LAUNCHD_FALLBACK_PATH);
+        assert!(blank.locale.is_empty());
+        assert_eq!(
+            LAUNCHD_FALLBACK_PATH,
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+
+    #[test]
+    fn plist_writes_fallback_path_and_omits_unset_locale() {
+        let env = LaunchdEnv::from_lookup(lookup(&[]));
+        let plist = render_plist(Path::new("/w"), &sample_paths(), &env);
+        assert!(plist.contains(&format!(
+            "<key>PATH</key>\n\t\t<string>{LAUNCHD_FALLBACK_PATH}</string>"
+        )));
+        assert!(!plist.contains("<key>LANG</key>"));
+        assert!(!plist.contains("<key>LC_ALL</key>"));
     }
 
     #[test]

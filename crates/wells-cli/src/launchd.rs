@@ -3,9 +3,9 @@ use std::process::ExitCode;
 
 use serde_json::{Value, json};
 use wells_core::{
-    BootoutOutcome, DEFAULT_LAUNCHCTL_PATH, LAUNCHD_LABEL, Launchctl, RuntimePaths, bootout_args,
-    bootstrap_args, current_uid, default_plist_path, gui_domain, install_launch_agent,
-    render_plist, uninstall_launch_agent,
+    BootoutOutcome, DEFAULT_LAUNCHCTL_PATH, LAUNCHD_LABEL, Launchctl, LaunchdEnv, RuntimePaths,
+    bootout_args, bootstrap_args, current_uid, default_plist_path, gui_domain,
+    install_launch_agent, render_plist, uninstall_launch_agent,
 };
 
 fn resolve_plist_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -59,7 +59,7 @@ fn build_install_plan(
         launchctl_command_line(&launchctl, &bootstrap_args(uid, &plist_path)),
     ];
     Ok(InstallPlan {
-        plist_xml: render_plist(&exe_path, paths),
+        plist_xml: render_plist(&exe_path, paths, &LaunchdEnv::capture()),
         launchctl,
         uid,
         plist_path,
