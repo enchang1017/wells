@@ -14,8 +14,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use wells_protocol::{
     JsonRpcMessage, JsonRpcRequest, ServerPingParams, ServerPingResult, ServerShutdownParams,
-    ServerShutdownResult, ServerStatusParams, ServerStatusResult, decode_ndjson_line,
-    encode_ndjson_line, method,
+    ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionGetParams,
+    SessionGetResult, SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
+    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
+    SessionSpawnParams, SessionSpawnResult, decode_ndjson_line, encode_ndjson_line, method,
 };
 
 use crate::error::CoreError;
@@ -142,6 +144,60 @@ impl DaemonClient {
     pub async fn shutdown(&mut self, force: bool) -> Result<ServerShutdownResult, CoreError> {
         self.call(method::SERVER_SHUTDOWN, &ServerShutdownParams { force })
             .await
+    }
+
+    /// Invokes `session.spawn`.
+    pub async fn session_spawn(
+        &mut self,
+        params: &SessionSpawnParams,
+    ) -> Result<SessionSpawnResult, CoreError> {
+        self.call(method::SESSION_SPAWN, params).await
+    }
+
+    /// Invokes `session.list`.
+    pub async fn session_list(
+        &mut self,
+        params: &SessionListParams,
+    ) -> Result<SessionListResult, CoreError> {
+        self.call(method::SESSION_LIST, params).await
+    }
+
+    /// Invokes `session.get`.
+    pub async fn session_get(
+        &mut self,
+        target: impl Into<String>,
+    ) -> Result<SessionGetResult, CoreError> {
+        self.call(
+            method::SESSION_GET,
+            &SessionGetParams {
+                target: target.into(),
+            },
+        )
+        .await
+    }
+
+    /// Invokes `session.read`.
+    pub async fn session_read(
+        &mut self,
+        params: &SessionReadParams,
+    ) -> Result<SessionReadResult, CoreError> {
+        self.call(method::SESSION_READ, params).await
+    }
+
+    /// Invokes `session.kill`.
+    pub async fn session_kill(
+        &mut self,
+        params: &SessionKillParams,
+    ) -> Result<SessionKillResult, CoreError> {
+        self.call(method::SESSION_KILL, params).await
+    }
+
+    /// Invokes `session.remove`.
+    pub async fn session_remove(
+        &mut self,
+        params: &SessionRemoveParams,
+    ) -> Result<SessionRemoveResult, CoreError> {
+        self.call(method::SESSION_REMOVE, params).await
     }
 }
 
