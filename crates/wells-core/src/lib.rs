@@ -2,4 +2,24 @@
 //!
 //! Features are tracked in `features/F02-*.md` through `features/F11-*.md`.
 
+pub mod client;
+pub mod error;
+pub mod paths;
+pub mod pid;
+pub mod server;
+
+pub use client::{
+    DEFAULT_RPC_TIMEOUT, DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient, StopOutcome,
+    ensure_running, probe_daemon, spawn_detached_daemon, stop_daemon,
+};
+pub use error::CoreError;
+pub use paths::{
+    ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, MACOS_SUN_PATH_LIMIT, RuntimePaths,
+    current_uid, default_socket_path_for_uid, pid_path_for_socket, validate_socket_path,
+};
+pub use pid::{
+    PidStatus, classify_pid_content, inspect_pid_file, is_process_alive, read_pid_file,
+    remove_pid_file, remove_pid_file_if_matches, write_pid_file,
+};
+pub use server::{DaemonServer, DaemonState, DispatchOutcome, ShutdownHandle};
 pub use wells_protocol::PROTOCOL_VERSION;

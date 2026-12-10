@@ -1,0 +1,134 @@
+//! Error types returned by `wells-core` daemon, path resolution, and IPC client APIs.
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+use wells_protocol::{JsonRpcError, ProtocolError};
+
+/// Errors produced by `wells-core` runtime, daemon server, and IPC client operations.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    /// Unix Domain Socket path is empty or malformed.
+    #[error("invalid Unix socket path {path:?}: {reason}")]
+    InvalidSocketPath {
+        /// The rejected socket path.
+        path: PathBuf,
+        /// Explanation of why the path is invalid.
+        reason: String,
+    },
+
+    /// Unix Domain Socket path exceeds macOS `sockaddr_un.sun_path` limit (104 bytes incl. NUL).
+    #[error(
+        "Unix socket path {path:?} is {len} bytes (plus NUL), exceeding macOS limit of {limit} bytes"
+    )]
+    SocketPathTooLong {
+        /// The rejected socket path.
+        path: PathBuf,
+        /// Byte length of the path (excluding NUL).
+        len: usize,
+        /// Platform `sun_path` limit (104 bytes on macOS).
+        limit: usize,
+    },
+
+    /// A live daemon is already bound and responsive on the target Unix socket.
+    #[error("wells daemon is already running on {socket_path:?}{}", format_optional_pid(*pid))]
+    DaemonAlreadyRunning {
+        /// Active Unix socket path.
+        socket_path: PathBuf,
+        /// PID of the running daemon if reported.
+        pid: Option<u32>,
+    },
+
+    /// Target Unix socket is unreachable (daemon is not running).
+    #[error("wells daemon is not running (socket: {socket_path:?})")]
+    DaemonNotRunning {
+        /// Target Unix socket path.
+        socket_path: PathBuf,
+    },
+
+    /// Socket exists and refuses connections, but the recorded PID is still alive.
+    #[error("refusing to unlink socket {socket_path:?}: recorded PID {pid} is still alive")]
+    StaleSocketUnsafe {
+        /// Path of the conflicting socket file.
+        socket_path: PathBuf,
+        /// Alive PID recorded in the PID file.
+        pid: u32,
+    },
+
+    /// Detached daemon process exited before becoming ready to answer RPC pings.
+    #[error(
+        "detached daemon exited early ({status}) before becoming ready; check log: {log_path:?}"
+    )]
+    DaemonExitedEarly {
+        /// Exit status string of the child process.
+        status: String,
+        /// Path to the daemon log file.
+        log_path: PathBuf,
+    },
+
+    /// Detached daemon did not answer `server.ping` within the startup timeout.
+    #[error(
+        "timed out after {timeout_ms}ms waiting for daemon on {socket_path:?}; check log: {log_path:?}"
+    )]
+    DaemonStartTimeout {
+        /// Target Unix socket path.
+        socket_path: PathBuf,
+        /// Timeout duration in milliseconds.
+        timeout_ms: u64,
+        /// Path to the daemon log file.
+        log_path: PathBuf,
+    },
+
+    /// Daemon did not complete graceful shutdown before the stop timeout elapsed.
+    #[error("timed out after {timeout_ms}ms waiting for daemon on {socket_path:?} to stop")]
+    DaemonStopTimeout {
+        /// Target Unix socket path.
+        socket_path: PathBuf,
+        /// Timeout duration in milliseconds.
+        timeout_ms: u64,
+    },
+
+    /// Timed out waiting for an RPC response over the Unix socket.
+    #[error("RPC call {method:?} timed out after {timeout_ms}ms")]
+    RpcTimeout {
+        /// Method name that timed out.
+        method: String,
+        /// Timeout duration in milliseconds.
+        timeout_ms: u64,
+    },
+
+    /// Connection closed before a complete RPC response was received.
+    #[error("Unix socket connection closed unexpectedly while awaiting response for {method:?}")]
+    ConnectionClosed {
+        /// Method name in flight when EOF occurred.
+        method: String,
+    },
+
+    /// Server returned a structured JSON-RPC 2.0 error response.
+    #[error("JSON-RPC error ({}): {}", .0.code, .0.message)]
+    RpcError(JsonRpcError),
+
+    /// PID file contained invalid or unparseable contents.
+    #[error("invalid PID file {path:?}: {detail}")]
+    InvalidPidFile {
+        /// Path to the corrupt PID file.
+        path: PathBuf,
+        /// Reason parsing failed.
+        detail: String,
+    },
+
+    /// Wire protocol encoding, decoding, or validation error.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+
+    /// Underlying OS I/O error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+fn format_optional_pid(pid: Option<u32>) -> String {
+    match pid {
+        Some(p) => format!(" (pid {p})"),
+        None => String::new(),
+    }
+}

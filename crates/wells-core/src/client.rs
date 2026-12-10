@@ -1,0 +1,361 @@
+//! Async Unix Domain Socket JSON-RPC 2.0 client and macOS detached daemon lifecycle helpers.
+
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use wells_protocol::{
+    JsonRpcMessage, JsonRpcRequest, ServerPingParams, ServerPingResult, ServerShutdownParams,
+    ServerShutdownResult, ServerStatusParams, ServerStatusResult, decode_ndjson_line,
+    encode_ndjson_line, method,
+};
+
+use crate::error::CoreError;
+use crate::paths::{
+    ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, RuntimePaths, validate_socket_path,
+};
+use crate::pid::{PidStatus, inspect_pid_file, is_process_alive, remove_pid_file};
+
+/// Default timeout for individual JSON-RPC requests over the local Unix socket.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout while waiting for a freshly spawned detached daemon to answer `server.ping`.
+pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout while waiting for a stopping daemon to unlink its socket and exit.
+pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result of a `stop_daemon` invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StopOutcome {
+    /// `true` if a running daemon was stopped during this call.
+    pub stopped: bool,
+    /// `true` if a daemon was running when stop was requested.
+    pub was_running: bool,
+    /// PID of the daemon that was stopped, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Target socket path.
+    pub socket_path: String,
+}
+
+/// Async NDJSON JSON-RPC 2.0 client connected to `wells-core` over a Unix Domain Socket.
+pub struct DaemonClient {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: u64,
+    timeout: Duration,
+}
+
+impl DaemonClient {
+    /// Connects to an active `wells-core` Unix Domain Socket.
+    pub async fn connect(socket_path: &Path) -> Result<Self, CoreError> {
+        validate_socket_path(socket_path)?;
+        let stream = UnixStream::connect(socket_path).await.map_err(|err| {
+            if is_socket_unreachable_error(&err) {
+                CoreError::DaemonNotRunning {
+                    socket_path: socket_path.to_path_buf(),
+                }
+            } else {
+                CoreError::Io(err)
+            }
+        })?;
+
+        let (read_half, write_half) = stream.into_split();
+        Ok(Self {
+            reader: BufReader::new(read_half),
+            writer: write_half,
+            next_id: 0,
+            timeout: DEFAULT_RPC_TIMEOUT,
+        })
+    }
+
+    /// Configures the per-request response timeout for this client.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sends a typed JSON-RPC 2.0 request and awaits the matching typed response.
+    pub async fn call<P, R>(&mut self, rpc_method: &str, params: &P) -> Result<R, CoreError>
+    where
+        P: Serialize,
+        R: DeserializeOwned,
+    {
+        self.next_id += 1;
+        let id = self.next_id;
+
+        let req = JsonRpcRequest::typed(id, rpc_method, params)?;
+        let frame = encode_ndjson_line(&req)?;
+        self.writer.write_all(frame.as_bytes()).await?;
+        self.writer.flush().await?;
+
+        let mut line = String::new();
+        let bytes_read = tokio::time::timeout(self.timeout, self.reader.read_line(&mut line))
+            .await
+            .map_err(|_| CoreError::RpcTimeout {
+                method: rpc_method.to_owned(),
+                timeout_ms: self.timeout.as_millis() as u64,
+            })??;
+
+        if bytes_read == 0 {
+            return Err(CoreError::ConnectionClosed {
+                method: rpc_method.to_owned(),
+            });
+        }
+
+        match decode_ndjson_line(&line)? {
+            JsonRpcMessage::Response(resp) => {
+                if let Some(err) = resp.error {
+                    return Err(CoreError::RpcError(err));
+                }
+                Ok(resp.parse_result()?)
+            }
+            JsonRpcMessage::Request(_) | JsonRpcMessage::Notification(_) => Err(
+                CoreError::Protocol(wells_protocol::ProtocolError::InvalidRequest(
+                    "expected JSON-RPC response frame from daemon".to_owned(),
+                )),
+            ),
+        }
+    }
+
+    /// Invokes `server.ping`.
+    pub async fn ping(&mut self) -> Result<ServerPingResult, CoreError> {
+        self.call(method::SERVER_PING, &ServerPingParams {}).await
+    }
+
+    /// Invokes `server.status`.
+    pub async fn status(&mut self) -> Result<ServerStatusResult, CoreError> {
+        self.call(method::SERVER_STATUS, &ServerStatusParams {})
+            .await
+    }
+
+    /// Invokes `server.shutdown`.
+    pub async fn shutdown(&mut self, force: bool) -> Result<ServerShutdownResult, CoreError> {
+        self.call(method::SERVER_SHUTDOWN, &ServerShutdownParams { force })
+            .await
+    }
+}
+
+/// Probes whether a live daemon is serving `socket_path` and returns its status if reachable.
+pub async fn probe_daemon(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Result<Option<ServerStatusResult>, CoreError> {
+    let mut client = match DaemonClient::connect(socket_path).await {
+        Ok(client) => client.with_timeout(timeout),
+        Err(CoreError::DaemonNotRunning { .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    match client.status().await {
+        Ok(status) => Ok(Some(status)),
+        Err(CoreError::ConnectionClosed { .. } | CoreError::Io(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Probes whether a live daemon answers `server.ping` on `socket_path`.
+pub(crate) async fn probe_ping(socket_path: &Path, timeout: Duration) -> bool {
+    let Ok(client) = DaemonClient::connect(socket_path).await else {
+        return false;
+    };
+    let mut client = client.with_timeout(timeout);
+    matches!(client.ping().await, Ok(res) if res.pong)
+}
+
+/// Spawns `exe_path server run --daemonized` detached on macOS without calling `fork()` in Tokio.
+///
+/// Uses `Command::new(exe_path)` with `process_group(0)` (`posix_spawn` on macOS), redirects
+/// stdin to `/dev/null` and stdout/stderr to `<log_dir>/daemon.log`, and polls `server.ping`
+/// until the daemon is ready or `timeout` elapses.
+pub async fn spawn_detached_daemon(
+    exe_path: &Path,
+    paths: &RuntimePaths,
+    socket_override: Option<&Path>,
+    timeout: Duration,
+) -> Result<ServerStatusResult, CoreError> {
+    paths.ensure_dirs()?;
+
+    let log_path = paths.daemon_log_path();
+    let stdout_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let stderr_log = stdout_log.try_clone()?;
+
+    let mut cmd = Command::new(exe_path);
+    if let Some(sock) = socket_override {
+        cmd.arg("--socket").arg(sock);
+    }
+    cmd.args(["server", "run", "--daemonized"]);
+    cmd.env(ENV_WELLS_SOCKET, &paths.socket_path);
+    cmd.env(ENV_WELLS_STATE_DIR, &paths.state_dir);
+    cmd.env(ENV_WELLS_LOG_DIR, &paths.log_dir);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::from(stdout_log));
+    cmd.stderr(Stdio::from(stderr_log));
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let Ok(client) = DaemonClient::connect(&paths.socket_path).await {
+            let mut client = client.with_timeout(Duration::from_millis(500));
+            if let Ok(ping) = client.ping().await
+                && ping.pong
+                && let Ok(status) = client.status().await
+            {
+                // Leave the detached child running in its own process group.
+                drop(child);
+                return Ok(status);
+            }
+        }
+
+        if let Some(exit_status) = child.try_wait()? {
+            // Another concurrent `server start` may have won the bind race.
+            if let Some(status) =
+                probe_daemon(&paths.socket_path, Duration::from_millis(500)).await?
+            {
+                return Ok(status);
+            }
+            return Err(CoreError::DaemonExitedEarly {
+                status: exit_status.to_string(),
+                log_path,
+            });
+        }
+
+        if Instant::now() >= deadline {
+            return Err(CoreError::DaemonStartTimeout {
+                socket_path: paths.socket_path.clone(),
+                timeout_ms: timeout.as_millis() as u64,
+                log_path,
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Ensures a daemon is running on `paths.socket_path` (idempotent).
+///
+/// If a live daemon already responds to `server.status`, returns its status immediately.
+/// Otherwise spawns a detached daemon when `autostart` is `true`, or returns
+/// [`CoreError::DaemonNotRunning`] when `autostart` is `false`.
+pub async fn ensure_running(
+    exe_path: &Path,
+    paths: &RuntimePaths,
+    socket_override: Option<&Path>,
+    autostart: bool,
+) -> Result<ServerStatusResult, CoreError> {
+    if let Some(status) = probe_daemon(&paths.socket_path, Duration::from_millis(500)).await? {
+        return Ok(status);
+    }
+
+    if !autostart {
+        return Err(CoreError::DaemonNotRunning {
+            socket_path: paths.socket_path.clone(),
+        });
+    }
+
+    spawn_detached_daemon(exe_path, paths, socket_override, DEFAULT_START_TIMEOUT).await
+}
+
+/// Gracefully stops the daemon at `paths.socket_path` and waits for exit + socket/PID cleanup.
+///
+/// If no daemon is running, cleans up any dead stale socket/PID files and returns
+/// `StopOutcome { stopped: false, was_running: false, .. }`.
+pub async fn stop_daemon(
+    paths: &RuntimePaths,
+    force: bool,
+    timeout: Duration,
+) -> Result<StopOutcome, CoreError> {
+    let socket_display = paths.socket_path.to_string_lossy().into_owned();
+
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client.with_timeout(timeout),
+        Err(CoreError::DaemonNotRunning { .. }) => {
+            cleanup_dead_stale_files(paths)?;
+            return Ok(StopOutcome {
+                stopped: false,
+                was_running: false,
+                pid: None,
+                socket_path: socket_display,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let pid = client.status().await.ok().map(|s| s.pid);
+    let _ = client.shutdown(force).await?;
+    drop(client);
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let socket_gone = fs::symlink_metadata(&paths.socket_path).is_err();
+        let pid_file_gone = fs::symlink_metadata(&paths.pid_path).is_err();
+        let process_gone = pid.is_none_or(|p| !is_process_alive(p));
+
+        if socket_gone && pid_file_gone && process_gone {
+            return Ok(StopOutcome {
+                stopped: true,
+                was_running: true,
+                pid,
+                socket_path: socket_display,
+            });
+        }
+
+        if Instant::now() >= deadline {
+            return Err(CoreError::DaemonStopTimeout {
+                socket_path: paths.socket_path.clone(),
+                timeout_ms: timeout.as_millis() as u64,
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn cleanup_dead_stale_files(paths: &RuntimePaths) -> Result<(), CoreError> {
+    let socket_exists = fs::symlink_metadata(&paths.socket_path).is_ok();
+    let pid_exists = fs::symlink_metadata(&paths.pid_path).is_ok();
+    if !socket_exists && !pid_exists {
+        return Ok(());
+    }
+
+    match inspect_pid_file(&paths.pid_path)? {
+        PidStatus::Alive(_) => Ok(()),
+        PidStatus::Missing | PidStatus::Dead(_) | PidStatus::Corrupt => {
+            if socket_exists {
+                match fs::remove_file(&paths.socket_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(CoreError::Io(err)),
+                }
+            }
+            if pid_exists {
+                remove_pid_file(&paths.pid_path)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_socket_unreachable_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSOCK | libc::EPROTOTYPE | libc::ECONNREFUSED | libc::ENOENT)
+    )
+}
