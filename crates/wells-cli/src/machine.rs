@@ -1,17 +1,22 @@
 //! CLI handlers for `wells machine` (add / ls / rm / connect), federated `wells ls`,
 //! and `machine:session` routing (F14).
 
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Subcommand;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 use wells_core::{
-    DEFAULT_HEALTH_POLL_INTERVAL, FederatedSession, MachineConfig, MachineRegistry, MachineStatus,
-    MachineTunnelHandle, ReconnectBackoff, ResolvedMachineTarget, RuntimePaths, SshForwardSpec,
-    default_local_socket_for_alias, ensure_running, list_federated_sessions,
-    machines_registry_path, probe_machine_status, resolve_socket_for_target,
+    DEFAULT_TUNNEL_ENSURE_TIMEOUT, FederatedSession, MachineConfig, MachineHealth, MachineRegistry,
+    MachineStatus, MachineTunnelHandle, PidStatus, ResolvedMachineTarget, RuntimePaths,
+    SshForwardSpec, default_local_socket_for_alias, ensure_machine_tunnel, ensure_running,
+    inspect_pid_file, list_federated_sessions, machines_registry_path, probe_machine_status,
+    remove_pid_file_if_matches, resolve_socket_for_target, stop_machine_tunnel,
+    tunnel_backoff_from_env, tunnel_connect_timeout_from_env, tunnel_health_interval_from_env,
+    tunnel_pid_path, validate_local_socket_not_reserved, write_pid_file,
 };
 use wells_protocol::ProcessState;
 
@@ -60,10 +65,14 @@ pub enum MachineCommand {
         json: bool,
     },
 
-    /// Run a foreground SSH Unix socket forwarding tunnel with automatic reconnect.
+    /// Run an SSH Unix socket forwarding tunnel supervisor with automatic reconnect.
     Connect {
         /// Machine alias to connect.
         alias: String,
+
+        /// Internal flag used when transparently spawning a detached background tunnel supervisor.
+        #[arg(long, hide = true)]
+        daemonized: bool,
     },
 }
 
@@ -112,8 +121,10 @@ async fn handle_machine_command(paths: RuntimePaths, action: MachineCommand) -> 
         MachineCommand::Rm {
             alias,
             json: as_json,
-        } => handle_machine_rm(paths, alias, as_json),
-        MachineCommand::Connect { alias } => handle_machine_connect(paths, alias).await,
+        } => handle_machine_rm(paths, alias, as_json).await,
+        MachineCommand::Connect { alias, daemonized } => {
+            handle_machine_connect(paths, alias, daemonized).await
+        }
     }
 }
 
@@ -185,7 +196,7 @@ fn handle_machine_add(
         }
     };
 
-    if let Err(err) = registry.add(config.clone()) {
+    if let Err(err) = registry.add_for_runtime(config.clone(), &paths) {
         eprintln!("error: {err}");
         return ExitCode::FAILURE;
     }
@@ -247,7 +258,7 @@ async fn handle_machine_ls(paths: RuntimePaths, as_json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn handle_machine_rm(paths: RuntimePaths, alias: String, as_json: bool) -> ExitCode {
+async fn handle_machine_rm(paths: RuntimePaths, alias: String, as_json: bool) -> ExitCode {
     let reg_path = machines_registry_path(&paths);
     let mut registry = match MachineRegistry::load(&reg_path) {
         Ok(reg) => reg,
@@ -270,6 +281,13 @@ fn handle_machine_rm(paths: RuntimePaths, alias: String, as_json: bool) -> ExitC
         return ExitCode::FAILURE;
     }
 
+    if let Err(err) = stop_machine_tunnel(&paths, &removed.alias, Duration::from_secs(3)).await {
+        eprintln!(
+            "warning: failed to stop background tunnel for {}: {err}",
+            removed.alias
+        );
+    }
+
     if as_json {
         let payload = json!({ "removed": removed });
         println!(
@@ -282,7 +300,15 @@ fn handle_machine_rm(paths: RuntimePaths, alias: String, as_json: bool) -> ExitC
     ExitCode::SUCCESS
 }
 
-async fn handle_machine_connect(paths: RuntimePaths, alias: String) -> ExitCode {
+async fn handle_machine_connect(paths: RuntimePaths, alias: String, daemonized: bool) -> ExitCode {
+    if daemonized {
+        // SAFETY: Setting `SIGHUP` to `SIG_IGN` is async-signal-safe and ensures detached
+        // tunnel supervisors survive controlling-terminal closure on macOS.
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
+    }
+
     let reg_path = machines_registry_path(&paths);
     let registry = match MachineRegistry::load(&reg_path) {
         Ok(reg) => reg,
@@ -297,10 +323,30 @@ async fn handle_machine_connect(paths: RuntimePaths, alias: String) -> ExitCode 
         return ExitCode::FAILURE;
     };
 
-    let handle = match MachineTunnelHandle::spawn_ssh_tunnel(
+    if let Err(err) = validate_local_socket_not_reserved(&config.local_socket, &paths) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let pid_path = tunnel_pid_path(&paths, &config.alias);
+    if let Some(parent) = pid_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        eprintln!("error: failed to create tunnel state directory: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let my_pid = std::process::id();
+    if matches!(inspect_pid_file(&pid_path), Ok(PidStatus::Alive(existing)) if existing != my_pid) {
+        return ExitCode::SUCCESS;
+    }
+
+    let handle = match MachineTunnelHandle::spawn_ssh_tunnel_guarded(
         config.clone(),
-        ReconnectBackoff::default(),
-        DEFAULT_HEALTH_POLL_INTERVAL,
+        Some(paths.socket_path.clone()),
+        tunnel_backoff_from_env(),
+        tunnel_health_interval_from_env(),
     ) {
         Ok(h) => h,
         Err(err) => {
@@ -309,15 +355,24 @@ async fn handle_machine_connect(paths: RuntimePaths, alias: String) -> ExitCode 
         }
     };
 
-    println!(
-        "forwarding {} ({}) -> {}",
-        config.alias,
-        config.host,
-        config.local_socket.display()
-    );
+    if let Err(err) = write_pid_file(&pid_path, my_pid) {
+        eprintln!("error: failed to write tunnel PID file: {err}");
+        handle.shutdown().await;
+        return ExitCode::FAILURE;
+    }
+
+    if !daemonized {
+        println!(
+            "forwarding {} ({}) -> {}",
+            config.alias,
+            config.host,
+            config.local_socket.display()
+        );
+    }
 
     let mut health_rx = handle.subscribe_health();
     let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut failed_reason: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -331,22 +386,33 @@ async fn handle_machine_connect(paths: RuntimePaths, alias: String) -> ExitCode 
             } => break,
             changed = health_rx.changed() => {
                 if changed.is_err() {
+                    if let MachineHealth::Offline { reason } = health_rx.borrow().clone() {
+                        failed_reason = Some(reason);
+                    }
                     break;
                 }
-                let state = health_rx.borrow().clone();
-                println!("[{}] {}", config.alias, state.label());
+                if !daemonized {
+                    let state = health_rx.borrow().clone();
+                    println!("[{}] {}", config.alias, state.label());
+                }
             }
         }
     }
 
     handle.shutdown().await;
+    let _ = remove_pid_file_if_matches(&pid_path, my_pid);
+    if let Some(reason) = failed_reason {
+        eprintln!("error: {reason}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 
 /// Runs a client command targeting `<session>`, `local:<session>`, or `<machine>:<session>`.
 ///
-/// Only auto-starts the local daemon when targeting `local`. Remote machine targets connect
-/// directly to their registered local forwarded socket.
+/// Auto-starts the local daemon when targeting `local` (if `autostart` is enabled), and
+/// transparently ensures an SSH forwarding tunnel (`ssh -N -L`) when targeting a registered
+/// remote machine whose local forwarded socket is not yet active.
 pub fn run_routed_client_command<F, Fut>(
     socket_override: Option<PathBuf>,
     autostart: bool,
@@ -385,26 +451,34 @@ where
     };
 
     runtime.block_on(async move {
-        if !resolved.is_remote {
-            let exe_path = match std::env::current_exe() {
-                Ok(path) => path,
-                Err(err) => {
-                    eprintln!("error: failed to locate current `wells` executable: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-
-            if let Err(err) = ensure_running(
-                &exe_path,
-                &local_paths,
-                socket_override.as_deref(),
-                autostart,
-            )
-            .await
-            {
-                eprintln!("error: {err}");
+        let exe_path = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("error: failed to locate current `wells` executable: {err}");
                 return ExitCode::FAILURE;
             }
+        };
+
+        if resolved.is_remote {
+            if let Some(ref machine_config) = resolved.machine_config {
+                let timeout = tunnel_connect_timeout_from_env(DEFAULT_TUNNEL_ENSURE_TIMEOUT);
+                if let Err(err) =
+                    ensure_machine_tunnel(&exe_path, &local_paths, machine_config, timeout).await
+                {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if let Err(err) = ensure_running(
+            &exe_path,
+            &local_paths,
+            socket_override.as_deref(),
+            autostart,
+        )
+        .await
+        {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
         }
 
         handler(resolved).await

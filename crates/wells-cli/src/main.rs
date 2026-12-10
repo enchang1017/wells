@@ -2401,7 +2401,10 @@ mod tests {
         assert!(matches!(
             connect.command,
             Some(Commands::Machine {
-                action: machine::MachineCommand::Connect { alias }
+                action: machine::MachineCommand::Connect {
+                    alias,
+                    daemonized: false,
+                }
             }) if alias == "gpu01"
         ));
     }

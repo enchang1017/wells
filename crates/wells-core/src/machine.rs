@@ -2,21 +2,27 @@
 //! and federated `machine:session` routing (F14).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use wells_protocol::{SessionInfo, SessionListParams};
 
 use crate::client::{DaemonClient, probe_daemon};
 use crate::error::CoreError;
-use crate::paths::{RuntimePaths, validate_socket_path};
+use crate::paths::{
+    ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, RuntimePaths, validate_socket_path,
+};
+use crate::pid::{PidStatus, inspect_pid_file, is_process_alive, remove_pid_file};
 
 /// Reserved alias representing the local `wells-core` daemon.
 pub const LOCAL_MACHINE_ALIAS: &str = "local";
@@ -24,11 +30,29 @@ pub const LOCAL_MACHINE_ALIAS: &str = "local";
 /// Default OpenSSH client executable name.
 pub const DEFAULT_SSH_BIN: &str = "ssh";
 
+/// Environment variable overriding the SSH executable used for tunneling (e.g. stub `ssh` in tests).
+pub const ENV_WELLS_SSH_BIN: &str = "WELLS_SSH_BIN";
+
+/// Optional environment variable overriding initial reconnect backoff in milliseconds.
+pub const ENV_WELLS_TUNNEL_BACKOFF_INITIAL_MS: &str = "WELLS_TUNNEL_BACKOFF_INITIAL_MS";
+
+/// Optional environment variable overriding maximum reconnect backoff in milliseconds.
+pub const ENV_WELLS_TUNNEL_BACKOFF_MAX_MS: &str = "WELLS_TUNNEL_BACKOFF_MAX_MS";
+
+/// Optional environment variable overriding tunnel health poll interval in milliseconds.
+pub const ENV_WELLS_TUNNEL_HEALTH_MS: &str = "WELLS_TUNNEL_HEALTH_MS";
+
+/// Optional environment variable overriding transparent tunnel readiness timeout in milliseconds.
+pub const ENV_WELLS_TUNNEL_CONNECT_TIMEOUT_MS: &str = "WELLS_TUNNEL_CONNECT_TIMEOUT_MS";
+
 /// Default remote Unix Domain Socket path forwarded over SSH when `--remote-socket` is omitted.
 pub const DEFAULT_REMOTE_SOCKET: &str = "/tmp/wells/daemon.sock";
 
 /// Registry filename stored inside `RuntimePaths::state_dir`.
 pub const MACHINES_FILE_NAME: &str = "machines.json";
+
+/// Subdirectory inside `RuntimePaths::state_dir` storing per-machine tunnel supervisor PID files.
+pub const TUNNELS_DIR_NAME: &str = "tunnels";
 
 /// Default initial reconnect delay for SSH tunnel backoff.
 pub const DEFAULT_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
@@ -45,6 +69,12 @@ pub const DEFAULT_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Default timeout for each remote daemon `server.status` health probe.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default timeout for transparent tunnel startup on interactive/targeted commands (`attach`, `send`, `read`).
+pub const DEFAULT_TUNNEL_ENSURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout for transparent tunnel startup during federated `wells ls`.
+pub const DEFAULT_LS_TUNNEL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Errors returned by machine registry, target parsing, SSH command building, and routing.
 #[derive(Debug, Error)]
 pub enum MachineError {
@@ -60,11 +90,30 @@ pub enum MachineError {
     #[error("invalid remote socket path {path:?}: {reason}")]
     InvalidRemoteSocket { path: String, reason: String },
 
+    #[error("invalid local socket path {path:?}: {reason}")]
+    InvalidLocalSocket { path: PathBuf, reason: String },
+
     #[error("machine alias {alias:?} already exists")]
     DuplicateAlias { alias: String },
 
+    #[error(
+        "local socket {path:?} for machine {alias:?} is already used by machine {existing_alias:?}"
+    )]
+    DuplicateLocalSocket {
+        alias: String,
+        existing_alias: String,
+        path: PathBuf,
+    },
+
     #[error("machine {alias:?} not found (register it with `wells machine add`)")]
     MachineNotFound { alias: String },
+
+    #[error("remote machine {alias:?} tunnel unavailable at {local_socket:?}: {reason}")]
+    TunnelUnavailable {
+        alias: String,
+        local_socket: PathBuf,
+        reason: String,
+    },
 
     #[error("invalid machine registry at {path:?}: {reason}")]
     CorruptRegistry { path: PathBuf, reason: String },
@@ -139,6 +188,60 @@ impl MachineTarget {
         }
     }
 
+    /// Resolves `raw` against a loaded [`MachineRegistry`]:
+    /// - `local:<session>` targets the local daemon explicitly (rejects empty `<session>`).
+    /// - `<alias>:<session>` routes to `<alias>` when `<alias>` is registered (rejects empty `<session>`).
+    /// - When the prefix before `:` is not `local` and not a registered machine alias, the entire
+    ///   trimmed string is preserved verbatim as a local session name (M1 compatibility).
+    pub fn resolve_with_registry(
+        raw: &str,
+        registry: &MachineRegistry,
+    ) -> Result<Self, MachineError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MachineError::InvalidTarget {
+                raw: raw.to_owned(),
+                reason: "target must not be empty".to_owned(),
+            });
+        }
+
+        if let Some((prefix_raw, session_raw)) = trimmed.split_once(':') {
+            let prefix_trimmed = prefix_raw.trim();
+            let session_trimmed = session_raw.trim();
+
+            if prefix_trimmed.eq_ignore_ascii_case(LOCAL_MACHINE_ALIAS) {
+                if session_trimmed.is_empty() {
+                    return Err(MachineError::InvalidTarget {
+                        raw: raw.to_owned(),
+                        reason: "session target after ':' must not be empty".to_owned(),
+                    });
+                }
+                return Ok(Self {
+                    machine: None,
+                    session: session_trimmed.to_owned(),
+                });
+            }
+
+            if let Some(config) = registry.get(prefix_trimmed) {
+                if session_trimmed.is_empty() {
+                    return Err(MachineError::InvalidTarget {
+                        raw: raw.to_owned(),
+                        reason: "session target after ':' must not be empty".to_owned(),
+                    });
+                }
+                return Ok(Self {
+                    machine: Some(config.alias.clone()),
+                    session: session_trimmed.to_owned(),
+                });
+            }
+        }
+
+        Ok(Self {
+            machine: None,
+            session: trimmed.to_owned(),
+        })
+    }
+
     /// Returns the resolved machine display name (`"local"` or the remote alias).
     pub fn machine_name(&self) -> &str {
         self.machine.as_deref().unwrap_or(LOCAL_MACHINE_ALIAS)
@@ -194,7 +297,14 @@ pub fn validate_machine_alias(raw: &str) -> Result<String, MachineError> {
     Ok(normalized)
 }
 
-/// Validates an SSH host specification (`user@host` or `host`), preventing option injection.
+/// Validates an SSH host specification (`user@host` or `host`), preventing option and
+/// `ProxyCommand` (`%h`/`%r`) shell metacharacter injection.
+///
+/// Rules:
+/// - Optional `user` must be non-empty, must not start with `-`, and only contain `[A-Za-z0-9._-]`.
+/// - `host` must not start with `-`, and must be either:
+///   - a hostname / IPv4 / SSH alias starting with ASCII alphanumeric and containing `[A-Za-z0-9._-]`, or
+///   - a bracketed IPv6 literal (`[2001:db8::1]`, `[::1]`) containing only `[0-9a-fA-F:.]` with `:`.
 pub fn validate_ssh_host(raw: &str) -> Result<String, MachineError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -218,13 +328,89 @@ pub fn validate_ssh_host(raw: &str) -> Result<String, MachineError> {
             reason: "host must not contain whitespace or control characters".to_owned(),
         });
     }
-    if let Some((user, host_part)) = trimmed.split_once('@')
-        && (user.is_empty() || host_part.is_empty() || host_part.contains('@'))
-    {
+
+    let (user_opt, host_part) = match trimmed.split_once('@') {
+        Some((user, host)) => {
+            if user.is_empty() || host.is_empty() || host.contains('@') {
+                return Err(MachineError::InvalidHost {
+                    host: raw.to_owned(),
+                    reason: "expected format <user@host> or <host>".to_owned(),
+                });
+            }
+            (Some(user), host)
+        }
+        None => (None, trimmed),
+    };
+
+    if let Some(user) = user_opt {
+        if user.starts_with('-') {
+            return Err(MachineError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "SSH username must not start with '-'".to_owned(),
+            });
+        }
+        if !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(MachineError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "SSH username may only contain ASCII letters, digits, '.', '_', and '-'"
+                    .to_owned(),
+            });
+        }
+    }
+
+    if host_part.starts_with('-') {
         return Err(MachineError::InvalidHost {
             host: raw.to_owned(),
-            reason: "expected format <user@host> or <host>".to_owned(),
+            reason: "SSH hostname must not start with '-'".to_owned(),
         });
+    }
+
+    if host_part.starts_with('[') || host_part.ends_with(']') {
+        let Some(inner) = host_part
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        else {
+            return Err(MachineError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "bracketed IPv6 host must be enclosed in '[' and ']'".to_owned(),
+            });
+        };
+        if inner.is_empty()
+            || !inner.contains(':')
+            || !inner.chars().any(|c| c.is_ascii_hexdigit())
+            || !inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return Err(MachineError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "invalid bracketed IPv6 host literal".to_owned(),
+            });
+        }
+    } else {
+        let mut chars = host_part.chars();
+        let Some(first) = chars.next() else {
+            return Err(MachineError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "SSH hostname must not be empty".to_owned(),
+            });
+        };
+        if !first.is_ascii_alphanumeric() {
+            return Err(MachineError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "SSH hostname must start with an ASCII letter or digit".to_owned(),
+            });
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+            return Err(MachineError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "SSH hostname may only contain ASCII letters, digits, '.', '-', and '_'"
+                    .to_owned(),
+            });
+        }
     }
 
     Ok(trimmed.to_owned())
@@ -298,7 +484,7 @@ impl MachineConfig {
             .unwrap_or(DEFAULT_REMOTE_SOCKET)
             .to_owned();
         validate_remote_socket(&remote)?;
-        validate_socket_path(&local_socket)?;
+        validate_local_socket_path(&local_socket)?;
 
         Ok(Self {
             alias,
@@ -312,11 +498,49 @@ impl MachineConfig {
     }
 }
 
-fn validate_remote_socket(path: &str) -> Result<(), MachineError> {
+/// Normalizes a filesystem path for collision checks (collapsing `.`/`..` and canonicalizing an
+/// existing parent directory so `/tmp/...` and `/private/tmp/...` compare equal on macOS).
+pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let mut lexical = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    if let (Some(parent), Some(file_name)) = (lexical.parent(), lexical.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name);
+    }
+    lexical
+}
+
+/// Validates a remote Unix Domain Socket path for OpenSSH `-L` forwarding:
+/// must be non-empty, absolute (`/...`), contain no `:` (prevents TCP forward injection),
+/// and contain no control characters or NUL bytes.
+pub fn validate_remote_socket(path: &str) -> Result<(), MachineError> {
     if path.is_empty() {
         return Err(MachineError::InvalidRemoteSocket {
             path: path.to_owned(),
             reason: "remote socket path must not be empty".to_owned(),
+        });
+    }
+    if !path.starts_with('/') {
+        return Err(MachineError::InvalidRemoteSocket {
+            path: path.to_owned(),
+            reason: "remote socket path must be an absolute path starting with '/'".to_owned(),
+        });
+    }
+    if path.contains(':') {
+        return Err(MachineError::InvalidRemoteSocket {
+            path: path.to_owned(),
+            reason: "remote socket path must not contain ':' (reserved by OpenSSH -L)".to_owned(),
         });
     }
     if path.chars().any(|c| c.is_control() || c == '\0') {
@@ -326,6 +550,129 @@ fn validate_remote_socket(path: &str) -> Result<(), MachineError> {
         });
     }
     Ok(())
+}
+
+/// Validates a local forwarded Unix Domain Socket path:
+/// must be valid UTF-8, absolute, contain no `:` or control characters, and fit within
+/// macOS's 104-byte `sun_path` limit.
+pub fn validate_local_socket_path(path: &Path) -> Result<(), MachineError> {
+    let Some(as_str) = path.to_str() else {
+        return Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "local socket path must be valid UTF-8".to_owned(),
+        });
+    };
+    if as_str.is_empty() {
+        return Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "local socket path must not be empty".to_owned(),
+        });
+    }
+    if !path.is_absolute() {
+        return Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "local socket path must be an absolute path".to_owned(),
+        });
+    }
+    if as_str.contains(':') {
+        return Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "local socket path must not contain ':' (reserved by OpenSSH -L)".to_owned(),
+        });
+    }
+    if as_str.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "local socket path must not contain control characters".to_owned(),
+        });
+    }
+    validate_socket_path(path)?;
+    Ok(())
+}
+
+/// Validates that `local_socket` is a valid forwarded socket path and does NOT collide with
+/// the local `wells` daemon socket or PID file.
+pub fn validate_local_socket_not_reserved(
+    local_socket: &Path,
+    local_paths: &RuntimePaths,
+) -> Result<(), MachineError> {
+    validate_local_socket_path(local_socket)?;
+    let candidate = normalize_path_for_compare(local_socket);
+    if candidate == normalize_path_for_compare(&local_paths.socket_path) {
+        return Err(MachineError::InvalidLocalSocket {
+            path: local_socket.to_path_buf(),
+            reason: "local socket must not point to the local daemon socket".to_owned(),
+        });
+    }
+    if candidate == normalize_path_for_compare(&local_paths.pid_path) {
+        return Err(MachineError::InvalidLocalSocket {
+            path: local_socket.to_path_buf(),
+            reason: "local socket must not point to the local daemon PID file".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Safely removes a stale Unix Domain Socket file at `path`.
+///
+/// Refuses to remove the local daemon socket or any non-socket file (regular file, symlink,
+/// directory, etc.) inspected via `symlink_metadata`.
+pub fn safe_remove_stale_socket(
+    path: &Path,
+    local_daemon_socket: Option<&Path>,
+) -> Result<(), MachineError> {
+    if let Some(daemon_sock) = local_daemon_socket
+        && normalize_path_for_compare(path) == normalize_path_for_compare(daemon_sock)
+    {
+        return Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "refusing to remove the local daemon socket".to_owned(),
+        });
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(MachineError::InvalidLocalSocket {
+                    path: path.to_path_buf(),
+                    reason: "path exists and is not a Unix domain socket".to_owned(),
+                });
+            }
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(MachineError::Io(err)),
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MachineError::Io(err)),
+    }
+}
+
+/// Checks that `path` is safe to use as a tunnel socket without deleting anything yet:
+/// refuses if it equals `local_daemon_socket` or exists on disk as a non-socket file.
+fn check_local_socket_safe_for_tunnel(
+    path: &Path,
+    local_daemon_socket: Option<&Path>,
+) -> Result<(), MachineError> {
+    validate_local_socket_path(path)?;
+    if let Some(daemon_sock) = local_daemon_socket
+        && normalize_path_for_compare(path) == normalize_path_for_compare(daemon_sock)
+    {
+        return Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "refusing to bind tunnel over the local daemon socket".to_owned(),
+        });
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_socket() => Err(MachineError::InvalidLocalSocket {
+            path: path.to_path_buf(),
+            reason: "path exists and is not a Unix domain socket".to_owned(),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MachineError::Io(err)),
+    }
 }
 
 /// Computes the default local forwarded socket path for `alias` next to the local daemon socket
@@ -391,21 +738,15 @@ impl MachineRegistry {
             let normalized = validate_machine_alias(&machine.alias)?;
             validate_ssh_host(&machine.host)?;
             validate_remote_socket(&machine.remote_socket)?;
-            validate_socket_path(&machine.local_socket)?;
+            validate_local_socket_path(&machine.local_socket)?;
             let mut normalized_cfg = machine;
             normalized_cfg.alias = normalized.clone();
-            if registry
-                .machines
-                .insert(normalized.clone(), normalized_cfg)
-                .is_some()
-            {
-                return Err(MachineError::DuplicateAlias { alias: normalized });
-            }
+            registry.add(normalized_cfg)?;
         }
         Ok(registry)
     }
 
-    /// Atomically persists the registry to `path` via a sibling temp file + `rename`.
+    /// Atomically persists the registry to `path` via a sibling `0600` temp file, `sync_all`, and `rename`.
     pub fn save_atomic(&self, path: &Path) -> Result<(), MachineError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -430,22 +771,54 @@ impl MachineRegistry {
             .unwrap_or(MACHINES_FILE_NAME);
         let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.tmp"));
 
-        fs::write(&tmp_path, rendered.as_bytes())?;
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        tmp_file.write_all(rendered.as_bytes())?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
         fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
-    /// Inserts a new machine, rejecting duplicate aliases.
+    /// Inserts a new machine, rejecting duplicate aliases and duplicate `local_socket` paths.
     pub fn add(&mut self, config: MachineConfig) -> Result<(), MachineError> {
         let alias = validate_machine_alias(&config.alias)?;
+        validate_ssh_host(&config.host)?;
+        validate_remote_socket(&config.remote_socket)?;
+        validate_local_socket_path(&config.local_socket)?;
         if self.machines.contains_key(&alias) {
             return Err(MachineError::DuplicateAlias { alias });
+        }
+        let candidate_socket = normalize_path_for_compare(&config.local_socket);
+        if let Some((existing_alias, _)) = self.machines.iter().find(|(_, existing)| {
+            normalize_path_for_compare(&existing.local_socket) == candidate_socket
+        }) {
+            return Err(MachineError::DuplicateLocalSocket {
+                alias,
+                existing_alias: existing_alias.clone(),
+                path: config.local_socket,
+            });
         }
         let mut normalized = config;
         normalized.alias = alias.clone();
         self.machines.insert(alias, normalized);
         Ok(())
+    }
+
+    /// Inserts a new machine after additionally checking that `config.local_socket` does not
+    /// collide with the local `wells` daemon socket or PID file.
+    pub fn add_for_runtime(
+        &mut self,
+        config: MachineConfig,
+        local_paths: &RuntimePaths,
+    ) -> Result<(), MachineError> {
+        validate_local_socket_not_reserved(&config.local_socket, local_paths)?;
+        self.add(config)
     }
 
     /// Removes and returns a machine by alias.
@@ -489,24 +862,32 @@ impl SshForwardSpec {
     pub fn from_machine(config: &MachineConfig) -> Result<Self, MachineError> {
         let host = validate_ssh_host(&config.host)?;
         validate_remote_socket(&config.remote_socket)?;
-        validate_socket_path(&config.local_socket)?;
+        validate_local_socket_path(&config.local_socket)?;
 
         let local_str =
             config
                 .local_socket
                 .to_str()
-                .ok_or_else(|| MachineError::InvalidRemoteSocket {
-                    path: config.local_socket.display().to_string(),
+                .ok_or_else(|| MachineError::InvalidLocalSocket {
+                    path: config.local_socket.clone(),
                     reason: "local socket path must be valid UTF-8 for ssh -L".to_owned(),
                 })?;
 
-        let program = config
-            .ssh_bin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_SSH_BIN)
-            .to_owned();
+        let env_ssh_bin = std::env::var(ENV_WELLS_SSH_BIN)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let program = env_ssh_bin
+            .or_else(|| {
+                config
+                    .ssh_bin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| DEFAULT_SSH_BIN.to_owned());
 
         let mut args = vec![
             "-N".to_owned(),
@@ -547,12 +928,15 @@ impl SshForwardSpec {
     }
 
     /// Converts this specification into a detached-stdio `tokio::process::Command`.
+    ///
+    /// Keeps `stderr` inherited so tunnel diagnostics flow into the supervisor log file (when
+    /// daemonized) or terminal stderr (when run interactively) without polluting JSON stdout.
     pub fn to_tokio_command(&self) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.program);
         cmd.args(&self.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true);
         cmd
     }
@@ -703,11 +1087,53 @@ pub async fn probe_machine_status(config: &MachineConfig) -> MachineStatus {
     base
 }
 
+/// Returns the PID file path for a machine's background tunnel supervisor
+/// (`<state_dir>/tunnels/<alias>.pid`).
+pub fn tunnel_pid_path(local_paths: &RuntimePaths, alias: &str) -> PathBuf {
+    local_paths
+        .state_dir
+        .join(TUNNELS_DIR_NAME)
+        .join(format!("{alias}.pid"))
+}
+
+/// Returns the log file path for a machine's background tunnel supervisor
+/// (`<log_dir>/tunnel-<alias>.log`).
+pub fn tunnel_log_path(local_paths: &RuntimePaths, alias: &str) -> PathBuf {
+    local_paths.log_dir.join(format!("tunnel-{alias}.log"))
+}
+
+/// Builds a [`ReconnectBackoff`] honoring optional `WELLS_TUNNEL_BACKOFF_*` environment overrides.
+pub fn tunnel_backoff_from_env() -> ReconnectBackoff {
+    let initial =
+        env_duration_ms(ENV_WELLS_TUNNEL_BACKOFF_INITIAL_MS).unwrap_or(DEFAULT_BACKOFF_INITIAL);
+    let max = env_duration_ms(ENV_WELLS_TUNNEL_BACKOFF_MAX_MS).unwrap_or(DEFAULT_BACKOFF_MAX);
+    ReconnectBackoff::new(initial, max, DEFAULT_BACKOFF_MULTIPLIER)
+}
+
+/// Returns the tunnel health poll interval honoring optional `WELLS_TUNNEL_HEALTH_MS`.
+pub fn tunnel_health_interval_from_env() -> Duration {
+    env_duration_ms(ENV_WELLS_TUNNEL_HEALTH_MS).unwrap_or(DEFAULT_HEALTH_POLL_INTERVAL)
+}
+
+/// Returns the transparent tunnel ensure timeout honoring optional `WELLS_TUNNEL_CONNECT_TIMEOUT_MS`.
+pub fn tunnel_connect_timeout_from_env(default: Duration) -> Duration {
+    env_duration_ms(ENV_WELLS_TUNNEL_CONNECT_TIMEOUT_MS).unwrap_or(default)
+}
+
+fn env_duration_ms(key: &str) -> Option<Duration> {
+    std::env::var(key)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+}
+
 /// Background tunnel & health supervisor with automatic reconnect backoff.
 ///
 /// Supports both:
-/// - **SSH Tunnel Mode** (`spawn_ssh_tunnel`): spawns `ssh -N -L`, monitors child exit +
-///   `probe_daemon` health, unlinks stale local sockets, and retries with [`ReconnectBackoff`].
+/// - **SSH Tunnel Mode** (`spawn_ssh_tunnel` / `spawn_ssh_tunnel_guarded`): spawns `ssh -N -L`,
+///   monitors child exit + `probe_daemon` health, safely unlinks stale local sockets (never
+///   non-socket files or the local daemon socket), and retries with [`ReconnectBackoff`].
 /// - **Health-Monitor-Only Mode** (`spawn_health_monitor`): watches an existing forwarded socket
 ///   (used in multi-daemon federation tests and external tunnel setups) with automatic backoff
 ///   tracking and reactive [`watch::Receiver<MachineHealth>`] notifications.
@@ -724,12 +1150,26 @@ impl MachineTunnelHandle {
         backoff: ReconnectBackoff,
         health_poll_interval: Duration,
     ) -> Result<Self, MachineError> {
+        Self::spawn_ssh_tunnel_guarded(config, None, backoff, health_poll_interval)
+    }
+
+    /// Spawns a guarded SSH forwarding tunnel supervisor (`ssh -N -L`) that refuses to overwrite
+    /// or remove `local_daemon_socket` or any non-socket file at `config.local_socket`.
+    pub fn spawn_ssh_tunnel_guarded(
+        config: MachineConfig,
+        local_daemon_socket: Option<PathBuf>,
+        backoff: ReconnectBackoff,
+        health_poll_interval: Duration,
+    ) -> Result<Self, MachineError> {
         let spec = SshForwardSpec::from_machine(&config)?;
+        check_local_socket_safe_for_tunnel(&spec.local_socket, local_daemon_socket.as_deref())?;
+
         let (health_tx, health_rx) = watch::channel(MachineHealth::Connecting);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let task = tokio::spawn(run_ssh_tunnel_loop(
             spec,
+            local_daemon_socket,
             backoff,
             health_poll_interval,
             health_tx,
@@ -789,6 +1229,7 @@ impl MachineTunnelHandle {
 
 async fn run_ssh_tunnel_loop(
     spec: SshForwardSpec,
+    local_daemon_socket: Option<PathBuf>,
     mut backoff: ReconnectBackoff,
     health_poll_interval: Duration,
     health_tx: watch::Sender<MachineHealth>,
@@ -801,16 +1242,47 @@ async fn run_ssh_tunnel_loop(
             break;
         }
 
+        // If another live daemon/tunnel already responds on `local_socket`, monitor it without
+        // unlinking an active socket.
+        if matches!(
+            probe_daemon(&spec.local_socket, Duration::from_millis(250)).await,
+            Ok(Some(_))
+        ) {
+            backoff.reset();
+            let _ = health_tx.send_if_modified(|current| {
+                if *current != MachineHealth::Online {
+                    *current = MachineHealth::Online;
+                    true
+                } else {
+                    false
+                }
+            });
+            tokio::select! {
+                _ = tokio::time::sleep(poll_interval) => continue,
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+
         let _ = health_tx.send(MachineHealth::Connecting);
 
-        // Clean up any stale local socket before starting ssh -N -L.
+        // Safely clean up any stale local Unix socket before starting ssh -N -L.
         if let Some(parent) = spec.local_socket.parent()
             && !parent.as_os_str().is_empty()
         {
             let _ = fs::create_dir_all(parent);
         }
-        if spec.local_socket.exists() {
-            let _ = fs::remove_file(&spec.local_socket);
+        if let Err(err) =
+            safe_remove_stale_socket(&spec.local_socket, local_daemon_socket.as_deref())
+        {
+            let _ = health_tx.send(MachineHealth::Offline {
+                reason: err.to_string(),
+            });
+            return;
         }
 
         let mut child: Child = match spec.to_tokio_command().spawn() {
@@ -836,7 +1308,10 @@ async fn run_ssh_tunnel_loop(
                     if *shutdown_rx.borrow() {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        let _ = fs::remove_file(&spec.local_socket);
+                        let _ = safe_remove_stale_socket(
+                            &spec.local_socket,
+                            local_daemon_socket.as_deref(),
+                        );
                         return;
                     }
                 }
@@ -873,7 +1348,7 @@ async fn run_ssh_tunnel_loop(
             }
         };
 
-        let _ = fs::remove_file(&spec.local_socket);
+        let _ = safe_remove_stale_socket(&spec.local_socket, local_daemon_socket.as_deref());
         let _ = health_tx.send(MachineHealth::Offline {
             reason: exit_reason,
         });
@@ -888,6 +1363,145 @@ async fn run_ssh_tunnel_loop(
             }
         }
     }
+}
+
+/// Ensures a transparent SSH forwarding tunnel is live for `config`, launching a detached
+/// background `wells machine connect <alias> --daemonized` supervisor when needed.
+///
+/// - Fast path: returns `Ok(())` immediately if `config.local_socket` already answers `server.status`.
+/// - Safety: refuses if `config.local_socket` collides with `local_paths.socket_path`/`pid_path`
+///   or exists on disk as a non-socket file (never removes non-sockets or the local daemon socket).
+/// - Uses macOS re-exec + `process_group(0)` (never `fork()` in Tokio).
+pub async fn ensure_machine_tunnel(
+    exe_path: &Path,
+    local_paths: &RuntimePaths,
+    config: &MachineConfig,
+    timeout: Duration,
+) -> Result<(), MachineError> {
+    validate_local_socket_not_reserved(&config.local_socket, local_paths)?;
+    check_local_socket_safe_for_tunnel(&config.local_socket, Some(&local_paths.socket_path))?;
+
+    if matches!(
+        probe_daemon(&config.local_socket, Duration::from_millis(300)).await,
+        Ok(Some(_))
+    ) {
+        return Ok(());
+    }
+
+    local_paths.ensure_dirs()?;
+    let pid_path = tunnel_pid_path(local_paths, &config.alias);
+    if let Some(parent) = pid_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut spawned_child = match inspect_pid_file(&pid_path) {
+        Ok(PidStatus::Alive(_)) => None,
+        _ => {
+            let log_path = tunnel_log_path(local_paths, &config.alias);
+            let stdout_log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)?;
+            let stderr_log = stdout_log.try_clone()?;
+
+            let mut cmd = StdCommand::new(exe_path);
+            cmd.arg("--socket")
+                .arg(&local_paths.socket_path)
+                .args(["machine", "connect", &config.alias, "--daemonized"])
+                .env(ENV_WELLS_SOCKET, &local_paths.socket_path)
+                .env(ENV_WELLS_STATE_DIR, &local_paths.state_dir)
+                .env(ENV_WELLS_LOG_DIR, &local_paths.log_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout_log))
+                .stderr(Stdio::from(stderr_log))
+                .process_group(0);
+
+            Some(cmd.spawn()?)
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if matches!(
+            probe_daemon(&config.local_socket, Duration::from_millis(250)).await,
+            Ok(Some(_))
+        ) {
+            drop(spawned_child);
+            return Ok(());
+        }
+
+        if let Some(ref mut child) = spawned_child
+            && let Some(status) = child.try_wait()?
+        {
+            if matches!(
+                probe_daemon(&config.local_socket, Duration::from_millis(250)).await,
+                Ok(Some(_))
+            ) {
+                return Ok(());
+            }
+            return Err(MachineError::TunnelUnavailable {
+                alias: config.alias.clone(),
+                local_socket: config.local_socket.clone(),
+                reason: format!("tunnel supervisor exited early ({status})"),
+            });
+        }
+
+        if Instant::now() >= deadline {
+            drop(spawned_child);
+            return Err(MachineError::TunnelUnavailable {
+                alias: config.alias.clone(),
+                local_socket: config.local_socket.clone(),
+                reason: format!(
+                    "timed out after {}ms waiting for SSH tunnel to become ready",
+                    timeout.as_millis()
+                ),
+            });
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Gracefully stops any detached background tunnel supervisor recorded for `alias`.
+///
+/// Returns `Ok(true)` if a live supervisor was stopped, or `Ok(false)` if none was running.
+pub async fn stop_machine_tunnel(
+    local_paths: &RuntimePaths,
+    alias: &str,
+    timeout: Duration,
+) -> Result<bool, MachineError> {
+    let key = alias.trim().to_ascii_lowercase();
+    let pid_path = tunnel_pid_path(local_paths, &key);
+    let pid = match inspect_pid_file(&pid_path) {
+        Ok(PidStatus::Alive(pid)) => pid,
+        Ok(PidStatus::Missing) => return Ok(false),
+        Ok(PidStatus::Dead(_) | PidStatus::Corrupt) | Err(_) => {
+            let _ = remove_pid_file(&pid_path);
+            return Ok(false);
+        }
+    };
+
+    // SAFETY: Detached tunnel supervisors are spawned with `process_group(0)`, so signaling
+    // `-pid` terminates both the supervisor and its child `ssh` process cleanly.
+    let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+
+    let deadline = Instant::now() + timeout;
+    while is_process_alive(pid) {
+        if Instant::now() >= deadline {
+            let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while is_process_alive(pid) && Instant::now() < kill_deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = remove_pid_file(&pid_path);
+    Ok(true)
 }
 
 async fn run_health_monitor_loop(
@@ -958,32 +1572,56 @@ pub struct ResolvedMachineTarget {
     pub is_remote: bool,
     /// Runtime paths pointing at the target machine's Unix Domain Socket.
     pub paths: RuntimePaths,
-    /// Session target string stripped of the `machine:` prefix.
+    /// Session target string stripped of any recognized `machine:` prefix.
     pub session: String,
+    /// Registered [`MachineConfig`] when `is_remote` is `true` (used for transparent forwarding).
+    pub machine_config: Option<MachineConfig>,
 }
 
 /// Resolves `raw_target` (`<session>`, `local:<session>`, or `<machine>:<session>`) into
-/// the destination [`RuntimePaths`] and stripped session target.
+/// the destination [`RuntimePaths`] and session target.
+///
+/// When `raw_target` contains `:` but the prefix before `:` is neither `local` nor a registered
+/// machine alias, the entire trimmed string is treated as a local session name (M1).
 pub fn resolve_socket_for_target(
     local_paths: &RuntimePaths,
     raw_target: &str,
 ) -> Result<ResolvedMachineTarget, MachineError> {
-    let parsed = MachineTarget::parse(raw_target)?;
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return Err(MachineError::InvalidTarget {
+            raw: raw_target.to_owned(),
+            reason: "target must not be empty".to_owned(),
+        });
+    }
+
+    if !trimmed.contains(':') {
+        return Ok(ResolvedMachineTarget {
+            machine: LOCAL_MACHINE_ALIAS.to_owned(),
+            is_remote: false,
+            paths: local_paths.clone(),
+            session: trimmed.to_owned(),
+            machine_config: None,
+        });
+    }
+
+    let registry = MachineRegistry::load(&machines_registry_path(local_paths))?;
+    let parsed = MachineTarget::resolve_with_registry(trimmed, &registry)?;
     match parsed.machine {
         None => Ok(ResolvedMachineTarget {
             machine: LOCAL_MACHINE_ALIAS.to_owned(),
             is_remote: false,
             paths: local_paths.clone(),
             session: parsed.session,
+            machine_config: None,
         }),
         Some(alias) => {
-            let registry = MachineRegistry::load(&machines_registry_path(local_paths))?;
             let config = registry
                 .get(&alias)
                 .ok_or_else(|| MachineError::MachineNotFound {
                     alias: alias.clone(),
                 })?;
-            validate_socket_path(&config.local_socket)?;
+            validate_local_socket_not_reserved(&config.local_socket, local_paths)?;
             let mut remote_paths = local_paths.clone();
             remote_paths.socket_path = config.local_socket.clone();
             remote_paths.pid_path = crate::paths::pid_path_for_socket(&config.local_socket);
@@ -992,6 +1630,7 @@ pub fn resolve_socket_for_target(
                 is_remote: true,
                 paths: remote_paths,
                 session: parsed.session,
+                machine_config: Some(config.clone()),
             })
         }
     }
@@ -1020,10 +1659,22 @@ pub struct FederatedSessionList {
     pub warnings: Vec<MachineQueryWarning>,
 }
 
-/// Queries sessions from the local daemon and every registered remote machine in the registry.
+/// Queries sessions from the local daemon and every registered remote machine in the registry,
+/// transparently establishing SSH tunnels when a remote machine's local socket is not yet active.
 ///
-/// Unreachable remote machines are recorded in `warnings` rather than failing the local listing.
+/// Offline or unreachable remote machines are recorded in `warnings` rather than failing `wells ls`.
 pub async fn list_federated_sessions(
+    local_paths: &RuntimePaths,
+    include_exited: bool,
+) -> Result<FederatedSessionList, CoreError> {
+    let exe_path = std::env::current_exe().ok();
+    list_federated_sessions_with_exe(exe_path.as_deref(), local_paths, include_exited).await
+}
+
+/// Like [`list_federated_sessions`] with an explicit `wells` executable path for transparent
+/// background SSH tunnel spawning (`None` disables auto-spawning tunnels).
+pub async fn list_federated_sessions_with_exe(
+    exe_path: Option<&Path>,
     local_paths: &RuntimePaths,
     include_exited: bool,
 ) -> Result<FederatedSessionList, CoreError> {
@@ -1054,35 +1705,95 @@ pub async fn list_federated_sessions(
         }
     };
 
-    for machine in registry.list() {
-        match DaemonClient::connect(&machine.local_socket).await {
-            Ok(mut remote_client) => {
-                match remote_client
-                    .session_list(&SessionListParams { include_exited })
-                    .await
-                {
-                    Ok(res) => {
-                        for session in res.sessions {
-                            sessions.push(FederatedSession {
-                                machine: machine.alias.clone(),
-                                session,
-                            });
+    let machines = registry.list();
+    if machines.is_empty() {
+        return Ok(FederatedSessionList { sessions, warnings });
+    }
+
+    let tunnel_timeout = tunnel_connect_timeout_from_env(DEFAULT_LS_TUNNEL_TIMEOUT);
+    let exe_owned = exe_path.map(Path::to_path_buf);
+
+    let mut join_set = JoinSet::new();
+    for (idx, machine) in machines.into_iter().enumerate() {
+        let local_paths_clone = local_paths.clone();
+        let exe_clone = exe_owned.clone();
+        join_set.spawn(async move {
+            if let Err(err) =
+                validate_local_socket_not_reserved(&machine.local_socket, &local_paths_clone)
+            {
+                return (
+                    idx,
+                    Err(MachineQueryWarning {
+                        machine: machine.alias,
+                        error: err.to_string(),
+                    }),
+                );
+            }
+
+            if let Some(ref exe) = exe_clone
+                && let Err(err) =
+                    ensure_machine_tunnel(exe, &local_paths_clone, &machine, tunnel_timeout).await
+            {
+                return (
+                    idx,
+                    Err(MachineQueryWarning {
+                        machine: machine.alias,
+                        error: err.to_string(),
+                    }),
+                );
+            }
+
+            match DaemonClient::connect(&machine.local_socket).await {
+                Ok(remote_client) => {
+                    let mut remote_client = remote_client.with_timeout(DEFAULT_PROBE_TIMEOUT);
+                    match remote_client
+                        .session_list(&SessionListParams { include_exited })
+                        .await
+                    {
+                        Ok(res) => {
+                            let annotated = res
+                                .sessions
+                                .into_iter()
+                                .map(|session| FederatedSession {
+                                    machine: machine.alias.clone(),
+                                    session,
+                                })
+                                .collect::<Vec<_>>();
+                            (idx, Ok(annotated))
                         }
-                    }
-                    Err(err) => {
-                        warnings.push(MachineQueryWarning {
-                            machine: machine.alias,
-                            error: err.to_string(),
-                        });
+                        Err(err) => (
+                            idx,
+                            Err(MachineQueryWarning {
+                                machine: machine.alias,
+                                error: err.to_string(),
+                            }),
+                        ),
                     }
                 }
+                Err(err) => (
+                    idx,
+                    Err(MachineQueryWarning {
+                        machine: machine.alias,
+                        error: err.to_string(),
+                    }),
+                ),
             }
-            Err(err) => {
-                warnings.push(MachineQueryWarning {
-                    machine: machine.alias,
-                    error: err.to_string(),
-                });
-            }
+        });
+    }
+
+    let mut ordered_results: Vec<(usize, Result<Vec<FederatedSession>, MachineQueryWarning>)> =
+        Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(item) = joined {
+            ordered_results.push(item);
+        }
+    }
+    ordered_results.sort_by_key(|(idx, _)| *idx);
+
+    for (_, outcome) in ordered_results {
+        match outcome {
+            Ok(mut remote_sessions) => sessions.append(&mut remote_sessions),
+            Err(warn) => warnings.push(warn),
         }
     }
 
@@ -1271,7 +1982,7 @@ mod tests {
         assert_eq!(reloaded.list(), vec![m1.clone(), m2.clone()]);
         assert_eq!(reloaded.get("ALPHA"), Some(&m1));
 
-        // Target routing resolves remote aliases and rejects unknown aliases.
+        // Target routing resolves remote aliases and falls back to local for unregistered prefixes (M1).
         let paths = test_paths(&root);
         fs::create_dir_all(&paths.state_dir).unwrap();
         reloaded
@@ -1283,17 +1994,45 @@ mod tests {
         assert_eq!(local_res.machine, "local");
         assert_eq!(local_res.paths.socket_path, paths.socket_path);
         assert_eq!(local_res.session, "worker");
+        assert!(local_res.machine_config.is_none());
 
         let alpha_res = resolve_socket_for_target(&paths, "alpha:agent-1").unwrap();
         assert!(alpha_res.is_remote);
         assert_eq!(alpha_res.machine, "alpha");
         assert_eq!(alpha_res.paths.socket_path, m1.local_socket);
         assert_eq!(alpha_res.session, "agent-1");
+        assert_eq!(alpha_res.machine_config.as_ref(), Some(&m1));
 
-        assert!(matches!(
-            resolve_socket_for_target(&paths, "unknown:agent-1"),
-            Err(MachineError::MachineNotFound { .. })
-        ));
+        // Registered machine preserves additional colons in the session name.
+        let alpha_colon = resolve_socket_for_target(&paths, "alpha:ns:worker").unwrap();
+        assert!(alpha_colon.is_remote);
+        assert_eq!(alpha_colon.machine, "alpha");
+        assert_eq!(alpha_colon.session, "ns:worker");
+
+        // Unregistered colon prefix falls back verbatim to a local session name (M1).
+        for local_colon in [
+            "ns:worker",
+            "unknown:agent-1",
+            "a:b:c",
+            "-odd:name",
+            "a/b:w",
+        ] {
+            let res = resolve_socket_for_target(&paths, local_colon).expect("fallback to local");
+            assert!(
+                !res.is_remote,
+                "expected {local_colon:?} to resolve locally"
+            );
+            assert_eq!(res.machine, "local");
+            assert_eq!(res.paths.socket_path, paths.socket_path);
+            assert_eq!(res.session, local_colon);
+        }
+
+        // Explicit `local:` strips the prefix; empty session after registered/local prefix errors.
+        let explicit_local = resolve_socket_for_target(&paths, "LOCAL:ns:worker").unwrap();
+        assert!(!explicit_local.is_remote);
+        assert_eq!(explicit_local.session, "ns:worker");
+        assert!(resolve_socket_for_target(&paths, "alpha:").is_err());
+        assert!(resolve_socket_for_target(&paths, "local:").is_err());
 
         // Corrupt JSON yields explicit CorruptRegistry error.
         fs::write(&reg_path, "{not-valid-json").unwrap();
@@ -1303,5 +2042,192 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h1_local_socket_collision_relative_and_safe_unlink_guards() {
+        use std::os::unix::net::UnixListener;
+
+        let root = PathBuf::from(format!("/tmp/w-mh1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_paths(&root);
+
+        // Relative local socket must be rejected.
+        for rel in ["m-gpu.sock", "./m-gpu.sock", "sub/m-gpu.sock"] {
+            assert!(
+                MachineConfig::new(
+                    "dev@gpu.example",
+                    Some("gpu"),
+                    None,
+                    None,
+                    PathBuf::from(rel)
+                )
+                .is_err(),
+                "expected relative local socket {rel:?} to be rejected"
+            );
+        }
+
+        // Local daemon socket (direct, non-canonical `..`, or `/private/tmp` alias) and PID file rejected.
+        let mut reg = MachineRegistry::new();
+        let daemon_sock_cfg = MachineConfig::new(
+            "dev@gpu.example",
+            Some("gpu"),
+            None,
+            None,
+            paths.socket_path.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.add_for_runtime(daemon_sock_cfg, &paths),
+            Err(MachineError::InvalidLocalSocket { .. })
+        ));
+
+        let dotdot_daemon = root.join("sub").join("..").join("d.sock");
+        let dotdot_cfg =
+            MachineConfig::new("dev@gpu.example", Some("gpu"), None, None, dotdot_daemon).unwrap();
+        assert!(matches!(
+            reg.add_for_runtime(dotdot_cfg, &paths),
+            Err(MachineError::InvalidLocalSocket { .. })
+        ));
+
+        let pid_cfg = MachineConfig::new(
+            "dev@gpu.example",
+            Some("gpu"),
+            None,
+            None,
+            paths.pid_path.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.add_for_runtime(pid_cfg, &paths),
+            Err(MachineError::InvalidLocalSocket { .. })
+        ));
+
+        // Duplicate local_socket across two distinct aliases must be rejected.
+        let shared = root.join("m-shared.sock");
+        let m1 =
+            MachineConfig::new("dev@a.example", Some("alpha"), None, None, shared.clone()).unwrap();
+        let m2 = MachineConfig::new("dev@b.example", Some("beta"), None, None, shared).unwrap();
+        reg.add_for_runtime(m1, &paths).expect("add alpha");
+        assert!(matches!(
+            reg.add_for_runtime(m2, &paths),
+            Err(MachineError::DuplicateLocalSocket { .. })
+        ));
+
+        // safe_remove_stale_socket MUST NOT remove regular files, symlinks, or local daemon socket.
+        let regular_file = root.join("notes.txt");
+        fs::write(&regular_file, b"keep-me").unwrap();
+        assert!(matches!(
+            safe_remove_stale_socket(&regular_file, Some(&paths.socket_path)),
+            Err(MachineError::InvalidLocalSocket { .. })
+        ));
+        assert_eq!(fs::read(&regular_file).unwrap(), b"keep-me");
+
+        let symlink_path = root.join("link.sock");
+        std::os::unix::fs::symlink(&regular_file, &symlink_path).unwrap();
+        assert!(matches!(
+            safe_remove_stale_socket(&symlink_path, Some(&paths.socket_path)),
+            Err(MachineError::InvalidLocalSocket { .. })
+        ));
+        assert!(fs::symlink_metadata(&symlink_path).is_ok());
+
+        // Real Unix socket matching local daemon socket MUST NOT be deleted.
+        let _daemon_listener = UnixListener::bind(&paths.socket_path).unwrap();
+        assert!(matches!(
+            safe_remove_stale_socket(&paths.socket_path, Some(&paths.socket_path)),
+            Err(MachineError::InvalidLocalSocket { .. })
+        ));
+        assert!(fs::symlink_metadata(&paths.socket_path).is_ok());
+
+        // Real stale Unix socket NOT matching local daemon socket IS safely removed.
+        let stale_sock = root.join("m-stale.sock");
+        {
+            let _listener = UnixListener::bind(&stale_sock).unwrap();
+        }
+        assert!(fs::symlink_metadata(&stale_sock).is_ok());
+        safe_remove_stale_socket(&stale_sock, Some(&paths.socket_path))
+            .expect("stale unix socket should be safely removed");
+        assert!(fs::symlink_metadata(&stale_sock).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m2_and_m3_reject_colon_sockets_relative_remote_and_unsafe_ssh_hosts() {
+        // M2: remote and local sockets must be absolute and contain no ':'.
+        for bad_remote in [
+            "daemon.sock",
+            "tmp/wells.sock",
+            "10.0.0.5:6379",
+            "/tmp/a:b/daemon.sock",
+            "/tmp/wells/d.sock:80",
+        ] {
+            assert!(
+                MachineConfig::new(
+                    "dev@bastion.example",
+                    Some("bastion"),
+                    None,
+                    Some(bad_remote),
+                    PathBuf::from("/tmp/w-m2/m-bastion.sock"),
+                )
+                .is_err(),
+                "expected remote socket {bad_remote:?} to be rejected"
+            );
+        }
+
+        for bad_local in ["m-bastion.sock", "/tmp/a:b/m-bastion.sock", "/tmp/m:1.sock"] {
+            assert!(
+                MachineConfig::new(
+                    "dev@bastion.example",
+                    Some("bastion"),
+                    None,
+                    Some("/tmp/wells/daemon.sock"),
+                    PathBuf::from(bad_local),
+                )
+                .is_err(),
+                "expected local socket {bad_local:?} to be rejected"
+            );
+        }
+
+        // M3: valid hosts (hostname, IPv4, bracketed IPv6, user@host).
+        for good_host in [
+            "dev@gpu-01.example.com",
+            "alice_1.2-ok@10.0.0.5",
+            "dev@[::1]",
+            "dev@[2001:db8::42]",
+            "my_bastion-01",
+            "[::1]",
+        ] {
+            assert!(
+                validate_ssh_host(good_host).is_ok(),
+                "expected valid host {good_host:?}"
+            );
+        }
+
+        // M3: reject leading '-' after '@' and shell/ProxyCommand metacharacters.
+        for bad_host in [
+            "-oProxyCommand=evil",
+            "dev@-oFoo=x",
+            "dev@-X",
+            "dev@$(touch${IFS}/tmp/pwn).corp",
+            "dev@`id`.corp",
+            "dev@host;id",
+            "dev@host%h",
+            "dev@host'x",
+            "dev@host\"x",
+            "user$1@host",
+            "user;id@host",
+            "-user@host",
+            "dev@[::1;id]",
+            "dev@[notipv6]",
+            "dev@[::1",
+            "dev@host/path",
+        ] {
+            assert!(
+                validate_ssh_host(bad_host).is_err(),
+                "expected unsafe SSH host {bad_host:?} to be rejected"
+            );
+        }
     }
 }

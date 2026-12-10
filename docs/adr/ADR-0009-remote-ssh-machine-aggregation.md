@@ -22,15 +22,19 @@
 
 ## Decision
 1. **新增獨立模組 `crates/wells-core/src/machine.rs`（與 CLI `crates/wells-cli/src/machine.rs`）**，避免過度修改既有共用檔案：
-   - **Machine Registry**（儲存於 `<state_dir>/machines.json`，原子寫入）：記錄每台註冊機器的 `alias`（預設由 `user@host` 推導，拒絕保留字 `local` 與不合法字元）、`host`（`user@host`）、`remote_socket`、`local_socket`（預設 `<socket_parent>/m-<alias>.sock`，強制驗證 `< 104` bytes），以及可選 `port` / 額外 SSH 參數。
-   - **Target 語法解析 (`MachineTarget`)**：支援 `machine:session`（如 `prod:worker-1`、`local:dev`）與無前綴本機目標（`worker-1` -> `local`）；嚴格驗證空 machine 或空 session。
-   - **SSH Forwarding Builder & Reconnect Backoff**：
-     - 純函式組裝 `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes -o StreamLocalBindUnlink=yes -L <local.sock>:<remote.sock> <user@host>`（可附加 `-p <port>`）。
-     - 指數退避（`ReconnectBackoff`：起始、倍率、上限與健康穩定後重置）搭配 `MachineTunnelMonitor` 健康探測（使用既有的 `probe_daemon` / `server.ping` 追蹤 `Online` / `Offline` / `Connecting` 狀態轉換）。
+   - **Machine Registry**（儲存於 `<state_dir>/machines.json`，原子寫入 `0600`）：記錄每台註冊機器的 `alias`（預設由 `user@host` 推導，拒絕保留字 `local` 與不合法字元）、`host`（`user@host` 或 `host`，嚴格限制 user `[A-Za-z0-9._-]`、host 限 hostname/IPv4/`[IPv6]` 且不可 `-` 開頭，防止 `%h` 注入）、`remote_socket`（必須為絕對路徑且不含 `:` 與控制字元，防止 OpenSSH `-L` 轉成 TCP 轉發）、`local_socket`（預設 `<socket_parent>/m-<alias>.sock`，必須為絕對路徑、不含 `:`、`< 104` bytes，且禁止與本機 daemon socket / PID 檔或其他已註冊機器的 `local_socket` 衝突）。
+   - **Target 語法解析 (`MachineTarget` / `resolve_socket_for_target`)**：
+     - `local:<session>` 顯式指定本機 daemon。
+     - `<alias>:<session>` 當 `<alias>` 存在於 Machine Registry 時導向該遠端機器並保留 `<session>` 內多餘冒號（如 `prod:ns:worker` -> 遠端 `prod` 的 `ns:worker`）。
+     - 若冒號前並非 `local` 亦非已註冊的 machine alias，則整串視為本機 session 名稱（保留 F14 之前含冒號本機 session 名稱的相容性）。
+   - **SSH Forwarding Builder、安全 Unlink 與透明背景監督器**：
+     - 純函式組裝 `ssh -N -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StreamLocalBindUnlink=yes -L <local.sock>:<remote.sock> -- <user@host>`（可附加 `-p <port>`，並支援 `WELLS_SSH_BIN` 供離線 stub 測試）。
+     - 刪除既有 stale `local_socket` 前一律以 `symlink_metadata` 驗證其檔案型態為 Unix Domain Socket 且絕不等於本機 daemon socket，拒絕誤刪一般檔案、符號連結或本機 daemon socket。
+     - **透明轉發生命週期**：當 `wells ls`、`attach`、`send`、`read`、`wait`、`kill`、`rm` 目標為已註冊遠端機器且其 `local_socket` 尚未存活時，自動以 macOS re-exec + `process_group(0)` 背景拉起 `wells machine connect <alias> --daemonized`（PID 記於 `<state_dir>/tunnels/<alias>.pid`、日誌記於 `<log_dir>/tunnel-<alias>.log`），由其負責 `ssh -N -L` 啟動、健康檢查與 `ReconnectBackoff` 指數退避自動重連。`wells machine rm <alias>` 時自動停止該機器背景隧道監督器。
 2. **CLI 整合（`wells machine`、`wells ls`、`wells attach`）**：
-   - 新增 `wells machine add <user@host> [--name ALIAS] [--remote-socket PATH] [--local-socket PATH] [--port PORT]`、`wells machine ls [--json]`、`wells machine rm <ALIAS>`。
-   - `wells ls` 聚合本機（`local`）與所有已註冊遠端機器的 sessions，新增 `MACHINE` 欄位（並在 `--json` 的每個 session 附帶 `"machine"` 欄位）；單台遠端離線時優雅降級，不影響本機與其他健康機器顯示。
-   - `wells attach <machine:session>`（以及 `read` / `send` / `wait` / `kill` / `rm` 共用目標路由解析）透明導向對應機器的本機 socket。
+   - 新增 `wells machine add <user@host> [--name ALIAS] [--remote-socket PATH] [--local-socket PATH] [--port PORT]`、`wells machine ls [--json]`、`wells machine rm <ALIAS>`、`wells machine connect <ALIAS>`（前景除錯用；另含隱藏 `--daemonized` 供透明拉起使用）。
+   - `wells ls` 並發聚合本機（`local`）與所有已註冊遠端機器的 sessions，新增 `MACHINE` 欄位（並在 `--json` 的每個 session 附帶 `"machine"` 欄位）；單台遠端離線或隧道拉起失敗時優雅降級為 warning，不影響本機與其他健康機器顯示。
+   - `wells attach <machine:session>`（以及 `read` / `send` / `wait` / `kill` / `rm` 共用目標路由解析）在遠端 socket 尚未就緒時自動拉起/重連隧道並透明導向目標機器。
 
 ## Consequences
 - **Positive**: 零新外部 crate、零破壞性協議變更、完全複用既有 `DaemonClient` 與 `AttachClient`，且可在 macOS CI 離線環境完整測試多 Daemon 聯邦路由與斷線復原。
