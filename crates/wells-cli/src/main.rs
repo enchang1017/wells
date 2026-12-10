@@ -250,6 +250,10 @@ enum Commands {
         #[command(subcommand)]
         action: HooksCommand,
     },
+
+    /// Launch the interactive Terminal UI dashboard (Attention Inbox + live preview).
+    #[command(visible_alias = "tui")]
+    Ui,
 }
 
 #[derive(Debug, Subcommand)]
@@ -481,6 +485,25 @@ fn main() -> ExitCode {
                 })
             }
         },
+        Some(Commands::Ui) => run_client_command(cli.socket, autostart, move |paths| async move {
+            let detach_byte = attach::parse_detach_key(attach::DEFAULT_DETACH_KEY)
+                .expect("default detach key must be valid");
+            match wells_tui::run_dashboard(
+                &paths,
+                autostart,
+                move |attach_paths, target| async move {
+                    let _ = attach::handle_attach(attach_paths, target, detach_byte).await;
+                },
+            )
+            .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }),
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",
@@ -2178,6 +2201,26 @@ mod tests {
         // Unknown agent preset is rejected by clap.
         assert!(Cli::try_parse_from(["wells", "hooks", "print", "unknown-agent"]).is_err());
         assert!(Cli::try_parse_from(["wells", "hooks", "install", "unknown-agent"]).is_err());
+    }
+
+    #[test]
+    fn parses_ui_subcommand_and_tui_alias() {
+        let ui = Cli::try_parse_from(["wells", "ui"]).expect("parse wells ui");
+        assert!(matches!(ui.command, Some(Commands::Ui)));
+        assert!(ui.autostart_enabled());
+
+        let tui =
+            Cli::try_parse_from(["wells", "--no-autostart", "tui"]).expect("parse wells tui alias");
+        assert!(matches!(tui.command, Some(Commands::Ui)));
+        assert!(!tui.autostart_enabled());
+
+        let with_socket = Cli::try_parse_from(["wells", "--socket", "/tmp/custom.sock", "ui"])
+            .expect("parse wells ui with --socket");
+        assert!(matches!(with_socket.command, Some(Commands::Ui)));
+        assert_eq!(
+            with_socket.socket.as_deref(),
+            Some(std::path::Path::new("/tmp/custom.sock"))
+        );
     }
 
     #[test]

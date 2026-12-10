@@ -1,7 +1,7 @@
 # F12 — Terminal UI Dashboard (`wells-tui`)
 
 - **Phase**: Phase 3 (UI & Remote)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F06, F07
 - **Crate**: `crates/wells-tui`
 
@@ -20,4 +20,4 @@ Build a lightweight terminal UI dashboard (`ratatui`) connecting over the Unix s
   - Drive TUI state against live daemon with mock agents transitioning states.
 
 ## Definition of Done
-- [ ] TUI renders live session states cleanly and passes headless `TestBackend` tests.
+- [x] TUI renders live session states cleanly and passes headless `TestBackend` tests.
