@@ -5,8 +5,13 @@ use gpui::{
     prelude::*, px, size,
 };
 use gpui_platform::application;
+use objc2::{AnyThread, MainThreadMarker};
+use objc2_app_kit::{NSApplication, NSImage};
+use objc2_foundation::NSData;
 use wells_app::{WellsAppView, WorkspaceLayout};
 use wells_core::RuntimePaths;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/AppIcon.png");
 
 actions!(wells_app, [QuitApp, CloseWindow]);
 
@@ -18,6 +23,7 @@ fn main() {
     let layout_path = WorkspaceLayout::default_layout_path();
 
     application().run(move |cx: &mut App| {
+        install_dock_icon();
         cx.bind_keys([
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
@@ -56,4 +62,17 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+fn install_dock_icon() {
+    let Some(marker) = MainThreadMarker::new() else {
+        return;
+    };
+    let data =
+        unsafe { NSData::dataWithBytes_length(APP_ICON_PNG.as_ptr().cast(), APP_ICON_PNG.len()) };
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(marker);
+    unsafe { app.setApplicationIconImage(Some(&image)) }
 }

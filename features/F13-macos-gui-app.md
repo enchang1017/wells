@@ -1,7 +1,7 @@
 # F13 — Native macOS Desktop Client (`wells-app` / GPUI)
 
 - **Phase**: Phase 3 (UI & Remote)
-- **Status**: `in_progress`
+- **Status**: `done`
 - **Dependencies**: F06, F07
 - **Crate**: `crates/wells-app`
 
@@ -28,6 +28,6 @@ Build a native macOS desktop client using Rust + GPUI (mirroring `herdr-app`) th
   - Dropping the client does not kill `wells-core` sessions and does not block forever.
 
 ## Definition of Done
-- [ ] macOS `.app` bundle builds cleanly on Apple Silicon and passes layout/sync tests.
-- [ ] Sidebar, two-pane split, and session filter round-trip through `layout.json`.
-- [ ] Spaces and Tabs stay deferred per ADR-0006 (not part of this item's completion).
+- [x] macOS `.app` bundle builds cleanly on Apple Silicon and passes layout/sync tests.
+- [x] Sidebar, two-pane split, and session filter round-trip through `layout.json`.
+- [x] Spaces and Tabs stay deferred per ADR-0006 (not part of this item's completion).

@@ -53,6 +53,13 @@ cp "$APP_BIN" "$MACOS_DIR/wells-app"
 cp "$CLI_BIN" "$MACOS_DIR/wells"
 chmod +x "$MACOS_DIR/wells-app" "$MACOS_DIR/wells"
 
+ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
+if [[ ! -f "$ICON_PATH" ]]; then
+  echo "Missing icon: $ICON_PATH" >&2
+  exit 1
+fi
+cp "$ICON_PATH" "$RESOURCES_DIR/AppIcon.icns"
+
 cat > "$PLIST_PATH" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -66,6 +73,8 @@ cat > "$PLIST_PATH" <<'EOF'
   <string>dev.wells.app</string>
   <key>CFBundleExecutable</key>
   <string>wells-app</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
