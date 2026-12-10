@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -121,6 +121,7 @@ struct SessionEntry {
     screen: Arc<Mutex<TerminalScreen>>,
     output_tx: broadcast::Sender<Vec<u8>>,
     attached_clients: Arc<AtomicUsize>,
+    exit_persisted: Arc<AtomicBool>,
     exit_notify: Arc<Notify>,
 }
 
@@ -146,7 +147,9 @@ impl SessionEntry {
     }
 
     fn is_fully_terminated(&self) -> bool {
-        self.is_exited() && !is_process_group_alive(self.pgid)
+        self.is_exited()
+            && self.exit_persisted.load(Ordering::Acquire)
+            && !is_process_group_alive(self.pgid)
     }
 
     /// Applies an OSC 7501 or `session.report` status transition uniformly:
@@ -203,9 +206,9 @@ struct EventSink {
 }
 
 impl EventSink {
-    fn emit(&self, event: DaemonEvent) {
+    fn persist_only(&self, event: &DaemonEvent) {
         if let Some(store) = &self.store
-            && let Err(err) = store.record_event(&event)
+            && let Err(err) = store.record_event(event)
         {
             eprintln!(
                 "wells: failed to persist {} for session {}: {err}",
@@ -213,6 +216,10 @@ impl EventSink {
                 event.session_id()
             );
         }
+    }
+
+    fn emit(&self, event: DaemonEvent) {
+        self.persist_only(&event);
         let _ = self.tx.send(event);
     }
 }
@@ -403,6 +410,7 @@ impl SessionManager {
             screen: Arc::clone(&screen),
             output_tx,
             attached_clients,
+            exit_persisted: Arc::new(AtomicBool::new(false)),
             exit_notify: Arc::clone(&exit_notify),
         });
 
@@ -511,27 +519,30 @@ impl SessionManager {
                 }
 
                 let exited_at_ms = current_unix_ms();
-                if let Ok(mut state) = waiter_entry.state.lock() {
-                    state.process = ProcessState::Exited {
-                        exit_code,
-                        signal: signal.clone(),
-                        exited_at_ms,
-                    };
-                }
                 // Release PTY master/writer FDs now that the child has exited and output drained.
                 if let Ok(mut pty_guard) = waiter_entry.pty.lock() {
                     *pty_guard = None;
                 }
-                // Broadcast `SessionExited` before notifying `exit_notify` so callers that wait
-                // for termination and then immediately call `remove` observe `SessionExited`
-                // strictly prior to `SessionRemoved`.
-                waiter_sink.emit(DaemonEvent::SessionExited {
+                let exit_event = DaemonEvent::SessionExited {
                     session_id: waiter_entry.id.clone(),
                     name: waiter_entry.name.clone(),
                     exit_code,
-                    signal,
+                    signal: signal.clone(),
                     timestamp_ms: exited_at_ms,
-                });
+                };
+                // Persist `SessionExited` strictly BEFORE flipping in-memory `Exited` state or
+                // broadcasting the event, so `wells server stop` (`shutdown_all`), `wells wait`,
+                // and `wells rm` never observe `Exited` before the record is durably on disk.
+                waiter_sink.persist_only(&exit_event);
+                waiter_entry.exit_persisted.store(true, Ordering::Release);
+                if let Ok(mut state) = waiter_entry.state.lock() {
+                    state.process = ProcessState::Exited {
+                        exit_code,
+                        signal,
+                        exited_at_ms,
+                    };
+                }
+                let _ = waiter_sink.tx.send(exit_event);
                 waiter_entry.exit_notify.notify_waiters();
             });
 
@@ -1055,11 +1066,15 @@ impl SessionManager {
 
         if force {
             for entry in &active {
-                send_signal_to_pgid(entry.pgid, libc::SIGKILL);
+                if !entry.is_exited() || is_process_group_alive(entry.pgid) {
+                    send_signal_to_pgid(entry.pgid, libc::SIGKILL);
+                }
             }
         } else {
             for entry in &active {
-                send_signal_to_pgid(entry.pgid, libc::SIGTERM);
+                if !entry.is_exited() || is_process_group_alive(entry.pgid) {
+                    send_signal_to_pgid(entry.pgid, libc::SIGTERM);
+                }
             }
 
             let grace_deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACEFUL_MS);
@@ -1071,7 +1086,7 @@ impl SessionManager {
             }
 
             for entry in &active {
-                if !entry.is_fully_terminated() {
+                if !entry.is_exited() || is_process_group_alive(entry.pgid) {
                     send_signal_to_pgid(entry.pgid, libc::SIGKILL);
                 }
             }
@@ -1110,6 +1125,7 @@ impl SessionManager {
     ) -> SessionId {
         let sid = SessionId::new(id);
         let now_ms = current_unix_ms();
+        let already_exited = process.is_exited();
         let entry = Arc::new(SessionEntry {
             id: sid.clone(),
             name: name.map(str::to_owned),
@@ -1133,6 +1149,7 @@ impl SessionManager {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            exit_persisted: Arc::new(AtomicBool::new(already_exited)),
             exit_notify: Arc::new(Notify::new()),
         });
         self.sessions
@@ -1167,6 +1184,7 @@ impl SessionManager {
             signal: None,
             timestamp_ms: exited_at_ms,
         });
+        entry.exit_persisted.store(true, Ordering::Release);
     }
 }
 
@@ -1499,6 +1517,7 @@ mod tests {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            exit_persisted: Arc::new(AtomicBool::new(true)),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -1572,6 +1591,7 @@ mod tests {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            exit_persisted: Arc::new(AtomicBool::new(true)),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions
@@ -1686,6 +1706,7 @@ mod tests {
                 screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
                 output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
                 attached_clients: Arc::new(AtomicUsize::new(0)),
+                exit_persisted: Arc::new(AtomicBool::new(false)),
                 exit_notify: Arc::new(Notify::new()),
             });
             mgr.sessions.lock().expect("lock").insert(id, entry);
@@ -1785,6 +1806,7 @@ mod tests {
     ) -> SessionId {
         let sid = SessionId::new(id);
         let now_ms = current_unix_ms();
+        let already_exited = process.is_exited();
         let entry = Arc::new(SessionEntry {
             id: sid.clone(),
             name: name.map(str::to_owned),
@@ -1808,6 +1830,7 @@ mod tests {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            exit_persisted: Arc::new(AtomicBool::new(already_exited)),
             exit_notify: Arc::new(Notify::new()),
         });
         mgr.sessions

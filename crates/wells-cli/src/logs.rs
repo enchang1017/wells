@@ -230,6 +230,7 @@ mod tests {
             name: Some("worker".into()),
             command: vec!["/bin/sh".into(), "-c".into(), "exit 3".into()],
             cwd: "/tmp/w".into(),
+            daemon_pid: None,
             created_at_ms: 1_000,
             process: ProcessState::Exited {
                 exit_code: Some(3),

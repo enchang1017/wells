@@ -341,3 +341,182 @@ fn reopening_store_marks_unfinished_records_lost_once() {
     let (_store, reconciled_again) = SessionStore::open(tmp.path(), 100).expect("reopen 2");
     assert_eq!(reconciled_again, 0);
 }
+
+#[test]
+fn open_does_not_mark_lost_or_overwrite_record_owned_by_live_pid() {
+    let tmp = TempDir::new("persist-h1-live");
+    {
+        let (store1, _) =
+            SessionStore::open_with_owner(tmp.path(), 1, 1111, |_| false).expect("open store 1");
+        store1
+            .record_event(&spawned("live0001", Some("busy"), 10))
+            .expect("spawn");
+    }
+    let path = record_path(tmp.path(), &SessionId::new("live0001")).expect("path");
+    let before = fs::read(&path).expect("read before");
+
+    // Second daemon (pid 2222) shares the same state dir while daemon 1111 is still alive.
+    let (_store2, reconciled) =
+        SessionStore::open_with_owner(tmp.path(), 99, 2222, |pid| pid == 1111)
+            .expect("open store 2");
+    assert_eq!(
+        reconciled, 0,
+        "live daemon's session must not be marked lost"
+    );
+    let after = fs::read(&path).expect("read after");
+    assert_eq!(before, after, "live session file must not be overwritten");
+
+    // Legacy record without daemon_pid whose child PID (4321) is still alive must also stay intact.
+    let legacy = SessionRecord::from_spawn(&info("legc0001", None, 20), 20);
+    let legacy_path = record_path(tmp.path(), &SessionId::new("legc0001")).expect("legacy path");
+    write_json_atomic(&legacy_path, &legacy).expect("write legacy");
+    let legacy_before = fs::read(&legacy_path).expect("read legacy before");
+
+    let (_store3, reconciled_legacy) =
+        SessionStore::open_with_owner(tmp.path(), 120, 3333, |pid| pid == 1111 || pid == 4321)
+            .expect("open store 3");
+    assert_eq!(reconciled_legacy, 0);
+    assert_eq!(
+        fs::read(&legacy_path).expect("read legacy after"),
+        legacy_before
+    );
+}
+
+#[test]
+fn open_marks_lost_when_owning_pid_is_dead() {
+    let tmp = TempDir::new("persist-h1-dead");
+    {
+        let (store1, _) =
+            SessionStore::open_with_owner(tmp.path(), 1, 1111, |_| false).expect("open store 1");
+        store1
+            .record_event(&spawned("dead0001", Some("crashed"), 10))
+            .expect("spawn");
+    }
+
+    // Even if orphaned child PID 4321 is still alive, owning daemon 1111 is dead -> mark lost.
+    let (_store2, reconciled) =
+        SessionStore::open_with_owner(tmp.path(), 99, 2222, |pid| pid == 4321)
+            .expect("open store 2");
+    assert_eq!(reconciled, 1);
+
+    let scan = scan_records(tmp.path()).expect("scan");
+    assert_eq!(scan.records.len(), 1);
+    assert_eq!(kinds(&scan.records[0]), vec!["spawned", "lost"]);
+    assert!(scan.records[0].is_finished());
+
+    // Legacy record without daemon_pid whose child PID is dead -> also marked lost.
+    let legacy = SessionRecord::from_spawn(&info("legc0002", None, 20), 20);
+    let legacy_path = record_path(tmp.path(), &SessionId::new("legc0002")).expect("legacy path");
+    write_json_atomic(&legacy_path, &legacy).expect("write legacy");
+    let (_store3, reconciled_legacy) =
+        SessionStore::open_with_owner(tmp.path(), 120, 3333, |_| false).expect("open store 3");
+    assert_eq!(reconciled_legacy, 1);
+}
+
+#[test]
+fn open_skips_unsafe_mismatched_and_corrupt_records_without_failing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("persist-m2");
+    let dir = sessions_dir(tmp.path());
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    // 1. Corrupt JSON file.
+    fs::write(dir.join("corrupt.json"), "{broken").expect("write corrupt");
+
+    // 2. Valid JSON with unsafe traversal id.
+    let mut unsafe_rec = SessionRecord::from_spawn(&info("placeholder", None, 1), 1);
+    unsafe_rec.id = SessionId::new("../escape");
+    write_json_atomic(&dir.join("unsafe.json"), &unsafe_rec).expect("write unsafe");
+
+    // 3. Filename/id mismatch: `alias.json` claims id `victim01`, while `victim01.json` is finished.
+    let victim = SessionRecord::from_spawn(&info("victim01", Some("real"), 2), 2).apply(&exited(
+        "victim01",
+        Some(0),
+        None,
+        3,
+    ));
+    let victim_path = dir.join("victim01.json");
+    write_json_atomic(&victim_path, &victim).expect("write victim");
+    let victim_before = fs::read(&victim_path).expect("read victim before");
+
+    let spoof = SessionRecord::from_spawn(&info("victim01", Some("spoof"), 4), 4);
+    write_json_atomic(&dir.join("alias.json"), &spoof).expect("write mismatched alias");
+
+    // 4. Legitimate unfinished record that MUST still be reconciled.
+    let good = SessionRecord::from_spawn_with_daemon(&info("good0001", None, 5), 5, Some(1111));
+    write_json_atomic(&dir.join("good0001.json"), &good).expect("write good");
+
+    // SessionStore::open must succeed, reconcile only `good0001`, and leave `victim01.json` intact.
+    let (store, reconciled) =
+        SessionStore::open_with_owner(tmp.path(), 50, 2222, |_| false).expect("open succeeds");
+    assert_eq!(reconciled, 1);
+    assert_eq!(
+        fs::read(&victim_path).expect("victim untouched"),
+        victim_before
+    );
+    assert!(!tmp.path().join("escape.json").exists());
+
+    let good_after: SessionRecord = read_json(&dir.join("good0001.json"))
+        .expect("read good")
+        .expect("present");
+    assert_eq!(kinds(&good_after), vec!["spawned", "lost"]);
+
+    // L2: sessions dir is 0700 and newly written records are 0600.
+    let dir_mode = fs::metadata(&dir).expect("dir meta").permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "sessions dir must have 0700 permissions");
+
+    store
+        .record_event(&spawned("new00001", Some("after-open"), 60))
+        .expect("store remains fully functional");
+    let rec_mode = fs::metadata(dir.join("new00001.json"))
+        .expect("file meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(rec_mode, 0o600, "session record must have 0600 permissions");
+}
+
+#[test]
+fn failed_record_event_preserves_in_memory_live_state() {
+    let tmp = TempDir::new("persist-m3");
+    let (store, _) = SessionStore::open(tmp.path(), 1).expect("open");
+    store
+        .record_event(&spawned("aaaa0001", Some("w"), 10))
+        .expect("spawn");
+
+    // Replace the record file with a non-empty directory so `write_json_atomic` fails on rename.
+    let target = record_path(tmp.path(), &SessionId::new("aaaa0001")).expect("path");
+    fs::remove_file(&target).expect("remove file");
+    fs::create_dir_all(target.join("blocker")).expect("create blocking dir");
+
+    assert!(
+        store
+            .record_event(&changed(
+                "aaaa0001",
+                AgentState::Idle,
+                AgentState::Working,
+                20
+            ))
+            .is_err(),
+        "status change write must fail"
+    );
+    assert!(
+        store.record_event(&removed("aaaa0001", 30)).is_err(),
+        "remove write must fail"
+    );
+
+    // Clear the blocker and emit a new event: live state must still exist and must NOT contain
+    // the failed `Working` transition or have been evicted by the failed `Removed`.
+    fs::remove_dir_all(&target).expect("remove blocker");
+    store
+        .record_event(&changed("aaaa0001", AgentState::Idle, AgentState::Done, 40))
+        .expect("subsequent write succeeds because live state stayed intact");
+
+    let persisted: SessionRecord = read_json(&target)
+        .expect("read recovered")
+        .expect("record exists");
+    assert_eq!(kinds(&persisted), vec!["spawned", "status_changed"]);
+    assert_eq!(persisted.status.state, AgentState::Done);
+    assert_eq!(persisted.removed_at_ms, None);
+}

@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,7 +66,11 @@ pub fn is_temp_state_file(path: &Path) -> bool {
 }
 
 fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -150,6 +155,8 @@ mod tests {
 
     #[test]
     fn round_trips_and_overwrites_without_leaving_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tmp = TempDir::new("statefile");
         let path = tmp.path().join("record.json");
 
@@ -159,6 +166,8 @@ mod tests {
         let loaded: Option<Sample> = read_json(&path).expect("read");
         assert_eq!(loaded, Some(sample(2)));
         assert_eq!(dir_entries(tmp.path()), vec!["record.json".to_owned()]);
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "state file must have 0600 permissions");
     }
 
     #[test]

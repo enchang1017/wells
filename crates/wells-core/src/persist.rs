@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -12,6 +13,7 @@ use wells_protocol::{
 };
 
 use crate::error::CoreError;
+use crate::pid::is_process_alive;
 use crate::session::resolve_target_in;
 use crate::statefile::{is_temp_state_file, read_json, write_json_atomic};
 
@@ -105,6 +107,9 @@ pub struct SessionRecord {
     pub command: Vec<String>,
     /// Working directory.
     pub cwd: String,
+    /// PID of the daemon process that owns this session (used during restart reconciliation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
     /// Creation timestamp in milliseconds.
     pub created_at_ms: u64,
     /// Latest known process state (includes final exit code once exited).
@@ -124,12 +129,22 @@ pub struct SessionRecord {
 impl SessionRecord {
     /// Builds the initial record for a freshly spawned session.
     pub fn from_spawn(session: &SessionInfo, timestamp_ms: u64) -> Self {
+        Self::from_spawn_with_daemon(session, timestamp_ms, None)
+    }
+
+    /// Builds the initial record for a freshly spawned session stamped with its owning daemon PID.
+    pub fn from_spawn_with_daemon(
+        session: &SessionInfo,
+        timestamp_ms: u64,
+        daemon_pid: Option<u32>,
+    ) -> Self {
         Self {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             id: session.id.clone(),
             name: session.name.clone(),
             command: session.command.clone(),
             cwd: session.cwd.clone(),
+            daemon_pid,
             created_at_ms: session.created_at_ms,
             process: session.process.clone(),
             status: session.status.clone(),
@@ -333,23 +348,93 @@ pub fn resolve_record<'a>(
 /// Daemon-side writer that keeps live session records in memory and persists every event.
 pub struct SessionStore {
     state_dir: PathBuf,
+    daemon_pid: u32,
     live: Mutex<HashMap<SessionId, SessionRecord>>,
 }
 
 impl SessionStore {
-    /// Opens the store, creating `<state_dir>/sessions` and reconciling records left unfinished
-    /// by a previous daemon. Returns the store and the number of reconciled records.
+    /// Opens the store, creating `<state_dir>/sessions` (mode `0700`) and reconciling records left
+    /// unfinished by dead daemons. Records whose owning process is still alive are left untouched,
+    /// and individual unreadable/mismatched/unwritable records are skipped with a warning instead of
+    /// disabling persistence for the daemon.
     pub fn open(state_dir: &Path, now_ms: u64) -> Result<(Self, usize), CoreError> {
-        fs::create_dir_all(sessions_dir(state_dir))?;
-        let scan = scan_records(state_dir)?;
+        Self::open_with_owner(state_dir, now_ms, std::process::id(), is_process_alive)
+    }
+
+    /// Opens the store with an explicit `daemon_pid` and process-liveness predicate (for tests).
+    pub fn open_with_owner<F>(
+        state_dir: &Path,
+        now_ms: u64,
+        daemon_pid: u32,
+        mut is_alive: F,
+    ) -> Result<(Self, usize), CoreError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let dir = sessions_dir(state_dir);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+
+        let entries = fs::read_dir(&dir)?;
         let mut reconciled = 0;
-        for record in scan.records.iter().filter(|r| !r.is_finished()) {
+
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(err) => {
+                    eprintln!("warning: skipping unreadable entry in {dir:?}: {err}");
+                    continue;
+                }
+            };
+            let is_json = path.extension().is_some_and(|ext| ext == "json");
+            if !is_json || is_temp_state_file(&path) {
+                continue;
+            }
+            let record = match read_json::<SessionRecord>(&path) {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!("warning: skipping corrupt session record {path:?}: {err}");
+                    continue;
+                }
+            };
+            if record.is_finished() {
+                continue;
+            }
+
+            let expected_path = match record_path(state_dir, &record.id) {
+                Ok(expected) => expected,
+                Err(err) => {
+                    eprintln!("warning: skipping session record {path:?} with unsafe id: {err}");
+                    continue;
+                }
+            };
+            if expected_path != path {
+                eprintln!(
+                    "warning: skipping session record {path:?} whose filename does not match json id {:?}",
+                    record.id
+                );
+                continue;
+            }
+
+            if is_record_owner_alive(&record, daemon_pid, &mut is_alive) {
+                continue;
+            }
+
             let lost = record.mark_lost(now_ms, LOST_ON_RESTART_REASON);
-            write_json_atomic(&record_path(state_dir, &lost.id)?, &lost)?;
-            reconciled += 1;
+            match write_json_atomic(&expected_path, &lost) {
+                Ok(()) => reconciled += 1,
+                Err(err) => {
+                    eprintln!(
+                        "warning: failed to mark unfinished session record {expected_path:?} as lost: {err}"
+                    );
+                }
+            }
         }
+
         let store = Self {
             state_dir: state_dir.to_path_buf(),
+            daemon_pid,
             live: Mutex::new(HashMap::new()),
         };
         Ok((store, reconciled))
@@ -362,7 +447,8 @@ impl SessionStore {
 
     /// Applies `event` to the matching live record and atomically persists the result.
     ///
-    /// Events for sessions the store has never seen spawn are ignored.
+    /// Events for sessions the store has never seen spawn are ignored. If atomic persistence fails,
+    /// the in-memory `live` state is left untouched.
     pub fn record_event(&self, event: &DaemonEvent) -> Result<(), CoreError> {
         let mut live = self.live.lock().expect("session store mutex poisoned");
         let id = event.session_id().clone();
@@ -373,18 +459,43 @@ impl SessionStore {
                     timestamp_ms,
                 },
                 _,
-            ) => SessionRecord::from_spawn(session, *timestamp_ms),
+            ) => {
+                SessionRecord::from_spawn_with_daemon(session, *timestamp_ms, Some(self.daemon_pid))
+            }
             (_, Some(current)) => current.apply(event),
             (_, None) => return Ok(()),
         };
         let path = record_path(&self.state_dir, &id)?;
+        write_json_atomic(&path, &next)?;
         if matches!(event, DaemonEvent::SessionRemoved { .. }) {
             live.remove(&id);
         } else {
-            live.insert(id, next.clone());
+            live.insert(id, next);
         }
-        write_json_atomic(&path, &next)
+        Ok(())
     }
+}
+
+/// Returns `true` when an unfinished record still belongs to a live owning process.
+///
+/// - When `daemon_pid` is recorded (normal F11 records): checks whether that daemon PID is a
+///   *different* live process (`owner != current_daemon_pid && is_alive(owner)`). This preserves
+///   active sessions of another running daemon sharing `state_dir` while still marking records
+///   `lost` when the previous daemon crashed (even if an orphaned PTY child is still alive) or
+///   when a test reopens a store in the same process.
+/// - For legacy records without `daemon_pid`: falls back to checking `record.process.pid()`.
+fn is_record_owner_alive<F>(
+    record: &SessionRecord,
+    current_daemon_pid: u32,
+    is_alive: &mut F,
+) -> bool
+where
+    F: FnMut(u32) -> bool,
+{
+    if let Some(owner_pid) = record.daemon_pid {
+        return owner_pid != current_daemon_pid && is_alive(owner_pid);
+    }
+    record.process.pid().is_some_and(is_alive)
 }
 
 #[cfg(test)]

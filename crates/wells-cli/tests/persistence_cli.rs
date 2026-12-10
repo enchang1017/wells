@@ -341,3 +341,84 @@ fn server_status_warns_when_daemon_protocol_differs() {
     );
     assert_eq!(stderr(&out), expected);
 }
+
+#[test]
+fn graceful_server_stop_persists_exited_and_second_daemon_preserves_live_session() {
+    let mut sandbox = TestSandbox::new().expect("sandbox");
+    sandbox
+        .start_wells_daemon(wells_bin())
+        .expect("start primary daemon");
+    let (session_id, _child) = spawn_bg(&mut sandbox, "graceful", "sleep 30");
+
+    // H1 integration check: starting a second daemon on another socket that shares the same
+    // WELLS_STATE_DIR must NOT mark the primary daemon's live session as `lost`.
+    let second_sock = sandbox.root_dir().join("d2.sock");
+    let start_second = sandbox
+        .command(wells_bin())
+        .args([
+            "--socket",
+            &second_sock.to_string_lossy(),
+            "server",
+            "start",
+            "--json",
+        ])
+        .output()
+        .expect("start second daemon");
+    assert!(
+        start_second.status.success(),
+        "second daemon start failed: {}",
+        stderr(&start_second)
+    );
+    let second_json: Value =
+        serde_json::from_slice(&start_second.stdout).expect("second daemon JSON");
+    sandbox.track_pgid(second_json["pid"].as_u64().expect("second pid") as u32);
+
+    let live_logs = sandbox
+        .run_wells_ok(wells_bin(), &["logs", "graceful"])
+        .expect("logs while primary alive");
+    let live_text = stdout(&live_logs);
+    assert!(
+        live_text.contains("Process:  running (pid "),
+        "live session must remain running after second daemon starts:\n{live_text}"
+    );
+    assert_eq!(event_kinds(&live_text), vec!["spawned"]);
+
+    let stop_second = sandbox
+        .command(wells_bin())
+        .args(["--socket", &second_sock.to_string_lossy(), "server", "stop"])
+        .output()
+        .expect("stop second daemon");
+    assert!(stop_second.status.success());
+
+    // M1 integration check: graceful `wells server stop` while `graceful` is still running must
+    // persist the real `exited` event before daemon exit, so restarting does NOT mark it `lost`.
+    sandbox
+        .stop_wells_daemon(wells_bin())
+        .expect("graceful stop primary daemon");
+    sandbox
+        .start_wells_daemon(wells_bin())
+        .expect("restart primary daemon");
+
+    let logs_after = sandbox
+        .run_wells_ok(wells_bin(), &["logs", "graceful"])
+        .expect("logs after graceful stop + restart");
+    let text_after = stdout(&logs_after);
+    assert!(
+        text_after.starts_with(&format!("Session:  {session_id} (graceful)\n")),
+        "{text_after}"
+    );
+    assert_eq!(
+        event_kinds(&text_after),
+        vec!["spawned", "exited"],
+        "graceful stop must record exited rather than lost:\n{text_after}"
+    );
+    assert!(
+        !text_after.contains("lost"),
+        "must not contain lost:\n{text_after}"
+    );
+
+    sandbox
+        .stop_wells_daemon(wells_bin())
+        .expect("stop restarted daemon");
+    sandbox.assert_no_leaks().expect("no leaked processes");
+}
