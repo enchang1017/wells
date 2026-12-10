@@ -1,6 +1,7 @@
 mod attach;
 mod hooks;
 mod launchd;
+mod logs;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -13,8 +14,8 @@ use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 use wells_core::{
     CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT, DEFAULT_STOP_TIMEOUT,
-    DEFAULT_WAIT_CONDITIONS, DaemonClient, DaemonServer, RuntimePaths, ensure_running,
-    probe_daemon, stop_daemon,
+    DEFAULT_WAIT_CONDITIONS, DaemonClient, DaemonServer, RuntimePaths, check_daemon_version,
+    ensure_running, format_version_warning, probe_daemon, stop_daemon,
 };
 use wells_protocol::{
     AgentState, DaemonEvent, EventsNotification, EventsSubscribeParams, PROTOCOL_VERSION,
@@ -242,6 +243,19 @@ enum Commands {
         force: bool,
 
         /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print a session's persisted metadata and chronological lifecycle / status events.
+    ///
+    /// Reads the daemon state directory directly, so exited, removed, and pre-restart sessions
+    /// remain queryable even when the daemon is not running.
+    Logs {
+        /// Session name, exact ID, or unique ID prefix (newest record wins for reused names).
+        target: String,
+
+        /// Output the full persisted session record as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -505,6 +519,7 @@ fn main() -> ExitCode {
         }) => run_client_command(cli.socket, autostart, move |paths| async move {
             handle_rm(paths, target, force, json).await
         }),
+        Some(Commands::Logs { target, json }) => logs::handle_logs(cli.socket, target, json),
         Some(Commands::Hooks { action }) => match action {
             HooksCommand::Print { agent, wells_bin } => hooks::handle_hooks_print(agent, wells_bin),
             HooksCommand::Install {
@@ -587,11 +602,12 @@ where
             }
         };
 
-        if let Err(err) =
-            ensure_running(&exe_path, &paths, socket_override.as_deref(), autostart).await
-        {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
+        match ensure_running(&exe_path, &paths, socket_override.as_deref(), autostart).await {
+            Ok(status) => warn_on_version_mismatch(&status),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
         }
 
         handler(paths).await
@@ -1213,6 +1229,7 @@ async fn handle_server_start(
         let status = ServerStatusResult {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
             pid: std::process::id(),
             uptime_ms: 0,
             session_count: 0,
@@ -1251,6 +1268,7 @@ async fn handle_server_start(
 
     match ensure_running(&exe_path, &paths, socket_override.as_deref(), true).await {
         Ok(status) => {
+            warn_on_version_mismatch(&status);
             if as_json {
                 println!(
                     "{}",
@@ -1331,6 +1349,7 @@ async fn handle_server_stop(paths: RuntimePaths, force: bool, as_json: bool) -> 
 async fn handle_server_status(paths: RuntimePaths, as_json: bool) -> ExitCode {
     match probe_daemon(&paths.socket_path, DEFAULT_RPC_TIMEOUT).await {
         Ok(Some(status)) => {
+            warn_on_version_mismatch(&status);
             if as_json {
                 println!(
                     "{}",
@@ -1364,10 +1383,17 @@ async fn handle_server_status(paths: RuntimePaths, as_json: bool) -> ExitCode {
     }
 }
 
+fn warn_on_version_mismatch(status: &ServerStatusResult) {
+    if let Some(warning) = format_version_warning(&check_daemon_version(status)) {
+        eprintln!("{warning}");
+    }
+}
+
 fn print_status_table(status: &ServerStatusResult) {
     println!("Status:           running");
     println!("PID:              {}", status.pid);
     println!("Server version:   {}", status.server_version);
+    println!("Binary version:   {}", status.binary_version);
     println!("Protocol version: {}", status.protocol_version);
     println!("Uptime:           {}ms", status.uptime_ms);
     println!(

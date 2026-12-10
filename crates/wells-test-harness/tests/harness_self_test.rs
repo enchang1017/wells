@@ -6,8 +6,8 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use wells_test_harness::{
-    MACOS_SUN_PATH_LIMIT, OscStep, OscTerminator, PtyTestDriver, RawSocketClient, TestSandbox,
-    assert_valid_macos_socket_path, is_process_alive, wait_until,
+    MACOS_SUN_PATH_LIMIT, MockDaemon, OscStep, OscTerminator, PtyTestDriver, RawSocketClient,
+    TestSandbox, assert_valid_macos_socket_path, is_process_alive, wait_until,
 };
 
 #[test]
@@ -219,4 +219,50 @@ async fn raw_socket_client_roundtrip_and_timeout_enforcement() {
     assert!(timed_out.is_err(), "expected strict read timeout");
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn mock_daemon_answers_scripted_methods_and_rejects_unknown_ones() {
+    let sandbox = TestSandbox::new().expect("create sandbox");
+    let results = std::collections::BTreeMap::from([(
+        "server.status".to_owned(),
+        MockDaemon::status_result("9.9.9", "1.2.3", sandbox.socket_path()),
+    )]);
+    let mock = MockDaemon::start(sandbox.socket_path(), results).expect("start mock daemon");
+
+    let mut client =
+        RawSocketClient::wait_and_connect(sandbox.socket_path(), Duration::from_secs(2))
+            .await
+            .expect("connect to mock daemon");
+    client
+        .send_json(&json!({"jsonrpc": "2.0", "id": 1, "method": "server.status", "params": {}}))
+        .await
+        .expect("send status");
+    let status = client
+        .recv_json(Duration::from_secs(2))
+        .await
+        .expect("status response");
+    assert_eq!(status["result"]["binary_version"], "1.2.3");
+    assert_eq!(status["result"]["protocol_version"], "9.9.9");
+
+    client
+        .send_json(&json!({"jsonrpc": "2.0", "id": 2, "method": "session.spawn", "params": {}}))
+        .await
+        .expect("send unknown");
+    let unknown = client
+        .recv_json(Duration::from_secs(2))
+        .await
+        .expect("error response");
+    assert_eq!(unknown["error"]["code"], -32601);
+    assert_eq!(
+        mock.requested_methods(),
+        vec!["server.status", "session.spawn"]
+    );
+
+    drop(client);
+    drop(mock);
+    assert!(
+        !sandbox.socket_path().exists(),
+        "mock daemon removes its socket on drop"
+    );
 }

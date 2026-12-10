@@ -159,6 +159,26 @@ pub enum CoreError {
         stderr: String,
     },
 
+    /// Persistent JSON state file exists but could not be parsed or serialized.
+    #[error("invalid state file {path:?}: {detail}")]
+    InvalidStateFile {
+        /// Path to the state file.
+        path: PathBuf,
+        /// Reason parsing or serialization failed.
+        detail: String,
+    },
+
+    /// Session ID contains characters that are unsafe to use as a file name.
+    #[error("session id {id:?} is not a safe state file name (allowed: A-Z a-z 0-9 _ -)")]
+    UnsafeSessionId {
+        /// The rejected session identifier.
+        id: String,
+    },
+
+    /// The child exited, but `SessionExited` was not written. The session stays running.
+    #[error("failed to persist session exit; leaving sessions running")]
+    ExitNotPersisted,
+
     /// Wire protocol encoding, decoding, or validation error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),

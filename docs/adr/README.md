@@ -19,3 +19,4 @@
 | [ADR-0005](./ADR-0005-tui-dashboard-ratatui-and-macos-notifications.md) | `wells-tui` (`ratatui`) 儀表板與 macOS 原生通知實作策略 | Accepted | 2026-12-10 |
 | [ADR-0006](./ADR-0006-macos-native-gpui-desktop-app.md) | 採用官方 GPUI `0.3.0` (`runtime_shaders`) 建置 macOS 原生桌面 App (`wells-app`) | Accepted | 2026-12-10 |
 | [ADR-0007](./ADR-0007-macos-launchd-agent-and-log-rotation.md) | macOS `launchd` LaunchAgent 管理與 Copy-Truncate 日誌輪替 | Accepted | 2026-12-10 |
+| [ADR-0008](./ADR-0008-session-persistence-and-version-handshake.md) | Session Metadata 持久化、原子寫入與 CLI/Daemon 版本握手 | Accepted | 2026-12-10 |

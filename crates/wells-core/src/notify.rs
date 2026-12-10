@@ -929,6 +929,9 @@ mod tests {
             .await
             .expect("listener exits promptly on shutdown")
             .expect("listener task join");
-        sessions.shutdown_all(true).await;
+        sessions
+            .shutdown_all(true)
+            .await
+            .expect("shutdown sessions");
     }
 }
