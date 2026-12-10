@@ -8,14 +8,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use wells_protocol::{
-    AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, JsonRpcError, ProcessState,
+    AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, JsonRpcError, ProcessState,
     SessionGetResult, SessionId, SessionInfo, SessionKillParams, SessionKillResult,
     SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
     SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
     SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSpawnParams, SessionSpawnResult,
+    SessionSpawnParams, SessionSpawnResult, SessionWaitParams, SessionWaitResult, WaitCondition,
 };
 
 use crate::keys::encode_send_payload;
@@ -25,6 +25,17 @@ pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
 /// Default grace period (in milliseconds) between `SIGTERM` and `SIGKILL` escalation.
 pub const DEFAULT_KILL_GRACE_MS: u64 = 2_000;
+
+/// Broadcast ring buffer capacity for the daemon real-time event bus.
+pub const EVENT_BUS_CAPACITY: usize = 512;
+
+/// Default wait conditions used by `session.wait` when `params.states` is empty.
+pub const DEFAULT_WAIT_CONDITIONS: [WaitCondition; 4] = [
+    WaitCondition::Blocked,
+    WaitCondition::Done,
+    WaitCondition::Error,
+    WaitCondition::Exited,
+];
 
 const READER_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const SIGKILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -93,20 +104,24 @@ impl SessionEntry {
     /// - updates `state` and `updated_at_ms`
     /// - replaces `app` when `Some`, otherwise preserves the existing `app`
     /// - replaces `message` (clearing any stale message when `None`)
+    ///
+    /// Returns `(previous, current)` status snapshots.
     fn apply_status_update(
         &self,
         state: AgentState,
         app: Option<String>,
         message: Option<String>,
-    ) -> AgentStatus {
+    ) -> (AgentStatus, AgentStatus) {
         let mut guard = self.state.lock().expect("session state mutex poisoned");
+        let previous = guard.status.clone();
         guard.status.state = state;
         if let Some(app) = app {
             guard.status.app = Some(app);
         }
         guard.status.message = message;
         guard.status.updated_at_ms = current_unix_ms();
-        guard.status.clone()
+        let current = guard.status.clone();
+        (previous, current)
     }
 
     /// Best-effort write of [`OSC7501_PROBE_ACK`] back to the PTY master writer.
@@ -124,15 +139,32 @@ impl SessionEntry {
 pub struct SessionManager {
     socket_path: PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<SessionEntry>>>,
+    events_tx: broadcast::Sender<DaemonEvent>,
 }
 
 impl SessionManager {
     /// Creates an empty [`SessionManager`] bound to the given daemon Unix socket path.
     pub fn new(socket_path: PathBuf) -> Self {
+        let (events_tx, _) = broadcast::channel(EVENT_BUS_CAPACITY);
         Self {
             socket_path,
             sessions: Mutex::new(HashMap::new()),
+            events_tx,
         }
+    }
+
+    /// Subscribes a new receiver to the daemon real-time [`DaemonEvent`] broadcast bus.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn emit_event(&self, event: DaemonEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    fn contains_session(&self, id: &SessionId) -> bool {
+        let guard = self.sessions.lock().expect("sessions mutex poisoned");
+        guard.contains_key(id)
     }
 
     /// Returns `(total_session_count, running_session_count)`.
@@ -298,12 +330,21 @@ impl SessionManager {
             guard.insert(id.clone(), Arc::clone(&entry));
         }
 
+        // Emit `SessionSpawned` BEFORE launching reader/waiter threads so subscribers always
+        // observe `SessionSpawned` strictly prior to any status transition or exit for this session.
+        let spawned_info = entry.snapshot_info();
+        self.emit_event(DaemonEvent::SessionSpawned {
+            session: spawned_info.clone(),
+            timestamp_ms: now_ms,
+        });
+
         let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         // Dedicated blocking reader thread continuously drains the PTY master so the child
         // can never stall on a full macOS kernel PTY buffer.
         let reader_entry = Arc::clone(&entry);
         let reader_done_signal = Arc::clone(&reader_done);
+        let reader_events_tx = self.events_tx.clone();
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-read-{}", id.as_str()))
             .spawn(move || {
@@ -321,10 +362,20 @@ impl SessionManager {
                             for event in events {
                                 match event {
                                     Osc7501Event::Status(update) => {
-                                        let _ = reader_entry.apply_status_update(
+                                        let (previous, current) = reader_entry.apply_status_update(
                                             update.state,
                                             update.app,
                                             update.message,
+                                        );
+                                        let timestamp_ms = current.updated_at_ms;
+                                        let _ = reader_events_tx.send(
+                                            DaemonEvent::SessionStatusChanged {
+                                                session_id: reader_entry.id.clone(),
+                                                name: reader_entry.name.clone(),
+                                                previous,
+                                                current,
+                                                timestamp_ms,
+                                            },
                                         );
                                     }
                                     Osc7501Event::Probe => {
@@ -346,6 +397,7 @@ impl SessionManager {
         // Dedicated blocking waiter thread reaps the child and records exit status.
         let waiter_entry = Arc::clone(&entry);
         let waiter_reader_done = Arc::clone(&reader_done);
+        let waiter_events_tx = self.events_tx.clone();
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-wait-{}", id.as_str()))
             .spawn(move || {
@@ -375,7 +427,7 @@ impl SessionManager {
                 if let Ok(mut state) = waiter_entry.state.lock() {
                     state.process = ProcessState::Exited {
                         exit_code,
-                        signal,
+                        signal: signal.clone(),
                         exited_at_ms,
                     };
                 }
@@ -383,11 +435,21 @@ impl SessionManager {
                 if let Ok(mut pty_guard) = waiter_entry.pty.lock() {
                     *pty_guard = None;
                 }
+                // Broadcast `SessionExited` before notifying `exit_notify` so callers that wait
+                // for termination and then immediately call `remove` observe `SessionExited`
+                // strictly prior to `SessionRemoved`.
+                let _ = waiter_events_tx.send(DaemonEvent::SessionExited {
+                    session_id: waiter_entry.id.clone(),
+                    name: waiter_entry.name.clone(),
+                    exit_code,
+                    signal,
+                    timestamp_ms: exited_at_ms,
+                });
                 waiter_entry.exit_notify.notify_waiters();
             });
 
         Ok(SessionSpawnResult {
-            session: entry.snapshot_info(),
+            session: spawned_info,
         })
     }
 
@@ -559,11 +621,131 @@ impl SessionManager {
             .message
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
-        let status = entry.apply_status_update(params.state, app, message);
+        let (previous, current) = entry.apply_status_update(params.state, app, message);
+        let timestamp_ms = current.updated_at_ms;
+        self.emit_event(DaemonEvent::SessionStatusChanged {
+            session_id: entry.id.clone(),
+            name: entry.name.clone(),
+            previous,
+            current: current.clone(),
+            timestamp_ms,
+        });
         Ok(SessionReportResult {
             session_id: entry.id.clone(),
-            status,
+            status: current,
         })
+    }
+
+    /// Blocks until the target session satisfies one of `params.states` (or defaults to
+    /// `[Blocked, Done, Error, Exited]` when empty) without polling or TOCTOU races.
+    ///
+    /// Subscribes to the daemon event bus *before* inspecting current session state so rapid
+    /// transitions can never be missed. Returns `-32005` (`TIMEOUT`) if `params.timeout_ms`
+    /// elapses first, or `-32001` (`SESSION_NOT_FOUND`) if the session is removed while waiting.
+    pub async fn wait(&self, params: SessionWaitParams) -> Result<SessionWaitResult, JsonRpcError> {
+        let conditions: Vec<WaitCondition> = if params.states.is_empty() {
+            DEFAULT_WAIT_CONDITIONS.to_vec()
+        } else {
+            params.states
+        };
+
+        // CRITICAL: Subscribe BEFORE resolving/inspecting session state (zero TOCTOU race).
+        let mut rx = self.subscribe_events();
+
+        let entry = self.lookup_entry(&params.target)?;
+        let session_id = entry.id.clone();
+
+        let initial = entry.snapshot_info();
+        if let Some(matched) = match_wait_conditions(&conditions, &initial.process, &initial.status)
+        {
+            return Ok(SessionWaitResult {
+                session: initial,
+                matched,
+            });
+        }
+
+        let deadline = params
+            .timeout_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+
+        loop {
+            let recv_result = match deadline {
+                Some(dl) => match tokio::time::timeout_at(dl, rx.recv()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(JsonRpcError::timeout(format!(
+                            "timed out after {}ms waiting for session {} to match [{}]",
+                            params.timeout_ms.unwrap_or(0),
+                            params.target,
+                            format_wait_conditions(&conditions)
+                        )));
+                    }
+                },
+                None => rx.recv().await,
+            };
+
+            match recv_result {
+                Ok(event) => {
+                    if !event_matches_filter(&event, Some(&session_id)) {
+                        continue;
+                    }
+                    match event {
+                        DaemonEvent::SessionRemoved { .. } => {
+                            return Err(JsonRpcError::session_not_found(&params.target));
+                        }
+                        DaemonEvent::SessionStatusChanged { current, .. } => {
+                            let info = entry.snapshot_info();
+                            if let Some(matched) =
+                                match_wait_conditions(&conditions, &info.process, &info.status)
+                            {
+                                return Ok(SessionWaitResult {
+                                    session: info,
+                                    matched,
+                                });
+                            }
+                            if let Some(matched) =
+                                match_agent_state_condition(&conditions, current.state)
+                            {
+                                return Ok(SessionWaitResult {
+                                    session: info,
+                                    matched,
+                                });
+                            }
+                        }
+                        DaemonEvent::SessionExited { .. } | DaemonEvent::SessionSpawned { .. } => {
+                            let info = entry.snapshot_info();
+                            if let Some(matched) =
+                                match_wait_conditions(&conditions, &info.process, &info.status)
+                            {
+                                return Ok(SessionWaitResult {
+                                    session: info,
+                                    matched,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // A slow subscriber dropped buffered events: verify the session still exists
+                    // and immediately re-check live state so no transition is ever lost.
+                    if !self.contains_session(&session_id) {
+                        return Err(JsonRpcError::session_not_found(&params.target));
+                    }
+                    let info = entry.snapshot_info();
+                    if let Some(matched) =
+                        match_wait_conditions(&conditions, &info.process, &info.status)
+                    {
+                        return Ok(SessionWaitResult {
+                            session: info,
+                            matched,
+                        });
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(JsonRpcError::internal_error("daemon event bus closed"));
+                }
+            }
+        }
     }
 
     /// Terminates a running session's process group via `SIGTERM` -> grace -> `SIGKILL`.
@@ -608,6 +790,12 @@ impl SessionManager {
         if !removed {
             return Err(JsonRpcError::session_not_found(&params.target));
         }
+
+        self.emit_event(DaemonEvent::SessionRemoved {
+            session_id: entry.id.clone(),
+            name: entry.name.clone(),
+            timestamp_ms: current_unix_ms(),
+        });
 
         Ok(SessionRemoveResult {
             session_id: entry.id.clone(),
@@ -679,6 +867,89 @@ impl SessionManager {
             .cloned()
             .ok_or_else(|| JsonRpcError::session_not_found(target))
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_session(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        process: ProcessState,
+        state: AgentState,
+    ) -> SessionId {
+        let sid = SessionId::new(id);
+        let now_ms = current_unix_ms();
+        let entry = Arc::new(SessionEntry {
+            id: sid.clone(),
+            name: name.map(str::to_owned),
+            command: vec!["/bin/true".to_owned()],
+            cwd: "/tmp".to_owned(),
+            created_at_ms: now_ms,
+            created_seq: SESSION_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed),
+            pgid: 0,
+            state: Mutex::new(SessionMutableState {
+                cols: DEFAULT_COLS,
+                rows: DEFAULT_ROWS,
+                process,
+                status: AgentStatus {
+                    state,
+                    app: None,
+                    message: None,
+                    updated_at_ms: now_ms,
+                },
+            }),
+            pty: Mutex::new(None),
+            screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+            exit_notify: Arc::new(Notify::new()),
+        });
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .insert(sid.clone(), entry);
+        sid
+    }
+}
+
+/// Evaluates an ordered list of [`WaitCondition`]s against a session's process and agent status,
+/// returning the first matching condition.
+pub fn match_wait_conditions(
+    conditions: &[WaitCondition],
+    process: &ProcessState,
+    status: &AgentStatus,
+) -> Option<WaitCondition> {
+    conditions
+        .iter()
+        .copied()
+        .find(|cond| cond.matches(process, status))
+}
+
+/// Returns `true` if `event` passes an optional `target_filter` session ID constraint.
+pub fn event_matches_filter(event: &DaemonEvent, target_filter: Option<&SessionId>) -> bool {
+    match target_filter {
+        Some(expected_id) => event.session_id() == expected_id,
+        None => true,
+    }
+}
+
+fn match_agent_state_condition(
+    conditions: &[WaitCondition],
+    state: AgentState,
+) -> Option<WaitCondition> {
+    let target = match state {
+        AgentState::Idle => WaitCondition::Idle,
+        AgentState::Working => WaitCondition::Working,
+        AgentState::Blocked => WaitCondition::Blocked,
+        AgentState::Done => WaitCondition::Done,
+        AgentState::Error => WaitCondition::Error,
+    };
+    conditions.iter().copied().find(|cond| *cond == target)
+}
+
+fn format_wait_conditions(conditions: &[WaitCondition]) -> String {
+    conditions
+        .iter()
+        .map(WaitCondition::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Pure target resolver implementing the `wells` lookup priority:
@@ -1236,5 +1507,363 @@ mod tests {
                 id
             );
         }
+    }
+
+    fn insert_synthetic_session(
+        mgr: &SessionManager,
+        id: &str,
+        name: Option<&str>,
+        process: ProcessState,
+        state: AgentState,
+    ) -> SessionId {
+        let sid = SessionId::new(id);
+        let now_ms = current_unix_ms();
+        let entry = Arc::new(SessionEntry {
+            id: sid.clone(),
+            name: name.map(str::to_owned),
+            command: vec!["/bin/true".to_owned()],
+            cwd: "/tmp".to_owned(),
+            created_at_ms: now_ms,
+            created_seq: SESSION_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed),
+            pgid: 0,
+            state: Mutex::new(SessionMutableState {
+                cols: DEFAULT_COLS,
+                rows: DEFAULT_ROWS,
+                process,
+                status: AgentStatus {
+                    state,
+                    app: None,
+                    message: None,
+                    updated_at_ms: now_ms,
+                },
+            }),
+            pty: Mutex::new(None),
+            screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
+            exit_notify: Arc::new(Notify::new()),
+        });
+        mgr.sessions
+            .lock()
+            .expect("sessions lock")
+            .insert(sid.clone(), entry);
+        sid
+    }
+
+    #[test]
+    fn wait_condition_matcher_covers_all_agent_states_and_exited() {
+        let running = ProcessState::Running { pid: 100 };
+        let exited = ProcessState::Exited {
+            exit_code: Some(0),
+            signal: None,
+            exited_at_ms: 999,
+        };
+
+        let all_states = [
+            (AgentState::Idle, WaitCondition::Idle),
+            (AgentState::Working, WaitCondition::Working),
+            (AgentState::Blocked, WaitCondition::Blocked),
+            (AgentState::Done, WaitCondition::Done),
+            (AgentState::Error, WaitCondition::Error),
+        ];
+
+        for (agent_state, expected_cond) in all_states {
+            let status = AgentStatus {
+                state: agent_state,
+                app: None,
+                message: None,
+                updated_at_ms: 100,
+            };
+            assert_eq!(
+                match_wait_conditions(&[expected_cond], &running, &status),
+                Some(expected_cond)
+            );
+            assert_eq!(
+                match_wait_conditions(&[WaitCondition::Exited], &running, &status),
+                None
+            );
+            // Once exited, non-Exited conditions do not match, while Exited matches.
+            assert_eq!(
+                match_wait_conditions(&[expected_cond], &exited, &status),
+                None
+            );
+            assert_eq!(
+                match_wait_conditions(&[expected_cond, WaitCondition::Exited], &exited, &status),
+                Some(WaitCondition::Exited)
+            );
+        }
+
+        // Default conditions match Blocked, Done, Error, Exited, and do not match Idle or Working.
+        for (state, should_match) in [
+            (AgentState::Idle, None),
+            (AgentState::Working, None),
+            (AgentState::Blocked, Some(WaitCondition::Blocked)),
+            (AgentState::Done, Some(WaitCondition::Done)),
+            (AgentState::Error, Some(WaitCondition::Error)),
+        ] {
+            let status = AgentStatus {
+                state,
+                app: None,
+                message: None,
+                updated_at_ms: 100,
+            };
+            assert_eq!(
+                match_wait_conditions(&DEFAULT_WAIT_CONDITIONS, &running, &status),
+                should_match
+            );
+        }
+    }
+
+    #[test]
+    fn event_filter_matches_all_or_specific_session_id() {
+        let sid_a = SessionId::new("aaaa0001");
+        let sid_b = SessionId::new("bbbb0002");
+        let ev = DaemonEvent::SessionRemoved {
+            session_id: sid_a.clone(),
+            name: Some("worker-a".to_owned()),
+            timestamp_ms: 123,
+        };
+        assert!(event_matches_filter(&ev, None));
+        assert!(event_matches_filter(&ev, Some(&sid_a)));
+        assert!(!event_matches_filter(&ev, Some(&sid_b)));
+    }
+
+    #[tokio::test]
+    async fn wait_returns_immediately_when_session_already_matches() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-wait-imm.sock"));
+        let blocked_id = insert_synthetic_session(
+            &mgr,
+            "aa000001",
+            Some("blocked-worker"),
+            ProcessState::Running { pid: 1001 },
+            AgentState::Blocked,
+        );
+        let exited_id = insert_synthetic_session(
+            &mgr,
+            "aa000002",
+            Some("exited-worker"),
+            ProcessState::Exited {
+                exit_code: Some(0),
+                signal: None,
+                exited_at_ms: 500,
+            },
+            AgentState::Working,
+        );
+
+        // Empty states uses DEFAULT_WAIT_CONDITIONS and matches Blocked immediately.
+        let res = mgr
+            .wait(SessionWaitParams {
+                target: "blocked-worker".to_owned(),
+                states: vec![],
+                timeout_ms: Some(1_000),
+            })
+            .await
+            .expect("already blocked should return immediately");
+        assert_eq!(res.session.id, blocked_id);
+        assert_eq!(res.matched, WaitCondition::Blocked);
+
+        // Empty states also matches Exited immediately.
+        let res_exited = mgr
+            .wait(SessionWaitParams {
+                target: "exited-worker".to_owned(),
+                states: vec![],
+                timeout_ms: Some(1_000),
+            })
+            .await
+            .expect("already exited should return immediately");
+        assert_eq!(res_exited.session.id, exited_id);
+        assert_eq!(res_exited.matched, WaitCondition::Exited);
+    }
+
+    #[tokio::test]
+    async fn wait_unblocks_immediately_when_report_transitions_state() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from(
+            "/tmp/wells-unit-wait-report.sock",
+        )));
+        let sid = insert_synthetic_session(
+            &mgr,
+            "bb000001",
+            Some("worker"),
+            ProcessState::Running { pid: 2001 },
+            AgentState::Working,
+        );
+
+        let mut events_rx = mgr.subscribe_events();
+
+        let waiter_mgr = Arc::clone(&mgr);
+        let waiter = tokio::spawn(async move {
+            waiter_mgr
+                .wait(SessionWaitParams {
+                    target: "worker".to_owned(),
+                    states: vec![WaitCondition::Blocked, WaitCondition::Done],
+                    timeout_ms: Some(2_000),
+                })
+                .await
+        });
+
+        // Yield once so waiter enters its `rx.recv().await` loop.
+        tokio::task::yield_now().await;
+
+        mgr.report(SessionReportParams {
+            target: "worker".to_owned(),
+            state: AgentState::Blocked,
+            app: Some("claude".to_owned()),
+            message: Some("Approve?".to_owned()),
+        })
+        .expect("report blocked");
+
+        let res = waiter
+            .await
+            .expect("waiter task join")
+            .expect("wait must unblock on blocked");
+        assert_eq!(res.session.id, sid);
+        assert_eq!(res.matched, WaitCondition::Blocked);
+        assert_eq!(res.session.status.state, AgentState::Blocked);
+        assert_eq!(res.session.status.app.as_deref(), Some("claude"));
+        assert_eq!(res.session.status.message.as_deref(), Some("Approve?"));
+
+        // Verify the broadcast event carried both previous (Working) and current (Blocked).
+        match events_rx.recv().await.expect("status changed event") {
+            DaemonEvent::SessionStatusChanged {
+                session_id,
+                name,
+                previous,
+                current,
+                ..
+            } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(name.as_deref(), Some("worker"));
+                assert_eq!(previous.state, AgentState::Working);
+                assert_eq!(current.state, AgentState::Blocked);
+                assert_eq!(current.app.as_deref(), Some("claude"));
+                assert_eq!(current.message.as_deref(), Some("Approve?"));
+            }
+            other => panic!("expected SessionStatusChanged, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_returns_timeout_error_when_deadline_elapses() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-wait-timeout.sock"));
+        let _ = insert_synthetic_session(
+            &mgr,
+            "cc000001",
+            Some("sleeper"),
+            ProcessState::Running { pid: 3001 },
+            AgentState::Working,
+        );
+
+        let err = mgr
+            .wait(SessionWaitParams {
+                target: "sleeper".to_owned(),
+                states: vec![WaitCondition::Blocked],
+                timeout_ms: Some(40),
+            })
+            .await
+            .expect_err("wait should time out");
+        assert_eq!(err.code, error_code::TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn wait_returns_session_not_found_when_removed_while_waiting() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from(
+            "/tmp/wells-unit-wait-rm.sock",
+        )));
+        let _ = insert_synthetic_session(
+            &mgr,
+            "dd000001",
+            Some("ephemeral"),
+            ProcessState::Exited {
+                exit_code: Some(0),
+                signal: None,
+                exited_at_ms: 100,
+            },
+            AgentState::Idle,
+        );
+
+        let waiter_mgr = Arc::clone(&mgr);
+        let waiter = tokio::spawn(async move {
+            // Waiting only for Blocked (not Exited), so it stays blocked until removed.
+            waiter_mgr
+                .wait(SessionWaitParams {
+                    target: "ephemeral".to_owned(),
+                    states: vec![WaitCondition::Blocked],
+                    timeout_ms: Some(2_000),
+                })
+                .await
+        });
+
+        tokio::task::yield_now().await;
+
+        mgr.remove(SessionRemoveParams {
+            target: "ephemeral".to_owned(),
+            force: false,
+        })
+        .await
+        .expect("remove exited session");
+
+        let err = waiter
+            .await
+            .expect("waiter join")
+            .expect_err("wait must return session_not_found when removed");
+        assert_eq!(err.code, error_code::SESSION_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wait_recovers_cleanly_from_lagged_broadcast_receiver() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from(
+            "/tmp/wells-unit-wait-lag.sock",
+        )));
+        let target_id = insert_synthetic_session(
+            &mgr,
+            "ee000001",
+            Some("target"),
+            ProcessState::Running { pid: 4001 },
+            AgentState::Working,
+        );
+        let _noise_id = insert_synthetic_session(
+            &mgr,
+            "ee000002",
+            Some("noise"),
+            ProcessState::Running { pid: 4002 },
+            AgentState::Working,
+        );
+
+        let waiter_mgr = Arc::clone(&mgr);
+        let waiter = tokio::spawn(async move {
+            waiter_mgr
+                .wait(SessionWaitParams {
+                    target: "target".to_owned(),
+                    states: vec![WaitCondition::Done],
+                    timeout_ms: Some(2_000),
+                })
+                .await
+        });
+
+        tokio::task::yield_now().await;
+
+        // Transition target to Done, then overflow the broadcast ring buffer with > EVENT_BUS_CAPACITY
+        // unrelated events so the waiter's receiver encounters `RecvError::Lagged`.
+        mgr.report(SessionReportParams {
+            target: "target".to_owned(),
+            state: AgentState::Done,
+            app: None,
+            message: Some("finished".to_owned()),
+        })
+        .expect("report target done");
+
+        for i in 0..(EVENT_BUS_CAPACITY + 64) {
+            mgr.emit_event(DaemonEvent::SessionRemoved {
+                session_id: SessionId::new("ee000002"),
+                name: Some(format!("noise-{i}")),
+                timestamp_ms: i as u64,
+            });
+        }
+
+        let res = waiter
+            .await
+            .expect("waiter join")
+            .expect("wait must recover from lag and match live Done state");
+        assert_eq!(res.session.id, target_id);
+        assert_eq!(res.matched, WaitCondition::Done);
+        assert_eq!(res.session.status.state, AgentState::Done);
     }
 }

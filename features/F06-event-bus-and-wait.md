@@ -1,7 +1,7 @@
 # F06 — Real-Time Event Bus & Blocking Wait Primitives
 
 - **Phase**: Phase 1 (MVP)
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F05
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 
@@ -37,5 +37,5 @@ Provide a real-time daemon broadcast event bus (`events.subscribe` / `wells even
   - End-to-end "agent-spawning-agent" orchestration test: spawn helper -> `wait --state blocked` -> `read` -> `send` approval -> `wait --state done,exited`.
 
 ## Definition of Done
-- [ ] `wells events` and `wells wait` work reliably with zero polling.
-- [ ] Orchestration integration tests pass via `./scripts/verify.sh`.
+- [x] `wells events` and `wells wait` work reliably with zero polling.
+- [x] Orchestration integration tests pass via `./scripts/verify.sh`.

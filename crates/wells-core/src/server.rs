@@ -9,16 +9,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use wells_protocol::{
-    JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
+    DaemonEvent, EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcError,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
-    ServerStatusParams, ServerStatusResult, SessionGetParams, SessionKillParams, SessionListParams,
-    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionResizeParams,
-    SessionSendParams, SessionSpawnParams, decode_ndjson_line, encode_ndjson_line, method,
+    ServerStatusParams, ServerStatusResult, SessionGetParams, SessionId, SessionKillParams,
+    SessionListParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
+    SessionResizeParams, SessionSendParams, SessionSpawnParams, SessionWaitParams,
+    decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -28,7 +31,7 @@ use crate::pid::{
     PidStatus, inspect_pid_file, read_pid_file, remove_pid_file, remove_pid_file_if_matches,
     write_pid_file,
 };
-use crate::session::SessionManager;
+use crate::session::{SessionManager, event_matches_filter};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -54,6 +57,12 @@ impl ShutdownHandle {
     pub fn trigger(&self) {
         let _ = self.tx.send(true);
     }
+}
+
+/// Internal state attached to a connection when `events.subscribe` upgrades it into a live stream.
+struct EventStreamSpec {
+    rx: broadcast::Receiver<DaemonEvent>,
+    target_filter: Option<SessionId>,
 }
 
 /// Shared runtime state backing the JSON-RPC 2.0 dispatcher.
@@ -112,35 +121,60 @@ impl DaemonState {
 
     /// Parses and dispatches a single NDJSON frame according to JSON-RPC 2.0 rules.
     pub async fn dispatch_line(&self, line: &str) -> DispatchOutcome {
+        self.dispatch_line_internal(line).await.0
+    }
+
+    async fn dispatch_line_internal(
+        &self,
+        line: &str,
+    ) -> (DispatchOutcome, Option<EventStreamSpec>) {
         let message = match decode_ndjson_line(line) {
             Ok(msg) => msg,
             Err(err) => {
-                return DispatchOutcome {
-                    response: Some(JsonRpcResponse::err(None, err.to_jsonrpc_error())),
-                    trigger_shutdown: false,
-                };
+                return (
+                    DispatchOutcome {
+                        response: Some(JsonRpcResponse::err(None, err.to_jsonrpc_error())),
+                        trigger_shutdown: false,
+                    },
+                    None,
+                );
             }
         };
 
         match message {
-            JsonRpcMessage::Request(req) => self.dispatch_request(req).await,
-            JsonRpcMessage::Notification(_) => DispatchOutcome {
-                response: None,
-                trigger_shutdown: false,
-            },
-            JsonRpcMessage::Response(resp) => DispatchOutcome {
-                response: Some(JsonRpcResponse::err(
-                    resp.id,
-                    JsonRpcError::invalid_request("unexpected JSON-RPC response frame from client"),
-                )),
-                trigger_shutdown: false,
-            },
+            JsonRpcMessage::Request(req) => self.dispatch_request_internal(req).await,
+            JsonRpcMessage::Notification(_) => (
+                DispatchOutcome {
+                    response: None,
+                    trigger_shutdown: false,
+                },
+                None,
+            ),
+            JsonRpcMessage::Response(resp) => (
+                DispatchOutcome {
+                    response: Some(JsonRpcResponse::err(
+                        resp.id,
+                        JsonRpcError::invalid_request(
+                            "unexpected JSON-RPC response frame from client",
+                        ),
+                    )),
+                    trigger_shutdown: false,
+                },
+                None,
+            ),
         }
     }
 
     /// Dispatches a validated JSON-RPC 2.0 request.
     pub async fn dispatch_request(&self, req: JsonRpcRequest) -> DispatchOutcome {
-        match req.method.as_str() {
+        self.dispatch_request_internal(req).await.0
+    }
+
+    async fn dispatch_request_internal(
+        &self,
+        req: JsonRpcRequest,
+    ) -> (DispatchOutcome, Option<EventStreamSpec>) {
+        let outcome = match req.method.as_str() {
             method::SERVER_PING => match req.parse_params::<ServerPingParams>() {
                 Ok(_) => {
                     let result = ServerPingResult {
@@ -230,6 +264,13 @@ impl DaemonState {
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            method::SESSION_WAIT => match req.parse_params::<SessionWaitParams>() {
+                Ok(params) => match self.sessions.wait(params).await {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
             method::SESSION_KILL => match req.parse_params::<SessionKillParams>() {
                 Ok(params) => match self.sessions.kill(params).await {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
@@ -244,8 +285,29 @@ impl DaemonState {
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            method::EVENTS_SUBSCRIBE => match req.parse_params::<EventsSubscribeParams>() {
+                Ok(params) => {
+                    // Subscribe before sending the ack response so events emitted immediately
+                    // afterward are never missed.
+                    let rx = self.sessions.subscribe_events();
+                    let target_filter = match params.target {
+                        Some(target) => match self.sessions.resolve_target(&target) {
+                            Ok(id) => Some(id),
+                            Err(err) => return (error_outcome(req.id, err), None),
+                        },
+                        None => None,
+                    };
+                    let result = EventsSubscribeResult { subscribed: true };
+                    return (
+                        typed_ok_outcome(req.id, &result, false),
+                        Some(EventStreamSpec { rx, target_filter }),
+                    );
+                }
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
             unknown => error_outcome(req.id, JsonRpcError::method_not_found(unknown)),
-        }
+        };
+        (outcome, None)
     }
 }
 
@@ -536,7 +598,18 @@ async fn handle_connection(
             break;
         }
 
-        let outcome = state.dispatch_line(&line).await;
+        let dispatch_res = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = state.dispatch_line_internal(&line) => res,
+        };
+        let (outcome, event_stream) = dispatch_res;
+
         if let Some(resp) = outcome.response {
             match encode_ndjson_line(&resp) {
                 Ok(encoded) => {
@@ -551,10 +624,74 @@ async fn handle_connection(
             }
         }
 
+        if let Some(spec) = event_stream {
+            stream_events(spec, &mut reader, &mut write_half, &mut shutdown_rx).await;
+            break;
+        }
+
         // Trigger shutdown ONLY AFTER the response has been written and flushed!
         if outcome.trigger_shutdown {
             state.trigger_shutdown();
             break;
+        }
+    }
+}
+
+async fn stream_events(
+    mut spec: EventStreamSpec,
+    reader: &mut BufReader<OwnedReadHalf>,
+    write_half: &mut OwnedWriteHalf,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut client_line = String::new();
+    let mut pending_lagged: u64 = 0;
+
+    loop {
+        client_line.clear();
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            read_res = reader.read_line(&mut client_line) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            recv_res = spec.rx.recv() => {
+                match recv_res {
+                    Ok(event) => {
+                        if !event_matches_filter(&event, spec.target_filter.as_ref()) {
+                            continue;
+                        }
+                        let lagged = (pending_lagged > 0).then_some(pending_lagged);
+                        pending_lagged = 0;
+                        let payload = EventsNotification { event, lagged };
+                        let Ok(notif) = JsonRpcNotification::typed(
+                            notification::EVENTS_NOTIFICATION,
+                            &payload,
+                        ) else {
+                            break;
+                        };
+                        let Ok(encoded) = encode_ndjson_line(&notif) else {
+                            break;
+                        };
+                        if write_half.write_all(encoded.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if write_half.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        pending_lagged = pending_lagged.saturating_add(skipped);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
 }
@@ -764,7 +901,7 @@ mod tests {
 
         // Unimplemented future RPC method also returns MethodNotFound (-32601)
         let unimpl = state
-            .dispatch_line(r#"{"jsonrpc":"2.0","id":8,"method":"events.subscribe"}"#)
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":8,"method":"session.attach"}"#)
             .await;
         let resp = unimpl.response.expect("unimplemented method response");
         assert_eq!(resp.id, Some(RequestId::Number(8)));
@@ -772,6 +909,49 @@ mod tests {
             resp.error.expect("error").code,
             error_code::METHOD_NOT_FOUND
         );
+
+        // session.wait on nonexistent target -> SESSION_NOT_FOUND (-32001)
+        let missing_wait = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":11,"method":"session.wait","params":{"target":"nope"}}"#,
+            )
+            .await;
+        assert_eq!(
+            missing_wait
+                .response
+                .expect("missing wait response")
+                .error
+                .expect("error")
+                .code,
+            error_code::SESSION_NOT_FOUND
+        );
+
+        // events.subscribe with missing target -> SESSION_NOT_FOUND (-32001)
+        let missing_sub = state
+            .dispatch_line(
+                r#"{"jsonrpc":"2.0","id":12,"method":"events.subscribe","params":{"target":"nope"}}"#,
+            )
+            .await;
+        assert_eq!(
+            missing_sub
+                .response
+                .expect("missing sub response")
+                .error
+                .expect("error")
+                .code,
+            error_code::SESSION_NOT_FOUND
+        );
+
+        // events.subscribe without target succeeds with subscribed=true
+        let ok_sub = state
+            .dispatch_line(r#"{"jsonrpc":"2.0","id":13,"method":"events.subscribe"}"#)
+            .await;
+        let ok_sub_res: EventsSubscribeResult = ok_sub
+            .response
+            .expect("ok sub response")
+            .parse_result()
+            .expect("parse subscribe result");
+        assert!(ok_sub_res.subscribed);
 
         // Invalid params (-32602)
         let bad_params_req = JsonRpcRequest::new(
@@ -812,5 +992,134 @@ mod tests {
             .expect("client response frame must return invalid request error");
         assert_eq!(resp.id, Some(RequestId::Number(5)));
         assert_eq!(resp.error.expect("error").code, error_code::INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn handle_connection_streams_filtered_events_and_waits_over_unix_pair() {
+        use wells_protocol::{AgentState, ProcessState, WaitCondition};
+
+        use crate::client::DaemonClient;
+
+        let (raw_state, shutdown_rx) = test_state();
+        let state = Arc::new(raw_state);
+
+        let sid_a = state.sessions().insert_test_session(
+            "aa110001",
+            Some("alpha"),
+            ProcessState::Running { pid: 5001 },
+            AgentState::Working,
+        );
+        let _sid_b = state.sessions().insert_test_session(
+            "bb220002",
+            Some("beta"),
+            ProcessState::Running { pid: 5002 },
+            AgentState::Working,
+        );
+
+        // Connection 1: event subscriber filtered to `alpha`.
+        let (srv_sub, cli_sub) = UnixStream::pair().expect("unix stream pair");
+        let sub_task = tokio::spawn(handle_connection(
+            srv_sub,
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+        ));
+        let mut sub = DaemonClient::from_stream(cli_sub)
+            .events_subscribe(&EventsSubscribeParams {
+                target: Some("alpha".to_owned()),
+            })
+            .await
+            .expect("subscribe filtered to alpha");
+
+        // Connection 2: blocking `session.wait` on `alpha` for `blocked`.
+        let (srv_wait, cli_wait) = UnixStream::pair().expect("unix stream pair");
+        let wait_conn_task = tokio::spawn(handle_connection(
+            srv_wait,
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+        ));
+        let mut wait_client = DaemonClient::from_stream(cli_wait);
+        let wait_call = tokio::spawn(async move {
+            let res = wait_client
+                .session_wait(&SessionWaitParams {
+                    target: "alpha".to_owned(),
+                    states: vec![WaitCondition::Blocked],
+                    timeout_ms: Some(2_000),
+                })
+                .await;
+            (wait_client, res)
+        });
+
+        tokio::task::yield_now().await;
+
+        // Report on `beta` (should NOT match alpha's filtered stream or alpha's wait).
+        state
+            .sessions()
+            .report(SessionReportParams {
+                target: "beta".to_owned(),
+                state: AgentState::Blocked,
+                app: Some("other".to_owned()),
+                message: None,
+            })
+            .expect("report beta");
+
+        // Report on `alpha` (should arrive on filtered stream and unblock wait).
+        state
+            .sessions()
+            .report(SessionReportParams {
+                target: "alpha".to_owned(),
+                state: AgentState::Blocked,
+                app: Some("claude".to_owned()),
+                message: Some("approve?".to_owned()),
+            })
+            .expect("report alpha");
+
+        let notif = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+            .await
+            .expect("sub event timeout")
+            .expect("sub event ok")
+            .expect("sub event some");
+        assert!(notif.lagged.is_none());
+        assert!(matches!(
+            notif.event,
+            DaemonEvent::SessionStatusChanged {
+                ref session_id,
+                ref current,
+                ..
+            } if session_id == &sid_a
+                && current.state == AgentState::Blocked
+                && current.app.as_deref() == Some("claude")
+        ));
+
+        let (mut wait_client, wait_res) = wait_call.await.expect("wait_call join");
+        let wait_ok = wait_res.expect("session_wait must unblock");
+        assert_eq!(wait_ok.session.id, sid_a);
+        assert_eq!(wait_ok.matched, WaitCondition::Blocked);
+
+        // Calling session_wait for `done` with short timeout returns structured -32005 timeout.
+        let timeout_err = wait_client
+            .session_wait(&SessionWaitParams {
+                target: "alpha".to_owned(),
+                states: vec![WaitCondition::Done],
+                timeout_ms: Some(40),
+            })
+            .await
+            .expect_err("wait for done should time out");
+        assert!(matches!(
+            timeout_err,
+            CoreError::RpcError(ref e) if e.code == error_code::TIMEOUT
+        ));
+
+        // Triggering daemon shutdown terminates the event stream with clean EOF (`Ok(None)`).
+        state.trigger_shutdown();
+        let eof = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+            .await
+            .expect("eof timeout")
+            .expect("eof ok");
+        assert!(eof.is_none(), "expected clean EOF on daemon shutdown");
+
+        drop(wait_client);
+        drop(sub);
+        sub_task.await.expect("sub_task join");
+        wait_conn_task.await.expect("wait_conn_task join");
     }
 }
