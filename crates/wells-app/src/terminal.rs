@@ -7,14 +7,45 @@ use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 /// Scrollback history lines retained per terminal pane in `wells-app`.
 pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
 
-/// Menlo point size used by the terminal pane. Cell fitting uses the same value.
+/// Monospace point size used by the terminal pane. Cell fitting uses the same value.
 pub const TERMINAL_FONT_PX: f32 = 12.5;
 /// Line box height in logical pixels.
 pub const TERMINAL_LINE_HEIGHT_PX: f32 = 17.0;
-/// Menlo advance width at [`TERMINAL_FONT_PX`].
+/// Monospace advance width at [`TERMINAL_FONT_PX`].
 pub const TERMINAL_CELL_WIDTH_PX: f32 = 7.5;
 /// Padding inside the terminal scroll viewport, on each edge.
 pub const TERMINAL_PADDING_PX: f32 = 12.0;
+
+/// Environment variable overriding the terminal primary font family.
+pub const ENV_WELLS_FONT_FAMILY: &str = "WELLS_FONT_FAMILY";
+
+/// Preferred installed monospace / Nerd Font families in priority order.
+const PREFERRED_TERMINAL_FONTS: &[&str] = &[
+    "JetBrainsMono Nerd Font Mono",
+    "JetBrainsMono Nerd Font",
+    "MesloLGS NF",
+    "MesloLGS Nerd Font Mono",
+    "Hack Nerd Font Mono",
+    "FiraCode Nerd Font Mono",
+    "CaskaydiaCove Nerd Font Mono",
+    "Maple Mono NF",
+    "JetBrains Mono",
+];
+
+/// Preferred installed Nerd Font families used when choosing a glyph fallback.
+const PREFERRED_NERD_FONTS: &[&str] = &[
+    "JetBrainsMono Nerd Font Mono",
+    "JetBrainsMono Nerd Font",
+    "MesloLGS NF",
+    "MesloLGS Nerd Font Mono",
+    "Hack Nerd Font Mono",
+    "FiraCode Nerd Font Mono",
+    "CaskaydiaCove Nerd Font Mono",
+    "Maple Mono NF",
+];
+
+/// Default macOS fallback fonts for monospace ASCII, CJK, and emoji coverage.
+const DEFAULT_FALLBACK_FONTS: &[&str] = &["Menlo", "PingFang TC", "Apple Color Emoji"];
 
 /// Default terminal foreground color (Zed-inspired crisp off-white).
 pub const DEFAULT_FG_RGB: u32 = 0xE6EDF3;
@@ -224,6 +255,50 @@ impl TerminalGrid {
         lines
     }
 
+    /// Hydrates pre-existing scrollback lines fetched from `session.read` before the
+    /// current visible viewport, deduplicating trailing visible rows cleanly.
+    ///
+    /// Intended to be called immediately after [`Self::reset`] and [`Self::feed`] of
+    /// the initial `session.attach` snapshot so attaching to an already-running session
+    /// exposes its prior output above the viewport.
+    pub fn seed_scrollback_prefix(&mut self, history_lines: &[String]) {
+        let mut hist_end = history_lines.len();
+        while hist_end > 0 && history_lines[hist_end - 1].is_empty() {
+            hist_end -= 1;
+        }
+        let hist = &history_lines[..hist_end];
+        if hist.is_empty() {
+            return;
+        }
+
+        let screen = self.parser.screen();
+        let (_, cols) = screen.size();
+        let mut visible: Vec<String> = screen.rows(0, cols).collect();
+        while visible.last().is_some_and(String::is_empty) {
+            visible.pop();
+        }
+
+        let prefix_len = compute_scrollback_prefix_len(hist, &visible);
+        if prefix_len == 0 {
+            return;
+        }
+        let prefix = &hist[..prefix_len];
+
+        let total = prefix.len() + self.history.len();
+        let skip = total.saturating_sub(TERMINAL_SCROLLBACK_LINES);
+        let prefix_skip = skip.min(prefix.len());
+        let existing_skip = skip.saturating_sub(prefix.len());
+
+        let mut combined = VecDeque::with_capacity(total.min(TERMINAL_SCROLLBACK_LINES));
+        for line in &prefix[prefix_skip..] {
+            combined.push_back(plain_rendered_line(line));
+        }
+        for line in self.history.drain(existing_skip..) {
+            combined.push_back(line);
+        }
+        self.history = combined;
+    }
+
     fn probe_scrollback_len(&mut self) -> usize {
         self.parser.set_scrollback(usize::MAX);
         let len = self.parser.screen().scrollback();
@@ -368,6 +443,142 @@ fn new_scroll_suffix(prev: &[RenderedLine], next: &[RenderedLine]) -> Vec<Render
         }
     }
     next.to_vec()
+}
+
+fn plain_rendered_line(text: &str) -> RenderedLine {
+    if text.is_empty() {
+        return RenderedLine::default();
+    }
+    RenderedLine {
+        runs: vec![StyledRun {
+            text: text.to_owned(),
+            fg: DEFAULT_FG_RGB,
+            bg: None,
+            bold: false,
+            dim: false,
+            is_cursor: false,
+        }],
+    }
+}
+
+fn compute_scrollback_prefix_len(hist: &[String], visible: &[String]) -> usize {
+    if visible.is_empty() {
+        return hist.len();
+    }
+    let max_overlap = hist.len().min(visible.len());
+    for overlap in (1..=max_overlap).rev() {
+        if hist[hist.len() - overlap..] == visible[..overlap] {
+            return hist.len() - overlap;
+        }
+    }
+    // If only the live bottom prompt line mutated between `session.read` and `Snapshot`,
+    // avoid duplicating the entire visible screen into scrollback.
+    if visible.len() >= 2 && hist.len() >= visible.len() {
+        let body_len = visible.len() - 1;
+        let hist_body_start = hist.len() - visible.len();
+        if hist[hist_body_start..hist_body_start + body_len] == visible[..body_len] {
+            return hist_body_start;
+        }
+    }
+    hist.len()
+}
+
+/// Selects the primary terminal font family and ordered fallback font families from
+/// installed system fonts and an optional `WELLS_FONT_FAMILY` override.
+///
+/// Priority:
+/// 1. Non-empty `env_override` (trimmed).
+/// 2. First available preferred Nerd Font / monospace family (exact match in priority order),
+///    then any font whose lowercase name contains `"nerd font"` and `"mono"`, then any
+///    containing `"nerd font"`, then `"SF Mono"`, then `"Menlo"`.
+///
+/// Fallbacks include an installed Nerd Font when the primary family is not one, followed by
+/// `"Menlo"`, `"PingFang TC"`, and `"Apple Color Emoji"` (filtered to available fonts when
+/// present, or sensible macOS defaults otherwise).
+pub fn select_terminal_fonts(
+    available_fonts: &[String],
+    env_override: Option<&str>,
+) -> (String, Vec<String>) {
+    let primary = env_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            PREFERRED_TERMINAL_FONTS
+                .iter()
+                .find_map(|candidate| find_font_ci(available_fonts, candidate))
+        })
+        .or_else(|| find_generic_nerd_font(available_fonts))
+        .or_else(|| find_font_ci(available_fonts, "SF Mono"))
+        .or_else(|| find_font_ci(available_fonts, "Menlo"))
+        .unwrap_or_else(|| "Menlo".to_owned());
+
+    let mut fallbacks: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, candidate: String| {
+        if !candidate.eq_ignore_ascii_case(&primary)
+            && !list
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&candidate))
+        {
+            list.push(candidate);
+        }
+    };
+
+    if !is_nerd_font_name(&primary)
+        && let Some(nerd_font) = find_installed_nerd_font(available_fonts)
+    {
+        push_unique(&mut fallbacks, nerd_font);
+    }
+
+    let mut matched_default = false;
+    for &default_name in DEFAULT_FALLBACK_FONTS {
+        if let Some(found) = find_font_ci(available_fonts, default_name) {
+            matched_default = true;
+            push_unique(&mut fallbacks, found);
+        }
+    }
+
+    if !matched_default {
+        for &default_name in DEFAULT_FALLBACK_FONTS {
+            push_unique(&mut fallbacks, default_name.to_owned());
+        }
+    }
+
+    (primary, fallbacks)
+}
+
+fn find_font_ci(available_fonts: &[String], target: &str) -> Option<String> {
+    available_fonts
+        .iter()
+        .find(|font| font.eq_ignore_ascii_case(target))
+        .cloned()
+}
+
+fn find_generic_nerd_font(available_fonts: &[String]) -> Option<String> {
+    available_fonts
+        .iter()
+        .find(|font| {
+            let lower = font.to_ascii_lowercase();
+            lower.contains("nerd font") && lower.contains("mono")
+        })
+        .or_else(|| {
+            available_fonts
+                .iter()
+                .find(|font| font.to_ascii_lowercase().contains("nerd font"))
+        })
+        .cloned()
+}
+
+fn find_installed_nerd_font(available_fonts: &[String]) -> Option<String> {
+    PREFERRED_NERD_FONTS
+        .iter()
+        .find_map(|candidate| find_font_ci(available_fonts, candidate))
+        .or_else(|| find_generic_nerd_font(available_fonts))
+}
+
+fn is_nerd_font_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("nerd font") || lower.ends_with(" nf") || lower.contains(" nf ")
 }
 
 /// Columns and rows that fit in a terminal viewport of `width_px` by `height_px`.
@@ -677,10 +888,160 @@ mod tests {
         assert_eq!(fit_terminal_cells(10.0, 10.0), None);
     }
 
+    #[test]
+    fn seed_scrollback_prefix_deduplicates_visible_rows_and_trailing_empty_lines() {
+        let mut grid = TerminalGrid::new(40, 4);
+        // Simulate initial attach snapshot showing only the last 3 lines + 1 empty row.
+        grid.feed(b"line-08\r\nline-09\r\nline-10");
+
+        let history: Vec<String> = (1..=10)
+            .map(|n| format!("line-{n:02}"))
+            .chain(std::iter::once(String::new()))
+            .collect();
+        grid.seed_scrollback_prefix(&history);
+
+        let lines = line_text(&grid);
+        let expected: Vec<String> = (1..=10).map(|n| format!("line-{n:02}")).collect();
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn seed_scrollback_prefix_handles_partial_overlap_and_prompt_update() {
+        let mut grid = TerminalGrid::new(40, 4);
+        // Snapshot saw one extra line beyond `session.read`.
+        grid.feed(b"line-04\r\nline-05\r\nline-06");
+        let history: Vec<String> = (1..=5).map(|n| format!("line-{n:02}")).collect();
+        grid.seed_scrollback_prefix(&history);
+        let expected: Vec<String> = (1..=6).map(|n| format!("line-{n:02}")).collect();
+        assert_eq!(line_text(&grid), expected);
+
+        // Snapshot prompt line changed slightly between `session.read` and `Snapshot`.
+        grid.reset();
+        grid.feed(b"line-04\r\nline-05\r\nprompt> ls");
+        let history2 = vec![
+            "line-01".to_owned(),
+            "line-02".to_owned(),
+            "line-03".to_owned(),
+            "line-04".to_owned(),
+            "line-05".to_owned(),
+            "prompt>".to_owned(),
+        ];
+        grid.seed_scrollback_prefix(&history2);
+        assert_eq!(
+            line_text(&grid),
+            vec![
+                "line-01",
+                "line-02",
+                "line-03",
+                "line-04",
+                "line-05",
+                "prompt> ls",
+            ]
+        );
+    }
+
+    #[test]
+    fn seed_scrollback_prefix_enforces_scrollback_cap() {
+        let mut grid = TerminalGrid::new(40, 4);
+        grid.feed(b"visible-1\r\nvisible-2");
+
+        let total_prefix = TERMINAL_SCROLLBACK_LINES + 250;
+        let mut history: Vec<String> = (1..=total_prefix).map(|n| format!("old-{n}")).collect();
+        history.push("visible-1".to_owned());
+        history.push("visible-2".to_owned());
+
+        grid.seed_scrollback_prefix(&history);
+
+        let rendered = grid.rendered_lines();
+        // History capped at TERMINAL_SCROLLBACK_LINES plus 4 viewport rows.
+        assert_eq!(rendered.len(), TERMINAL_SCROLLBACK_LINES + 4);
+        let texts = line_text(&grid);
+        assert_eq!(texts.first().map(String::as_str), Some("old-251"));
+        assert_eq!(texts.last().map(String::as_str), Some("visible-2"));
+    }
+
+    #[test]
+    fn select_terminal_fonts_respects_env_override_and_nerd_font_fallback() {
+        let installed = vec![
+            "Menlo".to_owned(),
+            "PingFang TC".to_owned(),
+            "Apple Color Emoji".to_owned(),
+            "JetBrainsMono Nerd Font Mono".to_owned(),
+        ];
+        let (primary, fallbacks) = select_terminal_fonts(&installed, Some("  SF Mono  "));
+        assert_eq!(primary, "SF Mono");
+        assert_eq!(
+            fallbacks,
+            vec![
+                "JetBrainsMono Nerd Font Mono",
+                "Menlo",
+                "PingFang TC",
+                "Apple Color Emoji"
+            ]
+        );
+    }
+
+    #[test]
+    fn select_terminal_fonts_prefers_installed_nerd_font_priority() {
+        let installed = vec![
+            "Menlo".to_owned(),
+            "SF Mono".to_owned(),
+            "Hack Nerd Font Mono".to_owned(),
+            "JetBrainsMono Nerd Font Mono".to_owned(),
+            "PingFang TC".to_owned(),
+            "Apple Color Emoji".to_owned(),
+        ];
+        let (primary, fallbacks) = select_terminal_fonts(&installed, Some("   "));
+        assert_eq!(primary, "JetBrainsMono Nerd Font Mono");
+        assert_eq!(fallbacks, vec!["Menlo", "PingFang TC", "Apple Color Emoji"]);
+    }
+
+    #[test]
+    fn select_terminal_fonts_falls_back_to_generic_nerd_font_mono_then_any_nerd_font() {
+        let installed_mono = vec![
+            "Menlo".to_owned(),
+            "Iosevka Nerd Font".to_owned(),
+            "Iosevka Nerd Font Mono".to_owned(),
+        ];
+        let (primary, fallbacks) = select_terminal_fonts(&installed_mono, None);
+        assert_eq!(primary, "Iosevka Nerd Font Mono");
+        assert_eq!(fallbacks, vec!["Menlo"]);
+
+        let installed_prop = vec!["Menlo".to_owned(), "Iosevka Nerd Font".to_owned()];
+        let (primary, fallbacks) = select_terminal_fonts(&installed_prop, None);
+        assert_eq!(primary, "Iosevka Nerd Font");
+        assert_eq!(fallbacks, vec!["Menlo"]);
+    }
+
+    #[test]
+    fn select_terminal_fonts_falls_back_to_sf_mono_and_menlo_when_no_nerd_fonts() {
+        let sf_only = vec![
+            "SF Mono".to_owned(),
+            "Menlo".to_owned(),
+            "PingFang TC".to_owned(),
+            "Apple Color Emoji".to_owned(),
+        ];
+        let (primary, fallbacks) = select_terminal_fonts(&sf_only, None);
+        assert_eq!(primary, "SF Mono");
+        assert_eq!(fallbacks, vec!["Menlo", "PingFang TC", "Apple Color Emoji"]);
+
+        let empty: Vec<String> = Vec::new();
+        let (primary, fallbacks) = select_terminal_fonts(&empty, None);
+        assert_eq!(primary, "Menlo");
+        assert_eq!(fallbacks, vec!["PingFang TC", "Apple Color Emoji"]);
+    }
+
     fn line_text(grid: &TerminalGrid) -> Vec<String> {
         grid.rendered_lines()
             .into_iter()
-            .map(|line| line.runs.into_iter().map(|run| run.text).collect())
+            .map(|line| {
+                line.runs
+                    .into_iter()
+                    .map(|run| run.text)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
             .filter(|text: &String| !text.is_empty())
             .collect()
     }

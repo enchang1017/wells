@@ -20,5 +20,7 @@ pub use state::{
     SidebarSection, TeamTabItem, TimelineEntry, format_command_for_copy, format_wait_duration,
     parse_hex_rgb, resolve_agent_visual,
 };
-pub use terminal::{RenderedLine, StyledRun, TerminalColor, TerminalGrid, encode_keystroke};
+pub use terminal::{
+    RenderedLine, StyledRun, TerminalColor, TerminalGrid, encode_keystroke, select_terminal_fonts,
+};
 pub use ui::WellsAppView;

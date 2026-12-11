@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Div, ElementId, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb, rgba,
+    App, ClipboardItem, Context, Div, ElementId, FocusHandle, Focusable, FontFallbacks, FontWeight,
+    KeyDownEvent, MouseButton, ScrollHandle, SharedString, Task, Window, WindowControlArea, div,
+    point, prelude::*, px, rgb, rgba,
 };
 use wells_core::{RuntimePaths, now_epoch_ms};
 use wells_protocol::{
@@ -19,8 +20,9 @@ use crate::state::{
     format_wait_duration, note_live_pane,
 };
 use crate::terminal::{
-    DEFAULT_BG_RGB, DEFAULT_FG_RGB, TERMINAL_FONT_PX, TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX,
-    TerminalGrid, encode_keystroke, encode_paste, fit_terminal_cells,
+    DEFAULT_BG_RGB, DEFAULT_FG_RGB, ENV_WELLS_FONT_FAMILY, TERMINAL_FONT_PX,
+    TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalGrid, encode_keystroke, encode_paste,
+    fit_terminal_cells, select_terminal_fonts,
 };
 
 // Zed / Herdr inspired macOS Dark Slate palette.
@@ -63,6 +65,8 @@ pub struct WellsAppView {
     measured: [(u16, u16); MAX_PANES],
     scroll_handles: [ScrollHandle; MAX_PANES],
     follow_tail: [bool; MAX_PANES],
+    terminal_font_family: SharedString,
+    terminal_font_fallbacks: FontFallbacks,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
     _poll_task: Task<()>,
@@ -86,6 +90,13 @@ impl WellsAppView {
         let backend = AppBackend::start(paths);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        let available_fonts = cx.text_system().all_font_names();
+        let env_font_override = std::env::var(ENV_WELLS_FONT_FAMILY).ok();
+        let (primary_font, fallback_fonts) =
+            select_terminal_fonts(&available_fonts, env_font_override.as_deref());
+        let terminal_font_family = SharedString::from(primary_font);
+        let terminal_font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
 
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
@@ -114,10 +125,19 @@ impl WellsAppView {
             measured: [(DEFAULT_COLS, DEFAULT_ROWS); MAX_PANES],
             scroll_handles: std::array::from_fn(|_| ScrollHandle::new()),
             follow_tail: [true; MAX_PANES],
+            terminal_font_family,
+            terminal_font_fallbacks,
             last_inspected_id: None,
             focus_handle,
             _poll_task: poll_task,
         }
+    }
+
+    fn apply_mono_font<E: Styled>(&self, mut el: E) -> E {
+        let text_style = el.text_style();
+        text_style.font_family = Some(self.terminal_font_family.clone());
+        text_style.font_fallbacks = Some(self.terminal_font_fallbacks.clone());
+        el
     }
 
     fn save_layout(&self) {
@@ -292,8 +312,9 @@ impl WellsAppView {
                     pane,
                     session_id,
                     bytes,
+                    scrollback_lines,
                 } => {
-                    self.accept_snapshot(pane, &session_id, &bytes);
+                    self.accept_snapshot(pane, &session_id, &bytes, &scrollback_lines);
                 }
                 BackendEvent::PaneOutput {
                     pane,
@@ -409,7 +430,13 @@ impl WellsAppView {
         });
     }
 
-    fn accept_snapshot(&mut self, pane: usize, session_id: &SessionId, bytes: &[u8]) {
+    fn accept_snapshot(
+        &mut self,
+        pane: usize,
+        session_id: &SessionId,
+        bytes: &[u8],
+        scrollback_lines: &[String],
+    ) {
         if !note_live_pane(
             &mut self.attached_sessions,
             &self.state.layout.pane_sessions,
@@ -421,6 +448,8 @@ impl WellsAppView {
         self.pending_attach[pane] = None;
         self.panes[pane].reset();
         self.panes[pane].feed(bytes);
+        self.panes[pane].seed_scrollback_prefix(scrollback_lines);
+        self.follow_tail[pane] = true;
         self.follow_output(pane);
     }
 
@@ -428,6 +457,30 @@ impl WellsAppView {
         if pane < MAX_PANES && self.follow_tail[pane] {
             self.scroll_handles[pane].scroll_to_bottom();
         }
+    }
+
+    fn snap_pane_to_bottom(&mut self, pane: usize) -> bool {
+        if pane >= MAX_PANES {
+            return false;
+        }
+        let changed = !self.follow_tail[pane];
+        self.follow_tail[pane] = true;
+        self.scroll_handles[pane].scroll_to_bottom();
+        changed
+    }
+
+    fn scroll_pane_by_page(&mut self, pane: usize, direction_up: bool) {
+        if pane >= MAX_PANES {
+            return;
+        }
+        let page_rows = f32::from(self.measured[pane].1.saturating_sub(2).max(1));
+        let page_px = page_rows * TERMINAL_LINE_HEIGHT_PX;
+        let max_y = self.scroll_handles[pane].max_offset().y.as_f32().max(0.0);
+        let cur = self.scroll_handles[pane].offset();
+        let delta = if direction_up { page_px } else { -page_px };
+        let next_y = (cur.y.as_f32() + delta).clamp(-max_y, 0.0);
+        self.scroll_handles[pane].set_offset(point(cur.x, px(next_y)));
+        self.follow_tail[pane] = is_scrolled_to_bottom(next_y, max_y);
     }
 
     fn apply_measured_size(&mut self, pane: usize, width_px: f32, height_px: f32) -> bool {
@@ -450,13 +503,16 @@ impl WellsAppView {
         true
     }
 
-    fn note_scroll_position(&mut self, pane: usize) {
+    fn note_scroll_position(&mut self, pane: usize) -> bool {
         if pane >= MAX_PANES {
-            return;
+            return false;
         }
         let offset_y = self.scroll_handles[pane].offset().y.as_f32();
         let max_y = self.scroll_handles[pane].max_offset().y.as_f32();
-        self.follow_tail[pane] = (offset_y - max_y).abs() < 4.0;
+        let at_bottom = is_scrolled_to_bottom(offset_y, max_y);
+        let changed = self.follow_tail[pane] != at_bottom;
+        self.follow_tail[pane] = at_bottom;
+        changed
     }
 
     fn submit_quick_reply(&mut self) {
@@ -567,6 +623,7 @@ impl WellsAppView {
                             self.state.quick_reply.push_str(&single_line);
                         } else {
                             let pane = self.state.layout.focused_pane;
+                            self.snap_pane_to_bottom(pane);
                             self.backend.send(BackendCommand::SendRawInput {
                                 pane,
                                 bytes: encode_paste(&text),
@@ -678,15 +735,38 @@ impl WellsAppView {
             return;
         }
 
+        // Keyboard scrollback navigation (`Shift+PageUp` / `Shift+PageDown`) on focused pane.
+        if ks.modifiers.shift && !cmd && !ctrl && !alt {
+            match key.to_ascii_lowercase().as_str() {
+                "pageup" => {
+                    let pane = self.state.layout.focused_pane;
+                    self.scroll_pane_by_page(pane, true);
+                    cx.notify();
+                    return;
+                }
+                "pagedown" => {
+                    let pane = self.state.layout.focused_pane;
+                    self.scroll_pane_by_page(pane, false);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Forward raw terminal keystrokes to the focused attached pane.
         if let Some(bytes) = encode_keystroke(key, key_char, ctrl, alt, cmd) {
             let pane = self.state.layout.focused_pane;
+            let snapped = self.snap_pane_to_bottom(pane);
             self.backend
                 .send(BackendCommand::SendRawInput { pane, bytes });
+            if snapped {
+                cx.notify();
+            }
         }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let counts = self.state.attention_counts();
         let connected = self.state.daemon_connected;
         let current_mode = self.state.layout.pane_mode;
@@ -694,6 +774,13 @@ impl WellsAppView {
         let history_open = self.state.history.open;
 
         div()
+            .id("wells-titlebar")
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                if event.click_count == 2 {
+                    window.titlebar_double_click();
+                }
+            })
             .flex()
             .flex_row()
             .items_center()
@@ -782,6 +869,9 @@ impl WellsAppView {
                             .bg(rgb(COLOR_BG_INPUT))
                             .p(px(2.0))
                             .gap(px(2.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .children(PaneMode::ALL.into_iter().map(|mode| {
                                 let active = mode == current_mode;
                                 div()
@@ -810,7 +900,11 @@ impl WellsAppView {
                                     })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(cx.listener(move |view, _, window, cx| {
+                                        cx.stop_propagation();
                                         view.focus_handle.focus(window, cx);
                                         view.set_pane_mode(mode);
                                         cx.notify();
@@ -845,7 +939,11 @@ impl WellsAppView {
                             })
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(|view, _, window, cx| {
+                                cx.stop_propagation();
                                 view.focus_handle.focus(window, cx);
                                 view.toggle_inspector();
                                 cx.notify();
@@ -879,7 +977,11 @@ impl WellsAppView {
                             })
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(|view, _, window, cx| {
+                                cx.stop_propagation();
                                 view.focus_handle.focus(window, cx);
                                 view.toggle_history_drawer();
                                 cx.notify();
@@ -898,7 +1000,11 @@ impl WellsAppView {
                             .text_color(rgb(COLOR_BG_BASE))
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.9))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(|view, _, window, cx| {
+                                cx.stop_propagation();
                                 view.focus_handle.focus(window, cx);
                                 view.state.clear_text_focus();
                                 view.state.history.close();
@@ -1205,10 +1311,9 @@ impl WellsAppView {
                         )
                     })
                     .child(
-                        div()
+                        self.apply_mono_font(div())
                             .flex_none()
                             .text_xs()
-                            .font_family("Menlo")
                             .text_color(rgb(COLOR_ACCENT_AMBER))
                             .child(waited),
                     ),
@@ -1244,7 +1349,7 @@ impl WellsAppView {
                     )
                     .children(choice_buttons)
                     .child(
-                        div()
+                        self.apply_mono_font(div())
                             .id("ny-reply-input")
                             .w(px(170.0))
                             .h(px(24.0))
@@ -1260,7 +1365,6 @@ impl WellsAppView {
                             .flex()
                             .items_center()
                             .text_xs()
-                            .font_family("Menlo")
                             .text_color(if has_draft {
                                 rgb(COLOR_TEXT_PRIMARY)
                             } else {
@@ -1694,9 +1798,8 @@ impl WellsAppView {
                 )
             })
             .child(
-                div()
+                self.apply_mono_font(div())
                     .text_xs()
-                    .font_family("Menlo")
                     .text_color(rgb(COLOR_TEXT_MUTED))
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -1798,10 +1901,9 @@ impl WellsAppView {
                                     .child(state_label),
                             )
                             .child(
-                                div()
+                                self.apply_mono_font(div())
                                     .min_w(px(0.0))
                                     .text_xs()
-                                    .font_family("Menlo")
                                     .text_color(rgb(COLOR_TEXT_MUTED))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -1811,14 +1913,48 @@ impl WellsAppView {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
                             .flex_none()
-                            .text_xs()
-                            .text_color(if is_attached {
-                                rgb(COLOR_ACCENT_EMERALD)
-                            } else {
-                                rgb(COLOR_TEXT_MUTED)
+                            .when(!self.follow_tail[pane], |row| {
+                                row.child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "pane-bottom-btn-{pane}"
+                                        ))))
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(rgba(0x38BDF81F))
+                                        .border_1()
+                                        .border_color(rgba(0x38BDF866))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0x38BDF833)))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            cx.stop_propagation();
+                                            view.focus_handle.focus(window, cx);
+                                            view.state.layout.focus_pane(pane);
+                                            view.snap_pane_to_bottom(pane);
+                                            cx.notify();
+                                        }))
+                                        .child("↓ Bottom"),
+                                )
                             })
-                            .child(if is_attached { "● LIVE" } else { "○ IDLE" }),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_attached {
+                                        rgb(COLOR_ACCENT_EMERALD)
+                                    } else {
+                                        rgb(COLOR_TEXT_MUTED)
+                                    })
+                                    .child(if is_attached { "● LIVE" } else { "○ IDLE" }),
+                            ),
                     )
             }
             None => div()
@@ -1843,7 +1979,7 @@ impl WellsAppView {
         let body = if session.is_some() {
             let rendered = self.panes[pane].rendered_lines();
             let line_h = px(TERMINAL_LINE_HEIGHT_PX);
-            div()
+            self.apply_mono_font(div())
                 .id(ElementId::Name(SharedString::from(format!(
                     "term-scroll-{pane}"
                 ))))
@@ -1852,43 +1988,47 @@ impl WellsAppView {
                 .min_w(px(0.0))
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll_handles[pane])
-                .on_scroll(cx.listener(move |view, _: &gpui::ScrollEvent, _, _| {
-                    view.note_scroll_position(pane);
+                .on_scroll(cx.listener(move |view, _: &gpui::ScrollEvent, _, cx| {
+                    if view.note_scroll_position(pane) {
+                        cx.notify();
+                    }
                 }))
                 .p(px(TERMINAL_PADDING_PX))
                 .bg(rgb(COLOR_BG_BASE))
-                .font_family("Menlo")
                 .text_size(px(TERMINAL_FONT_PX))
                 .line_height(line_h)
                 .flex()
                 .flex_col()
-                .children(rendered.into_iter().map(move |line| {
-                    if line.runs.is_empty() {
-                        div().h(line_h).child(" ")
-                    } else {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .h(line_h)
-                            .whitespace_nowrap()
-                            .children(line.runs.into_iter().map(|run| {
-                                let mut span = div()
-                                    .text_color(rgb(run.fg))
-                                    .whitespace_nowrap()
-                                    .child(run.text);
-                                if let Some(bg) = run.bg {
-                                    span = span.bg(rgb(bg));
-                                }
-                                if run.bold {
-                                    span = span.font_weight(FontWeight::BOLD);
-                                }
-                                if run.dim {
-                                    span = span.opacity(0.65);
-                                }
-                                span
-                            }))
-                    }
-                }))
+                .child(div().flex().flex_col().w_full().flex_shrink_0().children(
+                    rendered.into_iter().map(move |line| {
+                        if line.runs.is_empty() {
+                            div().h(line_h).flex_shrink_0().child(" ")
+                        } else {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_shrink_0()
+                                .h(line_h)
+                                .whitespace_nowrap()
+                                .children(line.runs.into_iter().map(|run| {
+                                    let mut span = div()
+                                        .text_color(rgb(run.fg))
+                                        .whitespace_nowrap()
+                                        .child(run.text);
+                                    if let Some(bg) = run.bg {
+                                        span = span.bg(rgb(bg));
+                                    }
+                                    if run.bold {
+                                        span = span.font_weight(FontWeight::BOLD);
+                                    }
+                                    if run.dim {
+                                        span = span.opacity(0.65);
+                                    }
+                                    span
+                                }))
+                        }
+                    }),
+                ))
         } else {
             div()
                 .id(ElementId::Name(SharedString::from(format!(
@@ -2158,9 +2298,8 @@ impl WellsAppView {
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
+                                self.apply_mono_font(div())
                                     .text_xs()
-                                    .font_family("Menlo")
                                     .text_color(rgb(COLOR_ACCENT_SKY))
                                     .child(format!("⎇ {branch_label}")),
                             )
@@ -2174,13 +2313,12 @@ impl WellsAppView {
                     )
                     .when(!preview_lines.is_empty(), |box_div| {
                         box_div.child(
-                            div()
+                            self.apply_mono_font(div())
                                 .p_2()
                                 .rounded_sm()
                                 .bg(rgb(COLOR_BG_INPUT))
                                 .border_1()
                                 .border_color(rgb(COLOR_BORDER_SUBTLE))
-                                .font_family("Menlo")
                                 .text_xs()
                                 .text_color(rgb(COLOR_TEXT_SECONDARY))
                                 .child(preview_lines.join("\n")),
@@ -2281,8 +2419,7 @@ impl WellsAppView {
                             .text_color(rgb(COLOR_TEXT_SECONDARY))
                             .child(format!("{} · {}", vm.agent.display_name, role_label))
                             .child(
-                                div()
-                                    .font_family("Menlo")
+                                self.apply_mono_font(div())
                                     .text_color(rgb(COLOR_TEXT_MUTED))
                                     .child(short_session_id(&vm.session_id)),
                             ),
@@ -2354,9 +2491,8 @@ impl WellsAppView {
                             ),
                     )
                     .child(
-                        div()
+                        self.apply_mono_font(div())
                             .text_xs()
-                            .font_family("Menlo")
                             .text_color(if vm.agent_session_hash.is_some() {
                                 rgb(COLOR_ACCENT_EMERALD)
                             } else {
@@ -2369,13 +2505,12 @@ impl WellsAppView {
                             ),
                     )
                     .child(
-                        div()
+                        self.apply_mono_font(div())
                             .p_2()
                             .rounded_sm()
                             .bg(rgb(COLOR_BG_INPUT))
                             .border_1()
                             .border_color(rgb(COLOR_BORDER_SUBTLE))
-                            .font_family("Menlo")
                             .text_xs()
                             .text_color(rgb(COLOR_TEXT_PRIMARY))
                             .child(vm.resume_command.clone()),
@@ -2400,17 +2535,15 @@ impl WellsAppView {
                             .child("WORKSPACE & GIT"),
                     )
                     .child(
-                        div()
+                        self.apply_mono_font(div())
                             .text_xs()
-                            .font_family("Menlo")
                             .text_color(rgb(COLOR_TEXT_PRIMARY))
                             .child(vm.cwd.clone()),
                     )
                     .when_some(vm.worktree_path.clone(), |sec, wt| {
                         sec.child(
-                            div()
+                            self.apply_mono_font(div())
                                 .text_xs()
-                                .font_family("Menlo")
                                 .text_color(rgb(COLOR_ACCENT_AMBER))
                                 .child(format!("worktree: {wt}")),
                         )
@@ -2630,13 +2763,12 @@ impl WellsAppView {
                                             }),
                                     )
                                     .child(
-                                        div()
+                                        self.apply_mono_font(div())
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
                                             .text_xs()
-                                            .font_family("Menlo")
                                             .text_color(rgb(COLOR_TEXT_MUTED))
                                             .child(rec.cwd.clone())
                                             .when_some(hash_preview, |row, hp| {
@@ -2731,9 +2863,8 @@ impl WellsAppView {
                                             ),
                                     )
                                     .child(
-                                        div()
+                                        self.apply_mono_font(div())
                                             .text_xs()
-                                            .font_family("Menlo")
                                             .text_color(rgb(COLOR_TEXT_MUTED))
                                             .child(team.cwd.clone()),
                                     )
@@ -2938,7 +3069,7 @@ impl WellsAppView {
                                 }),
                             ))
                             .child(
-                                div()
+                                self.apply_mono_font(div())
                                     .id("history-search-input")
                                     .h(px(32.0))
                                     .px_3()
@@ -2953,7 +3084,6 @@ impl WellsAppView {
                                     .flex()
                                     .items_center()
                                     .text_xs()
-                                    .font_family("Menlo")
                                     .text_color(if drawer.query.is_empty() {
                                         rgb(COLOR_TEXT_MUTED)
                                     } else {
@@ -3045,7 +3175,7 @@ impl WellsAppView {
             .border_t_1()
             .border_color(rgb(COLOR_BORDER))
             .child(
-                div()
+                self.apply_mono_font(div())
                     .id("quick-reply-input")
                     .flex_1()
                     .min_w(px(0.0))
@@ -3062,7 +3192,6 @@ impl WellsAppView {
                     .flex()
                     .items_center()
                     .text_xs()
-                    .font_family("Menlo")
                     .text_color(if has_text {
                         rgb(COLOR_TEXT_PRIMARY)
                     } else {
@@ -3213,7 +3342,7 @@ impl WellsAppView {
                                     .child("Session Name (optional)"),
                             )
                             .child(
-                                div()
+                                self.apply_mono_font(div())
                                     .id("modal-name-input")
                                     .h(px(34.0))
                                     .px_3()
@@ -3228,7 +3357,6 @@ impl WellsAppView {
                                     .flex()
                                     .items_center()
                                     .text_xs()
-                                    .font_family("Menlo")
                                     .text_color(if draft.name.is_empty() {
                                         rgb(COLOR_TEXT_MUTED)
                                     } else {
@@ -3256,7 +3384,7 @@ impl WellsAppView {
                                     .child("Command"),
                             )
                             .child(
-                                div()
+                                self.apply_mono_font(div())
                                     .id("modal-cmd-input")
                                     .h(px(34.0))
                                     .px_3()
@@ -3271,7 +3399,6 @@ impl WellsAppView {
                                     .flex()
                                     .items_center()
                                     .text_xs()
-                                    .font_family("Menlo")
                                     .text_color(if draft.command.is_empty() {
                                         rgb(COLOR_TEXT_MUTED)
                                     } else {
@@ -3467,4 +3594,35 @@ fn session_state_badge(session: &SessionInfo) -> (&'static str, u32) {
 
 fn short_session_id(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+/// Returns `true` when GPUI's scroll container is positioned at the bottom.
+///
+/// In GPUI 0.3.0, `ScrollHandle::offset().y` is `<= 0.0` (`0.0` at the top, `-max_y` at the
+/// bottom) while `ScrollHandle::max_offset().y` is `>= 0.0`.
+pub(crate) fn is_scrolled_to_bottom(offset_y: f32, max_y: f32) -> bool {
+    max_y <= 0.5 || offset_y <= -max_y + 4.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_scrolled_to_bottom;
+
+    #[test]
+    fn is_scrolled_to_bottom_respects_gpui_negative_offset_convention() {
+        // Non-scrollable or sub-pixel max_y is always considered at bottom.
+        assert!(is_scrolled_to_bottom(0.0, 0.0));
+        assert!(is_scrolled_to_bottom(0.0, 0.5));
+        assert!(is_scrolled_to_bottom(0.0, -1.0));
+
+        // Scrollable viewport (max_y = 500.0): top (0.0) and middle (-250.0) are NOT at bottom.
+        assert!(!is_scrolled_to_bottom(0.0, 500.0));
+        assert!(!is_scrolled_to_bottom(-250.0, 500.0));
+        assert!(!is_scrolled_to_bottom(-495.5, 500.0));
+
+        // Within 4px tolerance of -max_y, exact bottom, and unclamped downward overshoot ARE at bottom.
+        assert!(is_scrolled_to_bottom(-496.0, 500.0));
+        assert!(is_scrolled_to_bottom(-500.0, 500.0));
+        assert!(is_scrolled_to_bottom(-520.0, 500.0));
+    }
 }
