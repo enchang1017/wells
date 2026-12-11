@@ -200,7 +200,7 @@ impl WellsAppView {
                     self.sync_pane_attachments();
                 }
                 BackendEvent::DaemonEvent(daemon_event) => {
-                    let newly_spawned_id = match &daemon_event {
+                    let newly_spawned_id = match daemon_event.as_ref() {
                         DaemonEvent::SessionSpawned { session, .. } => {
                             Some(session.id.as_str().to_owned())
                         }

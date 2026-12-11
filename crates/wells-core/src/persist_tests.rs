@@ -21,6 +21,7 @@ fn info(id: &str, name: Option<&str>, created_at_ms: u64) -> SessionInfo {
             message: None,
             updated_at_ms: created_at_ms,
         },
+        meta: SessionMeta::default(),
     }
 }
 
@@ -519,4 +520,69 @@ fn failed_record_event_preserves_in_memory_live_state() {
     assert_eq!(kinds(&persisted), vec!["spawned", "status_changed"]);
     assert_eq!(persisted.status.state, AgentState::Done);
     assert_eq!(persisted.removed_at_ms, None);
+}
+
+#[test]
+fn v1_session_record_deserializes_cleanly_and_v2_persists_meta_and_resume_command() {
+    use wells_protocol::{AgentKind, TeamRole};
+
+    // Legacy schema v1 record without `meta` or `last_resume_command`.
+    let v1_json = serde_json::json!({
+        "schema_version": 1,
+        "id": "legacy01",
+        "name": "old-worker",
+        "command": ["claude", "--print"],
+        "cwd": "/tmp/repo",
+        "created_at_ms": 1000,
+        "process": { "kind": "exited", "exit_code": 0, "exited_at_ms": 2000 },
+        "status": { "state": "done", "updated_at_ms": 2000 },
+        "events": [
+            { "timestamp_ms": 1000, "kind": "spawned", "pid": 42 },
+            { "timestamp_ms": 2000, "kind": "exited", "exit_code": 0 }
+        ],
+        "dropped_events": 0
+    });
+    let v1: SessionRecord =
+        serde_json::from_value(v1_json).expect("v1 SessionRecord must deserialize");
+    assert_eq!(v1.schema_version, 1);
+    assert_eq!(v1.meta, SessionMeta::default());
+    assert_eq!(v1.last_resume_command, None);
+
+    // Schema v2 record tracks meta updates and computes `last_resume_command`.
+    let mut spawn_info = info("v2000001", Some("lead"), 100);
+    spawn_info.command = vec!["claude".into(), "--print".into()];
+    spawn_info.meta = SessionMeta {
+        agent_kind: Some(AgentKind::Claude),
+        team_id: Some("team-1".into()),
+        team_name: Some("Core".into()),
+        role: TeamRole::Lead,
+        ..SessionMeta::default()
+    };
+
+    let record = SessionRecord::from_spawn(&spawn_info, 100);
+    assert_eq!(record.schema_version, 2);
+    assert_eq!(record.meta.agent_kind, Some(AgentKind::Claude));
+    assert_eq!(record.last_resume_command, None);
+
+    let updated_meta = SessionMeta {
+        agent_session_hash: Some("sess_998877".into()),
+        task_summary: Some("Coordinate workers".into()),
+        ..record.meta.clone()
+    };
+    let updated = record.apply(&DaemonEvent::SessionMetaUpdated {
+        session_id: SessionId::new("v2000001"),
+        name: Some("lead".into()),
+        meta: updated_meta.clone(),
+        timestamp_ms: 150,
+    });
+    assert_eq!(updated.meta, updated_meta);
+    assert_eq!(
+        updated.last_resume_command,
+        Some(vec![
+            "claude".to_owned(),
+            "--resume".to_owned(),
+            "sess_998877".to_owned()
+        ])
+    );
+    assert_eq!(kinds(&updated), vec!["spawned", "meta_updated"]);
 }

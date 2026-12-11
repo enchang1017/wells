@@ -10,15 +10,17 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use wells_protocol::{
     AgentState, AgentStatus, DaemonEvent, JsonRpcError, ProcessState, SessionId, SessionInfo,
+    SessionMeta,
 };
 
+use crate::adapters::AgentRegistry;
 use crate::error::CoreError;
 use crate::pid::is_process_alive;
 use crate::session::resolve_target_in;
 use crate::statefile::{is_temp_state_file, read_json, write_json_atomic};
 
-/// Current on-disk [`SessionRecord`] schema version.
-pub const SESSION_RECORD_SCHEMA_VERSION: u32 = 1;
+/// Current on-disk [`SessionRecord`] schema version (readers remain compatible with v1).
+pub const SESSION_RECORD_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum number of audit entries retained per session record.
 pub const MAX_RECORD_EVENTS: usize = 1000;
@@ -52,6 +54,11 @@ pub enum AuditKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
+    /// Session metadata (agent kind, team/role, task summary, or native session hash) changed.
+    MetaUpdated {
+        /// Updated metadata snapshot.
+        meta: SessionMeta,
+    },
     /// PTY child process exited.
     Exited {
         /// Exit code if the child exited normally.
@@ -76,6 +83,7 @@ impl AuditKind {
         match self {
             Self::Spawned { .. } => "spawned",
             Self::StatusChanged { .. } => "status_changed",
+            Self::MetaUpdated { .. } => "meta_updated",
             Self::Exited { .. } => "exited",
             Self::Removed => "removed",
             Self::Lost { .. } => "lost",
@@ -116,6 +124,12 @@ pub struct SessionRecord {
     pub process: ProcessState,
     /// Latest known semantic agent status.
     pub status: AgentStatus,
+    /// Cross-vendor agent identity, team hierarchy, and vendor-native session hash metadata.
+    #[serde(default)]
+    pub meta: SessionMeta,
+    /// Computed native resume command synthesized when an `agent_session_hash` is bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_resume_command: Option<Vec<String>>,
     /// Removal timestamp, if removed from the daemon registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed_at_ms: Option<u64>,
@@ -138,6 +152,7 @@ impl SessionRecord {
         timestamp_ms: u64,
         daemon_pid: Option<u32>,
     ) -> Self {
+        let last_resume_command = compute_last_resume_command(&session.meta, &session.command);
         Self {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             id: session.id.clone(),
@@ -148,6 +163,8 @@ impl SessionRecord {
             created_at_ms: session.created_at_ms,
             process: session.process.clone(),
             status: session.status.clone(),
+            meta: session.meta.clone(),
+            last_resume_command,
             removed_at_ms: None,
             events: vec![AuditEntry {
                 timestamp_ms,
@@ -184,6 +201,20 @@ impl SessionRecord {
                     message: current.message.clone(),
                 },
             }),
+            DaemonEvent::SessionMetaUpdated {
+                meta, timestamp_ms, ..
+            } => {
+                let last_resume_command = compute_last_resume_command(meta, &self.command);
+                Self {
+                    meta: meta.clone(),
+                    last_resume_command,
+                    ..self.clone()
+                }
+                .with_entry(AuditEntry {
+                    timestamp_ms: *timestamp_ms,
+                    kind: AuditKind::MetaUpdated { meta: meta.clone() },
+                })
+            }
             DaemonEvent::SessionExited {
                 exit_code,
                 signal,
@@ -255,6 +286,17 @@ impl SessionRecord {
             ..self
         }
     }
+}
+
+/// Computes the native resume command for `meta` + `command` when an `agent_session_hash` is set.
+fn compute_last_resume_command(meta: &SessionMeta, command: &[String]) -> Option<Vec<String>> {
+    let hash = meta
+        .agent_session_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
+    let registry = AgentRegistry::load_default();
+    Some(registry.build_resume_command_for(meta.agent_kind.as_ref(), command, Some(hash)))
 }
 
 /// Keeps the first entry and the newest `max - 1` entries, returning the number discarded.

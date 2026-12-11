@@ -18,18 +18,19 @@ pub use jsonrpc::{
 };
 pub use methods::{
     ALL_METHODS, ALL_NOTIFICATIONS, EventsNotification, EventsSubscribeParams,
-    EventsSubscribeResult, ServerPingParams, ServerPingResult, ServerShutdownParams,
-    ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionAttachParams,
-    SessionAttachResult, SessionGetParams, SessionGetResult, SessionInputNotification,
-    SessionKillParams, SessionKillResult, SessionListParams, SessionListResult,
-    SessionOutputNotification, SessionReadParams, SessionReadResult, SessionRemoveParams,
-    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
-    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
-    SessionSpawnParams, SessionSpawnResult, SessionWaitParams, SessionWaitResult, method,
-    notification,
+    EventsSubscribeResult, METHOD_SESSION_UPDATE_META, ServerPingParams, ServerPingResult,
+    ServerShutdownParams, ServerShutdownResult, ServerStatusParams, ServerStatusResult,
+    SessionAttachParams, SessionAttachResult, SessionGetParams, SessionGetResult,
+    SessionInputNotification, SessionKillParams, SessionKillResult, SessionListParams,
+    SessionListResult, SessionOutputNotification, SessionReadParams, SessionReadResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
+    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, method, notification,
 };
 pub use schema::{OPENRPC_VERSION, openrpc_schema};
 pub use types::{
-    AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, ParseAgentStateError,
-    ParseWaitConditionError, ProcessState, SessionId, SessionInfo, TerminalSize, WaitCondition,
+    AgentKind, AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, ParseAgentKindError,
+    ParseAgentStateError, ParseTeamRoleError, ParseWaitConditionError, ProcessState, SessionId,
+    SessionInfo, SessionMeta, TeamRole, TerminalSize, WaitCondition,
 };

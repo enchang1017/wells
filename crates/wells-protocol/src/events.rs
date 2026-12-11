@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{AgentStatus, SessionId, SessionInfo};
+use crate::types::{AgentStatus, SessionId, SessionInfo, SessionMeta};
 
 /// Real-time lifecycle and semantic status events emitted by `wells-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,18 @@ pub enum DaemonEvent {
         previous: AgentStatus,
         /// Status after the transition.
         current: AgentStatus,
+        /// UNIX epoch timestamp in milliseconds when the event was emitted.
+        timestamp_ms: u64,
+    },
+    /// A session's agent identity, team metadata, task summary, or native session hash changed.
+    SessionMetaUpdated {
+        /// Target session identifier.
+        session_id: SessionId,
+        /// Optional human-readable session name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Updated session metadata snapshot.
+        meta: SessionMeta,
         /// UNIX epoch timestamp in milliseconds when the event was emitted.
         timestamp_ms: u64,
     },
@@ -63,6 +75,7 @@ impl DaemonEvent {
         match self {
             Self::SessionSpawned { session, .. } => &session.id,
             Self::SessionStatusChanged { session_id, .. }
+            | Self::SessionMetaUpdated { session_id, .. }
             | Self::SessionExited { session_id, .. }
             | Self::SessionRemoved { session_id, .. } => session_id,
         }
@@ -73,6 +86,7 @@ impl DaemonEvent {
         match self {
             Self::SessionSpawned { .. } => "session_spawned",
             Self::SessionStatusChanged { .. } => "session_status_changed",
+            Self::SessionMetaUpdated { .. } => "session_meta_updated",
             Self::SessionExited { .. } => "session_exited",
             Self::SessionRemoved { .. } => "session_removed",
         }
@@ -83,6 +97,7 @@ impl DaemonEvent {
         match self {
             Self::SessionSpawned { timestamp_ms, .. }
             | Self::SessionStatusChanged { timestamp_ms, .. }
+            | Self::SessionMetaUpdated { timestamp_ms, .. }
             | Self::SessionExited { timestamp_ms, .. }
             | Self::SessionRemoved { timestamp_ms, .. } => *timestamp_ms,
         }
@@ -110,6 +125,7 @@ mod tests {
                 message: None,
                 updated_at_ms: 100,
             },
+            meta: SessionMeta::default(),
         }
     }
 
@@ -137,6 +153,16 @@ mod tests {
                 },
                 timestamp_ms: 200,
             },
+            DaemonEvent::SessionMetaUpdated {
+                session_id: SessionId::new("s-01"),
+                name: Some("agent-1".into()),
+                meta: SessionMeta {
+                    agent_kind: Some(crate::types::AgentKind::Claude),
+                    agent_session_hash: Some("sess_987654".into()),
+                    ..SessionMeta::default()
+                },
+                timestamp_ms: 250,
+            },
             DaemonEvent::SessionExited {
                 session_id: SessionId::new("s-01"),
                 name: Some("agent-1".into()),
@@ -154,6 +180,7 @@ mod tests {
         let expected_names = [
             "session_spawned",
             "session_status_changed",
+            "session_meta_updated",
             "session_exited",
             "session_removed",
         ];

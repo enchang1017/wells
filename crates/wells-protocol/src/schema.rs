@@ -49,7 +49,7 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 15 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 16 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     json!({
@@ -142,7 +142,15 @@ pub fn openrpc_schema() -> Value {
                     param("cwd", false, "Working directory for the child process.", json!({ "type": "string" })),
                     param("env", false, "Additional environment variables injected into the child process.", json!({ "type": "object", "additionalProperties": { "type": "string" } })),
                     param("cols", false, "Initial terminal width in columns (default 120).", json!({ "type": "integer", "minimum": 1 })),
-                    param("rows", false, "Initial terminal height in rows (default 36).", json!({ "type": "integer", "minimum": 1 }))
+                    param("rows", false, "Initial terminal height in rows (default 36).", json!({ "type": "integer", "minimum": 1 })),
+                    param("agent_kind", false, "Optional coding-agent kind (auto-detected from command when omitted).", json!({ "$ref": "#/components/schemas/AgentKind" })),
+                    param("team_id", false, "Optional team identifier grouping collaborating sessions.", json!({ "type": "string" })),
+                    param("team_name", false, "Optional human-readable team name.", json!({ "type": "string" })),
+                    param("role", false, "Optional team collaboration role (solo, lead, worker).", json!({ "$ref": "#/components/schemas/TeamRole" })),
+                    param("parent_session_id", false, "Optional parent session ID.", json!({ "$ref": "#/components/schemas/SessionId" })),
+                    param("agent_session_hash", false, "Optional vendor-native session/conversation ID.", json!({ "type": "string" })),
+                    param("task_summary", false, "Optional short summary of the session's current task.", json!({ "type": "string" })),
+                    param("worktree_path", false, "Optional git worktree path associated with this session.", json!({ "type": "string" }))
                 ]),
                 result_name: "spawnResult",
                 result_desc: "Metadata of the newly spawned session.",
@@ -293,7 +301,9 @@ pub fn openrpc_schema() -> Value {
                     param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
                     param("state", true, "Semantic agent state (idle, working, blocked/needs_you, done, error).", json!({ "$ref": "#/components/schemas/AgentState" })),
                     param("app", false, "Optional reporting app name (e.g., claude).", json!({ "type": "string" })),
-                    param("message", false, "Optional human-readable status message.", json!({ "type": "string" }))
+                    param("message", false, "Optional human-readable status message.", json!({ "type": "string" })),
+                    param("session_hash", false, "Optional vendor-native session/conversation hash to bind.", json!({ "type": "string" })),
+                    param("task_summary", false, "Optional short summary of the current task.", json!({ "type": "string" }))
                 ]),
                 result_name: "reportResult",
                 result_desc: "Updated AgentStatus for the session.",
@@ -310,6 +320,36 @@ pub fn openrpc_schema() -> Value {
                     error_ref("SessionNotFound"),
                     error_ref("AmbiguousTarget"),
                     error_ref("InvalidState")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_UPDATE_META,
+                summary: "Update session identity, team metadata, or native session hash",
+                description: "Updates mutable cross-vendor agent metadata fields (agent_kind, team_id, team_name, role, parent_session_id, agent_session_hash, task_summary, worktree_path), persists the updated record, and emits session_meta_updated.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("agent_kind", false, "Updated coding-agent kind.", json!({ "$ref": "#/components/schemas/AgentKind" })),
+                    param("team_id", false, "Updated team identifier.", json!({ "type": "string" })),
+                    param("team_name", false, "Updated human-readable team name.", json!({ "type": "string" })),
+                    param("role", false, "Updated team role (solo, lead, worker).", json!({ "$ref": "#/components/schemas/TeamRole" })),
+                    param("parent_session_id", false, "Updated parent session ID.", json!({ "$ref": "#/components/schemas/SessionId" })),
+                    param("agent_session_hash", false, "Updated vendor-native session/conversation hash.", json!({ "type": "string" })),
+                    param("task_summary", false, "Updated short task summary.", json!({ "type": "string" })),
+                    param("worktree_path", false, "Updated git worktree path.", json!({ "type": "string" }))
+                ]),
+                result_name: "updateMetaResult",
+                result_desc: "Updated session metadata snapshot.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session"],
+                    "properties": {
+                        "session": { "$ref": "#/components/schemas/SessionInfo" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget")
                 ]),
             }),
             rpc_method(MethodSpec {
@@ -458,6 +498,28 @@ pub fn openrpc_schema() -> Value {
                     "type": "string",
                     "description": "Opaque unique identifier assigned to each session."
                 },
+                "AgentKind": {
+                    "type": "string",
+                    "description": "Coding agent vendor/runtime kind: agy, claude, codex, grok, gemini, cursor, opencode, shell, or a custom lowercase identifier."
+                },
+                "TeamRole": {
+                    "type": "string",
+                    "enum": ["solo", "lead", "worker"],
+                    "description": "Collaboration role within an agent team."
+                },
+                "SessionMeta": {
+                    "type": "object",
+                    "properties": {
+                        "agent_kind": { "$ref": "#/components/schemas/AgentKind" },
+                        "team_id": { "type": "string" },
+                        "team_name": { "type": "string" },
+                        "role": { "$ref": "#/components/schemas/TeamRole" },
+                        "parent_session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "agent_session_hash": { "type": "string" },
+                        "task_summary": { "type": "string" },
+                        "worktree_path": { "type": "string" }
+                    }
+                },
                 "AgentState": {
                     "type": "string",
                     "enum": ["idle", "working", "blocked", "done", "error"],
@@ -516,7 +578,8 @@ pub fn openrpc_schema() -> Value {
                         "rows": { "type": "integer", "minimum": 1 },
                         "created_at_ms": { "type": "integer", "minimum": 0 },
                         "process": { "$ref": "#/components/schemas/ProcessState" },
-                        "status": { "$ref": "#/components/schemas/AgentStatus" }
+                        "status": { "$ref": "#/components/schemas/AgentStatus" },
+                        "meta": { "$ref": "#/components/schemas/SessionMeta" }
                     }
                 },
                 "DaemonEvent": {
@@ -539,6 +602,17 @@ pub fn openrpc_schema() -> Value {
                                 "name": { "type": "string" },
                                 "previous": { "$ref": "#/components/schemas/AgentStatus" },
                                 "current": { "$ref": "#/components/schemas/AgentStatus" },
+                                "timestamp_ms": { "type": "integer", "minimum": 0 }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["event", "session_id", "meta", "timestamp_ms"],
+                            "properties": {
+                                "event": { "const": "session_meta_updated" },
+                                "session_id": { "$ref": "#/components/schemas/SessionId" },
+                                "name": { "type": "string" },
+                                "meta": { "$ref": "#/components/schemas/SessionMeta" },
                                 "timestamp_ms": { "type": "integer", "minimum": 0 }
                             }
                         },

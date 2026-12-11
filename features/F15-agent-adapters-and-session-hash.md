@@ -1,7 +1,7 @@
 # F15 — Agent Adapter Registry, Identity & Session Hash Persistence
 
 - **Phase**: Phase 4 (Agent-Native & Teams)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F11
 - **Crates**: `crates/wells-protocol`, `crates/wells-core`, `crates/wells-cli`
 - **ADR**: [ADR-0010](../docs/adr/ADR-0010-agent-adapter-registry-and-session-hash.md)
@@ -37,6 +37,6 @@ Give every `wells` session first-class cross-vendor agent identity (`agy`, `clau
   - Real `TestSandbox` daemon: spawn parent + child session (auto-parent inheritance), bind/report session hash via `wells report --session-hash` and `wells session bind-hash`, verify `session.update_meta`, stop daemon, and confirm `wells logs --json` preserves full `meta`, `agent_session_hash`, and `last_resume_command`.
 
 ## Definition of Done
-- [ ] All protocol, adapter, OSC 7501, persistence, and CLI changes implemented with zero warnings.
-- [ ] Full unit + integration tests pass via `./scripts/verify.sh`.
-- [ ] OpenRPC schema includes `session.update_meta` and updated DTO fields.
+- [x] All protocol, adapter, OSC 7501, persistence, and CLI changes implemented with zero warnings.
+- [x] Full unit + integration tests pass via `./scripts/verify.sh`.
+- [x] OpenRPC schema includes `session.update_meta` and updated DTO fields.

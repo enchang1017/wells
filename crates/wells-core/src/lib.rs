@@ -2,6 +2,7 @@
 //!
 //! Features are tracked in `features/F02-*.md` through `features/F11-*.md`.
 
+pub mod adapters;
 pub mod client;
 pub mod error;
 pub mod handshake;
@@ -19,6 +20,11 @@ pub mod session;
 pub mod statefile;
 pub mod vt;
 
+pub use adapters::{
+    AGENTS_CONFIG_FILE_NAME, AgentAdapter, AgentAdapterOverride, AgentRegistry,
+    ENV_WELLS_AGENTS_CONFIG, default_agents_config_path, detect_from_command,
+    extract_session_hash_from_line, is_valid_session_hash,
+};
 pub use client::{
     AttachClient, AttachEvent, AttachReader, AttachWriter, DEFAULT_RPC_TIMEOUT,
     DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient, EventSubscription, StopOutcome,

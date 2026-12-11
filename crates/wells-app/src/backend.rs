@@ -106,7 +106,7 @@ pub enum BackendEvent {
     /// Full session list snapshot from `session.list`.
     SessionsReplaced(Vec<SessionInfo>),
     /// Incremental live event from `events.subscribe`.
-    DaemonEvent(DaemonEvent),
+    DaemonEvent(Box<DaemonEvent>),
     /// Initial ANSI-formatted terminal snapshot received after `session.attach`.
     PaneSnapshot {
         /// Target pane index (`0` or `1`).
@@ -632,7 +632,8 @@ async fn run_backend_loop(
                                     }
                                 }
                             } else {
-                                let _ = event_tx.send(BackendEvent::DaemonEvent(notif.event));
+                                let _ =
+                                    event_tx.send(BackendEvent::DaemonEvent(Box::new(notif.event)));
                             }
                         }
                         None | Some(Ok(None)) | Some(Err(_)) => {
@@ -846,6 +847,7 @@ async fn dispatch_command(
                         env: BTreeMap::new(),
                         cols: Some(cols),
                         rows: Some(rows),
+                        ..Default::default()
                     }),
                 )
                 .await,

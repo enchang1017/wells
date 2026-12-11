@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::events::DaemonEvent;
-use crate::types::{AgentState, AgentStatus, SessionId, SessionInfo, WaitCondition};
+use crate::types::{
+    AgentKind, AgentState, AgentStatus, SessionId, SessionInfo, TeamRole, WaitCondition,
+};
 
-/// RPC method name constants for all 15 request/response methods.
+/// RPC method name constants for all 16 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -30,6 +32,8 @@ pub mod method {
     pub const SESSION_RESIZE: &str = "session.resize";
     /// Report out-of-band semantic agent status (used by `wells report` hooks).
     pub const SESSION_REPORT: &str = "session.report";
+    /// Update a session's agent identity, team metadata, task summary, or native session hash.
+    pub const SESSION_UPDATE_META: &str = "session.update_meta";
     /// Block until a session reaches one of the requested states or exits.
     pub const SESSION_WAIT: &str = "session.wait";
     /// Terminate a session's process group (`SIGTERM` -> grace -> `SIGKILL`).
@@ -43,8 +47,11 @@ pub mod method {
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
 }
 
-/// Complete list of all 15 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 15] = [
+/// Top-level alias for [`method::SESSION_UPDATE_META`].
+pub const METHOD_SESSION_UPDATE_META: &str = method::SESSION_UPDATE_META;
+
+/// Complete list of all 16 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 16] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -55,6 +62,7 @@ pub const ALL_METHODS: [&str; 15] = [
     method::SESSION_SEND,
     method::SESSION_RESIZE,
     method::SESSION_REPORT,
+    method::SESSION_UPDATE_META,
     method::SESSION_WAIT,
     method::SESSION_KILL,
     method::SESSION_REMOVE,
@@ -173,6 +181,30 @@ pub struct SessionSpawnParams {
     /// Initial terminal height in rows (default 36).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
+    /// Optional coding-agent kind (auto-detected from `command` if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentKind>,
+    /// Optional team identifier grouping collaborating sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// Optional human-readable team name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    /// Optional role within a team (`solo`, `lead`, or `worker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TeamRole>,
+    /// Optional parent session ID (e.g., Team Lead that spawned this worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    /// Optional initial vendor-native session/conversation hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_hash: Option<String>,
+    /// Optional short summary of the session's current task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+    /// Optional git worktree path associated with this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
 }
 
 /// Result for `session.spawn`.
@@ -298,7 +330,7 @@ pub struct SessionResizeResult {
 }
 
 /// Parameters for `session.report`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReportParams {
     /// Session name, exact ID, or unique ID prefix.
     pub target: String,
@@ -310,6 +342,12 @@ pub struct SessionReportParams {
     /// Optional human-readable status message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Optional vendor-native session/conversation hash to bind on the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_hash: Option<String>,
+    /// Optional short summary of the current task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
 }
 
 /// Result for `session.report`.
@@ -319,6 +357,44 @@ pub struct SessionReportResult {
     pub session_id: SessionId,
     /// Resulting status stored on the session.
     pub status: AgentStatus,
+}
+
+/// Parameters for `session.update_meta`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUpdateMetaParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Optional updated coding-agent kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentKind>,
+    /// Optional updated team ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// Optional updated team name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    /// Optional updated team role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TeamRole>,
+    /// Optional updated parent session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    /// Optional vendor-native session/conversation hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_hash: Option<String>,
+    /// Optional updated task summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+    /// Optional updated git worktree path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+}
+
+/// Result for `session.update_meta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUpdateMetaResult {
+    /// Updated session metadata snapshot.
+    pub session: SessionInfo,
 }
 
 /// Parameters for `session.wait`.
@@ -508,6 +584,16 @@ mod tests {
                 message: Some("Running tests".into()),
                 updated_at_ms: 1_700_000_000_500,
             },
+            meta: crate::types::SessionMeta {
+                agent_kind: Some(AgentKind::Claude),
+                team_id: Some("team-alpha".into()),
+                team_name: Some("Alpha".into()),
+                role: TeamRole::Worker,
+                parent_session_id: Some(SessionId::new("01lead00")),
+                agent_session_hash: Some("sess_01234567".into()),
+                task_summary: Some("Run suite".into()),
+                worktree_path: None,
+            },
         }
     }
 
@@ -609,6 +695,14 @@ mod tests {
                 env,
                 cols: Some(120),
                 rows: Some(36),
+                agent_kind: Some(AgentKind::Claude),
+                team_id: Some("team-alpha".into()),
+                team_name: Some("Alpha".into()),
+                role: Some(TeamRole::Worker),
+                parent_session_id: Some(SessionId::new("01lead00")),
+                agent_session_hash: Some("sess_01234567".into()),
+                task_summary: Some("Run suite".into()),
+                worktree_path: Some("/tmp/repo/.worktrees/w1".into()),
             },
             SessionSpawnResult {
                 session: session.clone(),
@@ -699,6 +793,8 @@ mod tests {
                 state: AgentState::Blocked,
                 app: Some("claude".into()),
                 message: Some("Approve command?".into()),
+                session_hash: Some("sess_01234567".into()),
+                task_summary: Some("Waiting approval".into()),
             },
             SessionReportResult {
                 session_id: session.id.clone(),
@@ -708,6 +804,26 @@ mod tests {
                     message: Some("Approve command?".into()),
                     updated_at_ms: 1_700_000_002_000,
                 },
+            },
+        );
+
+        // 10b. session.update_meta
+        assert_rpc_round_trip(
+            16,
+            METHOD_SESSION_UPDATE_META,
+            SessionUpdateMetaParams {
+                target: "worker-1".into(),
+                agent_kind: Some(AgentKind::Claude),
+                team_id: Some("team-alpha".into()),
+                team_name: Some("Alpha".into()),
+                role: Some(TeamRole::Worker),
+                parent_session_id: Some(SessionId::new("01lead00")),
+                agent_session_hash: Some("sess_updated99".into()),
+                task_summary: Some("Updated task".into()),
+                worktree_path: Some("/tmp/repo/.worktrees/w1".into()),
+            },
+            SessionUpdateMetaResult {
+                session: session.clone(),
             },
         );
 

@@ -21,8 +21,8 @@ use wells_protocol::{
     ServerStatusParams, ServerStatusResult, SessionAttachParams, SessionAttachResult,
     SessionGetParams, SessionId, SessionInputNotification, SessionKillParams, SessionListParams,
     SessionOutputNotification, SessionReadParams, SessionRemoveParams, SessionReportParams,
-    SessionResizeParams, SessionSendParams, SessionSpawnParams, SessionWaitParams,
-    decode_ndjson_line, encode_ndjson_line, method, notification,
+    SessionResizeParams, SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams,
+    SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -291,6 +291,13 @@ impl DaemonState {
             },
             method::SESSION_REPORT => match req.parse_params::<SessionReportParams>() {
                 Ok(params) => match self.sessions.report(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_UPDATE_META => match req.parse_params::<SessionUpdateMetaParams>() {
+                Ok(params) => match self.sessions.update_meta(params) {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
                     Err(err) => error_outcome(req.id, err),
                 },
@@ -1418,6 +1425,7 @@ mod tests {
                 state: AgentState::Blocked,
                 app: Some("other".to_owned()),
                 message: None,
+                ..Default::default()
             })
             .expect("report beta");
 
@@ -1429,6 +1437,7 @@ mod tests {
                 state: AgentState::Blocked,
                 app: Some("claude".to_owned()),
                 message: Some("approve?".to_owned()),
+                ..Default::default()
             })
             .expect("report alpha");
 

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
 /// Default terminal width in columns when spawning a session.
@@ -280,6 +280,190 @@ impl<'de> Deserialize<'de> for WaitCondition {
     }
 }
 
+/// Error returned when parsing an invalid [`AgentKind`] string.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid agent kind {0:?}; must be a non-empty identifier")]
+pub struct ParseAgentKindError(pub String);
+
+/// Coding agent vendor / runtime identity associated with a session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AgentKind {
+    /// Antigravity (`agy`).
+    Agy,
+    /// Anthropic Claude Code (`claude`).
+    Claude,
+    /// OpenAI Codex CLI (`codex`).
+    Codex,
+    /// xAI Grok CLI (`grok`).
+    Grok,
+    /// Google Gemini CLI (`gemini`).
+    Gemini,
+    /// Cursor Agent (`cursor-agent`).
+    Cursor,
+    /// OpenCode (`opencode`).
+    Opencode,
+    /// Generic interactive shell (`zsh`, `bash`, `fish`, etc.).
+    Shell,
+    /// Custom or user-configured agent identifier.
+    Custom(String),
+}
+
+impl AgentKind {
+    /// Canonical wire string representation for this agent kind.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Grok => "grok",
+            Self::Gemini => "gemini",
+            Self::Cursor => "cursor",
+            Self::Opencode => "opencode",
+            Self::Shell => "shell",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentKind {
+    type Err = ParseAgentKindError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ParseAgentKindError(raw.to_owned()));
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "agy" => Ok(Self::Agy),
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "grok" => Ok(Self::Grok),
+            "gemini" => Ok(Self::Gemini),
+            "cursor" => Ok(Self::Cursor),
+            "opencode" => Ok(Self::Opencode),
+            "shell" => Ok(Self::Shell),
+            _ => Ok(Self::Custom(trimmed.to_ascii_lowercase())),
+        }
+    }
+}
+
+impl Serialize for AgentKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(de::Error::custom)
+    }
+}
+
+/// Error returned when parsing an invalid [`TeamRole`] string.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid team role {0:?}; expected one of: solo, lead, worker")]
+pub struct ParseTeamRoleError(pub String);
+
+/// Collaboration role of a session within a cross-agent team.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRole {
+    /// Standalone session not participating as a team lead or worker.
+    #[default]
+    Solo,
+    /// Coordinating lead session that spawns and supervises workers.
+    Lead,
+    /// Worker session assigned a subtask under a team or parent session.
+    Worker,
+}
+
+impl TeamRole {
+    /// Canonical lowercase wire representation of this role.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Solo => "solo",
+            Self::Lead => "lead",
+            Self::Worker => "worker",
+        }
+    }
+
+    /// Returns `true` when this role is [`TeamRole::Solo`].
+    pub fn is_solo(&self) -> bool {
+        matches!(self, Self::Solo)
+    }
+}
+
+impl fmt::Display for TeamRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TeamRole {
+    type Err = ParseTeamRoleError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "solo" => Ok(Self::Solo),
+            "lead" => Ok(Self::Lead),
+            "worker" => Ok(Self::Worker),
+            _ => Err(ParseTeamRoleError(raw.to_owned())),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TeamRole {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(de::Error::custom)
+    }
+}
+
+/// Cross-vendor agent identity, team hierarchy, and native session-hash metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionMeta {
+    /// Identified coding agent vendor or runtime kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentKind>,
+    /// Optional team identifier grouping collaborating sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// Optional human-readable team name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    /// Role of this session (`solo`, `lead`, or `worker`).
+    #[serde(default)]
+    pub role: TeamRole,
+    /// Optional parent session ID (e.g., Team Lead that spawned this worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    /// Vendor-native conversation/session ID used to resume the agent with full context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_hash: Option<String>,
+    /// Optional short summary of the session's current task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+    /// Optional git worktree path associated with an isolated worker session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+}
+
 /// Complete metadata snapshot of a managed session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -302,6 +486,9 @@ pub struct SessionInfo {
     pub process: ProcessState,
     /// Semantic agent status.
     pub status: AgentStatus,
+    /// Cross-vendor agent identity, team hierarchy, and vendor-native session hash metadata.
+    #[serde(default)]
+    pub meta: SessionMeta,
 }
 
 #[cfg(test)]
@@ -405,6 +592,16 @@ mod tests {
                 message: Some("Editing files".into()),
                 updated_at_ms: 1_700_000_001_000,
             },
+            meta: SessionMeta {
+                agent_kind: Some(AgentKind::Claude),
+                team_id: Some("team-1".into()),
+                team_name: Some("core".into()),
+                role: TeamRole::Worker,
+                parent_session_id: Some(SessionId::new("lead0001")),
+                agent_session_hash: Some("sess_abc12345".into()),
+                task_summary: Some("Implement F15".into()),
+                worktree_path: Some("/tmp/project/.worktrees/f15".into()),
+            },
         };
 
         assert!(info.process.is_running());
@@ -432,5 +629,73 @@ mod tests {
             let back: ProcessState = serde_json::from_str(&s).expect("deserialize ProcessState");
             assert_eq!(back, state);
         }
+    }
+
+    #[test]
+    fn agent_kind_and_team_role_serde_round_trip_and_compat() {
+        let cases = [
+            ("agy", AgentKind::Agy, "\"agy\""),
+            ("AGY", AgentKind::Agy, "\"agy\""),
+            ("Claude", AgentKind::Claude, "\"claude\""),
+            ("CODEX", AgentKind::Codex, "\"codex\""),
+            ("grok", AgentKind::Grok, "\"grok\""),
+            ("Gemini", AgentKind::Gemini, "\"gemini\""),
+            ("CURSOR", AgentKind::Cursor, "\"cursor\""),
+            ("OpenCode", AgentKind::Opencode, "\"opencode\""),
+            ("shell", AgentKind::Shell, "\"shell\""),
+            ("Aider", AgentKind::Custom("aider".into()), "\"aider\""),
+            (
+                "my-agent_1",
+                AgentKind::Custom("my-agent_1".into()),
+                "\"my-agent_1\"",
+            ),
+        ];
+
+        for (raw, expected, expected_json) in cases {
+            let parsed: AgentKind = raw.parse().expect("valid agent kind");
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&parsed).expect("serialize AgentKind");
+            assert_eq!(encoded, expected_json);
+            let decoded: AgentKind = serde_json::from_str(&encoded).expect("deserialize AgentKind");
+            assert_eq!(decoded, expected);
+        }
+
+        for bad in ["", "   "] {
+            assert!(bad.parse::<AgentKind>().is_err());
+            let q = serde_json::to_string(bad).expect("quote");
+            assert!(serde_json::from_str::<AgentKind>(&q).is_err());
+        }
+
+        for (raw, expected) in [
+            ("solo", TeamRole::Solo),
+            ("SOLO", TeamRole::Solo),
+            ("lead", TeamRole::Lead),
+            ("Lead", TeamRole::Lead),
+            ("worker", TeamRole::Worker),
+            ("WORKER", TeamRole::Worker),
+        ] {
+            let parsed: TeamRole = raw.parse().expect("valid team role");
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&parsed).expect("serialize TeamRole");
+            let decoded: TeamRole = serde_json::from_str(&encoded).expect("deserialize TeamRole");
+            assert_eq!(decoded, expected);
+        }
+        assert!("manager".parse::<TeamRole>().is_err());
+
+        // Legacy SessionInfo payload without `meta` must deserialize with default SessionMeta.
+        let legacy_json = serde_json::json!({
+            "id": "old00001",
+            "command": ["zsh"],
+            "cwd": "/tmp",
+            "cols": 120,
+            "rows": 36,
+            "created_at_ms": 100,
+            "process": { "kind": "running", "pid": 10 },
+            "status": { "state": "idle", "updated_at_ms": 100 }
+        });
+        let legacy: SessionInfo =
+            serde_json::from_value(legacy_json).expect("legacy SessionInfo must deserialize");
+        assert_eq!(legacy.meta, SessionMeta::default());
+        assert_eq!(legacy.meta.role, TeamRole::Solo);
     }
 }
