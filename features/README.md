@@ -26,6 +26,12 @@
 | **F12** | Terminal UI Dashboard (`wells-tui`) | Phase 3 (UI/Remote) | F06, F07 | `done` | [F12-tui-dashboard.md](./F12-tui-dashboard.md) |
 | **F13** | Native macOS Desktop Client (`wells-app` / GPUI) | Phase 3 (UI/Remote) | F06, F07 | `done` | [F13-macos-gui-app.md](./F13-macos-gui-app.md) |
 | **F14** | Multi-Machine SSH Aggregation (`wells machine`) | Phase 3 (UI/Remote) | F02, F06 | `done` | [F14-remote-ssh-machines.md](./F14-remote-ssh-machines.md) |
+| **F15** | Agent Adapter Registry, Identity & Session Hash Persistence | Phase 4 (Agent-Native) | F11 | `todo` | [F15-agent-adapters-and-session-hash.md](./F15-agent-adapters-and-session-hash.md) |
+| **F16** | Cross-Agent Team Engine, History & Fast Revive | Phase 4 (Agent-Native) | F15 | `todo` | [F16-cross-agent-teams-and-revive.md](./F16-cross-agent-teams-and-revive.md) |
+| **F17** | Agent-Native `wells skill` CLI & Multi-Agent Hooks | Phase 4 (Agent-Native) | F15, F16 | `todo` | [F17-skills-cli-and-multi-agent-hooks.md](./F17-skills-cli-and-multi-agent-hooks.md) |
+| **F18** | Enhanced `Needs You` Queue, Quick Reply & Stuck Detection | Phase 4 (Agent-Native) | F15, F16 | `todo` | [F18-needs-you-and-stuck-detection.md](./F18-needs-you-and-stuck-detection.md) |
+| **F19** | `wells-tui` Upgrade: Team Tree Dashboard, Agent Panel & History | Phase 4 (Agent-Native) | F16, F18 | `todo` | [F19-tui-team-dashboard-and-panel.md](./F19-tui-team-dashboard-and-panel.md) |
+| **F20** | `wells-app` (GPUI) Upgrade: Agent Icons, Team Tabs/Grid & History | Phase 4 (Agent-Native) | F16, F18 | `todo` | [F20-gpui-agent-dashboard-and-history.md](./F20-gpui-agent-dashboard-and-history.md) |
 
 ---
 
@@ -55,4 +61,15 @@ flowchart LR
     F07 --> F13
     F02 --> F14[F14 Remote SSH Machines]
     F06 --> F14
+
+    F11 --> F15[F15 Agent Adapters & Hash]
+    F15 --> F16[F16 Cross-Agent Teams & Revive]
+    F15 --> F17[F17 Skills CLI & Multi Hooks]
+    F16 --> F17
+    F15 --> F18[F18 Needs You & Stuck Detect]
+    F16 --> F18
+    F16 --> F19[F19 TUI Team Dashboard]
+    F18 --> F19
+    F16 --> F20[F20 GPUI Agent Dashboard]
+    F18 --> F20
 ```

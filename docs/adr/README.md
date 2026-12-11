@@ -21,3 +21,6 @@
 | [ADR-0007](./ADR-0007-macos-launchd-agent-and-log-rotation.md) | macOS `launchd` LaunchAgent 管理與 Copy-Truncate 日誌輪替 | Accepted | 2026-12-10 |
 | [ADR-0008](./ADR-0008-session-persistence-and-version-handshake.md) | Session Metadata 持久化、原子寫入與 CLI/Daemon 版本握手 | Accepted | 2026-12-10 |
 | [ADR-0009](./ADR-0009-remote-ssh-machine-aggregation.md) | 多機遠端 SSH Unix Socket 轉發與 Federation 路由 (`wells machine`) | Accepted | 2026-12-10 |
+| [ADR-0010](./ADR-0010-agent-adapter-registry-and-session-hash.md) | Agent Adapter Registry、跨廠牌身分識別與 Session Hash 持久化 | Accepted | 2026-12-11 |
+| [ADR-0011](./ADR-0011-cross-agent-teams-skills-and-needs-you.md) | Cross-Agent Team 編排、Skills CLI 與強化版 Needs You 機制 | Accepted | 2026-12-11 |
+| [ADR-0012](./ADR-0012-agent-dashboard-panel-history-ui.md) | TUI 與 GPUI 的 Agent Team Dashboard、Agent Panel 與 History Revive UI | Accepted | 2026-12-11 |
