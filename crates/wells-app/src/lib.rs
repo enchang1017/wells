@@ -21,6 +21,9 @@ pub use state::{
     parse_hex_rgb, resolve_agent_visual,
 };
 pub use terminal::{
-    RenderedLine, StyledRun, TerminalColor, TerminalGrid, encode_keystroke, select_terminal_fonts,
+    RenderedLine, SELECTION_BG_RGB, SelectionMode, StyledRun, TermCellPos, TermSelection,
+    TerminalColor, TerminalGrid, apply_selection_to_line, char_width_for_col, encode_keystroke,
+    encode_mouse_wheel, encode_paste_for_mode, extract_selected_text, line_plain_text,
+    pixel_to_cell, select_terminal_fonts,
 };
 pub use ui::WellsAppView;

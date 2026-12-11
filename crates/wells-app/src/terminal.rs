@@ -55,6 +55,8 @@ pub const DEFAULT_BG_RGB: u32 = 0x0D1117;
 pub const CURSOR_BG_RGB: u32 = 0x38BDF8;
 /// Cursor block foreground color (high-contrast dark text).
 pub const CURSOR_FG_RGB: u32 = 0x0D1117;
+/// Selected terminal text background highlight color (crisp VS Code / Zed slate blue).
+pub const SELECTION_BG_RGB: u32 = 0x264F78;
 
 /// Standard 16-color ANSI palette tuned for a dark macOS terminal theme.
 const ANSI_16_PALETTE: [u32; 16] = [
@@ -239,16 +241,66 @@ impl TerminalGrid {
         self.parser.screen().hide_cursor()
     }
 
+    /// Returns `true` when the VT100 alternate screen buffer (`?1049h` / `?47h`) is active.
+    pub fn alternate_screen(&self) -> bool {
+        self.parser.screen().alternate_screen()
+    }
+
+    /// Returns the currently active xterm mouse tracking mode.
+    pub fn mouse_protocol_mode(&self) -> vt100::MouseProtocolMode {
+        self.parser.screen().mouse_protocol_mode()
+    }
+
+    /// Returns the currently active xterm mouse coordinate encoding.
+    pub fn mouse_protocol_encoding(&self) -> vt100::MouseProtocolEncoding {
+        self.parser.screen().mouse_protocol_encoding()
+    }
+
+    /// Returns `true` when DECCKM application cursor keys (`?1h`) are active.
+    pub fn application_cursor(&self) -> bool {
+        self.parser.screen().application_cursor()
+    }
+
+    /// Returns `true` when xterm bracketed paste mode (`?2004h`) is active.
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
+    /// Returns `true` when scroll-wheel events should be forwarded to the PTY instead of
+    /// scrolling local normal-screen scrollback (active mouse tracking or alternate screen).
+    pub fn wants_pty_wheel(&self) -> bool {
+        self.mouse_protocol_mode() != vt100::MouseProtocolMode::None || self.alternate_screen()
+    }
+
     /// Returns plain rendered screen text without ANSI escape sequences.
     pub fn plain_text(&self) -> String {
         self.parser.screen().contents()
     }
 
-    /// Scrollback lines followed by the visible VT100 viewport.
-    pub fn rendered_lines(&self) -> Vec<RenderedLine> {
+    /// Returns the total number of rendered lines (scrollback + viewport, or viewport-only in
+    /// alternate screen) without cloning any [`RenderedLine`]s.
+    pub fn rendered_line_count(&self) -> usize {
         let rows = usize::from(self.parser.screen().size().0);
-        let mut lines = Vec::with_capacity(self.history.len() + rows);
-        lines.extend(self.history.iter().cloned());
+        if self.parser.screen().alternate_screen() {
+            rows
+        } else {
+            self.history.len() + rows
+        }
+    }
+
+    /// Scrollback lines followed by the visible VT100 viewport.
+    ///
+    /// When the alternate screen buffer is active (full-screen TUI apps such as Claude Code,
+    /// vim, or less), only the active viewport rows are returned so stale normal-screen
+    /// scrollback never appears above the TUI.
+    pub fn rendered_lines(&self) -> Vec<RenderedLine> {
+        let alt = self.parser.screen().alternate_screen();
+        let rows = usize::from(self.parser.screen().size().0);
+        let hist_len = if alt { 0 } else { self.history.len() };
+        let mut lines = Vec::with_capacity(hist_len + rows);
+        if !alt {
+            lines.extend(self.history.iter().cloned());
+        }
         for row in 0..self.parser.screen().size().0 {
             lines.push(self.render_row(row, true));
         }
@@ -307,6 +359,9 @@ impl TerminalGrid {
     }
 
     fn capture_scrolled(&mut self) {
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
         let after = self.probe_scrollback_len();
         if after == 0 {
             self.last_window.clear();
@@ -620,6 +675,486 @@ pub fn encode_paste(text: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Encodes pasted text for a PTY, optionally wrapping it in xterm bracketed paste escapes
+/// (`\x1b[200~` ... `\x1b[201~`) when `bracketed_paste` is enabled.
+///
+/// Any embedded `\x1b[201~` sequence is stripped before wrapping to prevent bracketed-paste
+/// escape injection.
+pub fn encode_paste_for_mode(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let normalized = encode_paste(text);
+    if !bracketed_paste {
+        return normalized;
+    }
+    let sanitized = String::from_utf8_lossy(&normalized).replace("\x1b[201~", "");
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+/// Encodes mouse-wheel scroll events for interactive TUI applications.
+///
+/// - When xterm mouse tracking is enabled (`mode != MouseProtocolMode::None`), emits `ticks`
+///   SGR 1006 (`\x1b[<{btn};{col};{row}M`) or X10/Default (`\x1b[M<btn><col><row>`) wheel
+///   reports (button `64` for up, `65` for down).
+/// - Otherwise, when `alternate_screen` is active (Alternate Scroll Mode, matching iTerm2 /
+///   Ghostty / Kitty for `less`, `man`, `git log`, etc.), emits `ticks` Up/Down arrow keys
+///   respecting `application_cursor`.
+/// - Returns `None` on the normal screen without mouse tracking (or when `ticks == 0`) so the
+///   caller scrolls local `TerminalGrid` scrollback instead.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mouse_wheel(
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+    alternate_screen: bool,
+    application_cursor: bool,
+    scroll_up: bool,
+    col_1based: u16,
+    row_1based: u16,
+    ticks: usize,
+) -> Option<Vec<u8>> {
+    if ticks == 0 {
+        return None;
+    }
+    let col = col_1based.max(1);
+    let row = row_1based.max(1);
+
+    if mode != vt100::MouseProtocolMode::None {
+        let btn: u8 = if scroll_up { 64 } else { 65 };
+        let mut out = Vec::with_capacity(ticks * 16);
+        match encoding {
+            vt100::MouseProtocolEncoding::Sgr => {
+                let seq = format!("\x1b[<{btn};{col};{row}M");
+                for _ in 0..ticks {
+                    out.extend_from_slice(seq.as_bytes());
+                }
+            }
+            vt100::MouseProtocolEncoding::Default | vt100::MouseProtocolEncoding::Utf8 => {
+                let b_col = 32u8.saturating_add(col.clamp(1, 223) as u8);
+                let b_row = 32u8.saturating_add(row.clamp(1, 223) as u8);
+                let seq = [0x1b, b'[', b'M', 32u8 + btn, b_col, b_row];
+                for _ in 0..ticks {
+                    out.extend_from_slice(&seq);
+                }
+            }
+        }
+        return Some(out);
+    }
+
+    if alternate_screen {
+        let seq: &[u8] = match (scroll_up, application_cursor) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        let mut out = Vec::with_capacity(ticks * seq.len());
+        for _ in 0..ticks {
+            out.extend_from_slice(seq);
+        }
+        return Some(out);
+    }
+
+    None
+}
+
+/// Zero-based display cell coordinate `(line, col)` in `TerminalGrid::rendered_lines()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TermCellPos {
+    /// Zero-based line index across scrollback + viewport.
+    pub line: usize,
+    /// Zero-based display column offset (accounting for wide East Asian / CJK glyphs).
+    pub col: usize,
+}
+
+/// Selection granularity triggered by single, double, or triple mouse clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMode {
+    /// Character-level selection (single-click drag).
+    Char,
+    /// Word-level selection (double-click).
+    Word,
+    /// Full-line selection (triple-click or `⌘A`).
+    Line,
+}
+
+/// Active mouse text selection inside a terminal pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermSelection {
+    /// Cell where the selection gesture started.
+    pub anchor: TermCellPos,
+    /// Cell where the selection gesture currently ends.
+    pub focus: TermCellPos,
+    /// Granularity mode for endpoint expansion.
+    pub mode: SelectionMode,
+}
+
+impl TermSelection {
+    /// Returns `true` if this selection selects no characters (a plain click without drag).
+    pub fn is_empty(&self) -> bool {
+        matches!(self.mode, SelectionMode::Char) && self.anchor == self.focus
+    }
+
+    /// Resolves this selection into an ordered `(start, end)` half-open cell range
+    /// `[start, end)`, expanding endpoints cleanly for `Word` and `Line` modes.
+    pub fn normalized(&self, lines: &[RenderedLine]) -> (TermCellPos, TermCellPos) {
+        match self.mode {
+            SelectionMode::Char => {
+                if self.anchor <= self.focus {
+                    (self.anchor, self.focus)
+                } else {
+                    (self.focus, self.anchor)
+                }
+            }
+            SelectionMode::Line => {
+                let start_line = self.anchor.line.min(self.focus.line);
+                let end_line = self.anchor.line.max(self.focus.line);
+                (
+                    TermCellPos {
+                        line: start_line,
+                        col: 0,
+                    },
+                    TermCellPos {
+                        line: end_line,
+                        col: usize::MAX,
+                    },
+                )
+            }
+            SelectionMode::Word => {
+                let (a_start, a_end) = word_bounds_at(lines, self.anchor);
+                let (f_start, f_end) = word_bounds_at(lines, self.focus);
+                (a_start.min(f_start), a_end.max(f_end))
+            }
+        }
+    }
+}
+
+/// Concatenates the text runs of a [`RenderedLine`] into a plain string.
+pub fn line_plain_text(line: &RenderedLine) -> String {
+    let total_len: usize = line.runs.iter().map(|r| r.text.len()).sum();
+    let mut out = String::with_capacity(total_len);
+    for run in &line.runs {
+        out.push_str(&run.text);
+    }
+    out
+}
+
+/// Display column width of a character (`1` for ASCII/normal, `2` for CJK / East Asian wide /
+/// Fullwidth / Hangul / Emoji, `0` for control chars and combining marks).
+pub fn char_width_for_col(ch: char) -> usize {
+    if ch.is_ascii() {
+        return if ch.is_ascii_control() { 0 } else { 1 };
+    }
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Word,
+    Space,
+    Punct,
+}
+
+fn classify_word_char(ch: char) -> WordClass {
+    if ch.is_whitespace() {
+        WordClass::Space
+    } else if ch.is_alphanumeric() || ch == '_' {
+        WordClass::Word
+    } else {
+        WordClass::Punct
+    }
+}
+
+fn word_bounds_at(lines: &[RenderedLine], pos: TermCellPos) -> (TermCellPos, TermCellPos) {
+    let Some(line) = lines.get(pos.line) else {
+        return (pos, pos);
+    };
+    let mut spans: Vec<(usize, usize, WordClass)> = Vec::new();
+    let mut col = 0usize;
+    for run in &line.runs {
+        for ch in run.text.chars() {
+            let w = char_width_for_col(ch);
+            if w == 0 {
+                continue;
+            }
+            spans.push((col, col + w, classify_word_char(ch)));
+            col += w;
+        }
+    }
+    if spans.is_empty() {
+        return (
+            TermCellPos {
+                line: pos.line,
+                col: 0,
+            },
+            TermCellPos {
+                line: pos.line,
+                col: 0,
+            },
+        );
+    }
+    let Some(hit_idx) = spans
+        .iter()
+        .position(|&(start, end, _)| pos.col >= start && pos.col < end)
+    else {
+        return (
+            TermCellPos {
+                line: pos.line,
+                col,
+            },
+            TermCellPos {
+                line: pos.line,
+                col,
+            },
+        );
+    };
+    let target_class = spans[hit_idx].2;
+    let mut start_idx = hit_idx;
+    while start_idx > 0 && spans[start_idx - 1].2 == target_class {
+        start_idx -= 1;
+    }
+    let mut end_idx = hit_idx;
+    while end_idx + 1 < spans.len() && spans[end_idx + 1].2 == target_class {
+        end_idx += 1;
+    }
+    (
+        TermCellPos {
+            line: pos.line,
+            col: spans[start_idx].0,
+        },
+        TermCellPos {
+            line: pos.line,
+            col: spans[end_idx].1,
+        },
+    )
+}
+
+/// Extracts plain UTF-8 text covered by `selection` across `lines`, respecting wide CJK display
+/// columns, trimming right-edge padding spaces, and joining multi-line selections with `\n`.
+pub fn extract_selected_text(lines: &[RenderedLine], selection: &TermSelection) -> String {
+    if lines.is_empty() || selection.is_empty() {
+        return String::new();
+    }
+    let (start, end) = selection.normalized(lines);
+    if start >= end {
+        return String::new();
+    }
+    let start_line = start.line.min(lines.len().saturating_sub(1));
+    let end_line = end.line.min(lines.len().saturating_sub(1));
+
+    let mut extracted: Vec<String> = Vec::with_capacity(end_line - start_line + 1);
+    for (line_idx, line) in lines.iter().enumerate().take(end_line + 1).skip(start_line) {
+        let sel_start = if line_idx == start.line { start.col } else { 0 };
+        let sel_end = if line_idx == end.line {
+            end.col
+        } else {
+            usize::MAX
+        };
+        if sel_start >= sel_end {
+            extracted.push(String::new());
+            continue;
+        }
+
+        let mut row_text = String::new();
+        let mut col = 0usize;
+        let mut last_non_space_end = 0usize;
+        let mut prev_selected = false;
+
+        for run in &line.runs {
+            for ch in run.text.chars() {
+                let w = char_width_for_col(ch);
+                let c_start = col;
+                let c_end = col + w;
+                let selected = if w == 0 {
+                    prev_selected
+                } else {
+                    c_start < sel_end && c_end > sel_start
+                };
+                if selected {
+                    row_text.push(ch);
+                }
+                if !ch.is_whitespace() && w > 0 {
+                    last_non_space_end = c_end;
+                }
+                prev_selected = selected;
+                col = c_end;
+            }
+        }
+
+        if sel_end >= last_non_space_end {
+            let trimmed_len = row_text.trim_end_matches(' ').len();
+            row_text.truncate(trimmed_len);
+        }
+        extracted.push(row_text);
+    }
+
+    extracted.join("\n")
+}
+
+/// Returns a copy of `line` with runs cleanly split at UTF-8 character boundaries and highlighted
+/// with `selection_bg` wherever `line_idx` intersects `range`.
+pub fn apply_selection_to_line(
+    line: &RenderedLine,
+    line_idx: usize,
+    range: Option<(TermCellPos, TermCellPos)>,
+    selection_bg: u32,
+) -> RenderedLine {
+    let Some((start, end)) = range else {
+        return line.clone();
+    };
+    if start >= end || line_idx < start.line || line_idx > end.line || line.runs.is_empty() {
+        return line.clone();
+    }
+    let sel_start = if line_idx == start.line { start.col } else { 0 };
+    let sel_end = if line_idx == end.line {
+        end.col
+    } else {
+        usize::MAX
+    };
+    if sel_start >= sel_end {
+        return line.clone();
+    }
+
+    let mut out_runs: Vec<StyledRun> = Vec::with_capacity(line.runs.len() + 2);
+    let mut col = 0usize;
+    let mut prev_selected = false;
+
+    for run in &line.runs {
+        let mut cur_buf = String::new();
+        let mut cur_selected: Option<bool> = None;
+
+        for ch in run.text.chars() {
+            let w = char_width_for_col(ch);
+            let c_start = col;
+            let c_end = col + w;
+            let selected = if w == 0 {
+                prev_selected
+            } else {
+                c_start < sel_end && c_end > sel_start
+            };
+
+            if let Some(prev_flag) = cur_selected
+                && prev_flag != selected
+                && !cur_buf.is_empty()
+            {
+                push_selection_subrun(
+                    &mut out_runs,
+                    run,
+                    std::mem::take(&mut cur_buf),
+                    prev_flag,
+                    selection_bg,
+                );
+            }
+            cur_selected = Some(selected);
+            cur_buf.push(ch);
+            prev_selected = selected;
+            col = c_end;
+        }
+
+        if let Some(flag) = cur_selected
+            && !cur_buf.is_empty()
+        {
+            push_selection_subrun(&mut out_runs, run, cur_buf, flag, selection_bg);
+        }
+    }
+
+    RenderedLine { runs: out_runs }
+}
+
+fn push_selection_subrun(
+    out: &mut Vec<StyledRun>,
+    base: &StyledRun,
+    text: String,
+    selected: bool,
+    selection_bg: u32,
+) {
+    let fg = if selected && base.is_cursor {
+        DEFAULT_FG_RGB
+    } else {
+        base.fg
+    };
+    let bg = if selected {
+        Some(selection_bg)
+    } else {
+        base.bg
+    };
+    out.push(StyledRun {
+        text,
+        fg,
+        bg,
+        bold: base.bold,
+        dim: base.dim,
+        is_cursor: base.is_cursor && !selected,
+    });
+}
+
+/// Converts pane-local pixel coordinates `(local_x, local_y)` into a clamped [`TermCellPos`].
+///
+/// Follows GPUI's scroll offset convention where `scroll_offset_y <= 0.0` (`0.0` at the top,
+/// increasingly negative as the viewport scrolls downward).
+pub fn pixel_to_cell(
+    local_x: f32,
+    local_y: f32,
+    padding: f32,
+    char_width: f32,
+    line_height: f32,
+    scroll_offset_y: f32,
+    line_count: usize,
+) -> TermCellPos {
+    let content_x = (local_x - padding).max(0.0);
+    let content_y = ((local_y - padding) - scroll_offset_y).max(0.0);
+
+    let col = if char_width.is_finite() && char_width > 0.0 {
+        (content_x / char_width).floor() as usize
+    } else {
+        0
+    };
+    let raw_line = if line_height.is_finite() && line_height > 0.0 {
+        (content_y / line_height).floor() as usize
+    } else {
+        0
+    };
+    let line = if line_count == 0 {
+        0
+    } else {
+        raw_line.min(line_count - 1)
+    };
+
+    TermCellPos { line, col }
+}
+
 /// Encodes a GPUI keystroke into raw PTY stdin bytes suitable for `session.input`.
 ///
 /// Returns `None` for macOS `Cmd` shortcuts (`cmd == true`) and unhandled non-printable keys.
@@ -875,6 +1410,308 @@ mod tests {
         assert_eq!(encode_paste("a\r\nb"), b"a\rb");
         assert_eq!(encode_paste("a\rb"), b"a\rb");
         assert_eq!(encode_paste("plain"), b"plain");
+    }
+
+    #[test]
+    fn encode_paste_for_mode_wraps_bracketed_paste_and_strips_escape_injection() {
+        assert_eq!(encode_paste_for_mode("a\nb", false), b"a\rb");
+        assert_eq!(
+            encode_paste_for_mode("line1\nline2", true),
+            b"\x1b[200~line1\rline2\x1b[201~"
+        );
+        // Embedded `\x1b[201~` must be stripped so pasted data cannot break out of bracketed paste.
+        assert_eq!(
+            encode_paste_for_mode("safe\x1b[201~rm -rf /", true),
+            b"\x1b[200~saferm -rf /\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn encode_mouse_wheel_handles_sgr_x10_alternate_scroll_and_normal_screen() {
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+        // SGR 1006 scroll up & down
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                true,
+                false,
+                true,
+                12,
+                5,
+                2
+            ),
+            Some(b"\x1b[<64;12;5M\x1b[<64;12;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::ButtonMotion,
+                MouseProtocolEncoding::Sgr,
+                false,
+                false,
+                false,
+                1,
+                1,
+                1
+            ),
+            Some(b"\x1b[<65;1;1M".to_vec())
+        );
+
+        // X10 / Default encoding up & down (with clamping at 223)
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default,
+                true,
+                false,
+                true,
+                10,
+                20,
+                1
+            ),
+            Some(vec![0x1b, b'[', b'M', 32 + 64, 32 + 10, 32 + 20])
+        );
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default,
+                true,
+                false,
+                false,
+                500,
+                300,
+                1
+            ),
+            Some(vec![0x1b, b'[', b'M', 32 + 65, 255, 255])
+        );
+
+        // Alternate Scroll Mode (no mouse tracking, alternate screen active)
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::None,
+                MouseProtocolEncoding::Default,
+                true,
+                false,
+                true,
+                1,
+                1,
+                3
+            ),
+            Some(b"\x1b[A\x1b[A\x1b[A".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::None,
+                MouseProtocolEncoding::Default,
+                true,
+                true,
+                true,
+                1,
+                1,
+                2
+            ),
+            Some(b"\x1bOA\x1bOA".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::None,
+                MouseProtocolEncoding::Default,
+                true,
+                true,
+                false,
+                1,
+                1,
+                1
+            ),
+            Some(b"\x1bOB".to_vec())
+        );
+
+        // Normal screen without mouse tracking returns None (scroll local scrollback)
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::None,
+                MouseProtocolEncoding::Default,
+                false,
+                false,
+                true,
+                1,
+                1,
+                1
+            ),
+            None
+        );
+
+        // Zero ticks always returns None
+        assert_eq!(
+            encode_mouse_wheel(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                true,
+                false,
+                true,
+                1,
+                1,
+                0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn terminal_grid_mode_queries_and_alternate_screen_hide_normal_scrollback() {
+        let mut grid = TerminalGrid::new(40, 4);
+        for i in 1..=8 {
+            grid.feed(format!("normal-{i}\r\n").as_bytes());
+        }
+        assert!(!grid.alternate_screen());
+        assert!(!grid.wants_pty_wheel());
+        assert!(grid.rendered_lines().len() > 4);
+
+        // Enter alternate screen with SGR mouse tracking, bracketed paste, and app cursor.
+        grid.feed(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1hTUI_ONLY");
+        assert!(grid.alternate_screen());
+        assert_eq!(
+            grid.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert_eq!(
+            grid.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+        assert!(grid.bracketed_paste());
+        assert!(grid.application_cursor());
+        assert!(grid.wants_pty_wheel());
+        // Alternate screen renders only the 4 viewport rows, never prepending normal scrollback.
+        assert_eq!(grid.rendered_lines().len(), 4);
+        assert!(!line_text(&grid).iter().any(|l| l.contains("normal-1")));
+
+        // Leaving alternate screen restores normal scrollback without duplication.
+        grid.feed(b"\x1b[?1049l\x1b[?1000l");
+        assert!(!grid.alternate_screen());
+        assert!(!grid.wants_pty_wheel());
+        let restored = line_text(&grid);
+        assert_eq!(
+            restored.iter().filter(|l| l.as_str() == "normal-1").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn selection_extract_and_highlight_handle_single_multi_reverse_word_line_and_cjk() {
+        let lines = vec![
+            plain_rendered_line("hello world   "),
+            plain_rendered_line("中文測試 abc"),
+            plain_rendered_line("third_line end"),
+        ];
+
+        // 1. Single-line Char selection
+        let sel_single = TermSelection {
+            anchor: TermCellPos { line: 0, col: 0 },
+            focus: TermCellPos { line: 0, col: 5 },
+            mode: SelectionMode::Char,
+        };
+        assert!(!sel_single.is_empty());
+        assert_eq!(extract_selected_text(&lines, &sel_single), "hello");
+
+        // 2. Multi-line forward and reverse drag produce identical text
+        let sel_multi = TermSelection {
+            anchor: TermCellPos { line: 0, col: 6 },
+            focus: TermCellPos { line: 2, col: 10 },
+            mode: SelectionMode::Char,
+        };
+        let sel_reverse = TermSelection {
+            anchor: TermCellPos { line: 2, col: 10 },
+            focus: TermCellPos { line: 0, col: 6 },
+            mode: SelectionMode::Char,
+        };
+        let expected_multi = "world\n中文測試 abc\nthird_line";
+        assert_eq!(extract_selected_text(&lines, &sel_multi), expected_multi);
+        assert_eq!(extract_selected_text(&lines, &sel_reverse), expected_multi);
+
+        // 3. Wide CJK character selection by display columns ('中'=0..2, '文'=2..4, '測'=4..6, '試'=6..8, ' '=8..9, 'a'=9..10)
+        let sel_cjk = TermSelection {
+            anchor: TermCellPos { line: 1, col: 2 },
+            focus: TermCellPos { line: 1, col: 10 },
+            mode: SelectionMode::Char,
+        };
+        assert_eq!(extract_selected_text(&lines, &sel_cjk), "文測試 a");
+
+        // 4. apply_selection_to_line splits runs cleanly on UTF-8 boundaries and applies SELECTION_BG_RGB
+        let range_cjk = Some(sel_cjk.normalized(&lines));
+        let highlighted = apply_selection_to_line(&lines[1], 1, range_cjk, SELECTION_BG_RGB);
+        assert_eq!(line_plain_text(&highlighted), "中文測試 abc");
+        let selected_runs: Vec<&StyledRun> = highlighted
+            .runs
+            .iter()
+            .filter(|r| r.bg == Some(SELECTION_BG_RGB))
+            .collect();
+        assert_eq!(selected_runs.len(), 1);
+        assert_eq!(selected_runs[0].text, "文測試 a");
+
+        // 5. Word mode double-click on "world" and "third_line"
+        let sel_word = TermSelection {
+            anchor: TermCellPos { line: 0, col: 8 },
+            focus: TermCellPos { line: 0, col: 8 },
+            mode: SelectionMode::Word,
+        };
+        assert!(!sel_word.is_empty());
+        assert_eq!(extract_selected_text(&lines, &sel_word), "world");
+
+        let sel_word_drag = TermSelection {
+            anchor: TermCellPos { line: 2, col: 12 },
+            focus: TermCellPos { line: 2, col: 2 },
+            mode: SelectionMode::Word,
+        };
+        assert_eq!(
+            extract_selected_text(&lines, &sel_word_drag),
+            "third_line end"
+        );
+
+        // 6. Line mode (triple-click / Cmd+A) trims right-edge trailing spaces
+        let sel_line = TermSelection {
+            anchor: TermCellPos { line: 0, col: 3 },
+            focus: TermCellPos { line: 0, col: 3 },
+            mode: SelectionMode::Line,
+        };
+        assert_eq!(extract_selected_text(&lines, &sel_line), "hello world");
+
+        let sel_all = TermSelection {
+            anchor: TermCellPos { line: 0, col: 0 },
+            focus: TermCellPos { line: 2, col: 0 },
+            mode: SelectionMode::Line,
+        };
+        assert_eq!(
+            extract_selected_text(&lines, &sel_all),
+            "hello world\n中文測試 abc\nthird_line end"
+        );
+    }
+
+    #[test]
+    fn pixel_to_cell_accounts_for_padding_and_negative_scroll_offset() {
+        // At scroll_offset_y = 0, padding = 12, char_width = 7.5, line_height = 17.0:
+        // local_x = 12 + 3*7.5 + 1 = 35.5 -> col 3; local_y = 12 + 2*17 + 1 = 47 -> line 2.
+        assert_eq!(
+            pixel_to_cell(35.5, 47.0, 12.0, 7.5, 17.0, 0.0, 100),
+            TermCellPos { line: 2, col: 3 }
+        );
+
+        // Scrolled down by 10 lines -> scroll_offset_y = -170.0:
+        // local_y = 12 + 2*17 + 1 = 47 -> content_y = 35 - (-170) = 205 -> line 12.
+        assert_eq!(
+            pixel_to_cell(35.5, 47.0, 12.0, 7.5, 17.0, -170.0, 100),
+            TermCellPos { line: 12, col: 3 }
+        );
+
+        // Clamped safely at negative coordinates and past end of lines.
+        assert_eq!(
+            pixel_to_cell(-20.0, -10.0, 12.0, 7.5, 17.0, 0.0, 10),
+            TermCellPos { line: 0, col: 0 }
+        );
+        assert_eq!(
+            pixel_to_cell(20.0, 5000.0, 12.0, 7.5, 17.0, -500.0, 10),
+            TermCellPos { line: 9, col: 1 }
+        );
     }
 
     #[test]

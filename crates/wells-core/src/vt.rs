@@ -340,9 +340,23 @@ impl TerminalScreen {
         }
     }
 
-    /// Returns ANSI-formatted screen restoration bytes (`vt100::Screen::contents_formatted()`).
+    /// Returns ANSI-formatted screen restoration bytes including active terminal modes
+    /// (alternate screen, mouse tracking protocol/encoding, bracketed paste, application
+    /// cursor/keypad) so attaching clients immediately match the live TUI state.
     pub fn formatted_snapshot(&self) -> Vec<u8> {
-        self.parser.screen().contents_formatted()
+        let screen = self.parser.screen();
+        let contents = screen.contents_formatted();
+        let input_modes = screen.input_mode_formatted();
+        let alt_prefix: &[u8] = if screen.alternate_screen() {
+            b"\x1b[?1049h"
+        } else {
+            b""
+        };
+        let mut out = Vec::with_capacity(alt_prefix.len() + contents.len() + input_modes.len());
+        out.extend_from_slice(alt_prefix);
+        out.extend_from_slice(&contents);
+        out.extend_from_slice(&input_modes);
+        out
     }
 }
 
@@ -588,6 +602,58 @@ mod tests {
         screen.process(b"AFTER_SCROLL\r\n");
         let (after, _, _) = screen.read_plain(Some(1));
         assert_eq!(after, "AFTER_SCROLL");
+    }
+
+    #[test]
+    fn formatted_snapshot_preserves_live_tui_modes_on_replay() {
+        let mut screen = TerminalScreen::new(80, 24);
+        // Simulate an interactive TUI (e.g. Claude Code) enabling alternate screen,
+        // VT200/SGR mouse reporting, bracketed paste, and application cursor keys.
+        screen.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1hTUI_ACTIVE_LINE");
+
+        let snapshot = screen.formatted_snapshot();
+        let mut replayed = vt100::Parser::new(24, 80, 0);
+        replayed.process(&snapshot);
+
+        let rs = replayed.screen();
+        assert!(
+            rs.alternate_screen(),
+            "replayed snapshot must enter alternate screen"
+        );
+        assert_eq!(
+            rs.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert_eq!(
+            rs.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+        assert!(
+            rs.bracketed_paste(),
+            "replayed snapshot must preserve bracketed paste"
+        );
+        assert!(
+            rs.application_cursor(),
+            "replayed snapshot must preserve application cursor mode"
+        );
+        assert!(rs.contents().contains("TUI_ACTIVE_LINE"));
+
+        // Verify a normal shell stays out of alternate screen and mouse tracking.
+        let mut normal = TerminalScreen::new(80, 24);
+        normal.process(b"shell prompt$ ");
+        let normal_snap = normal.formatted_snapshot();
+        let mut normal_replayed = vt100::Parser::new(24, 80, 0);
+        normal_replayed.process(&normal_snap);
+        let ns = normal_replayed.screen();
+        assert!(!ns.alternate_screen());
+        assert_eq!(ns.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+        assert_eq!(
+            ns.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Default
+        );
+        assert!(!ns.bracketed_paste());
+        assert!(!ns.application_cursor());
+        assert!(ns.contents().contains("shell prompt$"));
     }
 
     #[test]
