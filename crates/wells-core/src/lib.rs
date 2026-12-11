@@ -18,6 +18,7 @@ pub mod pid;
 pub mod server;
 pub mod session;
 pub mod statefile;
+pub mod stuck;
 pub mod team;
 pub mod vt;
 
@@ -96,6 +97,11 @@ pub use session::{
     match_wait_conditions, resolve_target_in,
 };
 pub use statefile::{is_temp_state_file, read_json, write_json_atomic};
+pub use stuck::{
+    DEFAULT_STUCK_THRESHOLD_SECS, DetectedPrompt, ENV_STUCK_SECS, STUCK_TRAILING_LINES,
+    detect_interactive_prompt, parse_stuck_threshold, should_infer_needs_you,
+    stuck_threshold_from_env, sweep_interval_for_threshold,
+};
 pub use team::{
     DEFAULT_HANDOFF_LINES, ENV_WELLS_TEAMS_CONFIG_DIR, GitWorktreeOutcome, HistoryFilter,
     ReviveSpec, ReviveTeamOverride, TEAM_RECORD_SCHEMA_VERSION, TEAMS_DIR_NAME, TeamHierarchy,

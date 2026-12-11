@@ -20,9 +20,10 @@ use wells_protocol::{
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
     ServerStatusParams, ServerStatusResult, SessionAttachParams, SessionAttachResult,
     SessionGetParams, SessionId, SessionInputNotification, SessionKillParams, SessionListParams,
-    SessionOutputNotification, SessionReadParams, SessionRemoveParams, SessionReportParams,
-    SessionResizeParams, SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams,
-    SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method, notification,
+    SessionOutputNotification, SessionQuickReplyParams, SessionReadParams, SessionRemoveParams,
+    SessionReportParams, SessionResizeParams, SessionSendParams, SessionSpawnParams,
+    SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method,
+    notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -37,6 +38,7 @@ use crate::pid::{
     write_pid_file,
 };
 use crate::session::{AttachSession, SessionManager, event_matches_filter};
+use crate::stuck::{stuck_threshold_from_env, sweep_interval_for_threshold};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -296,6 +298,13 @@ impl DaemonState {
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            method::SESSION_QUICK_REPLY => match req.parse_params::<SessionQuickReplyParams>() {
+                Ok(params) => match self.sessions.quick_reply(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
             method::SESSION_UPDATE_META => match req.parse_params::<SessionUpdateMetaParams>() {
                 Ok(params) => match self.sessions.update_meta(params) {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
@@ -459,6 +468,7 @@ pub struct DaemonServer {
     state: Arc<DaemonState>,
     shutdown_rx: watch::Receiver<bool>,
     notifications: NotificationDispatcher,
+    stuck_threshold: Option<Duration>,
     cleanup: SocketCleanupGuard,
 }
 
@@ -504,8 +514,15 @@ impl DaemonServer {
             state: Arc::new(state),
             shutdown_rx,
             notifications: NotificationDispatcher::new(notification_config, notifier),
+            stuck_threshold: stuck_threshold_from_env(),
             cleanup,
         })
+    }
+
+    /// Overrides the silent-stuck detection threshold (`None` disables the background sweep).
+    pub fn with_stuck_threshold(mut self, threshold: Option<Duration>) -> Self {
+        self.stuck_threshold = threshold;
+        self
     }
 
     /// Returns the resolved runtime paths for this server.
@@ -535,6 +552,13 @@ impl DaemonServer {
             LogRotationPolicy::default(),
             DEFAULT_LOG_ROTATE_INTERVAL,
         );
+        let mut stuck_sweep_task = self.stuck_threshold.map(|threshold| {
+            spawn_stuck_sweep_task(
+                self.state.sessions_arc(),
+                threshold,
+                self.shutdown_rx.clone(),
+            )
+        });
 
         loop {
             let mut sender_dropped = false;
@@ -584,6 +608,16 @@ impl DaemonServer {
                     notification_task = self
                         .notifications
                         .spawn(self.state.sessions_arc(), self.shutdown_rx.clone());
+                    if let Some(task) = stuck_sweep_task.take() {
+                        task.abort();
+                    }
+                    stuck_sweep_task = self.stuck_threshold.map(|threshold| {
+                        spawn_stuck_sweep_task(
+                            self.state.sessions_arc(),
+                            threshold,
+                            self.shutdown_rx.clone(),
+                        )
+                    });
                     continue;
                 }
             }
@@ -592,6 +626,13 @@ impl DaemonServer {
         }
 
         log_rotation_task.abort();
+        if let Some(mut sweep_task) = stuck_sweep_task
+            && tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut sweep_task)
+                .await
+                .is_err()
+        {
+            sweep_task.abort();
+        }
 
         // Wait briefly for active client tasks and the notification listener to exit cleanly.
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
@@ -660,6 +701,33 @@ impl DaemonServer {
         signal_task.abort();
         result
     }
+}
+
+fn spawn_stuck_sweep_task(
+    sessions: Arc<SessionManager>,
+    threshold: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let interval_dur = sweep_interval_for_threshold(threshold);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval_dur);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate initial tick so newly bound daemons don't do an instant empty scan.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let _ = sessions.scan_stuck_sessions(threshold);
+                }
+            }
+        }
+    })
 }
 
 async fn prepare_socket_for_bind(paths: &RuntimePaths) -> Result<(), CoreError> {

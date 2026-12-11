@@ -2169,6 +2169,7 @@ mod tests {
                 app: Some("agy".to_owned()),
                 message: None,
                 updated_at_ms: 1001,
+                attention: None,
             },
             meta: SessionMeta {
                 agent_kind: Some(AgentKind::Agy),
@@ -2199,6 +2200,7 @@ mod tests {
                 app: Some("claude".to_owned()),
                 message: None,
                 updated_at_ms: 1020,
+                attention: None,
             },
             meta: SessionMeta {
                 agent_kind: Some(AgentKind::Claude),

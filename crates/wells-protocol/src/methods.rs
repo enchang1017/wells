@@ -9,7 +9,7 @@ use crate::types::{
     AgentKind, AgentState, AgentStatus, SessionId, SessionInfo, TeamRole, WaitCondition,
 };
 
-/// RPC method name constants for all 16 request/response methods.
+/// RPC method name constants for all 17 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -32,6 +32,8 @@ pub mod method {
     pub const SESSION_RESIZE: &str = "session.resize";
     /// Report out-of-band semantic agent status (used by `wells report` hooks).
     pub const SESSION_REPORT: &str = "session.report";
+    /// Send a quick reply to a session's PTY stdin and transition its status back to `working`.
+    pub const SESSION_QUICK_REPLY: &str = "session.quick_reply";
     /// Update a session's agent identity, team metadata, task summary, or native session hash.
     pub const SESSION_UPDATE_META: &str = "session.update_meta";
     /// Block until a session reaches one of the requested states or exits.
@@ -50,8 +52,11 @@ pub mod method {
 /// Top-level alias for [`method::SESSION_UPDATE_META`].
 pub const METHOD_SESSION_UPDATE_META: &str = method::SESSION_UPDATE_META;
 
-/// Complete list of all 16 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 16] = [
+/// Top-level alias for [`method::SESSION_QUICK_REPLY`].
+pub const METHOD_SESSION_QUICK_REPLY: &str = method::SESSION_QUICK_REPLY;
+
+/// Complete list of all 17 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 17] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -62,6 +67,7 @@ pub const ALL_METHODS: [&str; 16] = [
     method::SESSION_SEND,
     method::SESSION_RESIZE,
     method::SESSION_REPORT,
+    method::SESSION_QUICK_REPLY,
     method::SESSION_UPDATE_META,
     method::SESSION_WAIT,
     method::SESSION_KILL,
@@ -348,6 +354,9 @@ pub struct SessionReportParams {
     /// Optional short summary of the current task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_summary: Option<String>,
+    /// Optional suggested quick-reply choices (e.g., `["y", "n"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
 }
 
 /// Result for `session.report`.
@@ -356,6 +365,29 @@ pub struct SessionReportResult {
     /// Resolved session ID.
     pub session_id: SessionId,
     /// Resulting status stored on the session.
+    pub status: AgentStatus,
+}
+
+/// Parameters for `session.quick_reply`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionQuickReplyParams {
+    /// Session name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// UTF-8 reply text to write to the session's PTY stdin.
+    pub text: String,
+    /// If `true`, suppress appending `\r` after `text`.
+    #[serde(default)]
+    pub no_enter: bool,
+}
+
+/// Result for `session.quick_reply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionQuickReplyResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Total number of bytes written to the PTY master.
+    pub bytes_written: usize,
+    /// Resulting semantic status stored on the session after replying.
     pub status: AgentStatus,
 }
 
@@ -583,6 +615,7 @@ mod tests {
                 app: Some("claude".into()),
                 message: Some("Running tests".into()),
                 updated_at_ms: 1_700_000_000_500,
+                attention: None,
             },
             meta: crate::types::SessionMeta {
                 agent_kind: Some(AgentKind::Claude),
@@ -795,6 +828,7 @@ mod tests {
                 message: Some("Approve command?".into()),
                 session_hash: Some("sess_01234567".into()),
                 task_summary: Some("Waiting approval".into()),
+                choices: vec!["y".into(), "n".into()],
             },
             SessionReportResult {
                 session_id: session.id.clone(),
@@ -803,6 +837,34 @@ mod tests {
                     app: Some("claude".into()),
                     message: Some("Approve command?".into()),
                     updated_at_ms: 1_700_000_002_000,
+                    attention: Some(crate::types::AttentionInfo {
+                        reason: Some("Approve command?".into()),
+                        choices: vec!["y".into(), "n".into()],
+                        since_ms: 1_700_000_002_000,
+                        inferred: false,
+                    }),
+                },
+            },
+        );
+
+        // 10a. session.quick_reply
+        assert_rpc_round_trip(
+            17,
+            METHOD_SESSION_QUICK_REPLY,
+            SessionQuickReplyParams {
+                target: "worker-1".into(),
+                text: "y".into(),
+                no_enter: false,
+            },
+            SessionQuickReplyResult {
+                session_id: session.id.clone(),
+                bytes_written: 2,
+                status: AgentStatus {
+                    state: AgentState::Working,
+                    app: Some("claude".into()),
+                    message: None,
+                    updated_at_ms: 1_700_000_003_000,
+                    attention: None,
                 },
             },
         );

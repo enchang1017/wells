@@ -1,7 +1,7 @@
 # F18 — Enhanced `Needs You` Queue, Quick Reply & Stuck Detection
 
 - **Phase**: Phase 4 (Agent-Native & Teams)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F15, F16
 - **Crates**: `crates/wells-protocol`, `crates/wells-core`, `crates/wells-cli`
 - **ADR**: [ADR-0011](../docs/adr/ADR-0011-cross-agent-teams-skills-and-needs-you.md)
@@ -32,5 +32,5 @@ Elevate human-in-the-loop supervision with a structured `Needs You` queue, one-s
   - Short `WELLS_STUCK_SECS=1` test with a mock prompt script: daemon infers `Needs You` (`inferred: true`), then `wells reply` resolves it.
 
 ## Definition of Done
-- [ ] `AttentionInfo`, `session.quick_reply`, stuck detector, `wells attention`, and `wells reply` implemented.
-- [ ] Unit and integration tests pass via `./scripts/verify.sh`.
+- [x] `AttentionInfo`, `session.quick_reply`, stuck detector, `wells attention`, and `wells reply` implemented.
+- [x] Unit and integration tests pass via `./scripts/verify.sh`.

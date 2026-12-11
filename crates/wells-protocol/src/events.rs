@@ -124,6 +124,7 @@ mod tests {
                 app: None,
                 message: None,
                 updated_at_ms: 100,
+                attention: None,
             },
             meta: SessionMeta::default(),
         }
@@ -144,12 +145,14 @@ mod tests {
                     app: Some("claude".into()),
                     message: None,
                     updated_at_ms: 150,
+                    attention: None,
                 },
                 current: AgentStatus {
                     state: AgentState::Blocked,
                     app: Some("claude".into()),
                     message: Some("Approve command?".into()),
                     updated_at_ms: 200,
+                    attention: None,
                 },
                 timestamp_ms: 200,
             },

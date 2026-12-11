@@ -749,6 +749,7 @@ pub async fn handle_hooks_ingest(
             message,
             session_hash,
             task_summary,
+            choices: Vec::new(),
         })
         .await
     {

@@ -10,14 +10,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Notify, broadcast};
 use wells_protocol::{
-    AgentKind, AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, JsonRpcError,
-    ProcessState, SessionAttachParams, SessionGetResult, SessionId, SessionInfo, SessionKillParams,
-    SessionKillResult, SessionListParams, SessionListResult, SessionMeta, SessionReadParams,
-    SessionReadResult, SessionRemoveParams, SessionRemoveResult, SessionReportParams,
-    SessionReportResult, SessionResizeParams, SessionResizeResult, SessionSendParams,
-    SessionSendResult, SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
-    SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult,
-    TeamRole, WaitCondition,
+    AgentKind, AgentState, AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent,
+    JsonRpcError, ProcessState, SessionAttachParams, SessionGetResult, SessionId, SessionInfo,
+    SessionKillParams, SessionKillResult, SessionListParams, SessionListResult, SessionMeta,
+    SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
+    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
 };
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
@@ -25,6 +25,7 @@ use crate::error::CoreError;
 use crate::keys::encode_send_payload;
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
 use crate::persist::SessionStore;
+use crate::stuck::{STUCK_TRAILING_LINES, should_infer_needs_you};
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
@@ -68,6 +69,7 @@ struct SessionMutableState {
     process: ProcessState,
     status: AgentStatus,
     meta: SessionMeta,
+    last_output_at: Instant,
 }
 
 struct AttachClientGuard {
@@ -249,6 +251,8 @@ impl SessionEntry {
     /// - updates `state` and `updated_at_ms`
     /// - replaces `app` when `Some`, otherwise preserves the existing `app`
     /// - replaces `message` (clearing any stale message when `None`)
+    /// - populates `attention` when transitioning to / updating `Blocked` (preserving `since_ms`
+    ///   when already blocked), and clears `attention` on all other states
     ///
     /// Returns `(previous, current)` status snapshots.
     fn apply_status_update(
@@ -256,17 +260,64 @@ impl SessionEntry {
         state: AgentState,
         app: Option<String>,
         message: Option<String>,
+        choices: Vec<String>,
     ) -> (AgentStatus, AgentStatus) {
         let mut guard = self.state.lock().expect("session state mutex poisoned");
+        let now_ms = current_unix_ms();
         let previous = guard.status.clone();
         guard.status.state = state;
         if let Some(app) = app {
             guard.status.app = Some(app);
         }
-        guard.status.message = message;
-        guard.status.updated_at_ms = current_unix_ms();
+        guard.status.message = message.clone();
+        guard.status.updated_at_ms = now_ms;
+        if state == AgentState::Blocked {
+            let since_ms = if previous.state == AgentState::Blocked {
+                previous
+                    .attention
+                    .as_ref()
+                    .map(|attn| attn.since_ms)
+                    .unwrap_or(now_ms)
+            } else {
+                now_ms
+            };
+            guard.status.attention = Some(AttentionInfo {
+                reason: message,
+                choices,
+                since_ms,
+                inferred: false,
+            });
+        } else {
+            guard.status.attention = None;
+        }
         let current = guard.status.clone();
         (previous, current)
+    }
+
+    /// Records fresh PTY output timestamp and, when `clear_inferred` is `true`, automatically
+    /// clears an inferred `Blocked` state back to `Working`.
+    ///
+    /// Returns `Some((previous, current))` when an inferred attention state was cleared.
+    fn record_pty_output(&self, clear_inferred: bool) -> Option<(AgentStatus, AgentStatus)> {
+        let mut guard = self.state.lock().expect("session state mutex poisoned");
+        guard.last_output_at = Instant::now();
+        if clear_inferred
+            && guard.status.state == AgentState::Blocked
+            && guard
+                .status
+                .attention
+                .as_ref()
+                .is_some_and(|attn| attn.inferred)
+        {
+            let previous = guard.status.clone();
+            guard.status.state = AgentState::Working;
+            guard.status.message = None;
+            guard.status.attention = None;
+            guard.status.updated_at_ms = current_unix_ms();
+            let current = guard.status.clone();
+            return Some((previous, current));
+        }
+        None
     }
 
     /// Best-effort write of [`OSC7501_PROBE_ACK`] back to the PTY master writer.
@@ -532,8 +583,10 @@ impl SessionManager {
                     app: None,
                     message: None,
                     updated_at_ms: now_ms,
+                    attention: None,
                 },
                 meta,
+                last_output_at: Instant::now(),
             }),
             pty: Mutex::new(Some(PtyHandles {
                 master: pair.master,
@@ -608,7 +661,22 @@ impl SessionManager {
                         Ok(n) => {
                             let bytes = &chunk[..n];
                             let events = scanner.feed(bytes);
+                            let has_osc_status = events
+                                .iter()
+                                .any(|ev| matches!(ev, Osc7501Event::Status(_)));
                             reader_entry.process_output_chunk(bytes);
+                            if let Some((previous, current)) =
+                                reader_entry.record_pty_output(!has_osc_status)
+                            {
+                                let timestamp_ms = current.updated_at_ms;
+                                reader_sink.emit(DaemonEvent::SessionStatusChanged {
+                                    session_id: reader_entry.id.clone(),
+                                    name: reader_entry.name.clone(),
+                                    previous,
+                                    current,
+                                    timestamp_ms,
+                                });
+                            }
                             for event in events {
                                 match event {
                                     Osc7501Event::Status(update) => {
@@ -618,6 +686,7 @@ impl SessionManager {
                                             update.state,
                                             update.app,
                                             update.message,
+                                            Vec::new(),
                                         );
                                         let timestamp_ms = current.updated_at_ms;
                                         reader_sink.emit(DaemonEvent::SessionStatusChanged {
@@ -1064,7 +1133,13 @@ impl SessionManager {
             .filter(|m| !m.is_empty());
         let session_hash = normalize_opt_string(params.session_hash);
         let task_summary = normalize_opt_string(params.task_summary);
-        let (previous, current) = entry.apply_status_update(params.state, app, message);
+        let choices: Vec<String> = params
+            .choices
+            .into_iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let (previous, current) = entry.apply_status_update(params.state, app, message, choices);
         let timestamp_ms = current.updated_at_ms;
         self.emit_event(DaemonEvent::SessionStatusChanged {
             session_id: entry.id.clone(),
@@ -1096,6 +1171,162 @@ impl SessionManager {
             session_id: entry.id.clone(),
             status: current,
         })
+    }
+
+    /// Sends a quick reply to a running session's PTY stdin, clears any active attention state,
+    /// and transitions its semantic status back to [`AgentState::Working`].
+    pub fn quick_reply(
+        &self,
+        params: SessionQuickReplyParams,
+    ) -> Result<SessionQuickReplyResult, JsonRpcError> {
+        let payload = encode_send_payload(Some(params.text.as_str()), &[], !params.no_enter)
+            .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?;
+        if payload.is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "session.quick_reply requires non-empty text when no_enter is true",
+            ));
+        }
+
+        let entry = self.lookup_entry(&params.target)?;
+        if entry.is_exited() {
+            return Err(JsonRpcError::session_already_exited(&params.target));
+        }
+
+        {
+            let mut pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
+            let Some(pty) = pty_guard.as_mut() else {
+                return Err(JsonRpcError::session_already_exited(&params.target));
+            };
+            pty.writer.write_all(&payload).map_err(|err| {
+                if entry.is_exited() {
+                    JsonRpcError::session_already_exited(&params.target)
+                } else {
+                    JsonRpcError::internal_error(format!("failed to write to PTY stdin: {err}"))
+                }
+            })?;
+            pty.writer.flush().map_err(|err| {
+                if entry.is_exited() {
+                    JsonRpcError::session_already_exited(&params.target)
+                } else {
+                    JsonRpcError::internal_error(format!("failed to flush PTY stdin: {err}"))
+                }
+            })?;
+        }
+
+        let (previous, current, changed) = {
+            let mut guard = entry.state.lock().expect("session state mutex poisoned");
+            guard.last_output_at = Instant::now();
+            let previous = guard.status.clone();
+            let changed = previous.state != AgentState::Working
+                || previous.attention.is_some()
+                || previous.message.is_some();
+            if changed {
+                guard.status.state = AgentState::Working;
+                guard.status.message = None;
+                guard.status.attention = None;
+                guard.status.updated_at_ms = current_unix_ms();
+            }
+            let current = guard.status.clone();
+            (previous, current, changed)
+        };
+
+        if changed {
+            let timestamp_ms = current.updated_at_ms;
+            self.emit_event(DaemonEvent::SessionStatusChanged {
+                session_id: entry.id.clone(),
+                name: entry.name.clone(),
+                previous,
+                current: current.clone(),
+                timestamp_ms,
+            });
+        }
+
+        Ok(SessionQuickReplyResult {
+            session_id: entry.id.clone(),
+            bytes_written: payload.len(),
+            status: current,
+        })
+    }
+
+    /// Scans all running `Working` sessions whose PTY output has been silent for at least
+    /// `threshold` and whose trailing visible terminal lines match an explicit interactive prompt.
+    ///
+    /// Matching sessions are transitioned to `AgentState::Blocked` with `attention.inferred = true`
+    /// and emit [`DaemonEvent::SessionStatusChanged`] (persisting via `EventSink` and triggering
+    /// native notifications). Returns the number of newly flagged sessions.
+    pub fn scan_stuck_sessions(&self, threshold: Duration) -> usize {
+        let entries: Vec<Arc<SessionEntry>> = {
+            let guard = self.sessions.lock().expect("sessions mutex poisoned");
+            guard.values().cloned().collect()
+        };
+
+        let mut flagged = 0usize;
+        for entry in entries {
+            let age = {
+                let guard = entry.state.lock().expect("session state mutex poisoned");
+                if !guard.process.is_running() || guard.status.state != AgentState::Working {
+                    continue;
+                }
+                let elapsed = guard.last_output_at.elapsed();
+                if elapsed < threshold {
+                    continue;
+                }
+                elapsed
+            };
+
+            let trailing_lines: Vec<String> = {
+                let mut screen = entry.screen.lock().expect("session screen mutex poisoned");
+                let (content, _, _) = screen.read_plain(Some(STUCK_TRAILING_LINES));
+                content.lines().map(str::to_owned).collect()
+            };
+
+            let Some(detected) = should_infer_needs_you(
+                true,
+                AgentState::Working,
+                age,
+                Some(threshold),
+                &trailing_lines,
+            ) else {
+                continue;
+            };
+
+            let transition = {
+                let mut guard = entry.state.lock().expect("session state mutex poisoned");
+                if !guard.process.is_running()
+                    || guard.status.state != AgentState::Working
+                    || guard.last_output_at.elapsed() < threshold
+                {
+                    None
+                } else {
+                    let now_ms = current_unix_ms();
+                    let previous = guard.status.clone();
+                    guard.status.state = AgentState::Blocked;
+                    guard.status.message = Some(detected.reason.clone());
+                    guard.status.updated_at_ms = now_ms;
+                    guard.status.attention = Some(AttentionInfo {
+                        reason: Some(detected.reason),
+                        choices: detected.choices,
+                        since_ms: now_ms,
+                        inferred: true,
+                    });
+                    Some((previous, guard.status.clone()))
+                }
+            };
+
+            if let Some((previous, current)) = transition {
+                let timestamp_ms = current.updated_at_ms;
+                self.emit_event(DaemonEvent::SessionStatusChanged {
+                    session_id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    previous,
+                    current,
+                    timestamp_ms,
+                });
+                flagged += 1;
+            }
+        }
+
+        flagged
     }
 
     /// Updates mutable session metadata (`agent_kind`, `team_id`, `team_name`, `role`,
@@ -1426,8 +1657,10 @@ impl SessionManager {
                     app: None,
                     message: None,
                     updated_at_ms: now_ms,
+                    attention: None,
                 },
                 meta: SessionMeta::default(),
+                last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -1808,6 +2041,7 @@ mod tests {
                 },
                 status: AgentStatus::default(),
                 meta: SessionMeta::default(),
+                last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -1884,6 +2118,7 @@ mod tests {
                 },
                 status: AgentStatus::default(),
                 meta: SessionMeta::default(),
+                last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -1999,8 +2234,10 @@ mod tests {
                         app: None,
                         message: None,
                         updated_at_ms: 0,
+                        attention: None,
                     },
                     meta: SessionMeta::default(),
+                    last_output_at: Instant::now(),
                 }),
                 pty: Mutex::new(None),
                 screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -2130,8 +2367,10 @@ mod tests {
                     app: None,
                     message: None,
                     updated_at_ms: now_ms,
+                    attention: None,
                 },
                 meta: SessionMeta::default(),
+                last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -2171,6 +2410,7 @@ mod tests {
                 app: None,
                 message: None,
                 updated_at_ms: 100,
+                attention: None,
             };
             assert_eq!(
                 match_wait_conditions(&[expected_cond], &running, &status),
@@ -2204,6 +2444,7 @@ mod tests {
                 app: None,
                 message: None,
                 updated_at_ms: 100,
+                attention: None,
             };
             assert_eq!(
                 match_wait_conditions(&DEFAULT_WAIT_CONDITIONS, &running, &status),
@@ -2624,6 +2865,7 @@ mod tests {
                         app: None,
                         message: None,
                         updated_at_ms: 10,
+                        attention: None,
                     },
                     meta: SessionMeta::default(),
                 },
@@ -2738,6 +2980,7 @@ mod tests {
             message: Some("Running".into()),
             session_hash: Some("codex_hash_02".into()),
             task_summary: Some("Step 2".into()),
+            choices: Vec::new(),
         })
         .expect("report with hash");
 
@@ -2751,5 +2994,108 @@ mod tests {
                 if meta.agent_session_hash.as_deref() == Some("codex_hash_02")
                     && meta.task_summary.as_deref() == Some("Step 2")
         ));
+    }
+
+    #[test]
+    fn report_populates_preserves_and_clears_attention_and_scan_stuck_infers_and_autoclears() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-attention.sock"));
+        let sid = insert_synthetic_session(
+            &mgr,
+            "cc110001",
+            Some("deployer"),
+            ProcessState::Running { pid: 8001 },
+            AgentState::Working,
+        );
+        let mut rx = mgr.subscribe_events();
+
+        // 1. Report Blocked with choices populates AttentionInfo with inferred=false.
+        let r1 = mgr
+            .report(SessionReportParams {
+                target: "deployer".into(),
+                state: AgentState::Blocked,
+                app: Some("claude".into()),
+                message: Some("Approve deploy?".into()),
+                choices: vec![" y ".into(), "".into(), "n".into()],
+                ..Default::default()
+            })
+            .expect("report blocked");
+        let attn1 = r1.status.attention.expect("attention populated");
+        assert_eq!(attn1.reason.as_deref(), Some("Approve deploy?"));
+        assert_eq!(attn1.choices, vec!["y", "n"]);
+        assert!(!attn1.inferred);
+        let first_since = attn1.since_ms;
+
+        // 2. Updating Blocked preserves original `since_ms`.
+        let r2 = mgr
+            .report(SessionReportParams {
+                target: "deployer".into(),
+                state: AgentState::Blocked,
+                app: None,
+                message: Some("Approve prod deploy?".into()),
+                choices: vec!["yes".into(), "no".into()],
+                ..Default::default()
+            })
+            .expect("update blocked");
+        let attn2 = r2.status.attention.expect("attention still set");
+        assert_eq!(attn2.since_ms, first_since);
+        assert_eq!(attn2.reason.as_deref(), Some("Approve prod deploy?"));
+        assert_eq!(attn2.choices, vec!["yes", "no"]);
+
+        // 3. Transitioning to Working clears `attention`.
+        let r3 = mgr
+            .report(SessionReportParams {
+                target: "deployer".into(),
+                state: AgentState::Working,
+                app: None,
+                message: None,
+                ..Default::default()
+            })
+            .expect("report working");
+        assert!(r3.status.attention.is_none());
+
+        // Drain earlier events before stuck scan.
+        while rx.try_recv().is_ok() {}
+
+        // 4. Push interactive prompt output and simulate aged `last_output_at`.
+        let entry = mgr.lookup_entry("deployer").expect("entry");
+        entry.process_output_chunk(b"Proceed with migration? [y/N]\r\n");
+        {
+            let mut guard = entry.state.lock().expect("state lock");
+            guard.last_output_at = Instant::now() - Duration::from_secs(5);
+        }
+
+        let flagged = mgr.scan_stuck_sessions(Duration::from_secs(1));
+        assert_eq!(flagged, 1);
+
+        let after_scan = mgr.get("deployer").expect("get after scan").session;
+        assert_eq!(after_scan.status.state, AgentState::Blocked);
+        let inferred = after_scan.status.attention.expect("inferred attention");
+        assert!(inferred.inferred);
+        assert_eq!(
+            inferred.reason.as_deref(),
+            Some("Proceed with migration? [y/N]")
+        );
+        assert_eq!(inferred.choices, vec!["y", "n"]);
+
+        // Verify SessionStatusChanged was broadcast for inferred transition.
+        let ev = rx.try_recv().expect("inferred status changed event");
+        assert!(matches!(
+            ev,
+            DaemonEvent::SessionStatusChanged {
+                ref session_id,
+                ref current,
+                ..
+            } if session_id == &sid
+                && current.state == AgentState::Blocked
+                && current.attention.as_ref().is_some_and(|a| a.inferred)
+        ));
+
+        // 5. New PTY output automatically clears inferred Blocked back to Working.
+        let cleared = entry
+            .record_pty_output(true)
+            .expect("inferred attention must auto-clear on new output");
+        assert_eq!(cleared.0.state, AgentState::Blocked);
+        assert_eq!(cleared.1.state, AgentState::Working);
+        assert!(cleared.1.attention.is_none());
     }
 }

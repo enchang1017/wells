@@ -1397,6 +1397,7 @@ mod tests {
                 app: Some(kind.as_str().to_owned()),
                 message: None,
                 updated_at_ms: created_at_ms + 50,
+                attention: None,
             },
             meta: SessionMeta {
                 agent_kind: Some(kind),
