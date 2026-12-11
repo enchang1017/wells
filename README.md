@@ -29,8 +29,7 @@
   <a href="#installation">Installation</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#cli-reference">CLI Reference</a> &nbsp;·&nbsp;
-  <a href="#keyboard-shortcuts">Shortcuts</a> &nbsp;·&nbsp;
-  <a href="#architecture">Architecture</a>
+  <a href="#keyboard-shortcuts">Shortcuts</a>
 </p>
 
 <br />
@@ -255,56 +254,6 @@ open /Applications/Wells.app # Native macOS GPUI app
 | | `⌘D` / `⌘G` | Toggle 2-Pane Split / Switch to 2×2 Grid |
 | | `⌘I` / `⌘H` | Toggle Agent Inspector Panel / History &amp; Team Revive Drawer |
 | | `⌘R` / `⌘V` | Refresh sessions &amp; history / Paste to active input or terminal |
-
----
-
-## Architecture
-
-```mermaid
-flowchart TB
-    subgraph Clients["Clients & Control Surfaces"]
-        CLI["wells CLI\n(team / wait / attention / resume)"]
-        Lead["Lead Coding Agent\n(agy / claude / codex via SKILL.md)"]
-        TUI["wells-tui\n(ratatui Team Dashboard)"]
-        GUI["wells-app\n(macOS GPUI / Metal)"]
-    end
-
-    subgraph IPC["Local & Remote IPC"]
-        Sock["Unix Domain Socket\nNDJSON JSON-RPC 2.0 + OpenRPC 1.3.2"]
-        SSH["wells machine\nSSH Socket Forwarding"]
-    end
-
-    subgraph Daemon["wells-core Background Daemon"]
-        Router["RPC Router &amp; Event Bus"]
-        PTY["macOS PTY &amp; Process Groups\n(portable-pty + zero-orphan killpg)"]
-        Pipe["OSC 7501 + Session Hash Extractor\n+ Pure-Rust VT100 Engine"]
-        Stuck["Stuck Detector &amp; macOS Notifier"]
-        Store["Atomic State Store\n(sessions/*.json + teams/*.json)"]
-    end
-
-    CLI --> Sock
-    Lead --> Sock
-    TUI --> Sock
-    GUI --> Sock
-    SSH --> Sock
-    Sock --> Router
-    Router --> PTY
-    PTY --> Pipe
-    Pipe --> Router
-    Router --> Stuck
-    Router --> Store
-```
-
-### Workspace Layout
-
-| Crate | Responsibility |
-| :--- | :--- |
-| [`crates/wells-protocol`](crates/wells-protocol) | JSON-RPC 2.0 framing, `AgentKind` / `TeamRole` / `AttentionInfo` DTOs, OpenRPC 1.3.2 schema |
-| [`crates/wells-core`](crates/wells-core) | Daemon lifecycle, PTY &amp; process-group manager, VT100 engine, OSC 7501 parser, Adapter Registry, Team &amp; Session persistence, Stuck Detector, macOS notifications, `launchd`, SSH federation |
-| [`crates/wells-cli`](crates/wells-cli) | `wells` binary, embedded `SKILL.md`, multi-agent hooks installer, raw-mode attach |
-| [`crates/wells-tui`](crates/wells-tui) | `ratatui` Team Tree dashboard, Inspector Panel, Quick Reply, and History Revive |
-| [`crates/wells-app`](crates/wells-app) | Native macOS GPUI (`0.3.0`) desktop client |
-| [`crates/wells-test-harness`](crates/wells-test-harness) | Isolated `TestSandbox`, mock OSC 7501 &amp; interactive agents, real PTY driver, leak detector |
 
 ---
 
