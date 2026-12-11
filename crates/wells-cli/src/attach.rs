@@ -116,6 +116,30 @@ fn detect_terminal_size() -> (u16, u16) {
     }
 }
 
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn update_alt_screen_state(in_alt_screen: &mut bool, bytes: &[u8]) {
+    if contains_subslice(bytes, b"\x1b[?1049h")
+        || contains_subslice(bytes, b"\x1b[?1047h")
+        || contains_subslice(bytes, b"\x1b[?47h")
+    {
+        *in_alt_screen = true;
+    }
+    if contains_subslice(bytes, b"\x1b[?1049l")
+        || contains_subslice(bytes, b"\x1b[?1047l")
+        || contains_subslice(bytes, b"\x1b[?47l")
+    {
+        *in_alt_screen = false;
+    }
+}
+
+/// Escape sequence written to a TTY on detach to reset interactive TUI modes (mouse reporting,
+/// bracketed paste, application cursor) without disturbing normal shell state.
+const HOST_TTY_MODE_RESET: &[u8] =
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l";
+
 fn write_stdout_bytes(bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
@@ -283,6 +307,7 @@ pub async fn handle_attach(paths: RuntimePaths, target: String, detach_byte: u8)
     let is_tty = raw_guard.is_active();
     let mut stdin_open = true;
     let mut cursor_hidden = false;
+    let mut in_alt_screen = false;
     let mut exit_code = ExitCode::SUCCESS;
     let mut error_msg: Option<String> = None;
 
@@ -292,6 +317,7 @@ pub async fn handle_attach(paths: RuntimePaths, target: String, detach_byte: u8)
                 match ev {
                     Ok(AttachEvent::Snapshot(snapshot)) => {
                         cursor_hidden = snapshot.cursor_hidden;
+                        update_alt_screen_state(&mut in_alt_screen, &snapshot.data);
                         let rendered = render_snapshot_bytes(&snapshot);
                         if let Err(err) = write_stdout_bytes(&rendered) {
                             if err.kind() != ErrorKind::BrokenPipe {
@@ -302,6 +328,7 @@ pub async fn handle_attach(paths: RuntimePaths, target: String, detach_byte: u8)
                         }
                     }
                     Ok(AttachEvent::Output(bytes)) => {
+                        update_alt_screen_state(&mut in_alt_screen, &bytes);
                         if let Err(err) = write_stdout_bytes(&bytes) {
                             if err.kind() != ErrorKind::BrokenPipe {
                                 error_msg = Some(format!("failed writing terminal output: {err}"));
@@ -371,8 +398,14 @@ pub async fn handle_attach(paths: RuntimePaths, target: String, detach_byte: u8)
 
     drop(stdin_guard);
 
-    if cursor_hidden && is_tty {
-        let _ = write_stdout_bytes(b"\x1b[?25h");
+    if is_tty {
+        let _ = write_stdout_bytes(HOST_TTY_MODE_RESET);
+        if in_alt_screen {
+            let _ = write_stdout_bytes(b"\x1b[?1049l");
+        }
+        if cursor_hidden {
+            let _ = write_stdout_bytes(b"\x1b[?25h");
+        }
     }
     raw_guard.restore();
 

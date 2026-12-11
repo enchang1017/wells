@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use gpui::{
     App, ClipboardItem, Context, Div, ElementId, FocusHandle, Focusable, FontFallbacks, FontWeight,
-    KeyDownEvent, MouseButton, ScrollHandle, SharedString, Task, Window, WindowControlArea, div,
-    point, prelude::*, px, rgb, rgba,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent,
+    ScrollHandle, SharedString, Task, Window, WindowControlArea, div, font, point, prelude::*, px,
+    rgb, rgba,
 };
 use wells_core::{RuntimePaths, now_epoch_ms};
 use wells_protocol::{
@@ -20,9 +21,11 @@ use crate::state::{
     format_wait_duration, note_live_pane,
 };
 use crate::terminal::{
-    DEFAULT_BG_RGB, DEFAULT_FG_RGB, ENV_WELLS_FONT_FAMILY, TERMINAL_FONT_PX,
-    TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalGrid, encode_keystroke, encode_paste,
-    fit_terminal_cells, select_terminal_fonts,
+    DEFAULT_BG_RGB, DEFAULT_FG_RGB, ENV_WELLS_FONT_FAMILY, SELECTION_BG_RGB, SelectionMode,
+    TERMINAL_CELL_WIDTH_PX, TERMINAL_FONT_PX, TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX,
+    TermCellPos, TermSelection, TerminalGrid, apply_selection_to_line, encode_keystroke,
+    encode_mouse_wheel, encode_paste_for_mode, extract_selected_text, fit_terminal_cells,
+    pixel_to_cell, select_terminal_fonts,
 };
 
 // Zed / Herdr inspired macOS Dark Slate palette.
@@ -65,8 +68,12 @@ pub struct WellsAppView {
     measured: [(u16, u16); MAX_PANES],
     scroll_handles: [ScrollHandle; MAX_PANES],
     follow_tail: [bool; MAX_PANES],
+    wheel_accum_y: [f32; MAX_PANES],
+    selections: [Option<TermSelection>; MAX_PANES],
+    selecting_pane: Option<usize>,
     terminal_font_family: SharedString,
     terminal_font_fallbacks: FontFallbacks,
+    terminal_char_width: f32,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
     _poll_task: Task<()>,
@@ -97,6 +104,16 @@ impl WellsAppView {
             select_terminal_fonts(&available_fonts, env_font_override.as_deref());
         let terminal_font_family = SharedString::from(primary_font);
         let terminal_font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
+        let mut mono_font = font(terminal_font_family.clone());
+        mono_font.fallbacks = Some(terminal_font_fallbacks.clone());
+        let mono_font_id = window.text_system().resolve_font(&mono_font);
+        let terminal_char_width = window
+            .text_system()
+            .ch_advance(mono_font_id, px(TERMINAL_FONT_PX))
+            .ok()
+            .map(|width| width.as_f32())
+            .filter(|width| width.is_finite() && (4.0..=24.0).contains(width))
+            .unwrap_or(TERMINAL_CELL_WIDTH_PX);
 
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
@@ -125,8 +142,12 @@ impl WellsAppView {
             measured: [(DEFAULT_COLS, DEFAULT_ROWS); MAX_PANES],
             scroll_handles: std::array::from_fn(|_| ScrollHandle::new()),
             follow_tail: [true; MAX_PANES],
+            wheel_accum_y: [0.0; MAX_PANES],
+            selections: [None; MAX_PANES],
+            selecting_pane: None,
             terminal_font_family,
             terminal_font_fallbacks,
+            terminal_char_width,
             last_inspected_id: None,
             focus_handle,
             _poll_task: poll_task,
@@ -187,6 +208,7 @@ impl WellsAppView {
         if already_live {
             return;
         }
+        self.clear_pane_interaction(pane);
         self.pending_attach[pane] = Some(session_id.clone());
         self.backend.send(BackendCommand::AttachPane {
             pane,
@@ -267,6 +289,7 @@ impl WellsAppView {
                     let cleared = self.state.apply_sessions(sessions);
                     for pane in cleared {
                         self.panes[pane].reset();
+                        self.clear_pane_interaction(pane);
                         self.attached_sessions[pane] = None;
                         self.pending_attach[pane] = None;
                         self.backend.send(BackendCommand::DetachPane { pane });
@@ -288,6 +311,7 @@ impl WellsAppView {
                     let cleared = self.state.apply_event(&daemon_event);
                     for pane in cleared {
                         self.panes[pane].reset();
+                        self.clear_pane_interaction(pane);
                         self.attached_sessions[pane] = None;
                         self.pending_attach[pane] = None;
                         self.backend.send(BackendCommand::DetachPane { pane });
@@ -326,8 +350,20 @@ impl WellsAppView {
                         && self.state.layout.pane_sessions[pane].as_deref()
                             == Some(session_id.as_str())
                     {
+                        let was_alt = self.panes[pane].alternate_screen();
                         self.panes[pane].feed(&bytes);
-                        self.follow_output(pane);
+                        let is_alt = self.panes[pane].alternate_screen();
+                        if was_alt != is_alt {
+                            self.clear_pane_interaction(pane);
+                            self.follow_tail[pane] = true;
+                            if is_alt {
+                                self.scroll_handles[pane].set_offset(point(px(0.0), px(0.0)));
+                            } else {
+                                self.follow_output(pane);
+                            }
+                        } else if !is_alt {
+                            self.follow_output(pane);
+                        }
                     }
                 }
                 BackendEvent::PaneDetached { pane, session_id } => {
@@ -446,11 +482,252 @@ impl WellsAppView {
             return;
         }
         self.pending_attach[pane] = None;
+        self.clear_pane_interaction(pane);
         self.panes[pane].reset();
         self.panes[pane].feed(bytes);
-        self.panes[pane].seed_scrollback_prefix(scrollback_lines);
-        self.follow_tail[pane] = true;
-        self.follow_output(pane);
+        if self.panes[pane].alternate_screen() {
+            self.scroll_handles[pane].set_offset(point(px(0.0), px(0.0)));
+            self.follow_tail[pane] = true;
+        } else {
+            self.panes[pane].seed_scrollback_prefix(scrollback_lines);
+            self.follow_tail[pane] = true;
+            self.follow_output(pane);
+        }
+    }
+
+    fn clear_pane_interaction(&mut self, pane: usize) {
+        if pane < MAX_PANES {
+            self.selections[pane] = None;
+            self.wheel_accum_y[pane] = 0.0;
+            if self.selecting_pane == Some(pane) {
+                self.selecting_pane = None;
+            }
+        }
+    }
+
+    fn has_non_empty_selection(&self, pane: usize) -> bool {
+        pane < MAX_PANES && self.selections[pane].is_some_and(|sel| !sel.is_empty())
+    }
+
+    fn pane_cell_from_window_pos(
+        &self,
+        pane: usize,
+        pos: gpui::Point<gpui::Pixels>,
+        round_col: bool,
+    ) -> TermCellPos {
+        let bounds = self.scroll_handles[pane].bounds();
+        let local_x = (pos.x - bounds.origin.x).as_f32()
+            + if round_col {
+                self.terminal_char_width * 0.5
+            } else {
+                0.0
+            };
+        let local_y = (pos.y - bounds.origin.y).as_f32();
+        let offset_y = self.scroll_handles[pane].offset().y.as_f32();
+        let line_count = self.panes[pane].rendered_line_count();
+        pixel_to_cell(
+            local_x,
+            local_y,
+            TERMINAL_PADDING_PX,
+            self.terminal_char_width,
+            TERMINAL_LINE_HEIGHT_PX,
+            offset_y,
+            line_count,
+        )
+    }
+
+    fn copy_pane_selection(&mut self, pane: usize, cx: &mut Context<Self>) -> bool {
+        if pane >= MAX_PANES {
+            return false;
+        }
+        let Some(sel) = self.selections[pane] else {
+            return false;
+        };
+        if sel.is_empty() {
+            return false;
+        }
+        let rendered = self.panes[pane].rendered_lines();
+        let text = extract_selected_text(&rendered, &sel);
+        if text.is_empty() {
+            return false;
+        }
+        let char_count = text.chars().count();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.state.status_banner = Some(format!("Copied {char_count} chars"));
+        true
+    }
+
+    fn select_all_in_pane(&mut self, pane: usize) -> bool {
+        if pane >= MAX_PANES {
+            return false;
+        }
+        let line_count = self.panes[pane].rendered_line_count();
+        if line_count == 0 {
+            return false;
+        }
+        self.selections[pane] = Some(TermSelection {
+            anchor: TermCellPos { line: 0, col: 0 },
+            focus: TermCellPos {
+                line: line_count - 1,
+                col: 0,
+            },
+            mode: SelectionMode::Line,
+        });
+        true
+    }
+
+    fn handle_terminal_scroll(&mut self, pane: usize, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if pane >= MAX_PANES {
+            return;
+        }
+        // In GPUI 0.3.0 (`div.rs`), `scroll_offset.y += delta_y` where `0.0` is the top
+        // (earlier lines) and `-max_y` is the bottom (latest lines), so `dy > 0.0` scrolls UP
+        // and `dy < 0.0` scrolls DOWN.
+        let dy = event
+            .delta
+            .pixel_delta(px(TERMINAL_LINE_HEIGHT_PX))
+            .y
+            .as_f32();
+
+        if self.panes[pane].wants_pty_wheel() {
+            if (dy > 0.0 && self.wheel_accum_y[pane] < 0.0)
+                || (dy < 0.0 && self.wheel_accum_y[pane] > 0.0)
+            {
+                self.wheel_accum_y[pane] = 0.0;
+            }
+            self.wheel_accum_y[pane] += dy;
+
+            let step = TERMINAL_LINE_HEIGHT_PX;
+            let raw_ticks = (self.wheel_accum_y[pane].abs() / step).floor() as usize;
+            if raw_ticks > 0 {
+                let scroll_up = self.wheel_accum_y[pane] > 0.0;
+                let consumed = raw_ticks as f32 * step;
+                if scroll_up {
+                    self.wheel_accum_y[pane] -= consumed;
+                } else {
+                    self.wheel_accum_y[pane] += consumed;
+                }
+                let ticks = raw_ticks.min(6);
+                let bounds = self.scroll_handles[pane].bounds();
+                let local_x = (event.position.x - bounds.origin.x).as_f32();
+                let local_y = (event.position.y - bounds.origin.y).as_f32();
+                let (cols, rows) = self.panes[pane].size();
+                let col_0 = ((local_x - TERMINAL_PADDING_PX).max(0.0) / self.terminal_char_width)
+                    .floor() as u16;
+                let row_0 = ((local_y - TERMINAL_PADDING_PX).max(0.0) / TERMINAL_LINE_HEIGHT_PX)
+                    .floor() as u16;
+                let col_1 = col_0.min(cols.saturating_sub(1)).saturating_add(1);
+                let row_1 = row_0.min(rows.saturating_sub(1)).saturating_add(1);
+                if let Some(bytes) = encode_mouse_wheel(
+                    self.panes[pane].mouse_protocol_mode(),
+                    self.panes[pane].mouse_protocol_encoding(),
+                    self.panes[pane].alternate_screen(),
+                    self.panes[pane].application_cursor(),
+                    scroll_up,
+                    col_1,
+                    row_1,
+                    ticks,
+                ) {
+                    self.backend
+                        .send(BackendCommand::SendRawInput { pane, bytes });
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Normal screen: GPUI's built-in `overflow_y_scroll` handler already updated
+        // `scroll_handles[pane].offset().y += dy` before this listener ran.
+        let offset_y = self.scroll_handles[pane].offset().y.as_f32();
+        let max_y = self.scroll_handles[pane].max_offset().y.as_f32();
+        let at_bottom = if dy > 0.0 && max_y > 0.5 && offset_y > -max_y + 0.5 {
+            false
+        } else {
+            is_scrolled_to_bottom(offset_y, max_y)
+        };
+        self.follow_tail[pane] = at_bottom;
+        cx.notify();
+    }
+
+    fn handle_terminal_mouse_down(
+        &mut self,
+        pane: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pane >= MAX_PANES {
+            return;
+        }
+        self.focus_handle.focus(window, cx);
+        self.state.clear_text_focus();
+        self.state.layout.focus_pane(pane);
+        self.save_layout();
+        self.request_inspector_refresh(false);
+
+        let mode = match event.click_count {
+            0 | 1 => SelectionMode::Char,
+            2 => SelectionMode::Word,
+            _ => SelectionMode::Line,
+        };
+        let cell = self.pane_cell_from_window_pos(
+            pane,
+            event.position,
+            matches!(mode, SelectionMode::Char),
+        );
+        self.selections[pane] = Some(TermSelection {
+            anchor: cell,
+            focus: cell,
+            mode,
+        });
+        self.selecting_pane = Some(pane);
+        cx.notify();
+    }
+
+    fn handle_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.selecting_pane else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.selecting_pane = None;
+            if self.selections[pane].is_some_and(|sel| sel.is_empty()) {
+                self.selections[pane] = None;
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(mut sel) = self.selections[pane] {
+            let next_focus = self.pane_cell_from_window_pos(
+                pane,
+                event.position,
+                matches!(sel.mode, SelectionMode::Char),
+            );
+            if sel.focus != next_focus {
+                sel.focus = next_focus;
+                self.selections[pane] = Some(sel);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.selecting_pane.take() else {
+            return;
+        };
+        if self.selections[pane].is_some_and(|sel| sel.is_empty()) {
+            self.selections[pane] = None;
+        }
+        cx.notify();
     }
 
     fn follow_output(&mut self, pane: usize) {
@@ -501,18 +778,6 @@ impl WellsAppView {
             self.scroll_handles[pane].scroll_to_bottom();
         }
         true
-    }
-
-    fn note_scroll_position(&mut self, pane: usize) -> bool {
-        if pane >= MAX_PANES {
-            return false;
-        }
-        let offset_y = self.scroll_handles[pane].offset().y.as_f32();
-        let max_y = self.scroll_handles[pane].max_offset().y.as_f32();
-        let at_bottom = is_scrolled_to_bottom(offset_y, max_y);
-        let changed = self.follow_tail[pane] != at_bottom;
-        self.follow_tail[pane] = at_bottom;
-        changed
     }
 
     fn submit_quick_reply(&mut self) {
@@ -610,6 +875,26 @@ impl WellsAppView {
                     cx.notify();
                     return;
                 }
+                "c" => {
+                    let pane = self.state.layout.focused_pane;
+                    if self.copy_pane_selection(pane, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                "a" => {
+                    if !self.state.new_session.open
+                        && !self.state.history.open
+                        && !self.state.banner_reply_focused
+                        && !self.state.quick_reply_focused
+                    {
+                        let pane = self.state.layout.focused_pane;
+                        if self.select_all_in_pane(pane) {
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let single_line = text.replace(['\r', '\n'], " ");
@@ -623,10 +908,12 @@ impl WellsAppView {
                             self.state.quick_reply.push_str(&single_line);
                         } else {
                             let pane = self.state.layout.focused_pane;
+                            self.selections[pane] = None;
                             self.snap_pane_to_bottom(pane);
+                            let bracketed = self.panes[pane].bracketed_paste();
                             self.backend.send(BackendCommand::SendRawInput {
                                 pane,
-                                bytes: encode_paste(&text),
+                                bytes: encode_paste_for_mode(&text, bracketed),
                             });
                         }
                         cx.notify();
@@ -757,10 +1044,11 @@ impl WellsAppView {
         // Forward raw terminal keystrokes to the focused attached pane.
         if let Some(bytes) = encode_keystroke(key, key_char, ctrl, alt, cmd) {
             let pane = self.state.layout.focused_pane;
+            let cleared_sel = self.selections[pane].take().is_some();
             let snapped = self.snap_pane_to_bottom(pane);
             self.backend
                 .send(BackendCommand::SendRawInput { pane, bytes });
-            if snapped {
+            if snapped || cleared_sel {
                 cx.notify();
             }
         }
@@ -1918,6 +2206,34 @@ impl WellsAppView {
                             .items_center()
                             .gap_2()
                             .flex_none()
+                            .when(self.has_non_empty_selection(pane), |row| {
+                                row.child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "pane-copy-btn-{pane}"
+                                        ))))
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(rgba(0x38BDF824))
+                                        .border_1()
+                                        .border_color(rgba(0x38BDF877))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0x38BDF838)))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            cx.stop_propagation();
+                                            view.focus_handle.focus(window, cx);
+                                            view.state.layout.focus_pane(pane);
+                                            if view.copy_pane_selection(pane, cx) {
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("Copy ⌘C"),
+                                )
+                            })
                             .when(!self.follow_tail[pane], |row| {
                                 row.child(
                                     div()
@@ -1978,6 +2294,10 @@ impl WellsAppView {
 
         let body = if session.is_some() {
             let rendered = self.panes[pane].rendered_lines();
+            let wants_pty_wheel = self.panes[pane].wants_pty_wheel();
+            let selection_range = self.selections[pane]
+                .filter(|sel| !sel.is_empty())
+                .map(|sel| sel.normalized(&rendered));
             let line_h = px(TERMINAL_LINE_HEIGHT_PX);
             self.apply_mono_font(div())
                 .id(ElementId::Name(SharedString::from(format!(
@@ -1986,49 +2306,66 @@ impl WellsAppView {
                 .flex_1()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
-                .overflow_y_scroll()
+                .cursor_text()
+                .when(wants_pty_wheel, |el| el.overflow_hidden())
+                .when(!wants_pty_wheel, |el| el.overflow_y_scroll())
                 .track_scroll(&self.scroll_handles[pane])
-                .on_scroll(cx.listener(move |view, _: &gpui::ScrollEvent, _, cx| {
-                    if view.note_scroll_position(pane) {
-                        cx.notify();
-                    }
+                .on_scroll(cx.listener(move |view, event: &ScrollEvent, _window, cx| {
+                    view.handle_terminal_scroll(pane, event, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                        view.handle_terminal_mouse_down(pane, event, window, cx);
+                    }),
+                )
                 .p(px(TERMINAL_PADDING_PX))
                 .bg(rgb(COLOR_BG_BASE))
                 .text_size(px(TERMINAL_FONT_PX))
                 .line_height(line_h)
                 .flex()
                 .flex_col()
-                .child(div().flex().flex_col().w_full().flex_shrink_0().children(
-                    rendered.into_iter().map(move |line| {
-                        if line.runs.is_empty() {
-                            div().h(line_h).flex_shrink_0().child(" ")
-                        } else {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_shrink_0()
-                                .h(line_h)
-                                .whitespace_nowrap()
-                                .children(line.runs.into_iter().map(|run| {
-                                    let mut span = div()
-                                        .text_color(rgb(run.fg))
+                .child(
+                    div().flex().flex_col().w_full().flex_shrink_0().children(
+                        rendered
+                            .into_iter()
+                            .enumerate()
+                            .map(move |(line_idx, line)| {
+                                let line = apply_selection_to_line(
+                                    &line,
+                                    line_idx,
+                                    selection_range,
+                                    SELECTION_BG_RGB,
+                                );
+                                if line.runs.is_empty() {
+                                    div().h(line_h).flex_shrink_0().child(" ")
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_shrink_0()
+                                        .h(line_h)
                                         .whitespace_nowrap()
-                                        .child(run.text);
-                                    if let Some(bg) = run.bg {
-                                        span = span.bg(rgb(bg));
-                                    }
-                                    if run.bold {
-                                        span = span.font_weight(FontWeight::BOLD);
-                                    }
-                                    if run.dim {
-                                        span = span.opacity(0.65);
-                                    }
-                                    span
-                                }))
-                        }
-                    }),
-                ))
+                                        .children(line.runs.into_iter().map(|run| {
+                                            let mut span = div()
+                                                .text_color(rgb(run.fg))
+                                                .whitespace_nowrap()
+                                                .child(run.text);
+                                            if let Some(bg) = run.bg {
+                                                span = span.bg(rgb(bg));
+                                            }
+                                            if run.bold {
+                                                span = span.font_weight(FontWeight::BOLD);
+                                            }
+                                            if run.dim {
+                                                span = span.opacity(0.65);
+                                            }
+                                            span
+                                        }))
+                                }
+                            }),
+                    ),
+                )
         } else {
             div()
                 .id(ElementId::Name(SharedString::from(format!(
@@ -3491,6 +3828,8 @@ impl Render for WellsAppView {
             .text_color(rgb(COLOR_TEXT_PRIMARY))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .child(self.render_toolbar(cx))
             .child(self.render_team_tabs_bar(cx))
             .when_some(active_needs_you, |root, (item, total)| {

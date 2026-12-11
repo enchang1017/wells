@@ -102,7 +102,9 @@ fn drain_into_state(
                 *seen_snapshot = true;
                 grid.reset();
                 grid.feed(bytes);
-                grid.seed_scrollback_prefix(scrollback_lines);
+                if !grid.alternate_screen() {
+                    grid.seed_scrollback_prefix(scrollback_lines);
+                }
             }
             BackendEvent::PaneOutput { pane, bytes, .. } if *pane == 0 => {
                 grid.feed(bytes);
@@ -1072,6 +1074,150 @@ async fn attach_hydrates_preexisting_scrollback_lines_above_viewport() {
         1,
         "visible row HIST-045 should not be duplicated: {rendered:?}"
     );
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_preserves_tui_modes_and_forwards_encoded_mouse_wheel() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    // Mock TUI (modeled after Claude Code): enables alternate screen, VT200/SGR mouse reporting,
+    // bracketed paste, and application cursor keys BEFORE wells-app attaches, then reads one
+    // 11-byte SGR mouse wheel report (`\x1b[<64;10;5M`) and echoes it visibly.
+    let tui_script = [
+        r#"stty -echo raw 2>/dev/null || true"#,
+        r#"printf '\033[?1049h\033[?1000h\033[?1006h\033[?2004h\033[?1hTUI_READY\r\n'"#,
+        r#"buf=$(dd bs=1 count=11 2>/dev/null | tr '\033' 'E')"#,
+        r#"printf 'WHEEL_OK:%s\r\n' "$buf""#,
+        r#"sleep 30"#,
+    ]
+    .join("; ");
+
+    let spawned = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("mock-claude-tui".into()),
+            command: vec!["/bin/sh".into(), "-c".into(), tui_script],
+            cwd: Some(sandbox.root_dir().to_string_lossy().into_owned()),
+            cols: Some(80),
+            rows: Some(24),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn mock TUI session")
+        .session;
+    drop(rpc);
+
+    // Wait until the TUI has entered alternate screen & rendered TUI_READY BEFORE attach.
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "mock TUI printed TUI_READY before attach",
+        || {
+            let sock = paths.socket_path.clone();
+            let target = spawned.id.to_string();
+            async move {
+                let mut client = DaemonClient::connect(&sock).await.ok()?;
+                let read = client
+                    .session_read(&wells_protocol::SessionReadParams {
+                        target,
+                        lines: Some(50),
+                        raw: false,
+                    })
+                    .await
+                    .ok()?;
+                read.content.contains("TUI_READY").then_some(())
+            }
+        },
+    )
+    .await
+    .expect("mock TUI ready before attach");
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::new(80, 24);
+    let mut seen_snapshot = false;
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "daemon connected",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane: 0,
+        target: spawned.id.as_str().to_owned(),
+    }));
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "TUI snapshot hydrated with live modes",
+        |_, grid, seen| seen && grid.plain_text().contains("TUI_READY"),
+    )
+    .await;
+
+    assert!(
+        grid.alternate_screen(),
+        "TerminalGrid must detect alternate screen immediately after attach snapshot"
+    );
+    assert_eq!(
+        grid.mouse_protocol_mode(),
+        vt100::MouseProtocolMode::PressRelease
+    );
+    assert_eq!(
+        grid.mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Sgr
+    );
+    assert!(grid.bracketed_paste());
+    assert!(grid.application_cursor());
+    assert!(grid.wants_pty_wheel());
+
+    let wheel_bytes = wells_app::encode_mouse_wheel(
+        grid.mouse_protocol_mode(),
+        grid.mouse_protocol_encoding(),
+        grid.alternate_screen(),
+        grid.application_cursor(),
+        true,
+        10,
+        5,
+        1,
+    )
+    .expect("mouse wheel must encode for SGR TUI");
+    assert_eq!(wheel_bytes, b"\x1b[<64;10;5M");
+
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane: 0,
+        bytes: wheel_bytes,
+    }));
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "mock TUI received SGR mouse wheel event",
+        |_, grid, _| grid.plain_text().contains("WHEEL_OK:E[<64;10;5M"),
+    )
+    .await;
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;
