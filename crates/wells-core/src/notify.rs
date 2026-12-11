@@ -533,6 +533,7 @@ mod tests {
                 created_at_ms: 100,
                 process: ProcessState::Running { pid: 10 },
                 status: AgentStatus::default(),
+                meta: wells_protocol::SessionMeta::default(),
             },
             timestamp_ms: 100,
         };
@@ -844,6 +845,7 @@ mod tests {
                 env: BTreeMap::new(),
                 cols: Some(80),
                 rows: Some(24),
+                ..Default::default()
             })
             .expect("spawn session");
 
@@ -854,6 +856,7 @@ mod tests {
                 state: AgentState::Working,
                 app: Some("claude".into()),
                 message: Some("Working".into()),
+                ..Default::default()
             })
             .expect("report working");
         sessions
@@ -862,6 +865,7 @@ mod tests {
                 state: AgentState::Blocked,
                 app: Some("claude".into()),
                 message: Some("Need approval".into()),
+                ..Default::default()
             })
             .expect("report blocked");
 
@@ -894,6 +898,7 @@ mod tests {
                 state: AgentState::Blocked,
                 app: None,
                 message: Some("Hidden while attached".into()),
+                ..Default::default()
             })
             .expect("report blocked while attached");
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -909,6 +914,7 @@ mod tests {
                 state: AgentState::Error,
                 app: None,
                 message: Some("Recovered after detach".into()),
+                ..Default::default()
             })
             .expect("report error after detach");
 

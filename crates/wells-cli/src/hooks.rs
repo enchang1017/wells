@@ -457,6 +457,7 @@ pub async fn handle_hooks_test(paths: RuntimePaths, as_json: bool) -> ExitCode {
             env: BTreeMap::new(),
             cols: None,
             rows: None,
+            ..Default::default()
         })
         .await
     {

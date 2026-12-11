@@ -78,6 +78,7 @@ async fn dashboard_controller_tracks_live_osc7501_priority_and_quick_reply() {
             env: BTreeMap::new(),
             cols: Some(80),
             rows: Some(24),
+            ..Default::default()
         })
         .await
         .expect("spawn sleeper");
@@ -88,6 +89,7 @@ async fn dashboard_controller_tracks_live_osc7501_priority_and_quick_reply() {
         state: AgentState::Working,
         app: Some("worker".into()),
         message: Some("Crunching numbers".into()),
+        ..Default::default()
     })
     .await
     .expect("report sleeper working");
@@ -106,6 +108,7 @@ async fn dashboard_controller_tracks_live_osc7501_priority_and_quick_reply() {
             env: BTreeMap::new(),
             cols: Some(80),
             rows: Some(24),
+            ..Default::default()
         })
         .await
         .expect("spawn interactive_echo");

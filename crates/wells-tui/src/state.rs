@@ -233,6 +233,19 @@ impl DashboardState {
                     }
                 }
             }
+            DaemonEvent::SessionMetaUpdated {
+                session_id,
+                name,
+                meta,
+                ..
+            } => {
+                if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
+                    existing.meta = meta.clone();
+                    if let Some(updated_name) = name {
+                        existing.name = Some(updated_name.clone());
+                    }
+                }
+            }
             DaemonEvent::SessionExited {
                 session_id,
                 name,
@@ -698,6 +711,7 @@ mod tests {
                 message: None,
                 updated_at_ms,
             },
+            meta: wells_protocol::SessionMeta::default(),
         }
     }
 

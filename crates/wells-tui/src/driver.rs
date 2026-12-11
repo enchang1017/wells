@@ -213,6 +213,7 @@ impl DashboardController {
                         env: BTreeMap::new(),
                         cols: None,
                         rows: None,
+                        ..Default::default()
                     })
                     .await?;
                 let id = spawned.session.id.clone();

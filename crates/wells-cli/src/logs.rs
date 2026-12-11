@@ -2,9 +2,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use wells_core::{
-    AuditEntry, AuditKind, RuntimePaths, SessionRecord, resolve_record, scan_records, sessions_dir,
+    AgentRegistry, AuditEntry, AuditKind, RuntimePaths, SessionRecord, resolve_record,
+    scan_records, sessions_dir,
 };
-use wells_protocol::{AgentStatus, ProcessState};
+use wells_protocol::{AgentStatus, ProcessState, SessionMeta, TeamRole};
 
 pub fn handle_logs(socket_override: Option<PathBuf>, target: String, as_json: bool) -> ExitCode {
     let paths = match RuntimePaths::resolve(socket_override.as_deref()) {
@@ -54,14 +55,49 @@ pub(crate) fn format_record_human(record: &SessionRecord) -> String {
         Some(name) => format!("{} ({name})", record.id),
         None => record.id.to_string(),
     };
-    let mut lines = vec![
-        format!("Session:  {label}"),
+    let mut lines = vec![format!("Session:  {label}")];
+    if let Some(ref kind) = record.meta.agent_kind {
+        let registry = AgentRegistry::load_default();
+        let agent_line = match registry.get(kind) {
+            Some(adapter) => format!(
+                "{} {} ({})",
+                adapter.icon_glyph,
+                adapter.display_name,
+                kind.as_str()
+            ),
+            None => kind.to_string(),
+        };
+        lines.push(format!("Agent:    {agent_line}"));
+    }
+    if let Some(team_line) = format_team_line(&record.meta) {
+        lines.push(format!("Team:     {team_line}"));
+    }
+    if let Some(ref parent) = record.meta.parent_session_id {
+        lines.push(format!("Parent:   {parent}"));
+    }
+    if let Some(ref task) = record.meta.task_summary {
+        lines.push(format!("Task:     {task}"));
+    }
+    if let Some(ref wt) = record.meta.worktree_path {
+        lines.push(format!("Worktree: {wt}"));
+    }
+    if let Some(ref hash) = record.meta.agent_session_hash {
+        lines.push(format!("Hash:     {hash}"));
+    }
+    if let Some(ref resume_cmd) = record.last_resume_command {
+        lines.push(format!("Resume:   {}", shell_join(resume_cmd)));
+    } else if record.meta.agent_session_hash.is_some() {
+        let registry = AgentRegistry::load_default();
+        let resume_cmd = registry.build_resume_command(record);
+        lines.push(format!("Resume:   {}", shell_join(&resume_cmd)));
+    }
+    lines.extend([
         format!("Command:  {}", shell_join(&record.command)),
         format!("Cwd:      {}", record.cwd),
         format!("Created:  {}", format_timestamp_utc(record.created_at_ms)),
         format!("Process:  {}", format_process(&record.process)),
         format!("Status:   {}", format_status(&record.status)),
-    ];
+    ]);
     if let Some(removed_at_ms) = record.removed_at_ms {
         lines.push(format!("Removed:  {}", format_timestamp_utc(removed_at_ms)));
     }
@@ -76,6 +112,46 @@ pub(crate) fn format_record_human(record: &SessionRecord) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+fn format_team_line(meta: &SessionMeta) -> Option<String> {
+    let team_label = match (&meta.team_name, &meta.team_id) {
+        (Some(name), Some(id)) if name != id => Some(format!("{name} ({id})")),
+        (Some(name), _) => Some(name.clone()),
+        (None, Some(id)) => Some(id.clone()),
+        (None, None) => None,
+    };
+    let role_badge = match meta.role {
+        TeamRole::Solo => None,
+        TeamRole::Lead => Some("LEAD"),
+        TeamRole::Worker => Some("WORKER"),
+    };
+    match (role_badge, team_label) {
+        (Some(role), Some(team)) => Some(format!("{role} · {team}")),
+        (Some(role), None) => Some(role.to_owned()),
+        (None, Some(team)) => Some(team),
+        (None, None) => None,
+    }
+}
+
+fn format_meta_detail(meta: &SessionMeta) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref kind) = meta.agent_kind {
+        parts.push(format!("agent={kind}"));
+    }
+    if !meta.role.is_solo() {
+        parts.push(format!("role={}", meta.role));
+    }
+    if let Some(ref team) = meta.team_name.as_ref().or(meta.team_id.as_ref()) {
+        parts.push(format!("team={team}"));
+    }
+    if let Some(ref hash) = meta.agent_session_hash {
+        parts.push(format!("hash={hash}"));
+    }
+    if let Some(ref task) = meta.task_summary {
+        parts.push(format!("task={task:?}"));
+    }
+    parts.join(" ")
 }
 
 fn format_entry(entry: &AuditEntry) -> String {
@@ -97,6 +173,7 @@ fn format_entry(entry: &AuditEntry) -> String {
             }
             parts.join(" ")
         }
+        AuditKind::MetaUpdated { meta } => format_meta_detail(meta),
         AuditKind::Exited { exit_code, signal } => format_exit(*exit_code, signal.as_deref()),
         AuditKind::Lost { reason } => reason.clone(),
     };
@@ -243,6 +320,8 @@ mod tests {
                 message: Some("Approve?".into()),
                 updated_at_ms: 3_000,
             },
+            meta: SessionMeta::default(),
+            last_resume_command: None,
             removed_at_ms: Some(5_000),
             events: vec![
                 AuditEntry {
@@ -319,5 +398,59 @@ Events:
         assert!(out.contains("  (7 older events omitted)\n"));
         assert!(out.contains("lost            daemon restarted\n"));
         assert_eq!(format_exit(None, Some("SIGKILL")), "signal SIGKILL");
+    }
+
+    #[test]
+    fn human_output_displays_agent_team_parent_hash_and_resume_when_present() {
+        use wells_protocol::AgentKind;
+
+        let mut enriched = record();
+        enriched.schema_version = 2;
+        enriched.command = vec!["claude".into(), "--print".into()];
+        enriched.meta = SessionMeta {
+            agent_kind: Some(AgentKind::Claude),
+            team_id: Some("team-1".into()),
+            team_name: Some("Backend".into()),
+            role: TeamRole::Worker,
+            parent_session_id: Some(SessionId::new("lead0001")),
+            agent_session_hash: Some("sess_abcdef01".into()),
+            task_summary: Some("Implement F15".into()),
+            worktree_path: Some("/tmp/repo/.worktrees/f15".into()),
+        };
+        enriched.last_resume_command = Some(vec![
+            "claude".into(),
+            "--resume".into(),
+            "sess_abcdef01".into(),
+        ]);
+        enriched.events.push(AuditEntry {
+            timestamp_ms: 3_500,
+            kind: AuditKind::MetaUpdated {
+                meta: enriched.meta.clone(),
+            },
+        });
+
+        let out = format_record_human(&enriched);
+        assert!(out.contains("Agent:    ✦ Claude Code (claude)\n"), "{out}");
+        assert!(
+            out.contains("Team:     WORKER · Backend (team-1)\n"),
+            "{out}"
+        );
+        assert!(out.contains("Parent:   lead0001\n"), "{out}");
+        assert!(out.contains("Task:     Implement F15\n"), "{out}");
+        assert!(
+            out.contains("Worktree: /tmp/repo/.worktrees/f15\n"),
+            "{out}"
+        );
+        assert!(out.contains("Hash:     sess_abcdef01\n"), "{out}");
+        assert!(
+            out.contains("Resume:   claude --resume sess_abcdef01\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "meta_updated    agent=claude role=worker team=Backend hash=sess_abcdef01"
+            ),
+            "{out}"
+        );
     }
 }

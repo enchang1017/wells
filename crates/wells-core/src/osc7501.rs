@@ -28,6 +28,10 @@ pub struct Osc7501Update {
     pub app: Option<String>,
     /// Optional human-readable status message.
     pub message: Option<String>,
+    /// Optional vendor-native agent session/conversation hash (`session_hash=` / `sid=`).
+    pub session_hash: Option<String>,
+    /// Optional short task summary (`task=`).
+    pub task: Option<String>,
 }
 
 /// High-level event produced by [`Osc7501Scanner::feed`].
@@ -171,6 +175,8 @@ pub fn parse_osc7501_payload(raw: &[u8]) -> Option<Osc7501Event> {
     let mut state: Option<AgentState> = None;
     let mut app: Option<String> = None;
     let mut message: Option<String> = None;
+    let mut session_hash: Option<String> = None;
+    let mut task: Option<String> = None;
 
     let bytes = trimmed.as_bytes();
     let len = bytes.len();
@@ -185,7 +191,7 @@ pub fn parse_osc7501_payload(raw: &[u8]) -> Option<Osc7501Event> {
             break;
         }
 
-        // Find the next `:` or `;` delimiter for non-message fields.
+        // Find the next `:` or `;` delimiter for non-free-text fields.
         let mut delim = pos;
         while delim < len && !matches!(bytes[delim], b':' | b';') {
             delim += 1;
@@ -202,9 +208,18 @@ pub fn parse_osc7501_payload(raw: &[u8]) -> Option<Osc7501Event> {
         let val_start = pos + eq_rel + 1;
 
         if key.eq_ignore_ascii_case("message") {
-            let val_end = find_message_end(trimmed, val_start);
+            let val_end = find_free_text_end(trimmed, val_start);
             let value = trimmed[val_start..val_end].trim();
             message = if value.is_empty() {
+                None
+            } else {
+                Some(value.to_owned())
+            };
+            pos = if val_end < len { val_end + 1 } else { len };
+        } else if key.eq_ignore_ascii_case("task") {
+            let val_end = find_free_text_end(trimmed, val_start);
+            let value = trimmed[val_start..val_end].trim();
+            task = if value.is_empty() {
                 None
             } else {
                 Some(value.to_owned())
@@ -223,6 +238,12 @@ pub fn parse_osc7501_payload(raw: &[u8]) -> Option<Osc7501Event> {
                 } else {
                     Some(value.to_owned())
                 };
+            } else if key.eq_ignore_ascii_case("session_hash") || key.eq_ignore_ascii_case("sid") {
+                session_hash = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_owned())
+                };
             }
             pos = if delim < len { delim + 1 } else { len };
         }
@@ -233,13 +254,15 @@ pub fn parse_osc7501_payload(raw: &[u8]) -> Option<Osc7501Event> {
         state,
         app,
         message,
+        session_hash,
+        task,
     }))
 }
 
 /// Scans from `start` until a `:` or `;` delimiter that is immediately followed by a known
-/// OSC 7501 key prefix (`state=`, `app=`, or `message=`), allowing colons, URLs, timestamps,
-/// and semicolons inside `message=` text.
-fn find_message_end(s: &str, start: usize) -> usize {
+/// OSC 7501 key prefix, allowing colons, URLs, timestamps, and semicolons inside `message=`
+/// and `task=` text.
+fn find_free_text_end(s: &str, start: usize) -> usize {
     let bytes = s.as_bytes();
     let mut i = start;
     while i < bytes.len() {
@@ -255,7 +278,14 @@ fn find_message_end(s: &str, start: usize) -> usize {
 }
 
 fn starts_with_known_key(rest: &str) -> bool {
-    const KNOWN_KEYS: [&str; 3] = ["state=", "app=", "message="];
+    const KNOWN_KEYS: [&str; 6] = [
+        "state=",
+        "app=",
+        "message=",
+        "session_hash=",
+        "sid=",
+        "task=",
+    ];
     KNOWN_KEYS.iter().any(|prefix| {
         rest.len() >= prefix.len()
             && rest.is_char_boundary(prefix.len())
@@ -285,6 +315,16 @@ mod tests {
         out
     }
 
+    fn status_ev(state: AgentState, app: Option<&str>, message: Option<&str>) -> Osc7501Event {
+        Osc7501Event::Status(Osc7501Update {
+            state,
+            app: app.map(str::to_owned),
+            message: message.map(str::to_owned),
+            session_hash: None,
+            task: None,
+        })
+    }
+
     #[test]
     fn parses_st_and_bel_sequences_single_shot_and_1_byte_split() {
         let stream = concat!(
@@ -297,31 +337,11 @@ mod tests {
         .as_bytes();
 
         let expected = vec![
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Working,
-                app: None,
-                message: None,
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Blocked,
-                app: Some("claude".into()),
-                message: Some("Approve rm?".into()),
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Done,
-                app: Some("codex".into()),
-                message: Some("All green".into()),
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Error,
-                app: None,
-                message: Some("Build failed".into()),
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Idle,
-                app: None,
-                message: None,
-            }),
+            status_ev(AgentState::Working, None, None),
+            status_ev(AgentState::Blocked, Some("claude"), Some("Approve rm?")),
+            status_ev(AgentState::Done, Some("codex"), Some("All green")),
+            status_ev(AgentState::Error, None, Some("Build failed")),
+            status_ev(AgentState::Idle, None, None),
         ];
 
         let mut single = Osc7501Scanner::new();
@@ -353,16 +373,12 @@ mod tests {
         stream.extend_from_slice(b"\x1b]7501;state=done\x07");
 
         let expected = vec![
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Blocked,
-                app: Some("claude".into()),
-                message: Some("需要授權 🚀: 執行測試？".into()),
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Done,
-                app: None,
-                message: None,
-            }),
+            status_ev(
+                AgentState::Blocked,
+                Some("claude"),
+                Some("需要授權 🚀: 執行測試？"),
+            ),
+            status_ev(AgentState::Done, None, None),
         ];
 
         let mut single = Osc7501Scanner::new();
@@ -375,19 +391,11 @@ mod tests {
         // needs_you / needs-you & uppercase keys/values
         assert_eq!(
             parse_osc7501_payload(b"STATE=NEEDS_YOU:APP=claude"),
-            Some(Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Blocked,
-                app: Some("claude".into()),
-                message: None,
-            }))
+            Some(status_ev(AgentState::Blocked, Some("claude"), None))
         );
         assert_eq!(
             parse_osc7501_payload(b"state=Needs-You;app=aider"),
-            Some(Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Blocked,
-                app: Some("aider".into()),
-                message: None,
-            }))
+            Some(status_ev(AgentState::Blocked, Some("aider"), None))
         );
 
         // Message containing colons, URLs, timestamps, spaces, and semicolons
@@ -395,32 +403,73 @@ mod tests {
             parse_osc7501_payload(
                 b"state=blocked:app=claude:message=Error at 12:34:56: check https://a.test:8080; retry?"
             ),
-            Some(Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Blocked,
-                app: Some("claude".into()),
-                message: Some("Error at 12:34:56: check https://a.test:8080; retry?".into()),
-            }))
+            Some(status_ev(
+                AgentState::Blocked,
+                Some("claude"),
+                Some("Error at 12:34:56: check https://a.test:8080; retry?"),
+            ))
         );
 
         // `message=` before `state=` and `app=`
         assert_eq!(
             parse_osc7501_payload(b"message=Port 8080: busy:state=error:app=srv"),
-            Some(Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Error,
-                app: Some("srv".into()),
-                message: Some("Port 8080: busy".into()),
-            }))
+            Some(status_ev(
+                AgentState::Error,
+                Some("srv"),
+                Some("Port 8080: busy"),
+            ))
         );
 
         // Unknown keys ignored; empty app/message normalized to None
         assert_eq!(
             parse_osc7501_payload(b"state=working:extra=ignored:app=:message=   "),
-            Some(Osc7501Event::Status(Osc7501Update {
+            Some(status_ev(AgentState::Working, None, None))
+        );
+    }
+
+    #[test]
+    fn parses_session_hash_sid_alias_and_task_across_chunk_boundaries() {
+        let stream = concat!(
+            "\x1b]7501;state=working:app=claude:session_hash=sess_01abc99:task=Fix auth: step 1\x1b\\",
+            "\x1b]7501;state=blocked;sid=thr-8899aa;message=Approve git push?;task=Deploy prod\x07",
+            "\x1b]7501;state=done:SID=:task=   \x1b\\",
+        )
+        .as_bytes();
+
+        let expected = vec![
+            Osc7501Event::Status(Osc7501Update {
                 state: AgentState::Working,
+                app: Some("claude".into()),
+                message: None,
+                session_hash: Some("sess_01abc99".into()),
+                task: Some("Fix auth: step 1".into()),
+            }),
+            Osc7501Event::Status(Osc7501Update {
+                state: AgentState::Blocked,
+                app: None,
+                message: Some("Approve git push?".into()),
+                session_hash: Some("thr-8899aa".into()),
+                task: Some("Deploy prod".into()),
+            }),
+            Osc7501Event::Status(Osc7501Update {
+                state: AgentState::Done,
                 app: None,
                 message: None,
-            }))
-        );
+                session_hash: None,
+                task: None,
+            }),
+        ];
+
+        let mut single = Osc7501Scanner::new();
+        assert_eq!(single.feed(stream), expected);
+        assert_eq!(feed_byte_by_byte(stream), expected);
+        for chunk_size in [2, 3, 7] {
+            assert_eq!(
+                feed_in_chunks(stream, chunk_size),
+                expected,
+                "chunk_size={chunk_size}"
+            );
+        }
     }
 
     #[test]
@@ -473,26 +522,10 @@ mod tests {
         .as_bytes();
 
         let expected = vec![
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Working,
-                app: None,
-                message: None,
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Blocked,
-                app: None,
-                message: None,
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Done,
-                app: None,
-                message: None,
-            }),
-            Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Idle,
-                app: None,
-                message: None,
-            }),
+            status_ev(AgentState::Working, None, None),
+            status_ev(AgentState::Blocked, None, None),
+            status_ev(AgentState::Done, None, None),
+            status_ev(AgentState::Idle, None, None),
             Osc7501Event::Probe,
         ];
 
@@ -540,11 +573,7 @@ mod tests {
         );
         assert_eq!(
             recovered,
-            vec![Osc7501Event::Status(Osc7501Update {
-                state: AgentState::Done,
-                app: Some("claude".into()),
-                message: None,
-            })]
+            vec![status_ev(AgentState::Done, Some("claude"), None)]
         );
 
         // Byte-by-byte oversized recovery must match identically.

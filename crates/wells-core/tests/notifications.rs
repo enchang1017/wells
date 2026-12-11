@@ -50,6 +50,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             env: BTreeMap::new(),
             cols: Some(80),
             rows: Some(24),
+            ..Default::default()
         })
         .await
         .expect("spawn session");
@@ -62,6 +63,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             state: AgentState::Working,
             app: Some("claude".into()),
             message: Some("Analyzing codebase".into()),
+            ..Default::default()
         })
         .await
         .expect("report working");
@@ -73,6 +75,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             state: AgentState::Blocked,
             app: Some("claude".into()),
             message: Some("Approve rm -rf?".into()),
+            ..Default::default()
         })
         .await
         .expect("report blocked");
@@ -103,6 +106,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             state: AgentState::Blocked,
             app: None,
             message: Some("Duplicate within cooldown".into()),
+            ..Default::default()
         })
         .await
         .expect("report duplicate blocked");
@@ -114,6 +118,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             state: AgentState::Done,
             app: None,
             message: Some("Completed".into()),
+            ..Default::default()
         })
         .await
         .expect("report done");
@@ -133,6 +138,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             state: AgentState::Error,
             app: None,
             message: Some("Build failed".into()),
+            ..Default::default()
         })
         .await
         .expect("report error");
@@ -181,6 +187,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             state: AgentState::Blocked,
             app: None,
             message: Some("Suppressed while attached".into()),
+            ..Default::default()
         })
         .await
         .expect("report blocked while attached");
@@ -217,6 +224,7 @@ async fn daemon_dispatches_cooldown_and_attach_suppressed_notifications() {
             state: AgentState::Error,
             app: None,
             message: Some("Attention after detach".into()),
+            ..Default::default()
         })
         .await
         .expect("report error after detach");
@@ -305,6 +313,7 @@ async fn daemon_notifies_from_osc7501_stream_and_notify_on_done() {
             env: BTreeMap::new(),
             cols: Some(80),
             rows: Some(24),
+            ..Default::default()
         })
         .await
         .expect("spawn OSC 7501 mock agent");
@@ -374,6 +383,7 @@ async fn daemon_suppresses_all_notifications_when_disabled() {
             env: BTreeMap::new(),
             cols: Some(80),
             rows: Some(24),
+            ..Default::default()
         })
         .await
         .expect("spawn session");
@@ -385,6 +395,7 @@ async fn daemon_suppresses_all_notifications_when_disabled() {
                 state,
                 app: Some("claude".into()),
                 message: Some("Should never fire".into()),
+                ..Default::default()
             })
             .await
             .expect("report status");

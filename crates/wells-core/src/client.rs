@@ -22,8 +22,9 @@ use wells_protocol::{
     SessionListResult, SessionOutputNotification, SessionReadParams, SessionReadResult,
     SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
     SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionWaitParams,
-    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
+    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, decode_ndjson_line,
+    encode_ndjson_line, method, notification,
 };
 
 use crate::error::CoreError;
@@ -244,6 +245,14 @@ impl DaemonClient {
         params: &SessionReportParams,
     ) -> Result<SessionReportResult, CoreError> {
         self.call(method::SESSION_REPORT, params).await
+    }
+
+    /// Invokes `session.update_meta`.
+    pub async fn session_update_meta(
+        &mut self,
+        params: &SessionUpdateMetaParams,
+    ) -> Result<SessionUpdateMetaResult, CoreError> {
+        self.call(method::SESSION_UPDATE_META, params).await
     }
 
     /// Invokes `session.wait` without an artificial 5s client timeout.

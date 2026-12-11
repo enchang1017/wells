@@ -304,6 +304,7 @@ async fn app_backend_reconnects_and_resyncs_after_daemon_restart() {
         env: std::collections::BTreeMap::new(),
         cols: Some(80),
         rows: Some(24),
+        ..Default::default()
     })
     .await
     .expect("spawn session on daemon #2");

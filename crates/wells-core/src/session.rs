@@ -10,15 +10,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Notify, broadcast};
 use wells_protocol::{
-    AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, JsonRpcError, ProcessState,
-    SessionAttachParams, SessionGetResult, SessionId, SessionInfo, SessionKillParams,
-    SessionKillResult, SessionListParams, SessionListResult, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
-    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionWaitParams,
-    SessionWaitResult, WaitCondition,
+    AgentKind, AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, JsonRpcError,
+    ProcessState, SessionAttachParams, SessionGetResult, SessionId, SessionInfo, SessionKillParams,
+    SessionKillResult, SessionListParams, SessionListResult, SessionMeta, SessionReadParams,
+    SessionReadResult, SessionRemoveParams, SessionRemoveResult, SessionReportParams,
+    SessionReportResult, SessionResizeParams, SessionResizeResult, SessionSendParams,
+    SessionSendResult, SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
+    SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult,
+    TeamRole, WaitCondition,
 };
 
+use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
 use crate::error::CoreError;
 use crate::keys::encode_send_payload;
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
@@ -65,6 +67,7 @@ struct SessionMutableState {
     rows: u16,
     process: ProcessState,
     status: AgentStatus,
+    meta: SessionMeta,
 }
 
 struct AttachClientGuard {
@@ -140,6 +143,71 @@ impl SessionEntry {
             created_at_ms: self.created_at_ms,
             process: guard.process.clone(),
             status: guard.status.clone(),
+            meta: guard.meta.clone(),
+        }
+    }
+
+    fn has_session_hash(&self) -> bool {
+        let guard = self.state.lock().expect("session state mutex poisoned");
+        guard.meta.agent_session_hash.is_some()
+    }
+
+    fn agent_kind(&self) -> Option<AgentKind> {
+        let guard = self.state.lock().expect("session state mutex poisoned");
+        guard.meta.agent_kind.clone()
+    }
+
+    fn bind_detected_hash_if_unset(&self, hash: String) -> Option<SessionMeta> {
+        let mut guard = self.state.lock().expect("session state mutex poisoned");
+        if guard.meta.agent_session_hash.is_some() {
+            return None;
+        }
+        guard.meta.agent_session_hash = Some(hash);
+        Some(guard.meta.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_meta_patch(
+        &self,
+        agent_kind: Option<AgentKind>,
+        team_id: Option<String>,
+        team_name: Option<String>,
+        role: Option<TeamRole>,
+        parent_session_id: Option<SessionId>,
+        agent_session_hash: Option<String>,
+        task_summary: Option<String>,
+        worktree_path: Option<String>,
+    ) -> Option<SessionMeta> {
+        let mut guard = self.state.lock().expect("session state mutex poisoned");
+        let before = guard.meta.clone();
+        if let Some(kind) = agent_kind {
+            guard.meta.agent_kind = Some(kind);
+        }
+        if let Some(tid) = team_id {
+            guard.meta.team_id = Some(tid);
+        }
+        if let Some(tname) = team_name {
+            guard.meta.team_name = Some(tname);
+        }
+        if let Some(r) = role {
+            guard.meta.role = r;
+        }
+        if let Some(parent) = parent_session_id {
+            guard.meta.parent_session_id = Some(parent);
+        }
+        if let Some(hash) = agent_session_hash {
+            guard.meta.agent_session_hash = Some(hash);
+        }
+        if let Some(task) = task_summary {
+            guard.meta.task_summary = Some(task);
+        }
+        if let Some(wt) = worktree_path {
+            guard.meta.worktree_path = Some(wt);
+        }
+        if guard.meta != before {
+            Some(guard.meta.clone())
+        } else {
+            None
         }
     }
 
@@ -337,6 +405,29 @@ impl SessionManager {
         let command = resolve_command(params.command)?;
         let cwd = resolve_cwd(params.cwd.as_deref())?;
 
+        let agent_kind = params
+            .agent_kind
+            .unwrap_or_else(|| AgentRegistry::load_default().detect_from_command(&command));
+        let role = params.role.unwrap_or_default();
+        let team_id = normalize_opt_string(params.team_id);
+        let team_name = normalize_opt_string(params.team_name);
+        let parent_session_id = params
+            .parent_session_id
+            .and_then(|sid| normalize_opt_string(Some(sid.0)).map(SessionId::new));
+        let agent_session_hash = normalize_opt_string(params.agent_session_hash);
+        let task_summary = normalize_opt_string(params.task_summary);
+        let worktree_path = normalize_opt_string(params.worktree_path);
+        let meta = SessionMeta {
+            agent_kind: Some(agent_kind.clone()),
+            team_id: team_id.clone(),
+            team_name,
+            role,
+            parent_session_id: parent_session_id.clone(),
+            agent_session_hash,
+            task_summary,
+            worktree_path,
+        };
+
         // Reserve a unique session ID and validate duplicate session name before spawning OS PTY.
         let id = {
             let guard = self.sessions.lock().expect("sessions mutex poisoned");
@@ -374,6 +465,18 @@ impl SessionManager {
             cmd.env_remove("WELLS_SESSION_NAME");
         }
         cmd.env("WELLS_SOCKET", self.socket_path.to_string_lossy().as_ref());
+        cmd.env("WELLS_AGENT_KIND", agent_kind.as_str());
+        cmd.env("WELLS_TEAM_ROLE", role.as_str());
+        if let Some(ref tid) = team_id {
+            cmd.env("WELLS_TEAM_ID", tid);
+        } else {
+            cmd.env_remove("WELLS_TEAM_ID");
+        }
+        if let Some(ref parent_id) = parent_session_id {
+            cmd.env("WELLS_PARENT_SESSION_ID", parent_id.as_str());
+        } else {
+            cmd.env_remove("WELLS_PARENT_SESSION_ID");
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
@@ -430,6 +533,7 @@ impl SessionManager {
                     message: None,
                     updated_at_ms: now_ms,
                 },
+                meta,
             }),
             pty: Mutex::new(Some(PtyHandles {
                 master: pair.master,
@@ -476,11 +580,31 @@ impl SessionManager {
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-read-{}", id.as_str()))
             .spawn(move || {
+                const MAX_LINE_SCAN_BYTES: usize = 4096;
                 let mut scanner = Osc7501Scanner::new();
+                let mut line_buf: Vec<u8> = Vec::with_capacity(256);
                 let mut chunk = [0u8; 4096];
                 loop {
                     match reader.read(&mut chunk) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            if !line_buf.is_empty() && !reader_entry.has_session_hash() {
+                                let line = String::from_utf8_lossy(&line_buf);
+                                if let Some(hash) = extract_session_hash_from_line(
+                                    reader_entry.agent_kind().as_ref(),
+                                    &line,
+                                ) && let Some(updated_meta) =
+                                    reader_entry.bind_detected_hash_if_unset(hash)
+                                {
+                                    reader_sink.emit(DaemonEvent::SessionMetaUpdated {
+                                        session_id: reader_entry.id.clone(),
+                                        name: reader_entry.name.clone(),
+                                        meta: updated_meta,
+                                        timestamp_ms: current_unix_ms(),
+                                    });
+                                }
+                            }
+                            break;
+                        }
                         Ok(n) => {
                             let bytes = &chunk[..n];
                             let events = scanner.feed(bytes);
@@ -488,6 +612,8 @@ impl SessionManager {
                             for event in events {
                                 match event {
                                     Osc7501Event::Status(update) => {
+                                        let osc_hash = update.session_hash;
+                                        let osc_task = update.task;
                                         let (previous, current) = reader_entry.apply_status_update(
                                             update.state,
                                             update.app,
@@ -501,11 +627,55 @@ impl SessionManager {
                                             current,
                                             timestamp_ms,
                                         });
+                                        if (osc_hash.is_some() || osc_task.is_some())
+                                            && let Some(updated_meta) = reader_entry
+                                                .apply_meta_patch(
+                                                    None, None, None, None, None, osc_hash,
+                                                    osc_task, None,
+                                                )
+                                        {
+                                            reader_sink.emit(DaemonEvent::SessionMetaUpdated {
+                                                session_id: reader_entry.id.clone(),
+                                                name: reader_entry.name.clone(),
+                                                meta: updated_meta,
+                                                timestamp_ms,
+                                            });
+                                        }
                                     }
                                     Osc7501Event::Probe => {
                                         reader_entry.write_probe_ack();
                                     }
                                 }
+                            }
+
+                            // Scan completed PTY output lines for vendor-native session hashes
+                            // until a hash is bound on this session.
+                            if !reader_entry.has_session_hash() {
+                                for &b in bytes {
+                                    if b == b'\n' || b == b'\r' {
+                                        if !line_buf.is_empty() {
+                                            let line = String::from_utf8_lossy(&line_buf);
+                                            if let Some(hash) = extract_session_hash_from_line(
+                                                reader_entry.agent_kind().as_ref(),
+                                                &line,
+                                            ) && let Some(updated_meta) =
+                                                reader_entry.bind_detected_hash_if_unset(hash)
+                                            {
+                                                reader_sink.emit(DaemonEvent::SessionMetaUpdated {
+                                                    session_id: reader_entry.id.clone(),
+                                                    name: reader_entry.name.clone(),
+                                                    meta: updated_meta,
+                                                    timestamp_ms: current_unix_ms(),
+                                                });
+                                            }
+                                            line_buf.clear();
+                                        }
+                                    } else if line_buf.len() < MAX_LINE_SCAN_BYTES {
+                                        line_buf.push(b);
+                                    }
+                                }
+                            } else if !line_buf.is_empty() {
+                                line_buf.clear();
                             }
                         }
                         Err(_) => break,
@@ -892,6 +1062,8 @@ impl SessionManager {
             .message
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
+        let session_hash = normalize_opt_string(params.session_hash);
+        let task_summary = normalize_opt_string(params.task_summary);
         let (previous, current) = entry.apply_status_update(params.state, app, message);
         let timestamp_ms = current.updated_at_ms;
         self.emit_event(DaemonEvent::SessionStatusChanged {
@@ -901,9 +1073,76 @@ impl SessionManager {
             current: current.clone(),
             timestamp_ms,
         });
+        if (session_hash.is_some() || task_summary.is_some())
+            && let Some(updated_meta) = entry.apply_meta_patch(
+                None,
+                None,
+                None,
+                None,
+                None,
+                session_hash,
+                task_summary,
+                None,
+            )
+        {
+            self.emit_event(DaemonEvent::SessionMetaUpdated {
+                session_id: entry.id.clone(),
+                name: entry.name.clone(),
+                meta: updated_meta,
+                timestamp_ms,
+            });
+        }
         Ok(SessionReportResult {
             session_id: entry.id.clone(),
             status: current,
+        })
+    }
+
+    /// Updates mutable session metadata (`agent_kind`, `team_id`, `team_name`, `role`,
+    /// `parent_session_id`, `agent_session_hash`, `task_summary`, `worktree_path`), persists the
+    /// change, and emits [`DaemonEvent::SessionMetaUpdated`].
+    pub fn update_meta(
+        &self,
+        params: SessionUpdateMetaParams,
+    ) -> Result<SessionUpdateMetaResult, JsonRpcError> {
+        if let Some(ref raw_hash) = params.agent_session_hash
+            && raw_hash.trim().is_empty()
+        {
+            return Err(JsonRpcError::invalid_params(
+                "agent_session_hash must not be empty",
+            ));
+        }
+
+        let entry = self.lookup_entry(&params.target)?;
+        let team_id = normalize_opt_string(params.team_id);
+        let team_name = normalize_opt_string(params.team_name);
+        let parent_session_id = params
+            .parent_session_id
+            .and_then(|sid| normalize_opt_string(Some(sid.0)).map(SessionId::new));
+        let agent_session_hash = normalize_opt_string(params.agent_session_hash);
+        let task_summary = normalize_opt_string(params.task_summary);
+        let worktree_path = normalize_opt_string(params.worktree_path);
+
+        if let Some(updated_meta) = entry.apply_meta_patch(
+            params.agent_kind,
+            team_id,
+            team_name,
+            params.role,
+            parent_session_id,
+            agent_session_hash,
+            task_summary,
+            worktree_path,
+        ) {
+            self.emit_event(DaemonEvent::SessionMetaUpdated {
+                session_id: entry.id.clone(),
+                name: entry.name.clone(),
+                meta: updated_meta,
+                timestamp_ms: current_unix_ms(),
+            });
+        }
+
+        Ok(SessionUpdateMetaResult {
+            session: entry.snapshot_info(),
         })
     }
 
@@ -983,6 +1222,7 @@ impl SessionManager {
                                 });
                             }
                         }
+                        DaemonEvent::SessionMetaUpdated { .. } => {}
                         DaemonEvent::SessionExited { .. } | DaemonEvent::SessionSpawned { .. } => {
                             let info = entry.snapshot_info();
                             if let Some(matched) =
@@ -1187,6 +1427,7 @@ impl SessionManager {
                     message: None,
                     updated_at_ms: now_ms,
                 },
+                meta: SessionMeta::default(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -1315,6 +1556,10 @@ pub fn resolve_target_in<'a>(
             prefix_matches.into_iter().map(|id| id.0).collect(),
         )),
     }
+}
+
+fn normalize_opt_string(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 fn any_exit_persist_failed(entries: &[Arc<SessionEntry>]) -> bool {
@@ -1562,6 +1807,7 @@ mod tests {
                     exited_at_ms: now_ms,
                 },
                 status: AgentStatus::default(),
+                meta: SessionMeta::default(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -1637,6 +1883,7 @@ mod tests {
                     exited_at_ms: now_ms,
                 },
                 status: AgentStatus::default(),
+                meta: SessionMeta::default(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -1753,6 +2000,7 @@ mod tests {
                         message: None,
                         updated_at_ms: 0,
                     },
+                    meta: SessionMeta::default(),
                 }),
                 pty: Mutex::new(None),
                 screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -1772,6 +2020,7 @@ mod tests {
                 state: AgentState::Blocked,
                 app: Some("claude".to_owned()),
                 message: Some("Approve command?".to_owned()),
+                ..Default::default()
             })
             .expect("first report");
         assert_eq!(r1.session_id, id1);
@@ -1787,6 +2036,7 @@ mod tests {
                 state: AgentState::Done,
                 app: None,
                 message: None,
+                ..Default::default()
             })
             .expect("second report via unique prefix");
         assert_eq!(r2.session_id, id1);
@@ -1802,6 +2052,7 @@ mod tests {
                 state: AgentState::Error,
                 app: Some("codex".to_owned()),
                 message: Some("boom".to_owned()),
+                ..Default::default()
             })
             .expect("third report via exact id");
         assert_eq!(r3.status.state, AgentState::Error);
@@ -1819,6 +2070,7 @@ mod tests {
                 state: AgentState::Working,
                 app: None,
                 message: None,
+                ..Default::default()
             })
             .expect_err("missing target must error");
         assert_eq!(missing.code, error_code::SESSION_NOT_FOUND);
@@ -1830,6 +2082,7 @@ mod tests {
                 state: AgentState::Working,
                 app: None,
                 message: None,
+                ..Default::default()
             })
             .expect_err("ambiguous prefix must error");
         assert_eq!(ambig.code, error_code::AMBIGUOUS_TARGET);
@@ -1878,6 +2131,7 @@ mod tests {
                     message: None,
                     updated_at_ms: now_ms,
                 },
+                meta: SessionMeta::default(),
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -2053,6 +2307,7 @@ mod tests {
             state: AgentState::Blocked,
             app: Some("claude".to_owned()),
             message: Some("Approve?".to_owned()),
+            ..Default::default()
         })
         .expect("report blocked");
 
@@ -2193,6 +2448,7 @@ mod tests {
             state: AgentState::Done,
             app: None,
             message: Some("finished".to_owned()),
+            ..Default::default()
         })
         .expect("report target done");
 
@@ -2369,6 +2625,7 @@ mod tests {
                         message: None,
                         updated_at_ms: 10,
                     },
+                    meta: SessionMeta::default(),
                 },
                 timestamp_ms: 10,
             })
@@ -2421,5 +2678,78 @@ mod tests {
         assert!(matches!(shutdown, Err(CoreError::ExitNotPersisted)));
         assert!(!entry.exit_persisted.load(Ordering::Acquire));
         assert!(!entry.is_exited());
+    }
+
+    #[test]
+    fn update_meta_and_report_update_session_meta_and_emit_events() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-meta.sock"));
+        let sid = insert_synthetic_session(
+            &mgr,
+            "aa990001",
+            Some("meta-worker"),
+            ProcessState::Running { pid: 7001 },
+            AgentState::Idle,
+        );
+        let mut rx = mgr.subscribe_events();
+
+        // Empty agent_session_hash is rejected with INVALID_PARAMS.
+        let err = mgr
+            .update_meta(SessionUpdateMetaParams {
+                target: "meta-worker".into(),
+                agent_session_hash: Some("   ".into()),
+                ..Default::default()
+            })
+            .expect_err("empty hash must fail");
+        assert_eq!(err.code, error_code::INVALID_PARAMS);
+
+        // Update agent kind, team, role, and hash via `update_meta`.
+        let res = mgr
+            .update_meta(SessionUpdateMetaParams {
+                target: "meta-worker".into(),
+                agent_kind: Some(AgentKind::Codex),
+                team_id: Some("team-x".into()),
+                team_name: Some("Team X".into()),
+                role: Some(TeamRole::Lead),
+                agent_session_hash: Some("codex_hash_01".into()),
+                task_summary: Some("Coordinate refactor".into()),
+                ..Default::default()
+            })
+            .expect("update_meta succeeds");
+        assert_eq!(res.session.id, sid);
+        assert_eq!(res.session.meta.agent_kind, Some(AgentKind::Codex));
+        assert_eq!(res.session.meta.role, TeamRole::Lead);
+        assert_eq!(
+            res.session.meta.agent_session_hash.as_deref(),
+            Some("codex_hash_01")
+        );
+
+        let ev = rx.try_recv().expect("SessionMetaUpdated emitted");
+        assert!(matches!(
+            ev,
+            DaemonEvent::SessionMetaUpdated { ref session_id, ref meta, .. }
+                if session_id == &sid && meta.agent_session_hash.as_deref() == Some("codex_hash_01")
+        ));
+
+        // `report` with `session_hash` + `task_summary` emits both StatusChanged and MetaUpdated.
+        mgr.report(SessionReportParams {
+            target: "meta-worker".into(),
+            state: AgentState::Working,
+            app: Some("codex".into()),
+            message: Some("Running".into()),
+            session_hash: Some("codex_hash_02".into()),
+            task_summary: Some("Step 2".into()),
+        })
+        .expect("report with hash");
+
+        assert!(matches!(
+            rx.try_recv().expect("status event"),
+            DaemonEvent::SessionStatusChanged { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("meta event"),
+            DaemonEvent::SessionMetaUpdated { ref meta, .. }
+                if meta.agent_session_hash.as_deref() == Some("codex_hash_02")
+                    && meta.task_summary.as_deref() == Some("Step 2")
+        ));
     }
 }

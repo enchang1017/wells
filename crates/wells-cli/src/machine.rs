@@ -10,15 +10,16 @@ use clap::Subcommand;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 use wells_core::{
-    DEFAULT_TUNNEL_ENSURE_TIMEOUT, FederatedSession, MachineConfig, MachineHealth, MachineRegistry,
-    MachineStatus, MachineTunnelHandle, PidStatus, ResolvedMachineTarget, RuntimePaths,
-    SshForwardSpec, default_local_socket_for_alias, ensure_machine_tunnel, ensure_running,
-    inspect_pid_file, list_federated_sessions, machines_registry_path, probe_machine_status,
-    remove_pid_file_if_matches, resolve_socket_for_target, stop_machine_tunnel,
-    tunnel_backoff_from_env, tunnel_connect_timeout_from_env, tunnel_health_interval_from_env,
-    tunnel_pid_path, validate_local_socket_not_reserved, write_pid_file,
+    AgentRegistry, DEFAULT_TUNNEL_ENSURE_TIMEOUT, FederatedSession, MachineConfig, MachineHealth,
+    MachineRegistry, MachineStatus, MachineTunnelHandle, PidStatus, ResolvedMachineTarget,
+    RuntimePaths, SshForwardSpec, default_local_socket_for_alias, ensure_machine_tunnel,
+    ensure_running, inspect_pid_file, list_federated_sessions, machines_registry_path,
+    probe_machine_status, remove_pid_file_if_matches, resolve_socket_for_target,
+    stop_machine_tunnel, tunnel_backoff_from_env, tunnel_connect_timeout_from_env,
+    tunnel_health_interval_from_env, tunnel_pid_path, validate_local_socket_not_reserved,
+    write_pid_file,
 };
-use wells_protocol::ProcessState;
+use wells_protocol::{ProcessState, SessionMeta, TeamRole};
 
 #[derive(Debug, Subcommand)]
 pub enum MachineCommand {
@@ -535,20 +536,59 @@ fn format_process_column(process: &ProcessState) -> String {
     }
 }
 
-/// Formats federated sessions with a leading `MACHINE` column.
+fn format_agent_column(meta: &SessionMeta, registry: &AgentRegistry) -> String {
+    let Some(ref kind) = meta.agent_kind else {
+        return "-".to_owned();
+    };
+    match registry.get(kind) {
+        Some(adapter) => format!("{} {}", adapter.icon_glyph, kind.as_str()),
+        None => kind.to_string(),
+    }
+}
+
+fn format_role_team_column(meta: &SessionMeta) -> String {
+    let team = meta.team_name.as_deref().or(meta.team_id.as_deref());
+    match (meta.role, team) {
+        (TeamRole::Lead, Some(t)) => format!("LEAD:{t}"),
+        (TeamRole::Lead, None) => "LEAD".to_owned(),
+        (TeamRole::Worker, Some(t)) => format!("WORKER:{t}"),
+        (TeamRole::Worker, None) => "WORKER".to_owned(),
+        (TeamRole::Solo, Some(t)) => t.to_owned(),
+        (TeamRole::Solo, None) => "-".to_owned(),
+    }
+}
+
+fn pad_cell(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        text.to_owned()
+    } else {
+        let mut s = String::with_capacity(text.len() + (width - len));
+        s.push_str(text);
+        for _ in 0..(width - len) {
+            s.push(' ');
+        }
+        s
+    }
+}
+
+/// Formats federated sessions with `MACHINE`, `AGENT`, and `ROLE` columns.
 pub fn format_federated_sessions_table(sessions: &[FederatedSession]) -> String {
+    let registry = AgentRegistry::load_default();
     let headers = [
-        "MACHINE", "ID", "NAME", "STATE", "APP", "PID", "PROCESS", "COMMAND",
+        "MACHINE", "ID", "AGENT", "NAME", "ROLE", "STATE", "APP", "PID", "PROCESS", "COMMAND",
     ];
-    let mut rows: Vec<[String; 8]> = Vec::with_capacity(sessions.len());
-    let mut widths = headers.map(str::len);
+    let mut rows: Vec<[String; 10]> = Vec::with_capacity(sessions.len());
+    let mut widths = headers.map(|h| h.chars().count());
 
     for item in sessions {
         let s = &item.session;
         let row = [
             item.machine.clone(),
             s.id.to_string(),
+            format_agent_column(&s.meta, &registry),
             s.name.clone().unwrap_or_else(|| "-".to_owned()),
+            format_role_team_column(&s.meta),
             s.status.state.to_string(),
             s.status.app.clone().unwrap_or_else(|| "-".to_owned()),
             s.process
@@ -559,51 +599,45 @@ pub fn format_federated_sessions_table(sessions: &[FederatedSession]) -> String 
             s.command.join(" "),
         ];
         for (i, cell) in row.iter().enumerate() {
-            if cell.len() > widths[i] {
-                widths[i] = cell.len();
+            let cell_w = cell.chars().count();
+            if cell_w > widths[i] {
+                widths[i] = cell_w;
             }
         }
         rows.push(row);
     }
 
     let mut out = String::new();
-    out.push_str(&format!(
-        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {}\n",
-        headers[0],
-        headers[1],
-        headers[2],
-        headers[3],
-        headers[4],
-        headers[5],
-        headers[6],
-        headers[7],
-        w0 = widths[0],
-        w1 = widths[1],
-        w2 = widths[2],
-        w3 = widths[3],
-        w4 = widths[4],
-        w5 = widths[5],
-        w6 = widths[6],
-    ));
-    for row in rows {
-        out.push_str(&format!(
-            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {}\n",
-            row[0],
-            row[1],
-            row[2],
-            row[3],
-            row[4],
-            row[5],
-            row[6],
-            row[7],
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2],
-            w3 = widths[3],
-            w4 = widths[4],
-            w5 = widths[5],
-            w6 = widths[6],
-        ));
+    let format_row = |cols: &[&str; 10]| -> String {
+        format!(
+            "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}\n",
+            pad_cell(cols[0], widths[0]),
+            pad_cell(cols[1], widths[1]),
+            pad_cell(cols[2], widths[2]),
+            pad_cell(cols[3], widths[3]),
+            pad_cell(cols[4], widths[4]),
+            pad_cell(cols[5], widths[5]),
+            pad_cell(cols[6], widths[6]),
+            pad_cell(cols[7], widths[7]),
+            pad_cell(cols[8], widths[8]),
+            cols[9],
+        )
+    };
+    out.push_str(&format_row(&headers));
+    for row in &rows {
+        let refs = [
+            row[0].as_str(),
+            row[1].as_str(),
+            row[2].as_str(),
+            row[3].as_str(),
+            row[4].as_str(),
+            row[5].as_str(),
+            row[6].as_str(),
+            row[7].as_str(),
+            row[8].as_str(),
+            row[9].as_str(),
+        ];
+        out.push_str(&format_row(&refs));
     }
     out
 }
@@ -706,6 +740,12 @@ mod tests {
                         message: None,
                         updated_at_ms: 1,
                     },
+                    meta: SessionMeta {
+                        agent_kind: Some(wells_protocol::AgentKind::Claude),
+                        role: TeamRole::Lead,
+                        team_name: Some("core".to_owned()),
+                        ..SessionMeta::default()
+                    },
                     created_at_ms: 1,
                 },
             },
@@ -725,6 +765,12 @@ mod tests {
                         message: Some("approve".to_owned()),
                         updated_at_ms: 2,
                     },
+                    meta: SessionMeta {
+                        agent_kind: Some(wells_protocol::AgentKind::Codex),
+                        role: TeamRole::Worker,
+                        team_name: Some("core".to_owned()),
+                        ..SessionMeta::default()
+                    },
                     created_at_ms: 2,
                 },
             },
@@ -735,11 +781,17 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("MACHINE"));
         assert!(lines[0].contains("ID"));
+        assert!(lines[0].contains("AGENT"));
+        assert!(lines[0].contains("ROLE"));
         assert!(lines[0].contains("COMMAND"));
         assert!(lines[1].starts_with("local"));
         assert!(lines[1].contains("a1b2c3d4"));
+        assert!(lines[1].contains("✦ claude"));
+        assert!(lines[1].contains("LEAD:core"));
         assert!(lines[2].starts_with("gpu-01"));
         assert!(lines[2].contains("trainer"));
+        assert!(lines[2].contains("⌘ codex"));
+        assert!(lines[2].contains("WORKER:core"));
     }
 
     #[test]

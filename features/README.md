@@ -26,7 +26,7 @@
 | **F12** | Terminal UI Dashboard (`wells-tui`) | Phase 3 (UI/Remote) | F06, F07 | `done` | [F12-tui-dashboard.md](./F12-tui-dashboard.md) |
 | **F13** | Native macOS Desktop Client (`wells-app` / GPUI) | Phase 3 (UI/Remote) | F06, F07 | `done` | [F13-macos-gui-app.md](./F13-macos-gui-app.md) |
 | **F14** | Multi-Machine SSH Aggregation (`wells machine`) | Phase 3 (UI/Remote) | F02, F06 | `done` | [F14-remote-ssh-machines.md](./F14-remote-ssh-machines.md) |
-| **F15** | Agent Adapter Registry, Identity & Session Hash Persistence | Phase 4 (Agent-Native) | F11 | `todo` | [F15-agent-adapters-and-session-hash.md](./F15-agent-adapters-and-session-hash.md) |
+| **F15** | Agent Adapter Registry, Identity & Session Hash Persistence | Phase 4 (Agent-Native) | F11 | `done` | [F15-agent-adapters-and-session-hash.md](./F15-agent-adapters-and-session-hash.md) |
 | **F16** | Cross-Agent Team Engine, History & Fast Revive | Phase 4 (Agent-Native) | F15 | `todo` | [F16-cross-agent-teams-and-revive.md](./F16-cross-agent-teams-and-revive.md) |
 | **F17** | Agent-Native `wells skill` CLI & Multi-Agent Hooks | Phase 4 (Agent-Native) | F15, F16 | `todo` | [F17-skills-cli-and-multi-agent-hooks.md](./F17-skills-cli-and-multi-agent-hooks.md) |
 | **F18** | Enhanced `Needs You` Queue, Quick Reply & Stuck Detection | Phase 4 (Agent-Native) | F15, F16 | `todo` | [F18-needs-you-and-stuck-detection.md](./F18-needs-you-and-stuck-detection.md) |

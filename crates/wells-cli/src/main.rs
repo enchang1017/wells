@@ -14,14 +14,15 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 use wells_core::{
-    CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT, DEFAULT_STOP_TIMEOUT,
-    DEFAULT_WAIT_CONDITIONS, DaemonClient, DaemonServer, RuntimePaths, check_daemon_version,
-    ensure_running, format_version_warning, probe_daemon, stop_daemon,
+    AgentAdapter, AgentRegistry, CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT,
+    DEFAULT_STOP_TIMEOUT, DEFAULT_WAIT_CONDITIONS, DaemonClient, DaemonServer, RuntimePaths,
+    check_daemon_version, ensure_running, format_version_warning, probe_daemon, stop_daemon,
 };
 use wells_protocol::{
-    AgentState, DaemonEvent, EventsNotification, EventsSubscribeParams, PROTOCOL_VERSION,
-    ProcessState, ServerStatusResult, SessionKillParams, SessionReadParams, SessionRemoveParams,
-    SessionReportParams, SessionSendParams, SessionSpawnParams, SessionWaitParams, WaitCondition,
+    AgentKind, AgentState, DaemonEvent, EventsNotification, EventsSubscribeParams,
+    PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionId, SessionKillParams,
+    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionSendParams,
+    SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams, TeamRole, WaitCondition,
     error_code,
 };
 
@@ -94,6 +95,38 @@ enum Commands {
         /// Initial terminal height in rows (default 36).
         #[arg(long)]
         rows: Option<u16>,
+
+        /// Explicit coding-agent kind (agy, claude, codex, grok, gemini, cursor, opencode, shell, or custom).
+        #[arg(long, value_name = "KIND")]
+        agent: Option<AgentKind>,
+
+        /// Human-readable team name (also populates team_id if --team-id is omitted).
+        #[arg(long, value_name = "TEAM")]
+        team: Option<String>,
+
+        /// Explicit team identifier grouping collaborating sessions.
+        #[arg(long, value_name = "ID")]
+        team_id: Option<String>,
+
+        /// Team collaboration role (solo, lead, worker).
+        #[arg(long, value_name = "ROLE")]
+        role: Option<TeamRole>,
+
+        /// Explicit parent session ID (overrides $WELLS_SESSION_ID inheritance).
+        #[arg(long, value_name = "SESSION_ID")]
+        parent: Option<String>,
+
+        /// Disable automatic parent session inheritance from $WELLS_SESSION_ID.
+        #[arg(long)]
+        no_parent: bool,
+
+        /// Short summary of the session's current task.
+        #[arg(long, value_name = "SUMMARY")]
+        task: Option<String>,
+
+        /// Initial vendor-native agent session/conversation hash.
+        #[arg(long, value_name = "HASH")]
+        session_hash: Option<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -171,6 +204,14 @@ enum Commands {
         /// Optional human-readable status message.
         #[arg(long, value_name = "MSG")]
         message: Option<String>,
+
+        /// Optional vendor-native session/conversation hash to bind on the session.
+        #[arg(long, value_name = "HASH")]
+        session_hash: Option<String>,
+
+        /// Optional short summary of the current task.
+        #[arg(long, value_name = "SUMMARY")]
+        task: Option<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -271,10 +312,48 @@ enum Commands {
     #[command(visible_alias = "tui")]
     Ui,
 
+    /// Manage session metadata (such as binding a vendor-native session hash).
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+
+    /// Inspect built-in and user-configured coding-agent adapters.
+    Agents {
+        #[command(subcommand)]
+        action: AgentsCommand,
+    },
+
     /// Manage remote machines aggregated over SSH Unix socket forwarding.
     Machine {
         #[command(subcommand)]
         action: machine::MachineCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
+    /// Bind a vendor-native session/conversation hash to an existing session for resume synthesis.
+    BindHash {
+        /// Session name, exact ID, or unique ID prefix (optionally prefixed with `<machine>:`).
+        target: String,
+
+        /// Vendor-native session/conversation hash to persist.
+        hash: String,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentsCommand {
+    /// List all built-in and custom configured coding-agent adapters.
+    Ls {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -430,11 +509,44 @@ fn main() -> ExitCode {
             env,
             cols,
             rows,
+            agent,
+            team,
+            team_id,
+            role,
+            parent,
+            no_parent,
+            task,
+            session_hash,
             json,
             command,
-        }) => run_client_command(cli.socket, autostart, move |paths| async move {
-            handle_run(paths, bg, name, cwd, env, cols, rows, json, command).await
-        }),
+        }) => {
+            let env_parent = std::env::var("WELLS_SESSION_ID").ok();
+            let parent_session_id = resolve_parent_session_id(parent, no_parent, env_parent);
+            let resolved_team_id = team_id.or_else(|| team.clone());
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                handle_run(
+                    paths,
+                    bg,
+                    RunOptions {
+                        name,
+                        cwd,
+                        env_args: env,
+                        cols,
+                        rows,
+                        agent_kind: agent,
+                        team_id: resolved_team_id,
+                        team_name: team,
+                        role,
+                        parent_session_id,
+                        agent_session_hash: session_hash,
+                        task_summary: task,
+                        as_json: json,
+                        command,
+                    },
+                )
+                .await
+            })
+        }
         Some(Commands::Ls { running, json }) => {
             run_client_command(cli.socket, autostart, move |paths| async move {
                 machine::handle_federated_ls(paths, running, json).await
@@ -472,6 +584,8 @@ fn main() -> ExitCode {
             state,
             app,
             message,
+            session_hash,
+            task,
             json,
         }) => {
             let env_session_id = std::env::var("WELLS_SESSION_ID").ok();
@@ -483,7 +597,17 @@ fn main() -> ExitCode {
                 }
             };
             run_client_command(cli.socket, autostart, move |paths| async move {
-                handle_report(paths, resolved_target, state, app, message, json).await
+                handle_report(
+                    paths,
+                    resolved_target,
+                    state,
+                    app,
+                    message,
+                    session_hash,
+                    task,
+                    json,
+                )
+                .await
             })
         }
         Some(Commands::Events { target, json }) => {
@@ -598,6 +722,19 @@ fn main() -> ExitCode {
                 }
             }
         }),
+        Some(Commands::Session { action }) => match action {
+            SessionCommand::BindHash { target, hash, json } => machine::run_routed_client_command(
+                cli.socket,
+                autostart,
+                target,
+                move |resolved| async move {
+                    handle_bind_hash(resolved.paths, resolved.session, hash, json).await
+                },
+            ),
+        },
+        Some(Commands::Agents { action }) => match action {
+            AgentsCommand::Ls { json } => handle_agents_ls(json),
+        },
         Some(Commands::Machine { action }) => machine::run_machine_command(cli.socket, action),
         None => {
             println!(
@@ -721,18 +858,40 @@ fn run_server_command(socket_override: Option<PathBuf>, action: ServerCommand) -
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_run(
-    paths: RuntimePaths,
-    bg: bool,
+struct RunOptions {
     name: Option<String>,
     cwd: Option<PathBuf>,
     env_args: Vec<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    agent_kind: Option<AgentKind>,
+    team_id: Option<String>,
+    team_name: Option<String>,
+    role: Option<TeamRole>,
+    parent_session_id: Option<SessionId>,
+    agent_session_hash: Option<String>,
+    task_summary: Option<String>,
     as_json: bool,
     command: Vec<String>,
-) -> ExitCode {
+}
+
+async fn handle_run(paths: RuntimePaths, bg: bool, opts: RunOptions) -> ExitCode {
+    let RunOptions {
+        name,
+        cwd,
+        env_args,
+        cols,
+        rows,
+        agent_kind,
+        team_id,
+        team_name,
+        role,
+        parent_session_id,
+        agent_session_hash,
+        task_summary,
+        as_json,
+        command,
+    } = opts;
     let mut env = BTreeMap::new();
     for raw in &env_args {
         match parse_env_arg(raw) {
@@ -772,6 +931,14 @@ async fn handle_run(
         env,
         cols,
         rows,
+        agent_kind,
+        team_id,
+        team_name,
+        role,
+        parent_session_id,
+        agent_session_hash,
+        task_summary,
+        worktree_path: None,
     };
 
     let spawned = match client.session_spawn(&params).await {
@@ -954,12 +1121,15 @@ async fn handle_send(
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_report(
     paths: RuntimePaths,
     target: String,
     state: AgentState,
     app: Option<String>,
     message: Option<String>,
+    session_hash: Option<String>,
+    task_summary: Option<String>,
     as_json: bool,
 ) -> ExitCode {
     let mut client = match DaemonClient::connect(&paths.socket_path).await {
@@ -976,6 +1146,8 @@ async fn handle_report(
             state,
             app,
             message,
+            session_hash,
+            task_summary,
         })
         .await
     {
@@ -998,6 +1170,160 @@ async fn handle_report(
         );
     }
     ExitCode::SUCCESS
+}
+
+async fn handle_bind_hash(
+    paths: RuntimePaths,
+    target: String,
+    hash: String,
+    as_json: bool,
+) -> ExitCode {
+    let trimmed = hash.trim();
+    if trimmed.is_empty() {
+        eprintln!("error: session hash must not be empty");
+        return ExitCode::FAILURE;
+    }
+
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_update_meta(&SessionUpdateMetaParams {
+            target,
+            agent_session_hash: Some(trimmed.to_owned()),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("update_meta JSON serialization")
+        );
+    } else {
+        let label =
+            format_session_label(result.session.id.as_str(), result.session.name.as_deref());
+        println!("bound session hash {trimmed} to {label}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_agents_ls(as_json: bool) -> ExitCode {
+    let registry = AgentRegistry::load_default();
+    let adapters = registry.list();
+    if as_json {
+        let payload = json!({ "adapters": adapters });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("adapters JSON serialization")
+        );
+    } else {
+        print!("{}", format_adapters_table(adapters));
+    }
+    ExitCode::SUCCESS
+}
+
+fn format_adapters_table(adapters: &[AgentAdapter]) -> String {
+    let headers = [
+        "KIND",
+        "ICON",
+        "NAME",
+        "BINARY",
+        "ACCENT",
+        "RESUME TEMPLATE",
+    ];
+    let mut rows: Vec<[String; 6]> = Vec::with_capacity(adapters.len());
+    let mut widths = headers.map(|h| h.chars().count());
+
+    for a in adapters {
+        let row = [
+            a.kind.to_string(),
+            a.icon_glyph.clone(),
+            a.display_name.clone(),
+            a.cli_binary.clone(),
+            a.accent_hex.clone(),
+            a.resume_template_display(),
+        ];
+        for (i, cell) in row.iter().enumerate() {
+            let w = cell.chars().count();
+            if w > widths[i] {
+                widths[i] = w;
+            }
+        }
+        rows.push(row);
+    }
+
+    let pad = |text: &str, width: usize| -> String {
+        let len = text.chars().count();
+        if len >= width {
+            text.to_owned()
+        } else {
+            let mut s = String::with_capacity(text.len() + (width - len));
+            s.push_str(text);
+            for _ in 0..(width - len) {
+                s.push(' ');
+            }
+            s
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{}  {}  {}  {}  {}  {}\n",
+        pad(headers[0], widths[0]),
+        pad(headers[1], widths[1]),
+        pad(headers[2], widths[2]),
+        pad(headers[3], widths[3]),
+        pad(headers[4], widths[4]),
+        headers[5],
+    ));
+    for row in &rows {
+        out.push_str(&format!(
+            "{}  {}  {}  {}  {}  {}\n",
+            pad(&row[0], widths[0]),
+            pad(&row[1], widths[1]),
+            pad(&row[2], widths[2]),
+            pad(&row[3], widths[3]),
+            pad(&row[4], widths[4]),
+            row[5],
+        ));
+    }
+    out
+}
+
+fn resolve_parent_session_id(
+    explicit_parent: Option<String>,
+    no_parent: bool,
+    env_session_id: Option<String>,
+) -> Option<SessionId> {
+    if no_parent {
+        return None;
+    }
+    if let Some(raw) = explicit_parent {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(SessionId::new(trimmed));
+        }
+    }
+    if let Some(raw) = env_session_id {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(SessionId::new(trimmed));
+        }
+    }
+    None
 }
 
 async fn handle_events(paths: RuntimePaths, target: Option<String>, as_json: bool) -> ExitCode {
@@ -1513,6 +1839,28 @@ fn format_event_human(notif: &EventsNotification) -> String {
             }
             s
         }
+        DaemonEvent::SessionMetaUpdated {
+            session_id,
+            name,
+            meta,
+            timestamp_ms,
+        } => {
+            let label = format_session_label(session_id.as_str(), name.as_deref());
+            let mut s = format!("[{timestamp_ms}] session.meta_updated {label}");
+            if let Some(kind) = &meta.agent_kind {
+                s.push_str(&format!(" agent={kind}"));
+            }
+            if !meta.role.is_solo() {
+                s.push_str(&format!(" role={}", meta.role));
+            }
+            if let Some(hash) = &meta.agent_session_hash {
+                s.push_str(&format!(" hash={hash}"));
+            }
+            if let Some(task) = &meta.task_summary {
+                s.push_str(&format!(" task={task:?}"));
+            }
+            s
+        }
         DaemonEvent::SessionExited {
             session_id,
             name,
@@ -1856,6 +2204,7 @@ mod tests {
                 rows,
                 json,
                 command,
+                ..
             }) => {
                 assert!(bg);
                 assert_eq!(name.as_deref(), Some("worker-1"));
@@ -1996,7 +2345,8 @@ mod tests {
                 state: AgentState::Blocked,
                 app: Some(app),
                 message: Some(message),
-                json: true
+                json: true,
+                ..
             }) if target == "worker-1" && app == "claude" && message == "Approve rm?"
         ));
 
@@ -2009,7 +2359,8 @@ mod tests {
                 state: AgentState::Done,
                 app: None,
                 message: None,
-                json: false
+                json: false,
+                ..
             })
         ));
 
@@ -2080,6 +2431,7 @@ mod tests {
                 message: None,
                 updated_at_ms: 1_700_000_000_000,
             },
+            meta: wells_protocol::SessionMeta::default(),
         }];
 
         let rendered = format_sessions_table(&sessions);
@@ -2432,6 +2784,120 @@ mod tests {
                     daemonized: false,
                 }
             }) if alias == "gpu01"
+        ));
+    }
+
+    #[test]
+    fn resolves_parent_session_id_with_explicit_override_and_no_parent() {
+        assert_eq!(
+            resolve_parent_session_id(None, false, Some("lead0001".into())),
+            Some(SessionId::new("lead0001"))
+        );
+        assert_eq!(
+            resolve_parent_session_id(Some("manual99".into()), false, Some("lead0001".into())),
+            Some(SessionId::new("manual99"))
+        );
+        assert_eq!(
+            resolve_parent_session_id(Some("manual99".into()), true, Some("lead0001".into())),
+            None
+        );
+        assert_eq!(
+            resolve_parent_session_id(None, false, Some("   ".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_f15_run_report_bind_hash_and_agents_ls_flags() {
+        let run = Cli::try_parse_from([
+            "wells",
+            "run",
+            "--bg",
+            "--name",
+            "w1",
+            "--agent",
+            "claude",
+            "--team",
+            "core",
+            "--team-id",
+            "t-1",
+            "--role",
+            "worker",
+            "--parent",
+            "lead01",
+            "--task",
+            "Implement F15",
+            "--session-hash",
+            "sess_123456",
+            "--",
+            "claude",
+        ])
+        .expect("parse wells run with f15 flags");
+        assert!(matches!(
+            run.command,
+            Some(Commands::Run {
+                bg: true,
+                agent: Some(AgentKind::Claude),
+                team: Some(ref t),
+                team_id: Some(ref tid),
+                role: Some(TeamRole::Worker),
+                parent: Some(ref p),
+                no_parent: false,
+                task: Some(ref task),
+                session_hash: Some(ref hash),
+                ..
+            }) if t == "core" && tid == "t-1" && p == "lead01" && task == "Implement F15" && hash == "sess_123456"
+        ));
+
+        let report = Cli::try_parse_from([
+            "wells",
+            "report",
+            "--target",
+            "w1",
+            "--state",
+            "working",
+            "--session-hash",
+            "sess_999999",
+            "--task",
+            "Running tests",
+        ])
+        .expect("parse wells report with hash and task");
+        assert!(matches!(
+            report.command,
+            Some(Commands::Report {
+                session_hash: Some(ref hash),
+                task: Some(ref task),
+                ..
+            }) if hash == "sess_999999" && task == "Running tests"
+        ));
+
+        let bind = Cli::try_parse_from([
+            "wells",
+            "session",
+            "bind-hash",
+            "w1",
+            "sess_bind01",
+            "--json",
+        ])
+        .expect("parse wells session bind-hash");
+        assert!(matches!(
+            bind.command,
+            Some(Commands::Session {
+                action: SessionCommand::BindHash {
+                    ref target,
+                    ref hash,
+                    json: true,
+                }
+            }) if target == "w1" && hash == "sess_bind01"
+        ));
+
+        let agents =
+            Cli::try_parse_from(["wells", "agents", "ls", "--json"]).expect("parse agents ls");
+        assert!(matches!(
+            agents.command,
+            Some(Commands::Agents {
+                action: AgentsCommand::Ls { json: true }
+            })
         ));
     }
 
