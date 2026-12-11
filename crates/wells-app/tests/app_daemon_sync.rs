@@ -93,10 +93,16 @@ fn drain_into_state(
             BackendEvent::InspectorLoaded(data) => {
                 state.inspector_cache = Some(data.clone());
             }
-            BackendEvent::PaneSnapshot { pane, bytes, .. } if *pane == 0 => {
+            BackendEvent::PaneSnapshot {
+                pane,
+                bytes,
+                scrollback_lines,
+                ..
+            } if *pane == 0 => {
                 *seen_snapshot = true;
                 grid.reset();
                 grid.feed(bytes);
+                grid.seed_scrollback_prefix(scrollback_lines);
             }
             BackendEvent::PaneOutput { pane, bytes, .. } if *pane == 0 => {
                 grid.feed(bytes);
@@ -938,6 +944,134 @@ async fn failed_attach_keeps_the_previous_pane_writer() {
         |_, grid, _| grid.plain_text().contains("ECHO:still-live"),
     )
     .await;
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_hydrates_preexisting_scrollback_lines_above_viewport() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let script =
+        r#"i=1; while [ "$i" -le 60 ]; do printf 'HIST-%03d\n' "$i"; i=$((i + 1)); done; sleep 30"#;
+    let spawned = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("scrollback-pre".into()),
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            cwd: Some(sandbox.root_dir().to_string_lossy().into_owned()),
+            cols: Some(80),
+            rows: Some(24),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn scrollback session")
+        .session;
+
+    // Wait until all 60 lines have been produced before AppBackend even attaches.
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "all 60 pre-attach lines written to daemon screen",
+        || {
+            let sock = paths.socket_path.clone();
+            let target = spawned.id.to_string();
+            async move {
+                let mut client = DaemonClient::connect(&sock).await.ok()?;
+                let read = client
+                    .session_read(&wells_protocol::SessionReadParams {
+                        target,
+                        lines: Some(200),
+                        raw: false,
+                    })
+                    .await
+                    .ok()?;
+                read.content.contains("HIST-060").then_some(())
+            }
+        },
+    )
+    .await
+    .expect("session produced HIST-060 before attach");
+    drop(rpc);
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::new(80, 24);
+    let mut seen_snapshot = false;
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "daemon connected",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane: 0,
+        target: spawned.id.as_str().to_owned(),
+    }));
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "pre-existing scrollback hydrated on attach",
+        |_, grid, seen| seen && grid.plain_text().contains("HIST-060"),
+    )
+    .await;
+
+    let rendered: Vec<String> = grid
+        .rendered_lines()
+        .into_iter()
+        .map(|line| {
+            line.runs
+                .into_iter()
+                .map(|run| run.text)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    assert!(
+        rendered.len() >= 60,
+        "expected >= 60 hydrated lines, got {} ({rendered:?})",
+        rendered.len()
+    );
+    assert!(
+        rendered.iter().any(|l| l == "HIST-001"),
+        "missing earliest pre-attach line HIST-001 in {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|l| l == "HIST-030"),
+        "missing mid-scrollback line HIST-030 in {rendered:?}"
+    );
+    assert_eq!(
+        rendered.iter().filter(|l| l.as_str() == "HIST-060").count(),
+        1,
+        "visible row HIST-060 should not be duplicated: {rendered:?}"
+    );
+    assert_eq!(
+        rendered.iter().filter(|l| l.as_str() == "HIST-045").count(),
+        1,
+        "visible row HIST-045 should not be duplicated: {rendered:?}"
+    );
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;

@@ -19,13 +19,14 @@ use wells_core::{
 use wells_protocol::{
     DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, EventsNotification, EventsSubscribeParams,
     SessionAttachParams, SessionId, SessionInfo, SessionKillParams, SessionListParams,
-    SessionQuickReplyParams, SessionRemoveParams, SessionSendParams, SessionSpawnParams,
-    SessionUpdateMetaParams, TeamRole,
+    SessionQuickReplyParams, SessionReadParams, SessionRemoveParams, SessionSendParams,
+    SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
 };
 
 use crate::launch::{AutostartGate, daemon_launch_env, resolve_spawn_cwd};
 use crate::layout::MAX_PANES;
 use crate::state::{GitSummary, InspectorData, TimelineEntry};
+use crate::terminal::TERMINAL_SCROLLBACK_LINES;
 
 /// Environment variable overriding the `wells` CLI binary path used for daemon auto-start.
 pub const ENV_WELLS_BIN: &str = "WELLS_BIN";
@@ -170,6 +171,8 @@ pub enum BackendEvent {
         session_id: SessionId,
         /// Raw ANSI snapshot bytes for `TerminalGrid::feed`.
         bytes: Vec<u8>,
+        /// Best-effort pre-existing rendered lines from `session.read` for scrollback hydration.
+        scrollback_lines: Vec<String>,
     },
     /// Live raw PTY output chunk for an attached pane.
     PaneOutput {
@@ -352,6 +355,7 @@ enum PaneStreamMsg {
         generation: u64,
         session_id: SessionId,
         bytes: Vec<u8>,
+        scrollback_lines: Vec<String>,
     },
     Output {
         pane: usize,
@@ -1659,6 +1663,7 @@ async fn handle_pane_msg(
             generation,
             session_id,
             bytes,
+            scrollback_lines,
         } => {
             if is_current_generation(active_panes, pane, generation) {
                 reattach_budget[pane] = REATTACH_BUDGET;
@@ -1666,6 +1671,7 @@ async fn handle_pane_msg(
                     pane,
                     session_id,
                     bytes,
+                    scrollback_lines,
                 });
             }
             Dispatch::Done
@@ -1789,7 +1795,24 @@ async fn attach_pane(
     active_panes: &mut [Option<ActivePane>; MAX_PANES],
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
 ) -> Result<(), CoreError> {
-    let client = DaemonClient::connect(&paths.socket_path).await?;
+    let mut client = DaemonClient::connect(&paths.socket_path).await?;
+    let scrollback_lines = match client
+        .session_read(&SessionReadParams {
+            target: target.to_owned(),
+            lines: Some(TERMINAL_SCROLLBACK_LINES),
+            raw: false,
+        })
+        .await
+    {
+        Ok(res) if !res.content.is_empty() => res.content.split('\n').map(str::to_owned).collect(),
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            if is_connection_broken(&err) {
+                client = DaemonClient::connect(&paths.socket_path).await?;
+            }
+            Vec::new()
+        }
+    };
     let attach = client
         .session_attach(&SessionAttachParams {
             target: target.to_owned(),
@@ -1808,16 +1831,19 @@ async fn attach_pane(
 
     let tx = pane_tx.clone();
     let reader_session_id = session_id.clone();
+    let mut pending_scrollback = Some(scrollback_lines);
     let reader_task = tokio::spawn(async move {
         loop {
             match reader.next_event().await {
                 Ok(AttachEvent::Snapshot(snap)) => {
+                    let scrollback_lines = pending_scrollback.take().unwrap_or_default();
                     if tx
                         .send(PaneStreamMsg::Snapshot {
                             pane,
                             generation,
                             session_id: reader_session_id.clone(),
                             bytes: snap.data,
+                            scrollback_lines,
                         })
                         .is_err()
                     {
