@@ -1,8 +1,9 @@
 //! Dedicated Tokio async bridge between `wells-app` and `wells-core` over Unix Domain Socket.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
 use std::time::Duration;
@@ -10,14 +11,21 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use wells_core::{AttachEvent, AttachWriter, CoreError, DaemonClient, RuntimePaths};
+use wells_core::{
+    AgentRegistry, AttachEvent, AttachWriter, CoreError, DaemonClient, ReviveTeamOverride,
+    RuntimePaths, SessionRecord, TeamRecord, TeamStore, build_revive_spawn_params,
+    git_status_short, read_json, record_path, resolve_record, scan_records,
+};
 use wells_protocol::{
     DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, EventsNotification, EventsSubscribeParams,
     SessionAttachParams, SessionId, SessionInfo, SessionKillParams, SessionListParams,
-    SessionRemoveParams, SessionSendParams, SessionSpawnParams,
+    SessionQuickReplyParams, SessionRemoveParams, SessionSendParams, SessionSpawnParams,
+    SessionUpdateMetaParams, TeamRole,
 };
 
 use crate::launch::{AutostartGate, daemon_launch_env, resolve_spawn_cwd};
+use crate::layout::MAX_PANES;
+use crate::state::{GitSummary, InspectorData, TimelineEntry};
 
 /// Environment variable overriding the `wells` CLI binary path used for daemon auto-start.
 pub const ENV_WELLS_BIN: &str = "WELLS_BIN";
@@ -30,6 +38,9 @@ const DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Stream-error reattach attempts per pane before the UI is told attach failed.
 const REATTACH_BUDGET: u8 = 3;
+
+/// Maximum number of audit timeline entries sent to the Inspector UI.
+const MAX_INSPECTOR_TIMELINE: usize = 30;
 
 /// Commands sent from the GPUI main thread (or tests) to [`AppBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,39 +58,74 @@ pub enum BackendCommand {
         /// Initial height in rows. `0` falls back to [`DEFAULT_ROWS`].
         rows: u16,
     },
-    /// Send quick-reply text (with trailing Enter) to `target` via `session.send`.
+    /// Send text (with trailing Enter) to `target` via `session.send`.
     SendText {
         /// Target session ID or name.
         target: String,
         /// Reply text to write.
         text: String,
     },
+    /// Send a quick reply via `session.quick_reply`, clearing `Blocked` attention state.
+    QuickReply {
+        /// Target session ID or name.
+        target: String,
+        /// Reply text to write to the PTY.
+        text: String,
+        /// If `true`, do not append a trailing `\r`.
+        no_enter: bool,
+    },
+    /// Promote `target` to Team Lead for `team_id`, demoting any previous lead.
+    PromoteLead {
+        /// Team ID or team name.
+        team_id: String,
+        /// Session ID or name to promote.
+        target: String,
+    },
+    /// Revive a single persisted session via `build_revive_spawn_params` + `session.spawn`.
+    ReviveSession {
+        /// Historical session ID (or name) to revive.
+        session_id: String,
+    },
+    /// Revive a persisted team (Lead first, then non-running Workers) and update `TeamStore`.
+    ReviveTeam {
+        /// Team ID or team name to revive.
+        team_id: String,
+    },
+    /// Asynchronously load persisted sessions & teams from disk without blocking UI.
+    RefreshHistory,
+    /// Asynchronously load git branch/status summary & audit timeline for an inspected session.
+    RefreshInspector {
+        /// Inspected session ID.
+        session_id: String,
+        /// Effective working directory (`worktree_path` if set, else `cwd`).
+        cwd: String,
+    },
     /// Forward raw terminal keystroke bytes to an attached pane via `session.input`.
     SendRawInput {
-        /// Pane index (`0` or `1`).
+        /// Pane index (`0..MAX_PANES`).
         pane: usize,
         /// Raw bytes encoded for PTY stdin.
         bytes: Vec<u8>,
     },
     /// Notify the daemon of updated terminal dimensions for an attached pane.
     Resize {
-        /// Pane index (`0` or `1`).
+        /// Pane index (`0..MAX_PANES`).
         pane: usize,
         /// New width in columns.
         cols: u16,
         /// New height in rows.
         rows: u16,
     },
-    /// Attach `pane` (`0` or `1`) to `target` for live streaming terminal I/O.
+    /// Attach `pane` (`0..MAX_PANES`) to `target` for live streaming terminal I/O.
     AttachPane {
-        /// Pane index (`0` or `1`).
+        /// Pane index (`0..MAX_PANES`).
         pane: usize,
         /// Session ID, name, or unique prefix.
         target: String,
     },
-    /// Detach `pane` (`0` or `1`) from its currently attached session.
+    /// Detach `pane` (`0..MAX_PANES`) from its currently attached session.
     DetachPane {
-        /// Pane index (`0` or `1`).
+        /// Pane index (`0..MAX_PANES`).
         pane: usize,
     },
     /// Terminate a running session via `session.kill`.
@@ -107,9 +153,18 @@ pub enum BackendEvent {
     SessionsReplaced(Vec<SessionInfo>),
     /// Incremental live event from `events.subscribe`.
     DaemonEvent(Box<DaemonEvent>),
+    /// Off-UI-thread persisted session & team history snapshot.
+    HistoryLoaded {
+        /// Persisted session records from `SessionStore`.
+        sessions: Vec<SessionRecord>,
+        /// Persisted team records from `TeamStore`.
+        teams: Vec<TeamRecord>,
+    },
+    /// Off-UI-thread Inspector details (git summary & audit timeline) for one session.
+    InspectorLoaded(InspectorData),
     /// Initial ANSI-formatted terminal snapshot received after `session.attach`.
     PaneSnapshot {
-        /// Target pane index (`0` or `1`).
+        /// Target pane index (`0..MAX_PANES`).
         pane: usize,
         /// Attached session ID.
         session_id: SessionId,
@@ -118,7 +173,7 @@ pub enum BackendEvent {
     },
     /// Live raw PTY output chunk for an attached pane.
     PaneOutput {
-        /// Target pane index (`0` or `1`).
+        /// Target pane index (`0..MAX_PANES`).
         pane: usize,
         /// Attached session ID.
         session_id: SessionId,
@@ -127,14 +182,14 @@ pub enum BackendEvent {
     },
     /// Attached pane stream closed (session exited or detached).
     PaneDetached {
-        /// Target pane index (`0` or `1`).
+        /// Target pane index (`0..MAX_PANES`).
         pane: usize,
         /// Detached session ID.
         session_id: SessionId,
     },
     /// `session.attach` failed. A previously live pane was left in place.
     AttachFailed {
-        /// Target pane index (`0` or `1`).
+        /// Target pane index (`0..MAX_PANES`).
         pane: usize,
         /// Target that failed to attach.
         target: String,
@@ -337,11 +392,10 @@ async fn run_backend_loop(
     event_tx: std_mpsc::Sender<BackendEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut desired_panes: [Option<String>; 2] = [None, None];
-    let mut pane_sizes: [(u16, u16); 2] =
-        [(DEFAULT_COLS, DEFAULT_ROWS), (DEFAULT_COLS, DEFAULT_ROWS)];
-    let mut active_panes: [Option<ActivePane>; 2] = [None, None];
-    let mut reattach_budget = [REATTACH_BUDGET, REATTACH_BUDGET];
+    let mut desired_panes: [Option<String>; MAX_PANES] = std::array::from_fn(|_| None);
+    let mut pane_sizes: [(u16, u16); MAX_PANES] = [(DEFAULT_COLS, DEFAULT_ROWS); MAX_PANES];
+    let mut active_panes: [Option<ActivePane>; MAX_PANES] = std::array::from_fn(|_| None);
+    let mut reattach_budget = [REATTACH_BUDGET; MAX_PANES];
     let mut next_gen: u64 = 1;
     let (pane_tx, mut pane_rx) = tokio_mpsc::unbounded_channel::<PaneStreamMsg>();
     let mut autostart = AutostartGate::default();
@@ -362,6 +416,8 @@ async fn run_backend_loop(
                 let wells_bin = resolve_wells_cli_binary();
                 if !autostart.should_attempt(&wells_bin) {
                     if !wait_offline(
+                        &config.paths,
+                        &event_tx,
                         config.reconnect_interval,
                         &mut cmd_rx,
                         &mut shutdown_rx,
@@ -397,6 +453,8 @@ async fn run_backend_loop(
                                     "Waiting for daemon: {err}"
                                 )));
                                 if !wait_offline(
+                                    &config.paths,
+                                    &event_tx,
                                     config.reconnect_interval,
                                     &mut cmd_rx,
                                     &mut shutdown_rx,
@@ -418,6 +476,8 @@ async fn run_backend_loop(
                             wells_bin.display()
                         )));
                         if !wait_offline(
+                            &config.paths,
+                            &event_tx,
                             config.reconnect_interval,
                             &mut cmd_rx,
                             &mut shutdown_rx,
@@ -435,6 +495,8 @@ async fn run_backend_loop(
             }
             Ok(Err(_)) => {
                 if !wait_offline(
+                    &config.paths,
+                    &event_tx,
                     config.reconnect_interval,
                     &mut cmd_rx,
                     &mut shutdown_rx,
@@ -452,6 +514,7 @@ async fn run_backend_loop(
 
         saw_daemon = true;
         let _ = event_tx.send(BackendEvent::Connected(true));
+        spawn_refresh_history(config.paths.clone(), event_tx.clone());
         let mut conn = conn;
 
         match with_shutdown(
@@ -472,6 +535,8 @@ async fn run_backend_loop(
                 conn.shutdown();
                 let _ = event_tx.send(BackendEvent::Connected(false));
                 if !wait_offline(
+                    &config.paths,
+                    &event_tx,
                     config.reconnect_interval,
                     &mut cmd_rx,
                     &mut shutdown_rx,
@@ -512,6 +577,8 @@ async fn run_backend_loop(
             conn.shutdown();
             let _ = event_tx.send(BackendEvent::Connected(false));
             if !wait_offline(
+                &config.paths,
+                &event_tx,
                 config.reconnect_interval,
                 &mut cmd_rx,
                 &mut shutdown_rx,
@@ -543,6 +610,8 @@ async fn run_backend_loop(
             conn.shutdown();
             let _ = event_tx.send(BackendEvent::Connected(false));
             if !wait_offline(
+                &config.paths,
+                &event_tx,
                 config.reconnect_interval,
                 &mut cmd_rx,
                 &mut shutdown_rx,
@@ -684,6 +753,8 @@ async fn run_backend_loop(
             break;
         }
         if !wait_offline(
+            &config.paths,
+            &event_tx,
             config.reconnect_interval,
             &mut cmd_rx,
             &mut shutdown_rx,
@@ -705,10 +776,10 @@ async fn replay_queued(
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
     conn: &mut ConnectedSession,
-    desired_panes: &mut [Option<String>; 2],
-    pane_sizes: &mut [(u16, u16); 2],
-    active_panes: &mut [Option<ActivePane>; 2],
-    reattach_budget: &mut [u8; 2],
+    desired_panes: &mut [Option<String>; MAX_PANES],
+    pane_sizes: &mut [(u16, u16); MAX_PANES],
+    active_panes: &mut [Option<ActivePane>; MAX_PANES],
+    reattach_budget: &mut [u8; MAX_PANES],
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -747,15 +818,15 @@ async fn replay_queued(
 async fn reattach_desired(
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
-    desired_panes: &mut [Option<String>; 2],
-    pane_sizes: &[(u16, u16); 2],
-    active_panes: &mut [Option<ActivePane>; 2],
-    reattach_budget: &mut [u8; 2],
+    desired_panes: &mut [Option<String>; MAX_PANES],
+    pane_sizes: &[(u16, u16); MAX_PANES],
+    active_panes: &mut [Option<ActivePane>; MAX_PANES],
+    reattach_budget: &mut [u8; MAX_PANES],
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
-    for pane in 0..2 {
+    for pane in 0..MAX_PANES {
         let Some(target) = desired_panes[pane].clone() else {
             continue;
         };
@@ -798,16 +869,24 @@ async fn dispatch_command(
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
     conn: &mut ConnectedSession,
-    desired_panes: &mut [Option<String>; 2],
-    pane_sizes: &mut [(u16, u16); 2],
-    active_panes: &mut [Option<ActivePane>; 2],
-    reattach_budget: &mut [u8; 2],
+    desired_panes: &mut [Option<String>; MAX_PANES],
+    pane_sizes: &mut [(u16, u16); MAX_PANES],
+    active_panes: &mut [Option<ActivePane>; MAX_PANES],
+    reattach_budget: &mut [u8; MAX_PANES],
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Dispatch {
     match cmd {
         BackendCommand::Shutdown => Dispatch::Shutdown,
+        BackendCommand::RefreshHistory => {
+            spawn_refresh_history(config.paths.clone(), event_tx.clone());
+            Dispatch::Done
+        }
+        BackendCommand::RefreshInspector { session_id, cwd } => {
+            spawn_refresh_inspector(config.paths.clone(), session_id, cwd, event_tx.clone());
+            Dispatch::Done
+        }
         BackendCommand::Refresh => rpc_or_retry(
             BackendCommand::Refresh,
             with_shutdown(
@@ -886,8 +965,44 @@ async fn dispatch_command(
                 "Send failed",
             )
         }
+        BackendCommand::QuickReply {
+            target,
+            text,
+            no_enter,
+        } => {
+            let retry = BackendCommand::QuickReply {
+                target: target.clone(),
+                text: text.clone(),
+                no_enter,
+            };
+            let label = target.clone();
+            rpc_or_retry(
+                retry,
+                with_shutdown(
+                    shutdown_rx,
+                    conn.rpc_client.quick_reply(SessionQuickReplyParams {
+                        target,
+                        text,
+                        no_enter,
+                    }),
+                )
+                .await,
+                event_tx,
+                move |_| BackendEvent::Banner(format!("Quick replied to {label}")),
+                "Quick reply failed",
+            )
+        }
+        BackendCommand::PromoteLead { team_id, target } => {
+            handle_promote_lead(config, event_tx, conn, team_id, target, shutdown_rx).await
+        }
+        BackendCommand::ReviveSession { session_id } => {
+            handle_revive_session(config, event_tx, conn, session_id, shutdown_rx).await
+        }
+        BackendCommand::ReviveTeam { team_id } => {
+            handle_revive_team(config, event_tx, conn, team_id, shutdown_rx).await
+        }
         BackendCommand::SendRawInput { pane, bytes } => {
-            if pane >= 2 || bytes.is_empty() {
+            if pane >= MAX_PANES || bytes.is_empty() {
                 return Dispatch::Done;
             }
             let Some(active) = active_panes[pane].as_mut() else {
@@ -906,7 +1021,7 @@ async fn dispatch_command(
             }
         }
         BackendCommand::Resize { pane, cols, rows } => {
-            if pane >= 2 || cols == 0 || rows == 0 {
+            if pane >= MAX_PANES || cols == 0 || rows == 0 {
                 return Dispatch::Done;
             }
             pane_sizes[pane] = (cols, rows);
@@ -921,7 +1036,7 @@ async fn dispatch_command(
             }
         }
         BackendCommand::AttachPane { pane, target } => {
-            if pane >= 2 {
+            if pane >= MAX_PANES {
                 return Dispatch::Done;
             }
             desired_panes[pane] = Some(target.clone());
@@ -958,7 +1073,7 @@ async fn dispatch_command(
             }
         }
         BackendCommand::DetachPane { pane } => {
-            if pane < 2 {
+            if pane < MAX_PANES {
                 desired_panes[pane] = None;
                 if let Some(prev) = active_panes[pane].take() {
                     prev.reader_task.abort();
@@ -1013,6 +1128,497 @@ async fn dispatch_command(
     }
 }
 
+async fn handle_promote_lead(
+    config: &AppBackendConfig,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
+    conn: &mut ConnectedSession,
+    team_id: String,
+    target: String,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Dispatch {
+    let store = match TeamStore::open(&config.paths) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Promote lead failed: {err}")));
+            return Dispatch::Done;
+        }
+    };
+    let team = match store.find_team(&team_id) {
+        Ok(team) => team,
+        Err(err) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Promote lead failed: {err}")));
+            return Dispatch::Done;
+        }
+    };
+
+    let target_session = match with_shutdown(shutdown_rx, conn.rpc_client.session_get(&target))
+        .await
+    {
+        Err(()) => return Dispatch::Shutdown,
+        Ok(Ok(res)) => res.session.id,
+        Ok(Err(err)) if is_connection_broken(&err) => {
+            return Dispatch::Disconnected(Some(BackendCommand::PromoteLead { team_id, target }));
+        }
+        Ok(Err(_)) => SessionId::new(&target),
+    };
+
+    let (updated_team, previous_lead) =
+        match store.promote_lead(&team.team_id, target_session.clone()) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = event_tx.send(BackendEvent::Banner(format!("Promote lead failed: {err}")));
+                return Dispatch::Done;
+            }
+        };
+
+    if let Some(ref prev_id) = previous_lead
+        && prev_id != &target_session
+    {
+        let _ = with_shutdown(
+            shutdown_rx,
+            conn.rpc_client
+                .session_update_meta(&SessionUpdateMetaParams {
+                    target: prev_id.to_string(),
+                    role: Some(TeamRole::Worker),
+                    ..Default::default()
+                }),
+        )
+        .await;
+    }
+
+    match with_shutdown(
+        shutdown_rx,
+        conn.rpc_client
+            .session_update_meta(&SessionUpdateMetaParams {
+                target: target_session.to_string(),
+                team_id: Some(updated_team.team_id.clone()),
+                team_name: Some(updated_team.name.clone()),
+                role: Some(TeamRole::Lead),
+                ..Default::default()
+            }),
+    )
+    .await
+    {
+        Err(()) => return Dispatch::Shutdown,
+        Ok(Ok(updated)) => {
+            let label = updated
+                .session
+                .name
+                .unwrap_or_else(|| updated.session.id.to_string());
+            let _ = event_tx.send(BackendEvent::Banner(format!(
+                "Promoted {label} to Lead of {}",
+                updated_team.name
+            )));
+        }
+        Ok(Err(err)) if is_connection_broken(&err) => {
+            return Dispatch::Disconnected(Some(BackendCommand::PromoteLead { team_id, target }));
+        }
+        Ok(Err(err)) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!(
+                "Updated team store, live meta sync failed: {err}"
+            )));
+        }
+    }
+
+    spawn_refresh_history(config.paths.clone(), event_tx.clone());
+    Dispatch::Done
+}
+
+async fn handle_revive_session(
+    config: &AppBackendConfig,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
+    conn: &mut ConnectedSession,
+    session_id: String,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Dispatch {
+    let state_dir = config.paths.state_dir.clone();
+    let target_lookup = session_id.clone();
+    let record_res = tokio::task::spawn_blocking(move || {
+        let scan = scan_records(&state_dir)?;
+        let found = resolve_record(&scan.records, &target_lookup)
+            .cloned()
+            .map_err(CoreError::RpcError)?;
+        Ok::<SessionRecord, CoreError>(found)
+    })
+    .await;
+
+    let record = match record_res {
+        Ok(Ok(record)) => record,
+        Ok(Err(err)) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revive failed: {err}")));
+            return Dispatch::Done;
+        }
+        Err(err) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revive failed: {err}")));
+            return Dispatch::Done;
+        }
+    };
+
+    let live_list = match with_shutdown(
+        shutdown_rx,
+        conn.rpc_client.session_list(&SessionListParams {
+            include_exited: true,
+        }),
+    )
+    .await
+    {
+        Err(()) => return Dispatch::Shutdown,
+        Ok(Ok(listed)) => listed.sessions,
+        Ok(Err(err)) if is_connection_broken(&err) => {
+            return Dispatch::Disconnected(Some(BackendCommand::ReviveSession { session_id }));
+        }
+        Ok(Err(_)) => Vec::new(),
+    };
+
+    // If the exited record still lingers in the daemon, remove it so the revived session can
+    // cleanly reclaim its original name.
+    if let Some(exited) = live_list
+        .iter()
+        .find(|s| s.id == record.id && s.process.is_exited())
+    {
+        let _ = with_shutdown(
+            shutdown_rx,
+            conn.rpc_client.session_remove(&SessionRemoveParams {
+                target: exited.id.to_string(),
+                force: false,
+            }),
+        )
+        .await;
+    }
+
+    // If a different live session already holds `record.name`, avoid a duplicate-name spawn error.
+    let new_name = record.name.as_ref().and_then(|orig| {
+        let name_taken_by_running = live_list
+            .iter()
+            .any(|s| s.name.as_deref() == Some(orig.as_str()) && !s.process.is_exited());
+        if name_taken_by_running {
+            Some(format!("{orig}-revived"))
+        } else {
+            None
+        }
+    });
+
+    let registry = AgentRegistry::load_default();
+    let spec = build_revive_spawn_params(&record, &registry, new_name, None, None);
+
+    match with_shutdown(
+        shutdown_rx,
+        conn.rpc_client.session_spawn(&spec.spawn_params),
+    )
+    .await
+    {
+        Err(()) => Dispatch::Shutdown,
+        Ok(Ok(spawned)) => {
+            if let Some(ref tid) = record.meta.team_id
+                && let Ok(store) = TeamStore::open(&config.paths)
+                && store.load(tid).ok().flatten().is_some()
+            {
+                let _ = store.replace_member(tid, &record.id, spawned.session.id.clone(), true);
+            }
+            let label = spawned
+                .session
+                .name
+                .clone()
+                .unwrap_or_else(|| spawned.session.id.to_string());
+            let mode = if spec.used_native_hash {
+                "native hash"
+            } else {
+                "command"
+            };
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revived {label} ({mode})")));
+            spawn_refresh_history(config.paths.clone(), event_tx.clone());
+            Dispatch::Done
+        }
+        Ok(Err(err)) if is_connection_broken(&err) => {
+            Dispatch::Disconnected(Some(BackendCommand::ReviveSession { session_id }))
+        }
+        Ok(Err(err)) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revive failed: {err}")));
+            Dispatch::Done
+        }
+    }
+}
+
+async fn handle_revive_team(
+    config: &AppBackendConfig,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
+    conn: &mut ConnectedSession,
+    team_id: String,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Dispatch {
+    let paths = config.paths.clone();
+    let team_lookup = team_id.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let store = TeamStore::open(&paths)?;
+        let team = store.find_team(&team_lookup)?;
+        let scan = scan_records(&paths.state_dir)?;
+        Ok::<(TeamRecord, Vec<SessionRecord>), CoreError>((team, scan.records))
+    })
+    .await;
+
+    let (team, persisted) = match loaded {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
+            return Dispatch::Done;
+        }
+        Err(err) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
+            return Dispatch::Done;
+        }
+    };
+
+    let live_sessions = match with_shutdown(
+        shutdown_rx,
+        conn.rpc_client.session_list(&SessionListParams {
+            include_exited: true,
+        }),
+    )
+    .await
+    {
+        Err(()) => return Dispatch::Shutdown,
+        Ok(Ok(res)) => res.sessions,
+        Ok(Err(err)) if is_connection_broken(&err) => {
+            return Dispatch::Disconnected(Some(BackendCommand::ReviveTeam { team_id }));
+        }
+        Ok(Err(err)) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
+            return Dispatch::Done;
+        }
+    };
+
+    let store = match TeamStore::open(&config.paths) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
+            return Dispatch::Done;
+        }
+    };
+
+    let registry = AgentRegistry::load_default();
+    let live_by_id: HashMap<&SessionId, &SessionInfo> =
+        live_sessions.iter().map(|s| (&s.id, s)).collect();
+    let record_by_id: HashMap<&SessionId, &SessionRecord> =
+        persisted.iter().map(|r| (&r.id, r)).collect();
+
+    // Order members: Lead first, then Workers in team order.
+    let mut ordered_members: Vec<(SessionId, bool)> = Vec::new();
+    let mut seen: HashSet<SessionId> = HashSet::new();
+    if let Some(ref lead_id) = team.lead_session_id
+        && seen.insert(lead_id.clone())
+    {
+        ordered_members.push((lead_id.clone(), true));
+    }
+    for member_id in &team.member_session_ids {
+        if seen.insert(member_id.clone()) {
+            ordered_members.push((member_id.clone(), false));
+        }
+    }
+
+    let mut revived_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut id_remap: HashMap<SessionId, SessionId> = HashMap::new();
+    let mut effective_lead_id: Option<SessionId> = team.lead_session_id.clone();
+
+    for (old_id, is_lead) in ordered_members {
+        if let Some(live) = live_by_id.get(&old_id)
+            && live.process.is_running()
+        {
+            skipped_count += 1;
+            continue;
+        }
+
+        let Some(record) = record_by_id.get(&old_id).copied() else {
+            continue;
+        };
+
+        if let Some(exited) = live_by_id.get(&old_id)
+            && exited.process.is_exited()
+        {
+            let _ = with_shutdown(
+                shutdown_rx,
+                conn.rpc_client.session_remove(&SessionRemoveParams {
+                    target: old_id.to_string(),
+                    force: false,
+                }),
+            )
+            .await;
+        }
+
+        let remapped_parent = if is_lead {
+            None
+        } else {
+            record
+                .meta
+                .parent_session_id
+                .as_ref()
+                .and_then(|p| id_remap.get(p).cloned())
+                .or_else(|| effective_lead_id.clone())
+        };
+
+        let spec = build_revive_spawn_params(
+            record,
+            &registry,
+            None,
+            None,
+            Some(ReviveTeamOverride {
+                team_id: team.team_id.clone(),
+                team_name: team.name.clone(),
+                role: Some(if is_lead {
+                    TeamRole::Lead
+                } else {
+                    TeamRole::Worker
+                }),
+                parent_session_id: remapped_parent,
+            }),
+        );
+
+        let spawned = match with_shutdown(
+            shutdown_rx,
+            conn.rpc_client.session_spawn(&spec.spawn_params),
+        )
+        .await
+        {
+            Err(()) => return Dispatch::Shutdown,
+            Ok(Ok(res)) => res.session,
+            Ok(Err(err)) if is_connection_broken(&err) => {
+                return Dispatch::Disconnected(Some(BackendCommand::ReviveTeam { team_id }));
+            }
+            Ok(Err(err)) => {
+                let _ = event_tx.send(BackendEvent::Banner(format!(
+                    "Revive team {} partial error: {err}",
+                    team.name
+                )));
+                continue;
+            }
+        };
+
+        let _ = store.replace_member(&team.team_id, &old_id, spawned.id.clone(), is_lead);
+        if is_lead {
+            effective_lead_id = Some(spawned.id.clone());
+        }
+        id_remap.insert(old_id, spawned.id.clone());
+        revived_count += 1;
+    }
+
+    let _ = event_tx.send(BackendEvent::Banner(format!(
+        "Revived team {}: {revived_count} started ({skipped_count} running)",
+        team.name
+    )));
+    spawn_refresh_history(config.paths.clone(), event_tx.clone());
+    Dispatch::Done
+}
+
+fn spawn_refresh_history(paths: RuntimePaths, event_tx: std_mpsc::Sender<BackendEvent>) {
+    tokio::spawn(async move {
+        let loaded = tokio::task::spawn_blocking(move || {
+            let sessions = scan_records(&paths.state_dir)
+                .map(|scan| scan.records)
+                .unwrap_or_default();
+            let teams = TeamStore::open(&paths)
+                .and_then(|store| store.list_teams(true))
+                .unwrap_or_default();
+            (sessions, teams)
+        })
+        .await;
+
+        if let Ok((sessions, teams)) = loaded {
+            let _ = event_tx.send(BackendEvent::HistoryLoaded { sessions, teams });
+        }
+    });
+}
+
+fn spawn_refresh_inspector(
+    paths: RuntimePaths,
+    session_id: String,
+    cwd: String,
+    event_tx: std_mpsc::Sender<BackendEvent>,
+) {
+    tokio::spawn(async move {
+        let loaded = tokio::task::spawn_blocking(move || {
+            let sid = SessionId::new(&session_id);
+            let record = record_path(&paths.state_dir, &sid)
+                .ok()
+                .and_then(|p| read_json::<SessionRecord>(&p).ok().flatten());
+
+            let (timeline, persisted_hash) = match record {
+                Some(rec) => {
+                    let mut entries: Vec<TimelineEntry> =
+                        rec.events.iter().map(TimelineEntry::from_audit).collect();
+                    if entries.len() > MAX_INSPECTOR_TIMELINE {
+                        let start = entries.len() - MAX_INSPECTOR_TIMELINE;
+                        entries = entries.split_off(start);
+                    }
+                    (entries, rec.meta.agent_session_hash)
+                }
+                None => (Vec::new(), None),
+            };
+
+            let git = inspect_git_summary(Path::new(&cwd));
+
+            InspectorData {
+                session_id,
+                git,
+                timeline,
+                persisted_hash,
+            }
+        })
+        .await;
+
+        if let Ok(data) = loaded {
+            let _ = event_tx.send(BackendEvent::InspectorLoaded(data));
+        }
+    });
+}
+
+fn inspect_git_summary(cwd: &Path) -> Option<GitSummary> {
+    if !cwd.is_dir() {
+        return None;
+    }
+    let short_status = git_status_short(cwd)?;
+    let branch = git_current_branch(cwd);
+    let dirty_count = short_status
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    Some(GitSummary {
+        branch,
+        dirty_count,
+        short_status,
+        is_git_repo: true,
+    })
+}
+
+fn git_current_branch(cwd: &Path) -> Option<String> {
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(var);
+    }
+    let output = cmd
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
 fn rpc_or_retry<T>(
     retry: BackendCommand,
     result: Result<Result<T, CoreError>, ()>,
@@ -1039,10 +1645,10 @@ async fn handle_pane_msg(
     pane_msg: PaneStreamMsg,
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
-    desired_panes: &mut [Option<String>; 2],
-    pane_sizes: &[(u16, u16); 2],
-    active_panes: &mut [Option<ActivePane>; 2],
-    reattach_budget: &mut [u8; 2],
+    desired_panes: &mut [Option<String>; MAX_PANES],
+    pane_sizes: &[(u16, u16); MAX_PANES],
+    active_panes: &mut [Option<ActivePane>; MAX_PANES],
+    reattach_budget: &mut [u8; MAX_PANES],
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -1180,7 +1786,7 @@ async fn attach_pane(
     cols: u16,
     rows: u16,
     next_gen: &mut u64,
-    active_panes: &mut [Option<ActivePane>; 2],
+    active_panes: &mut [Option<ActivePane>; MAX_PANES],
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
 ) -> Result<(), CoreError> {
     let client = DaemonClient::connect(&paths.socket_path).await?;
@@ -1262,12 +1868,15 @@ async fn attach_pane(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_offline(
+    paths: &RuntimePaths,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
     delay: Duration,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<BackendCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
-    desired_panes: &mut [Option<String>; 2],
-    pane_sizes: &mut [(u16, u16); 2],
+    desired_panes: &mut [Option<String>; MAX_PANES],
+    pane_sizes: &mut [(u16, u16); MAX_PANES],
     queued: &mut VecDeque<BackendCommand>,
 ) -> bool {
     if shutdown_requested(shutdown_rx) {
@@ -1287,6 +1896,12 @@ async fn wait_offline(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None | Some(BackendCommand::Shutdown) => return false,
+                    Some(BackendCommand::RefreshHistory) => {
+                        spawn_refresh_history(paths.clone(), event_tx.clone());
+                    }
+                    Some(BackendCommand::RefreshInspector { session_id, cwd }) => {
+                        spawn_refresh_inspector(paths.clone(), session_id, cwd, event_tx.clone());
+                    }
                     Some(cmd) => accept_offline(cmd, desired_panes, pane_sizes, queued),
                 }
             }
@@ -1296,26 +1911,32 @@ async fn wait_offline(
 
 fn accept_offline(
     cmd: BackendCommand,
-    desired_panes: &mut [Option<String>; 2],
-    pane_sizes: &mut [(u16, u16); 2],
+    desired_panes: &mut [Option<String>; MAX_PANES],
+    pane_sizes: &mut [(u16, u16); MAX_PANES],
     queued: &mut VecDeque<BackendCommand>,
 ) {
     match cmd {
-        BackendCommand::AttachPane { pane, target } if pane < 2 => {
+        BackendCommand::AttachPane { pane, target } if pane < MAX_PANES => {
             desired_panes[pane] = Some(target);
         }
-        BackendCommand::DetachPane { pane } if pane < 2 => {
+        BackendCommand::DetachPane { pane } if pane < MAX_PANES => {
             desired_panes[pane] = None;
         }
-        BackendCommand::Resize { pane, cols, rows } if pane < 2 && cols > 0 && rows > 0 => {
+        BackendCommand::Resize { pane, cols, rows } if pane < MAX_PANES && cols > 0 && rows > 0 => {
             pane_sizes[pane] = (cols, rows);
         }
         BackendCommand::Spawn { .. }
         | BackendCommand::Kill { .. }
         | BackendCommand::SendText { .. }
+        | BackendCommand::QuickReply { .. }
+        | BackendCommand::PromoteLead { .. }
+        | BackendCommand::ReviveSession { .. }
+        | BackendCommand::ReviveTeam { .. }
         | BackendCommand::Refresh
         | BackendCommand::Remove { .. } => queued.push_back(cmd),
-        BackendCommand::SendRawInput { .. }
+        BackendCommand::RefreshHistory
+        | BackendCommand::RefreshInspector { .. }
+        | BackendCommand::SendRawInput { .. }
         | BackendCommand::AttachPane { .. }
         | BackendCommand::DetachPane { .. }
         | BackendCommand::Resize { .. }
@@ -1323,14 +1944,18 @@ fn accept_offline(
     }
 }
 
-fn is_current_generation(active_panes: &[Option<ActivePane>; 2], pane: usize, gen_id: u64) -> bool {
-    pane < 2
+fn is_current_generation(
+    active_panes: &[Option<ActivePane>; MAX_PANES],
+    pane: usize,
+    gen_id: u64,
+) -> bool {
+    pane < MAX_PANES
         && active_panes[pane]
             .as_ref()
             .is_some_and(|active| active.generation == gen_id)
 }
 
-fn teardown_all_panes(active_panes: &mut [Option<ActivePane>; 2]) {
+fn teardown_all_panes(active_panes: &mut [Option<ActivePane>; MAX_PANES]) {
     for slot in active_panes.iter_mut() {
         if let Some(active) = slot.take() {
             active.reader_task.abort();
@@ -1431,9 +2056,9 @@ mod tests {
     }
 
     #[test]
-    fn offline_queue_keeps_spawn_kill_text_and_refresh() {
-        let mut desired = [None, None];
-        let mut sizes = [(DEFAULT_COLS, DEFAULT_ROWS), (DEFAULT_COLS, DEFAULT_ROWS)];
+    fn offline_queue_keeps_spawn_kill_text_quick_reply_revive_and_4pane_resize() {
+        let mut desired: [Option<String>; MAX_PANES] = std::array::from_fn(|_| None);
+        let mut sizes = [(DEFAULT_COLS, DEFAULT_ROWS); MAX_PANES];
         let mut queued = VecDeque::new();
         accept_offline(
             BackendCommand::Spawn {
@@ -1462,6 +2087,24 @@ mod tests {
             &mut queued,
         );
         accept_offline(
+            BackendCommand::QuickReply {
+                target: "q".into(),
+                text: "y".into(),
+                no_enter: false,
+            },
+            &mut desired,
+            &mut sizes,
+            &mut queued,
+        );
+        accept_offline(
+            BackendCommand::ReviveTeam {
+                team_id: "t-1".into(),
+            },
+            &mut desired,
+            &mut sizes,
+            &mut queued,
+        );
+        accept_offline(
             BackendCommand::Refresh,
             &mut desired,
             &mut sizes,
@@ -1469,7 +2112,7 @@ mod tests {
         );
         accept_offline(
             BackendCommand::Resize {
-                pane: 0,
+                pane: 3,
                 cols: 100,
                 rows: 40,
             },
@@ -1477,7 +2120,17 @@ mod tests {
             &mut sizes,
             &mut queued,
         );
-        assert_eq!(queued.len(), 4);
-        assert_eq!(sizes[0], (100, 40));
+        accept_offline(
+            BackendCommand::AttachPane {
+                pane: 2,
+                target: "s-3".into(),
+            },
+            &mut desired,
+            &mut sizes,
+            &mut queued,
+        );
+        assert_eq!(queued.len(), 6);
+        assert_eq!(sizes[3], (100, 40));
+        assert_eq!(desired[2].as_deref(), Some("s-3"));
     }
 }

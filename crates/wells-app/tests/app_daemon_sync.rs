@@ -7,9 +7,11 @@ use wells_app::{
 };
 use wells_core::{
     DaemonClient, DaemonServer, MockNotifier, NotificationConfig, Notifier, RuntimePaths,
-    pid_path_for_socket,
+    TeamStore, pid_path_for_socket,
 };
-use wells_protocol::{AgentState, SessionListParams};
+use wells_protocol::{
+    AgentKind, AgentState, SessionKillParams, SessionListParams, SessionSpawnParams, TeamRole,
+};
 use wells_test_harness::{TestSandbox, wait_until};
 
 fn runtime_paths_for(sandbox: &TestSandbox) -> RuntimePaths {
@@ -84,6 +86,12 @@ fn drain_into_state(
             }
             BackendEvent::DaemonEvent(daemon_ev) => {
                 state.apply_event(daemon_ev);
+            }
+            BackendEvent::HistoryLoaded { sessions, teams } => {
+                state.history.apply_loaded(sessions.clone(), teams.clone());
+            }
+            BackendEvent::InspectorLoaded(data) => {
+                state.inspector_cache = Some(data.clone());
             }
             BackendEvent::PaneSnapshot { pane, bytes, .. } if *pane == 0 => {
                 *seen_snapshot = true;
@@ -367,6 +375,461 @@ async fn spawn_queued_while_daemon_is_down_runs_after_reconnect() {
         },
     )
     .await;
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_backend_syncs_team_hierarchy_and_promotes_lead() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+
+    let team_store = TeamStore::open(&paths).expect("open TeamStore");
+    let team = team_store
+        .create_team("Alpha Squad", &cwd, None, Some("Core feature".into()))
+        .expect("create team");
+
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let lead = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("alpha-lead".into()),
+            command: vec!["/bin/sleep".into(), "30".into()],
+            cwd: Some(cwd.clone()),
+            agent_kind: Some(AgentKind::Agy),
+            team_id: Some(team.team_id.clone()),
+            team_name: Some(team.name.clone()),
+            role: Some(TeamRole::Lead),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn lead")
+        .session;
+    team_store
+        .add_member(&team.team_id, lead.id.clone(), true)
+        .expect("add lead to team");
+
+    let worker = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("alpha-worker".into()),
+            command: vec!["/bin/sleep".into(), "30".into()],
+            cwd: Some(cwd.clone()),
+            agent_kind: Some(AgentKind::Codex),
+            team_id: Some(team.team_id.clone()),
+            team_name: Some(team.name.clone()),
+            role: Some(TeamRole::Worker),
+            parent_session_id: Some(lead.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn worker")
+        .session;
+    team_store
+        .add_member(&team.team_id, worker.id.clone(), false)
+        .expect("add worker to team");
+    drop(rpc);
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen_snapshot = false;
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "team lead and worker synced",
+        |state, _, _| state.sessions.len() == 2,
+    )
+    .await;
+
+    let tabs = state.team_tabs();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].label, "All");
+    assert_eq!(tabs[1].label, "Alpha Squad");
+    assert_eq!(tabs[1].running_count, 2);
+
+    let sections = state.sidebar_sections();
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].title, "Alpha Squad");
+    assert_eq!(sections[0].rows[0].session_id, lead.id.as_str());
+    assert!(sections[0].rows[0].is_lead);
+    assert_eq!(sections[0].rows[0].depth, 0);
+    assert_eq!(sections[0].rows[1].session_id, worker.id.as_str());
+    assert!(!sections[0].rows[1].is_lead);
+    assert_eq!(sections[0].rows[1].depth, 1);
+
+    // Promote worker to Team Lead and verify live metadata + TeamStore update.
+    assert!(backend.send(BackendCommand::PromoteLead {
+        team_id: team.team_id.clone(),
+        target: worker.id.as_str().to_owned(),
+    }));
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "worker promoted to lead",
+        |state, _, _| {
+            state
+                .session_by_id(worker.id.as_str())
+                .is_some_and(|s| s.meta.role == TeamRole::Lead)
+                && state
+                    .session_by_id(lead.id.as_str())
+                    .is_some_and(|s| s.meta.role == TeamRole::Worker)
+        },
+    )
+    .await;
+
+    let updated_team = team_store
+        .load(&team.team_id)
+        .expect("reload team")
+        .expect("team exists");
+    assert_eq!(updated_team.lead_session_id, Some(worker.id.clone()));
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_backend_quick_reply_clears_blocked_attention_and_writes_pty() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+
+    let echo_script = sandbox
+        .mock_agents()
+        .write_interactive_echo("qr-echo")
+        .expect("write interactive_echo mock agent");
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen_snapshot = false;
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "daemon connected",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::Spawn {
+        name: Some("needs-you-agent".into()),
+        command: vec![echo_script.to_string_lossy().into_owned()],
+        cols: 80,
+        rows: 24,
+    }));
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "session enters Needs You queue",
+        |state, _, _| {
+            state
+                .needs_you_queue()
+                .iter()
+                .any(|item| item.display_name == "needs-you-agent")
+        },
+    )
+    .await;
+    let target_id = state.needs_you_queue()[0].session_id.clone();
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane: 0,
+        target: target_id.clone(),
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "READY snapshot received",
+        |_, grid, seen| seen && grid.plain_text().contains("READY"),
+    )
+    .await;
+
+    // Dispatch QuickReply -> must write to PTY and transition Blocked -> Working.
+    assert!(backend.send(BackendCommand::QuickReply {
+        target: target_id.clone(),
+        text: "approved-go".into(),
+        no_enter: false,
+    }));
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "QuickReply echoed and cleared Blocked state",
+        |state, grid, _| {
+            let cleared = state.session_by_id(&target_id).is_some_and(|s| {
+                s.status.state == AgentState::Working && s.status.attention.is_none()
+            });
+            cleared && grid.plain_text().contains("ECHO:approved-go")
+        },
+    )
+    .await;
+    assert!(state.needs_you_queue().is_empty());
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_backend_loads_history_inspector_and_revives_session_and_team() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+
+    let team_store = TeamStore::open(&paths).expect("open TeamStore");
+    let team = team_store
+        .create_team("Revive Crew", &cwd, None, Some("Test team revive".into()))
+        .expect("create team");
+
+    // Spawn a Lead and a Worker with persisted agent_session_hash values.
+    // Use AgentKind::Shell with `/bin/sleep 30` so reviving executes the real sleep command
+    // while preserving the persisted `agent_session_hash`, `team_id`, `role`, and `parent_session_id`.
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let orig_lead = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("crew-lead".into()),
+            command: vec!["/bin/sleep".into(), "30".into()],
+            cwd: Some(cwd.clone()),
+            agent_kind: Some(AgentKind::Shell),
+            team_id: Some(team.team_id.clone()),
+            team_name: Some(team.name.clone()),
+            role: Some(TeamRole::Lead),
+            agent_session_hash: Some("hash-lead-1001".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn orig lead")
+        .session;
+    team_store
+        .add_member(&team.team_id, orig_lead.id.clone(), true)
+        .expect("register orig lead");
+
+    let orig_worker = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("crew-worker".into()),
+            command: vec!["/bin/sleep".into(), "30".into()],
+            cwd: Some(cwd.clone()),
+            agent_kind: Some(AgentKind::Shell),
+            team_id: Some(team.team_id.clone()),
+            team_name: Some(team.name.clone()),
+            role: Some(TeamRole::Worker),
+            parent_session_id: Some(orig_lead.id.clone()),
+            agent_session_hash: Some("hash-worker-2002".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn orig worker")
+        .session;
+    team_store
+        .add_member(&team.team_id, orig_worker.id.clone(), false)
+        .expect("register orig worker");
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen_snapshot = false;
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "initial crew sessions loaded",
+        |state, _, _| state.sessions.len() == 2,
+    )
+    .await;
+
+    // 1. Verify RefreshHistory loads persisted sessions & teams off-thread.
+    assert!(backend.send(BackendCommand::RefreshHistory));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "history loaded with persisted sessions and teams",
+        |state, _, _| {
+            state.history.sessions.len() >= 2
+                && state
+                    .history
+                    .teams
+                    .iter()
+                    .any(|t| t.team_id == team.team_id)
+        },
+    )
+    .await;
+
+    // 2. Verify RefreshInspector loads persisted audit timeline for orig_lead.
+    assert!(backend.send(BackendCommand::RefreshInspector {
+        session_id: orig_lead.id.as_str().to_owned(),
+        cwd: cwd.clone(),
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "inspector data loaded",
+        |state, _, _| {
+            state.inspector_cache.as_ref().is_some_and(|c| {
+                c.session_id == orig_lead.id.as_str()
+                    && !c.timeline.is_empty()
+                    && c.persisted_hash.as_deref() == Some("hash-lead-1001")
+            })
+        },
+    )
+    .await;
+
+    // 3. Kill orig_worker and revive it via BackendCommand::ReviveSession.
+    rpc.session_kill(&SessionKillParams {
+        target: orig_worker.id.to_string(),
+        grace_ms: Some(100),
+        force: true,
+    })
+    .await
+    .expect("kill orig_worker");
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "orig_worker exited",
+        |state, _, _| {
+            state
+                .session_by_id(orig_worker.id.as_str())
+                .is_some_and(|s| s.process.is_exited())
+        },
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::ReviveSession {
+        session_id: orig_worker.id.as_str().to_owned(),
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "single worker revived with hash and role",
+        |state, _, _| {
+            state.sessions.iter().any(|s| {
+                s.id != orig_worker.id
+                    && s.name.as_deref() == Some("crew-worker")
+                    && s.process.is_running()
+                    && s.meta.agent_session_hash.as_deref() == Some("hash-worker-2002")
+                    && s.meta.role == TeamRole::Worker
+            })
+        },
+    )
+    .await;
+
+    let revived_worker_1_id = state
+        .sessions
+        .iter()
+        .find(|s| s.name.as_deref() == Some("crew-worker") && s.process.is_running())
+        .expect("revived worker")
+        .id
+        .clone();
+
+    // 4. Kill BOTH lead and revived worker, then revive the entire team via BackendCommand::ReviveTeam.
+    for target in [&orig_lead.id, &revived_worker_1_id] {
+        rpc.session_kill(&SessionKillParams {
+            target: target.to_string(),
+            grace_ms: Some(100),
+            force: true,
+        })
+        .await
+        .expect("kill team member");
+    }
+    drop(rpc);
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "all team members exited before team revive",
+        |state, _, _| state.sessions.iter().all(|s| s.process.is_exited()),
+    )
+    .await;
+
+    assert!(backend.send(BackendCommand::ReviveTeam {
+        team_id: team.team_id.clone(),
+    }));
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "whole team revived with lead and worker linked",
+        |state, _, _| {
+            let new_lead = state.sessions.iter().find(|s| {
+                s.id != orig_lead.id
+                    && s.name.as_deref() == Some("crew-lead")
+                    && s.process.is_running()
+                    && s.meta.role == TeamRole::Lead
+                    && s.meta.agent_session_hash.as_deref() == Some("hash-lead-1001")
+            });
+            let Some(lead_sess) = new_lead else {
+                return false;
+            };
+            state.sessions.iter().any(|s| {
+                s.id != revived_worker_1_id
+                    && s.name.as_deref() == Some("crew-worker")
+                    && s.process.is_running()
+                    && s.meta.role == TeamRole::Worker
+                    && s.meta.agent_session_hash.as_deref() == Some("hash-worker-2002")
+                    && s.meta.parent_session_id.as_ref() == Some(&lead_sess.id)
+            })
+        },
+    )
+    .await;
+
+    let updated_team = team_store
+        .load(&team.team_id)
+        .expect("load updated team")
+        .expect("team exists");
+    assert_ne!(updated_team.lead_session_id, Some(orig_lead.id));
+    assert_eq!(updated_team.member_session_ids.len(), 2);
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;

@@ -13,7 +13,12 @@ pub mod ui;
 pub use backend::{
     AppBackend, AppBackendConfig, BackendCommand, BackendEvent, resolve_wells_cli_binary,
 };
-pub use layout::{SessionFilter, WorkspaceLayout};
-pub use state::{AppState, AttentionCounts, NewSessionDraft};
+pub use layout::{LayoutConfig, MAX_PANES, PaneMode, SessionFilter, WorkspaceLayout};
+pub use state::{
+    AgentVisual, AppState, AttentionCounts, GitSummary, HistoryDrawerState, HistoryTab,
+    InspectorData, InspectorViewModel, NeedsYouItem, NewSessionDraft, SidebarMemberRow,
+    SidebarSection, TeamTabItem, TimelineEntry, format_command_for_copy, format_wait_duration,
+    parse_hex_rgb, resolve_agent_visual,
+};
 pub use terminal::{RenderedLine, StyledRun, TerminalColor, TerminalGrid, encode_keystroke};
 pub use ui::WellsAppView;
