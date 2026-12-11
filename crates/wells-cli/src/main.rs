@@ -3,6 +3,7 @@ mod hooks;
 mod launchd;
 mod logs;
 mod machine;
+mod skill;
 mod team;
 
 use std::collections::BTreeMap;
@@ -303,10 +304,16 @@ enum Commands {
         json: bool,
     },
 
-    /// Print, install, and verify coding-agent status hooks (e.g., Claude Code).
+    /// Print, install, and verify coding-agent status hooks (claude, codex, gemini, opencode, cursor, agy).
     Hooks {
         #[command(subcommand)]
         action: HooksCommand,
+    },
+
+    /// Print, install, or inspect the built-in `wells` Agent Skill (`SKILL.md`).
+    Skill {
+        #[command(subcommand)]
+        action: skill::SkillCommand,
     },
 
     /// Launch the interactive Terminal UI dashboard (Attention Inbox + live preview).
@@ -407,9 +414,9 @@ enum AgentsCommand {
 
 #[derive(Debug, Subcommand)]
 enum HooksCommand {
-    /// Print ready-to-use hook configuration JSON for a supported coding agent.
+    /// Print ready-to-use hook configuration JSON or wrapper script for a supported coding agent.
     Print {
-        /// Coding agent preset (e.g., claude).
+        /// Coding agent preset (claude, codex, gemini, opencode, cursor, agy).
         #[arg(value_enum)]
         agent: hooks::AgentPreset,
 
@@ -418,13 +425,13 @@ enum HooksCommand {
         wells_bin: Option<String>,
     },
 
-    /// Safely merge `wells` hooks into a coding agent's settings file (atomic write + backup).
+    /// Safely install `wells` hooks into a coding agent's settings file or wrapper path (atomic write + backup).
     Install {
-        /// Coding agent preset (e.g., claude).
+        /// Coding agent preset (claude, codex, gemini, opencode, cursor, agy).
         #[arg(value_enum)]
         agent: hooks::AgentPreset,
 
-        /// Override the agent settings file path (defaults to ~/.claude/settings.json for claude).
+        /// Override the target settings or wrapper script path.
         #[arg(long, value_name = "PATH")]
         settings_path: Option<PathBuf>,
 
@@ -432,9 +439,36 @@ enum HooksCommand {
         #[arg(long, value_name = "PATH")]
         wells_bin: Option<String>,
 
-        /// Preview merged settings without modifying any files on disk.
+        /// Preview changes without modifying any files on disk.
         #[arg(long)]
         dry_run: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Ingest an optional hook JSON payload from stdin (extracting session_id/message) and report status.
+    Ingest {
+        /// Session name, exact ID, or unique ID prefix (defaults to $WELLS_SESSION_ID).
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Semantic agent state (idle, working, blocked/needs_you, done, error).
+        #[arg(long, value_name = "STATE")]
+        state: AgentState,
+
+        /// Optional reporting app identifier (e.g., claude, codex, gemini, agy).
+        #[arg(long, value_name = "APP")]
+        app: Option<String>,
+
+        /// Fallback human-readable status message when stdin JSON omits one.
+        #[arg(long, value_name = "MSG")]
+        message: Option<String>,
+
+        /// Optional explicit vendor-native session hash (overrides stdin JSON).
+        #[arg(long, value_name = "HASH")]
+        session_hash: Option<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -745,12 +779,42 @@ fn main() -> ExitCode {
                 dry_run,
                 json,
             } => hooks::handle_hooks_install(agent, settings_path, wells_bin, dry_run, json),
+            HooksCommand::Ingest {
+                target,
+                state,
+                app,
+                message,
+                session_hash,
+                json,
+            } => {
+                let env_session_id = std::env::var("WELLS_SESSION_ID").ok();
+                let resolved_target = match resolve_report_target(target, env_session_id) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                run_client_command(cli.socket, autostart, move |paths| async move {
+                    hooks::handle_hooks_ingest(
+                        paths,
+                        resolved_target,
+                        state,
+                        app,
+                        message,
+                        session_hash,
+                        json,
+                    )
+                    .await
+                })
+            }
             HooksCommand::Test { json } => {
                 run_client_command(cli.socket, autostart, move |paths| async move {
                     hooks::handle_hooks_test(paths, json).await
                 })
             }
         },
+        Some(Commands::Skill { action }) => skill::run_skill_command(action),
         Some(Commands::Ui) => run_client_command(cli.socket, autostart, move |paths| async move {
             let detach_byte = attach::parse_detach_key(attach::DEFAULT_DETACH_KEY)
                 .expect("default detach key must be valid");
@@ -2760,9 +2824,121 @@ mod tests {
             })
         ));
 
+        // All 6 multi-agent presets parse cleanly.
+        for (raw, expected) in [
+            ("claude", hooks::AgentPreset::Claude),
+            ("codex", hooks::AgentPreset::Codex),
+            ("gemini", hooks::AgentPreset::Gemini),
+            ("opencode", hooks::AgentPreset::Opencode),
+            ("cursor", hooks::AgentPreset::Cursor),
+            ("agy", hooks::AgentPreset::Agy),
+        ] {
+            let parsed = Cli::try_parse_from(["wells", "hooks", "print", raw])
+                .expect("parse multi-agent hooks print");
+            assert!(matches!(
+                parsed.command,
+                Some(Commands::Hooks {
+                    action: HooksCommand::Print { agent, .. }
+                }) if agent == expected
+            ));
+        }
+
+        let ingest = Cli::try_parse_from([
+            "wells",
+            "hooks",
+            "ingest",
+            "--state",
+            "blocked",
+            "--app",
+            "claude",
+            "--message",
+            "Needs attention",
+            "--json",
+        ])
+        .expect("parse hooks ingest");
+        assert!(matches!(
+            ingest.command,
+            Some(Commands::Hooks {
+                action: HooksCommand::Ingest {
+                    target: None,
+                    state: AgentState::Blocked,
+                    app: Some(app),
+                    message: Some(msg),
+                    session_hash: None,
+                    json: true,
+                }
+            }) if app == "claude" && msg == "Needs attention"
+        ));
+
         // Unknown agent preset is rejected by clap.
         assert!(Cli::try_parse_from(["wells", "hooks", "print", "unknown-agent"]).is_err());
         assert!(Cli::try_parse_from(["wells", "hooks", "install", "unknown-agent"]).is_err());
+    }
+
+    #[test]
+    fn parses_skill_subcommands() {
+        let print_cmd =
+            Cli::try_parse_from(["wells", "skill", "print"]).expect("parse skill print");
+        assert!(matches!(
+            print_cmd.command,
+            Some(Commands::Skill {
+                action: skill::SkillCommand::Print
+            })
+        ));
+
+        let install_default =
+            Cli::try_parse_from(["wells", "skill", "install"]).expect("parse skill install");
+        assert!(matches!(
+            install_default.command,
+            Some(Commands::Skill {
+                action: skill::SkillCommand::Install {
+                    target: skill::SkillTarget::All,
+                    dir: None,
+                    dry_run: false,
+                    json: false,
+                }
+            })
+        ));
+
+        let install_custom = Cli::try_parse_from([
+            "wells",
+            "skill",
+            "install",
+            "--target",
+            "agy",
+            "--dir",
+            "/tmp/my-skills",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("parse skill install custom");
+        assert!(matches!(
+            install_custom.command,
+            Some(Commands::Skill {
+                action: skill::SkillCommand::Install {
+                    target: skill::SkillTarget::Agy,
+                    dir: Some(dir),
+                    dry_run: true,
+                    json: true,
+                }
+            }) if dir == std::path::Path::new("/tmp/my-skills")
+        ));
+
+        let status_cmd =
+            Cli::try_parse_from(["wells", "skill", "status", "--target", "codex", "--json"])
+                .expect("parse skill status");
+        assert!(matches!(
+            status_cmd.command,
+            Some(Commands::Skill {
+                action: skill::SkillCommand::Status {
+                    target: skill::SkillTarget::Codex,
+                    dir: None,
+                    json: true,
+                }
+            })
+        ));
+
+        assert!(Cli::try_parse_from(["wells", "skill", "install", "--target", "nope"]).is_err());
     }
 
     #[test]

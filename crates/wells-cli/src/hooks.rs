@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,21 +12,47 @@ use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 use wells_core::{DaemonClient, RuntimePaths};
 use wells_protocol::{
-    AgentState, SessionRemoveParams, SessionSendParams, SessionSpawnParams, SessionWaitParams,
-    WaitCondition,
+    AgentState, SessionRemoveParams, SessionReportParams, SessionSendParams, SessionSpawnParams,
+    SessionWaitParams, WaitCondition,
 };
 
 /// Default `wells` executable name embedded in generated hook commands when `--wells-bin` is omitted.
 pub const DEFAULT_WELLS_BIN: &str = "wells";
 
+/// Maximum bytes read from hook stdin JSON payloads (64 KiB) to guard against runaway inputs.
+const MAX_HOOK_STDIN_BYTES: u64 = 64 * 1024;
+
+/// Maximum UTF-8 characters preserved from an extracted stdin message or task summary.
+const MAX_EXTRACTED_MESSAGE_CHARS: usize = 240;
+
 /// Claude Code hook events installed by `wells hooks install claude`.
 const CLAUDE_HOOK_EVENTS: [(&str, &str); 3] = [
-    ("PreToolUse", "report --state working --app claude"),
+    ("PreToolUse", "hooks ingest --state working --app claude"),
     (
         "Notification",
-        "report --state blocked --app claude --message \"Needs attention\"",
+        "hooks ingest --state blocked --app claude --message \"Needs attention\"",
     ),
-    ("Stop", "report --state done --app claude"),
+    ("Stop", "hooks ingest --state done --app claude"),
+];
+
+/// Gemini CLI hook events installed by `wells hooks install gemini`.
+const GEMINI_HOOK_EVENTS: [(&str, &str); 3] = [
+    ("BeforeTool", "hooks ingest --state working --app gemini"),
+    (
+        "Notification",
+        "hooks ingest --state blocked --app gemini --message \"Needs attention\"",
+    ),
+    ("AfterAgent", "hooks ingest --state done --app gemini"),
+];
+
+/// Antigravity (`agy`) hook events installed by `wells hooks install agy`.
+const AGY_HOOK_EVENTS: [(&str, &str); 3] = [
+    ("PreToolUse", "hooks ingest --state working --app agy"),
+    (
+        "Notification",
+        "hooks ingest --state blocked --app agy --message \"Needs attention\"",
+    ),
+    ("Stop", "hooks ingest --state done --app agy"),
 ];
 
 const HOOKS_TEST_MESSAGE: &str = "hooks-self-test";
@@ -33,11 +61,39 @@ const HOOKS_TEST_CHILD_TIMEOUT: Duration = Duration::from_secs(4);
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Supported AI coding agent hook presets (extensible for future agents such as Codex).
+/// Installation mechanism used by an [`AgentPreset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPresetKind {
+    /// Atomically merges `hooks` entries into an agent's JSON settings file.
+    SettingsJson,
+    /// Writes a self-contained executable POSIX shell hook/wrapper script.
+    WrapperScript,
+}
+
+impl HookPresetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SettingsJson => "settings_json",
+            Self::WrapperScript => "wrapper_script",
+        }
+    }
+}
+
+/// Supported AI coding agent hook presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AgentPreset {
-    /// Claude Code (`~/.claude/settings.json` hooks).
+    /// Claude Code (`~/.claude/settings.json` hooks with stdin `session_id` forwarding).
     Claude,
+    /// OpenAI Codex CLI (`~/.config/wells/hooks/codex-notify.sh` notify adapter).
+    Codex,
+    /// Google Gemini CLI (`~/.gemini/settings.json` hooks).
+    Gemini,
+    /// OpenCode CLI (`~/.config/wells/hooks/opencode-wrapper.sh` lifecycle wrapper).
+    Opencode,
+    /// Cursor Agent CLI (`~/.config/wells/hooks/cursor-wrapper.sh` lifecycle wrapper).
+    Cursor,
+    /// Antigravity (`~/.gemini/antigravity/settings.json` hooks).
+    Agy,
 }
 
 impl AgentPreset {
@@ -45,10 +101,50 @@ impl AgentPreset {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Opencode => "opencode",
+            Self::Cursor => "cursor",
+            Self::Agy => "agy",
         }
     }
 
-    /// Resolves the default settings file path for this agent preset.
+    /// Returns whether this preset merges a settings JSON file or installs a shell wrapper script.
+    pub fn kind(self) -> HookPresetKind {
+        match self {
+            Self::Claude | Self::Gemini | Self::Agy => HookPresetKind::SettingsJson,
+            Self::Codex | Self::Opencode | Self::Cursor => HookPresetKind::WrapperScript,
+        }
+    }
+
+    /// Resolves the default settings or wrapper script path for this agent preset under `home`.
+    pub fn default_settings_path_for_home(self, home: &Path) -> PathBuf {
+        match self {
+            Self::Claude => home.join(".claude").join("settings.json"),
+            Self::Gemini => home.join(".gemini").join("settings.json"),
+            Self::Agy => home
+                .join(".gemini")
+                .join("antigravity")
+                .join("settings.json"),
+            Self::Codex => home
+                .join(".config")
+                .join("wells")
+                .join("hooks")
+                .join("codex-notify.sh"),
+            Self::Opencode => home
+                .join(".config")
+                .join("wells")
+                .join("hooks")
+                .join("opencode-wrapper.sh"),
+            Self::Cursor => home
+                .join(".config")
+                .join("wells")
+                .join("hooks")
+                .join("cursor-wrapper.sh"),
+        }
+    }
+
+    /// Resolves the default settings/wrapper file path for this agent preset from `$HOME`.
     pub fn default_settings_path(self) -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -57,38 +153,57 @@ impl AgentPreset {
                 "cannot resolve default settings path because $HOME is unset; pass --settings-path"
                     .to_owned()
             })?;
-        Ok(match self {
-            Self::Claude => home.join(".claude").join("settings.json"),
-        })
+        Ok(self.default_settings_path_for_home(&home))
+    }
+
+    /// Hook event definitions for JSON settings presets.
+    fn json_hook_events(self) -> Option<&'static [(&'static str, &'static str)]> {
+        match self {
+            Self::Claude => Some(&CLAUDE_HOOK_EVENTS),
+            Self::Gemini => Some(&GEMINI_HOOK_EVENTS),
+            Self::Agy => Some(&AGY_HOOK_EVENTS),
+            Self::Codex | Self::Opencode | Self::Cursor => None,
+        }
     }
 }
 
-/// Summary of what [`merge_claude_settings`] changed across Claude hook events.
+/// Summary of what [`merge_settings_hooks`] or [`install_wrapper_hook`] changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MergeReport {
-    /// Hook events where a new `wells` hook entry was appended.
+    /// Hook events (or wrapper target) where a new `wells` entry was added.
     pub added: Vec<String>,
-    /// Hook events where an existing `wells`-managed hook command was updated in place.
+    /// Hook events (or wrapper target) where an existing `wells`-managed entry was updated in place.
     pub updated: Vec<String>,
-    /// Hook events where the exact `wells` hook command was already present.
+    /// Hook events (or wrapper target) that were already identical.
     pub unchanged: Vec<String>,
 }
 
 impl MergeReport {
-    /// Returns `true` if any hook event was added or updated.
+    /// Returns `true` if any hook event or wrapper script was added or updated.
     pub fn changed(&self) -> bool {
         !self.added.is_empty() || !self.updated.is_empty()
     }
 }
 
-/// Result of [`install_claude_hooks`].
+/// Result of installing a hook preset (JSON settings merge or wrapper script).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOutcome {
+    pub agent: AgentPreset,
+    pub kind: HookPresetKind,
     pub settings_path: PathBuf,
     pub backup_path: Option<PathBuf>,
     pub dry_run: bool,
     pub report: MergeReport,
-    pub merged: Value,
+    pub merged: Option<Value>,
+    pub script: Option<String>,
+}
+
+/// Structured fields extracted from an agent hook's optional stdin JSON payload.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HookStdinPayload {
+    pub session_hash: Option<String>,
+    pub message: Option<String>,
+    pub task_summary: Option<String>,
 }
 
 /// Result of an individual check inside `wells hooks test`.
@@ -111,7 +226,7 @@ pub fn shell_quote(arg: &str) -> String {
     format!("'{escaped}'")
 }
 
-/// Builds a single guarded POSIX shell command for a Claude Code hook invoking `wells report`.
+/// Builds a single guarded POSIX shell command for a settings-JSON hook invoking `wells`.
 ///
 /// Outside a `wells` session (`$WELLS_SESSION_ID` unset/empty), the command is a zero-exit no-op.
 pub fn build_claude_hook_command(wells_bin: &str, report_args: &str) -> String {
@@ -119,21 +234,121 @@ pub fn build_claude_hook_command(wells_bin: &str, report_args: &str) -> String {
     format!("[ -n \"${{WELLS_SESSION_ID:-}}\" ] && {quoted_bin} {report_args} || true")
 }
 
-/// Returns the standalone Claude Code `settings.json` snippet containing `wells` hooks.
-pub fn claude_hooks_config(wells_bin: &str) -> Result<Value, String> {
+/// Returns the standalone `settings.json` snippet containing `wells` hooks for a JSON preset.
+pub fn settings_hooks_config(agent: AgentPreset, wells_bin: &str) -> Result<Value, String> {
     let trimmed = validate_wells_bin(wells_bin)?;
+    let events = agent.json_hook_events().ok_or_else(|| {
+        format!(
+            "preset `{}` uses a wrapper script rather than JSON settings hooks",
+            agent.as_str()
+        )
+    })?;
+
     let mut hooks_map = Map::new();
-    for (event_name, report_args) in CLAUDE_HOOK_EVENTS {
-        let cmd = build_claude_hook_command(trimmed, report_args);
+    for (event_name, subcmd_args) in events {
+        let cmd = build_claude_hook_command(trimmed, subcmd_args);
         hooks_map.insert(
-            event_name.to_owned(),
+            (*event_name).to_owned(),
             Value::Array(vec![claude_matcher_entry(&cmd)]),
         );
     }
     Ok(json!({ "hooks": hooks_map }))
 }
 
-/// Computes the backup path (`<settings_path>.wells.bak`) for an existing settings file.
+/// Generates a ready-to-use POSIX shell hook/wrapper script for CLI-based presets
+/// (`codex`, `opencode`, `cursor`).
+pub fn wrapper_hook_script(
+    agent: AgentPreset,
+    wells_bin: &str,
+    install_path: Option<&Path>,
+) -> Result<String, String> {
+    let trimmed = validate_wells_bin(wells_bin)?;
+    let quoted_bin = shell_quote(trimmed);
+    let display_path = install_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| match agent {
+            AgentPreset::Codex => "~/.config/wells/hooks/codex-notify.sh".to_owned(),
+            AgentPreset::Opencode => "~/.config/wells/hooks/opencode-wrapper.sh".to_owned(),
+            AgentPreset::Cursor => "~/.config/wells/hooks/cursor-wrapper.sh".to_owned(),
+            _ => String::new(),
+        });
+
+    match agent {
+        AgentPreset::Codex => Ok(format!(
+            "#!/bin/sh\n\
+             # wells notify hook adapter for OpenAI Codex CLI\n\
+             # Add to ~/.codex/config.toml:\n\
+             #   notify = [\"{display_path}\"]\n\
+             # Automatically extracts thread-id / session_id from Codex's JSON payload.\n\
+             [ -n \"${{WELLS_SESSION_ID:-}}\" ] || exit 0\n\
+             if [ \"$#\" -gt 0 ]; then\n\
+               printf '%s' \"$1\" | {quoted_bin} hooks ingest --state done --app codex || true\n\
+             else\n\
+               {quoted_bin} hooks ingest --state done --app codex || true\n\
+             fi\n"
+        )),
+        AgentPreset::Opencode => Ok(format!(
+            "#!/bin/sh\n\
+             # wells lifecycle wrapper for OpenCode CLI\n\
+             # Usage: {display_path} [opencode args...]\n\
+             # Or launch inside a team: wells team spawn <team> --agent opencode -- {display_path}\n\
+             set -u\n\
+             if [ -n \"${{WELLS_SESSION_ID:-}}\" ]; then\n\
+               {quoted_bin} report --state working --app opencode || true\n\
+             fi\n\
+             \"${{WELLS_OPENCODE_BIN:-opencode}}\" \"$@\"\n\
+             status=$?\n\
+             if [ -n \"${{WELLS_SESSION_ID:-}}\" ]; then\n\
+               if [ \"$status\" -eq 0 ]; then\n\
+                 {quoted_bin} report --state done --app opencode || true\n\
+               else\n\
+                 {quoted_bin} report --state error --app opencode --message \"exited with code $status\" || true\n\
+               fi\n\
+             fi\n\
+             exit \"$status\"\n"
+        )),
+        AgentPreset::Cursor => Ok(format!(
+            "#!/bin/sh\n\
+             # wells lifecycle wrapper for Cursor Agent CLI\n\
+             # Usage: {display_path} [cursor-agent args...]\n\
+             # Set WELLS_CURSOR_BIN if your binary is named `agent` instead of `cursor-agent`.\n\
+             set -u\n\
+             if [ -n \"${{WELLS_SESSION_ID:-}}\" ]; then\n\
+               {quoted_bin} report --state working --app cursor || true\n\
+             fi\n\
+             \"${{WELLS_CURSOR_BIN:-cursor-agent}}\" \"$@\"\n\
+             status=$?\n\
+             if [ -n \"${{WELLS_SESSION_ID:-}}\" ]; then\n\
+               if [ \"$status\" -eq 0 ]; then\n\
+                 {quoted_bin} report --state done --app cursor || true\n\
+               else\n\
+                 {quoted_bin} report --state error --app cursor --message \"exited with code $status\" || true\n\
+               fi\n\
+             fi\n\
+             exit \"$status\"\n"
+        )),
+        AgentPreset::Claude | AgentPreset::Gemini | AgentPreset::Agy => Err(format!(
+            "preset `{}` uses JSON settings hooks rather than a wrapper script",
+            agent.as_str()
+        )),
+    }
+}
+
+/// Renders the exact stdout representation for `wells hooks print <AGENT>`.
+pub fn render_hooks_print(agent: AgentPreset, wells_bin: &str) -> Result<String, String> {
+    match agent.kind() {
+        HookPresetKind::SettingsJson => {
+            let value = settings_hooks_config(agent, wells_bin)?;
+            let mut rendered = serde_json::to_string_pretty(&value)
+                .map_err(|err| format!("failed to serialize hook configuration JSON: {err}"))?;
+            rendered.push('\n');
+            Ok(rendered)
+        }
+        HookPresetKind::WrapperScript => wrapper_hook_script(agent, wells_bin, None),
+    }
+}
+
+/// Computes the backup path (`<settings_path>.wells.bak`) for an existing settings or wrapper file.
 pub fn backup_path_for(settings_path: &Path) -> PathBuf {
     let mut os = settings_path.as_os_str().to_os_string();
     os.push(".wells.bak");
@@ -141,36 +356,53 @@ pub fn backup_path_for(settings_path: &Path) -> PathBuf {
 }
 
 /// Returns `true` if a hook command string was installed/managed by `wells`.
+///
+/// Recognizes both current `wells hooks ingest ...` commands and legacy `wells report ...`
+/// commands so upgrading existing settings files updates entries in place with zero duplicates.
 pub fn is_wells_managed_command(cmd: &str) -> bool {
-    if !cmd.contains("report") {
-        return false;
-    }
-    if cmd.contains("WELLS_SESSION_ID") && cmd.contains(" report --state ") {
+    if cmd.contains("WELLS_SESSION_ID")
+        && (cmd.contains(" hooks ingest --state ") || cmd.contains(" report --state "))
+    {
         return true;
     }
 
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
-    for pair in tokens.windows(2) {
-        let bin = pair[0].trim_matches(|c| c == '\'' || c == '"');
+    for idx in 0..tokens.len() {
+        let bin = tokens[idx].trim_matches(|c| c == '\'' || c == '"');
         let base = bin.rsplit('/').next().unwrap_or(bin);
-        if base == "wells" && pair[1] == "report" {
+        if base != "wells" {
+            continue;
+        }
+        if tokens.get(idx + 1).copied() == Some("report") {
+            return true;
+        }
+        if tokens.get(idx + 1).copied() == Some("hooks")
+            && tokens.get(idx + 2).copied() == Some("ingest")
+        {
             return true;
         }
     }
     false
 }
 
-/// Pure, idempotent JSON merge of `wells` hooks into an existing Claude Code `settings.json`.
+/// Pure, idempotent JSON merge of `wells` hooks into an existing agent `settings.json`.
 ///
 /// - `None` or whitespace-only input starts from an empty JSON object `{}`.
 /// - Preserves all unrelated top-level keys and unrelated user hooks under any event.
 /// - Updates existing `wells`-managed hook commands in place (zero duplicates on repeat runs).
 /// - Rejects malformed JSON or non-object roots without mutating anything.
-pub fn merge_claude_settings(
+pub fn merge_settings_hooks(
+    agent: AgentPreset,
     existing: Option<&str>,
     wells_bin: &str,
 ) -> Result<(Value, MergeReport), String> {
     let wells_bin = validate_wells_bin(wells_bin)?;
+    let events = agent.json_hook_events().ok_or_else(|| {
+        format!(
+            "preset `{}` uses a wrapper script rather than JSON settings hooks",
+            agent.as_str()
+        )
+    })?;
 
     let mut root_map = match existing {
         None => Map::new(),
@@ -199,8 +431,8 @@ pub fn merge_claude_settings(
 
     let mut report = MergeReport::default();
 
-    for (event_name, report_args) in CLAUDE_HOOK_EVENTS {
-        let desired_cmd = build_claude_hook_command(wells_bin, report_args);
+    for &(event_name, subcmd_args) in events {
+        let desired_cmd = build_claude_hook_command(wells_bin, subcmd_args);
 
         if !hooks_map.contains_key(event_name)
             || hooks_map.get(event_name).is_some_and(Value::is_null)
@@ -230,8 +462,27 @@ pub fn merge_claude_settings(
     Ok((Value::Object(root_map), report))
 }
 
-/// Installs Claude Code hooks into `settings_path` using atomic rename + `.wells.bak` backup.
-pub fn install_claude_hooks(
+/// Installs hooks for any supported [`AgentPreset`] into `settings_path` atomically.
+pub fn install_preset_hooks(
+    agent: AgentPreset,
+    settings_path: &Path,
+    wells_bin: &str,
+    dry_run: bool,
+) -> Result<InstallOutcome, String> {
+    match agent.kind() {
+        HookPresetKind::SettingsJson => {
+            install_settings_hooks(agent, settings_path, wells_bin, dry_run)
+        }
+        HookPresetKind::WrapperScript => {
+            install_wrapper_hook(agent, settings_path, wells_bin, dry_run)
+        }
+    }
+}
+
+/// Installs JSON settings hooks (`claude`, `gemini`, `agy`) into `settings_path`
+/// using atomic rename + `.wells.bak` backup.
+pub fn install_settings_hooks(
+    agent: AgentPreset,
     settings_path: &Path,
     wells_bin: &str,
     dry_run: bool,
@@ -247,15 +498,18 @@ pub fn install_claude_hooks(
         }
     };
 
-    let (merged, report) = merge_claude_settings(existing.as_deref(), wells_bin)?;
+    let (merged, report) = merge_settings_hooks(agent, existing.as_deref(), wells_bin)?;
 
     if dry_run {
         return Ok(InstallOutcome {
+            agent,
+            kind: HookPresetKind::SettingsJson,
             settings_path: settings_path.to_path_buf(),
             backup_path: None,
             dry_run: true,
             report,
-            merged,
+            merged: Some(merged),
+            script: None,
         });
     }
 
@@ -263,33 +517,19 @@ pub fn install_claude_hooks(
     // pre-existing `.wells.bak` untouched for true idempotency.
     if existing.is_some() && !report.changed() {
         return Ok(InstallOutcome {
+            agent,
+            kind: HookPresetKind::SettingsJson,
             settings_path: settings_path.to_path_buf(),
             backup_path: None,
             dry_run: false,
             report,
-            merged,
+            merged: Some(merged),
+            script: None,
         });
     }
 
-    if let Some(parent) = settings_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "failed to create settings directory {}: {err}",
-                parent.display()
-            )
-        })?;
-    }
-
-    let backup_path = if existing.is_some() {
-        let bak = backup_path_for(settings_path);
-        fs::copy(settings_path, &bak)
-            .map_err(|err| format!("failed to write backup file {}: {err}", bak.display()))?;
-        Some(bak)
-    } else {
-        None
-    };
+    ensure_parent_dir(settings_path)?;
+    let backup_path = backup_if_existing(settings_path, existing.is_some())?;
 
     let mut rendered = serde_json::to_string_pretty(&merged)
         .map_err(|err| format!("failed to serialize merged settings JSON: {err}"))?;
@@ -298,25 +538,247 @@ pub fn install_claude_hooks(
     write_file_atomically(settings_path, rendered.as_bytes())?;
 
     Ok(InstallOutcome {
+        agent,
+        kind: HookPresetKind::SettingsJson,
         settings_path: settings_path.to_path_buf(),
         backup_path,
         dry_run: false,
         report,
-        merged,
+        merged: Some(merged),
+        script: None,
     })
+}
+
+/// Installs a wrapper/notify shell script (`codex`, `opencode`, `cursor`) atomically with `0o755`.
+pub fn install_wrapper_hook(
+    agent: AgentPreset,
+    target_path: &Path,
+    wells_bin: &str,
+    dry_run: bool,
+) -> Result<InstallOutcome, String> {
+    let script = wrapper_hook_script(agent, wells_bin, Some(target_path))?;
+    let existing = match fs::read_to_string(target_path) {
+        Ok(content) => Some(content),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "failed to read hook script {}: {err}",
+                target_path.display()
+            ));
+        }
+    };
+
+    let mut report = MergeReport::default();
+    let label = agent.as_str().to_owned();
+    match existing.as_deref() {
+        None => report.added.push(label),
+        Some(prev) if prev == script => report.unchanged.push(label),
+        Some(_) => report.updated.push(label),
+    }
+
+    if dry_run || (existing.is_some() && !report.changed()) {
+        return Ok(InstallOutcome {
+            agent,
+            kind: HookPresetKind::WrapperScript,
+            settings_path: target_path.to_path_buf(),
+            backup_path: None,
+            dry_run,
+            report,
+            merged: None,
+            script: Some(script),
+        });
+    }
+
+    ensure_parent_dir(target_path)?;
+    let backup_path = backup_if_existing(target_path, existing.is_some())?;
+    write_file_atomically(target_path, script.as_bytes())?;
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(target_path, fs::Permissions::from_mode(0o755)).map_err(|err| {
+            format!(
+                "failed to mark hook script executable {}: {err}",
+                target_path.display()
+            )
+        })?;
+    }
+
+    Ok(InstallOutcome {
+        agent,
+        kind: HookPresetKind::WrapperScript,
+        settings_path: target_path.to_path_buf(),
+        backup_path,
+        dry_run: false,
+        report,
+        merged: None,
+        script: Some(script),
+    })
+}
+
+/// Pure, panic-free parser that extracts session hash, status message, and optional task summary
+/// from an agent hook's stdin JSON payload (Claude Code, Codex, Gemini, Antigravity, etc.).
+///
+/// Empty, non-UTF-8, malformed, or non-object payloads safely yield [`HookStdinPayload::default`].
+pub fn parse_hook_stdin_payload(raw: &[u8]) -> HookStdinPayload {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return HookStdinPayload::default();
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return HookStdinPayload::default();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return HookStdinPayload::default();
+    };
+
+    let session_hash = extract_first_non_empty_string(
+        &map,
+        &[
+            "session_id",
+            "sessionId",
+            "session-id",
+            "conversation_id",
+            "conversationId",
+            "conversation-id",
+            "thread_id",
+            "threadId",
+            "thread-id",
+        ],
+    )
+    .or_else(|| {
+        map.get("session")
+            .and_then(Value::as_object)
+            .and_then(|nested| extract_first_non_empty_string(nested, &["id", "session_id"]))
+    });
+
+    let message = extract_first_non_empty_string(
+        &map,
+        &[
+            "message",
+            "reason",
+            "title",
+            "last-assistant-message",
+            "last_assistant_message",
+        ],
+    )
+    .map(|s| truncate_chars(&s, MAX_EXTRACTED_MESSAGE_CHARS));
+
+    let task_summary = extract_first_non_empty_string(&map, &["task_summary", "task"])
+        .map(|s| truncate_chars(&s, MAX_EXTRACTED_MESSAGE_CHARS));
+
+    HookStdinPayload {
+        session_hash,
+        message,
+        task_summary,
+    }
+}
+
+fn extract_first_non_empty_string(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(raw) = map.get(*key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn read_non_tty_stdin_bounded() -> Vec<u8> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    let _ = stdin
+        .lock()
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_end(&mut buf);
+    buf
+}
+
+/// CLI handler for `wells hooks ingest`.
+///
+/// Reads optional JSON from stdin (when stdin is not a TTY), extracts `session_id` /
+/// `conversation_id` / `thread_id` and `message` if present, merges with CLI flags, and reports
+/// the state update to the live `wells` daemon via `session.report`.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_hooks_ingest(
+    paths: RuntimePaths,
+    target: String,
+    state: AgentState,
+    app: Option<String>,
+    default_message: Option<String>,
+    explicit_session_hash: Option<String>,
+    as_json: bool,
+) -> ExitCode {
+    let raw_stdin = read_non_tty_stdin_bounded();
+    let parsed = parse_hook_stdin_payload(&raw_stdin);
+
+    let session_hash = explicit_session_hash
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or(parsed.session_hash);
+    let message = parsed.message.or(default_message);
+    let task_summary = parsed.task_summary;
+
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_report(&SessionReportParams {
+            target,
+            state,
+            app,
+            message,
+            session_hash,
+            task_summary,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("hooks ingest JSON serialization")
+        );
+    } else {
+        println!(
+            "reported {} for session {}",
+            result.status.state, result.session_id
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// CLI handler for `wells hooks print <AGENT>`.
 pub fn handle_hooks_print(agent: AgentPreset, wells_bin: Option<String>) -> ExitCode {
     let bin = wells_bin.as_deref().unwrap_or(DEFAULT_WELLS_BIN);
-    let config = match agent {
-        AgentPreset::Claude => claude_hooks_config(bin),
-    };
-    match config {
-        Ok(value) => {
-            let rendered = serde_json::to_string_pretty(&value)
-                .expect("hook configuration JSON serialization must succeed");
-            println!("{rendered}");
+    match render_hooks_print(agent, bin) {
+        Ok(rendered) => {
+            print!("{rendered}");
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -346,11 +808,7 @@ pub fn handle_hooks_install(
     };
     let bin = wells_bin.as_deref().unwrap_or(DEFAULT_WELLS_BIN);
 
-    let outcome = match agent {
-        AgentPreset::Claude => install_claude_hooks(&target_path, bin, dry_run),
-    };
-
-    let outcome = match outcome {
+    let outcome = match install_preset_hooks(agent, &target_path, bin, dry_run) {
         Ok(outcome) => outcome,
         Err(err) => {
             eprintln!("error: {err}");
@@ -361,6 +819,7 @@ pub fn handle_hooks_install(
     if as_json {
         let mut payload = json!({
             "agent": agent.as_str(),
+            "kind": outcome.kind.as_str(),
             "settings_path": outcome.settings_path.to_string_lossy(),
             "backup_path": outcome.backup_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "dry_run": outcome.dry_run,
@@ -372,7 +831,12 @@ pub fn handle_hooks_install(
         if outcome.dry_run
             && let Some(obj) = payload.as_object_mut()
         {
-            obj.insert("settings".to_owned(), outcome.merged);
+            if let Some(merged) = outcome.merged {
+                obj.insert("settings".to_owned(), merged);
+            }
+            if let Some(script) = outcome.script {
+                obj.insert("script".to_owned(), Value::String(script));
+            }
         }
         println!(
             "{}",
@@ -386,10 +850,14 @@ pub fn handle_hooks_install(
             outcome.report.updated.len(),
             outcome.report.unchanged.len(),
         );
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&outcome.merged).expect("merged settings serialization")
-        );
+        if let Some(merged) = &outcome.merged {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(merged).expect("merged settings serialization")
+            );
+        } else if let Some(script) = &outcome.script {
+            print!("{script}");
+        }
     } else if outcome.report.changed() {
         println!(
             "Installed {} hooks into {} (added={}, updated={}, unchanged={})",
@@ -730,6 +1198,30 @@ fn claude_matcher_entry(command: &str) -> Value {
     })
 }
 
+fn ensure_parent_dir(target: &Path) -> Result<(), String> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create settings directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn backup_if_existing(target: &Path, existed: bool) -> Result<Option<PathBuf>, String> {
+    if !existed {
+        return Ok(None);
+    }
+    let bak = backup_path_for(target);
+    fs::copy(target, &bak)
+        .map_err(|err| format!("failed to write backup file {}: {err}", bak.display()))?;
+    Ok(Some(bak))
+}
+
 enum UpsertStatus {
     Added,
     Updated,
@@ -742,7 +1234,7 @@ fn upsert_wells_hook_in_entries(entries: &mut Vec<Value>, desired_cmd: &str) -> 
             continue;
         };
 
-        // Standard Claude Code matcher object: `{ "matcher": "...", "hooks": [ { "type": "command", "command": "..." } ] }`
+        // Standard matcher object: `{ "matcher": "...", "hooks": [ { "type": "command", "command": "..." } ] }`
         if let Some(inner_hooks) = entry_obj.get_mut("hooks").and_then(Value::as_array_mut) {
             for hook in inner_hooks.iter_mut() {
                 if let Some(status) = try_update_hook_command(hook, desired_cmd) {
@@ -775,7 +1267,7 @@ fn try_update_hook_command(hook: &mut Value, desired_cmd: &str) -> Option<Upsert
     }
 }
 
-fn write_file_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -808,7 +1300,7 @@ fn write_file_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
-            "failed to write temporary settings file {}: {err}",
+            "failed to write temporary file {}: {err}",
             tmp_path.display()
         ));
     }
@@ -857,18 +1349,102 @@ mod tests {
     }
 
     #[test]
-    fn is_wells_managed_command_distinguishes_wells_and_user_hooks() {
+    fn all_six_agent_presets_have_distinct_paths_and_printable_configs() {
+        let home = Path::new("/Users/tester");
+        let presets = [
+            (
+                AgentPreset::Claude,
+                "claude",
+                HookPresetKind::SettingsJson,
+                "/Users/tester/.claude/settings.json",
+            ),
+            (
+                AgentPreset::Codex,
+                "codex",
+                HookPresetKind::WrapperScript,
+                "/Users/tester/.config/wells/hooks/codex-notify.sh",
+            ),
+            (
+                AgentPreset::Gemini,
+                "gemini",
+                HookPresetKind::SettingsJson,
+                "/Users/tester/.gemini/settings.json",
+            ),
+            (
+                AgentPreset::Opencode,
+                "opencode",
+                HookPresetKind::WrapperScript,
+                "/Users/tester/.config/wells/hooks/opencode-wrapper.sh",
+            ),
+            (
+                AgentPreset::Cursor,
+                "cursor",
+                HookPresetKind::WrapperScript,
+                "/Users/tester/.config/wells/hooks/cursor-wrapper.sh",
+            ),
+            (
+                AgentPreset::Agy,
+                "agy",
+                HookPresetKind::SettingsJson,
+                "/Users/tester/.gemini/antigravity/settings.json",
+            ),
+        ];
+
+        for (preset, name, kind, expected_path) in presets {
+            assert_eq!(preset.as_str(), name);
+            assert_eq!(preset.kind(), kind);
+            assert_eq!(
+                preset.default_settings_path_for_home(home),
+                PathBuf::from(expected_path)
+            );
+            let rendered = render_hooks_print(preset, "wells").expect("render hooks print");
+            match kind {
+                HookPresetKind::SettingsJson => {
+                    let parsed: Value =
+                        serde_json::from_str(&rendered).expect("settings preset must print JSON");
+                    assert!(parsed["hooks"].is_object());
+                }
+                HookPresetKind::WrapperScript => {
+                    assert!(rendered.starts_with("#!/bin/sh\n"));
+                    assert!(rendered.contains("WELLS_SESSION_ID"));
+                    assert!(rendered.contains(&format!("--app {name}")));
+                }
+            }
+        }
+
+        // Empty wells_bin rejected across all presets.
+        for preset in [
+            AgentPreset::Claude,
+            AgentPreset::Codex,
+            AgentPreset::Gemini,
+            AgentPreset::Opencode,
+            AgentPreset::Cursor,
+            AgentPreset::Agy,
+        ] {
+            assert!(render_hooks_print(preset, "   ").is_err());
+        }
+    }
+
+    #[test]
+    fn is_wells_managed_command_distinguishes_wells_legacy_ingest_and_user_hooks() {
+        assert!(is_wells_managed_command(&build_claude_hook_command(
+            "wells",
+            "hooks ingest --state working --app claude"
+        )));
+        assert!(is_wells_managed_command(&build_claude_hook_command(
+            "/Users/alice/My Tools/wells",
+            "hooks ingest --state blocked --app claude --message \"Needs attention\""
+        )));
         assert!(is_wells_managed_command(&build_claude_hook_command(
             "wells",
             "report --state working --app claude"
         )));
-        assert!(is_wells_managed_command(&build_claude_hook_command(
-            "/Users/alice/My Tools/wells",
-            "report --state blocked --app claude --message \"Needs attention\""
-        )));
         assert!(is_wells_managed_command("wells report --state done"));
         assert!(is_wells_managed_command(
             "/usr/local/bin/wells report --state working"
+        ));
+        assert!(is_wells_managed_command(
+            "/usr/local/bin/wells hooks ingest --state done --app gemini"
         ));
 
         assert!(!is_wells_managed_command("echo hello"));
@@ -879,44 +1455,135 @@ mod tests {
         assert!(!is_wells_managed_command(
             "notify-send \"claude report ready\""
         ));
+        assert!(!is_wells_managed_command("wells hooks print claude"));
     }
 
     #[test]
-    fn claude_hooks_config_generates_expected_events_and_commands() {
-        let cfg = claude_hooks_config("wells").expect("generate claude hooks config");
-        let hooks = cfg["hooks"].as_object().expect("hooks object");
-        assert_eq!(hooks.len(), 3);
+    fn parse_hook_stdin_payload_handles_valid_variants_and_malformed_inputs() {
+        // 1. Standard Claude Code Notification JSON payload.
+        let claude = br#"{"session_id":"sess-claude-42","hook_event_name":"Notification","message":"Approve Bash command?"}"#;
+        let parsed = parse_hook_stdin_payload(claude);
+        assert_eq!(parsed.session_hash.as_deref(), Some("sess-claude-42"));
+        assert_eq!(parsed.message.as_deref(), Some("Approve Bash command?"));
+        assert_eq!(parsed.task_summary, None);
 
-        let pre = hooks["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .expect("PreToolUse command");
-        assert!(pre.contains("WELLS_SESSION_ID"));
-        assert!(pre.contains("wells report --state working --app claude"));
+        // 2. Codex notify JSON payload (kebab-case thread-id + last-assistant-message).
+        let codex = br#"{"type":"agent-turn-complete","thread-id":"thr-99","last-assistant-message":"Finished refactor"}"#;
+        let parsed = parse_hook_stdin_payload(codex);
+        assert_eq!(parsed.session_hash.as_deref(), Some("thr-99"));
+        assert_eq!(parsed.message.as_deref(), Some("Finished refactor"));
 
-        let notif = hooks["Notification"][0]["hooks"][0]["command"]
-            .as_str()
-            .expect("Notification command");
-        assert!(notif.contains("WELLS_SESSION_ID"));
-        assert!(
-            notif.contains(
-                "wells report --state blocked --app claude --message \"Needs attention\""
-            )
+        // 3. Antigravity / camelCase conversationId + task.
+        let agy =
+            br#"{"conversationId":"conv-abc","reason":"Need API key","task":"Deploy staging"}"#;
+        let parsed = parse_hook_stdin_payload(agy);
+        assert_eq!(parsed.session_hash.as_deref(), Some("conv-abc"));
+        assert_eq!(parsed.message.as_deref(), Some("Need API key"));
+        assert_eq!(parsed.task_summary.as_deref(), Some("Deploy staging"));
+
+        // 4. Nested session.id fallback.
+        let nested = br#"{"session":{"id":"nested-77"}}"#;
+        let parsed = parse_hook_stdin_payload(nested);
+        assert_eq!(parsed.session_hash.as_deref(), Some("nested-77"));
+        assert_eq!(parsed.message, None);
+
+        // 5. Missing session_id / whitespace-only values ignored cleanly.
+        let missing = br#"{"session_id":"   ","hook_event_name":"Stop"}"#;
+        assert_eq!(
+            parse_hook_stdin_payload(missing),
+            HookStdinPayload::default()
         );
 
-        let stop = hooks["Stop"][0]["hooks"][0]["command"]
-            .as_str()
-            .expect("Stop command");
-        assert!(stop.contains("WELLS_SESSION_ID"));
-        assert!(stop.contains("wells report --state done --app claude"));
+        // 6. Empty, malformed, non-object, and invalid UTF-8 inputs never panic.
+        assert_eq!(parse_hook_stdin_payload(b""), HookStdinPayload::default());
+        assert_eq!(
+            parse_hook_stdin_payload(b"   \n\t "),
+            HookStdinPayload::default()
+        );
+        assert_eq!(
+            parse_hook_stdin_payload(b"{not-valid-json"),
+            HookStdinPayload::default()
+        );
+        assert_eq!(
+            parse_hook_stdin_payload(b"[1, 2, 3]"),
+            HookStdinPayload::default()
+        );
+        assert_eq!(
+            parse_hook_stdin_payload(&[0xff, 0xfe, 0xfd]),
+            HookStdinPayload::default()
+        );
 
-        assert!(claude_hooks_config("   ").is_err());
+        // 7. Overlong messages are truncated safely on char boundaries.
+        let long_msg = "a".repeat(MAX_EXTRACTED_MESSAGE_CHARS + 50);
+        let payload = json!({ "session_id": "s1", "message": long_msg }).to_string();
+        let parsed = parse_hook_stdin_payload(payload.as_bytes());
+        assert_eq!(parsed.session_hash.as_deref(), Some("s1"));
+        let msg = parsed.message.expect("truncated message");
+        assert!(msg.ends_with("..."));
+        assert_eq!(msg.chars().count(), MAX_EXTRACTED_MESSAGE_CHARS + 3);
+    }
+
+    #[test]
+    fn settings_hooks_config_generates_expected_events_for_claude_gemini_and_agy() {
+        let claude = settings_hooks_config(AgentPreset::Claude, "wells")
+            .expect("generate claude hooks config");
+        let hooks = claude["hooks"].as_object().expect("hooks object");
+        assert_eq!(hooks.len(), 3);
+        assert!(
+            hooks["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("wells hooks ingest --state working --app claude")
+        );
+        assert!(
+            hooks["Notification"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains(
+                    "wells hooks ingest --state blocked --app claude --message \"Needs attention\""
+                )
+        );
+        assert!(
+            hooks["Stop"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("wells hooks ingest --state done --app claude")
+        );
+
+        let gemini =
+            settings_hooks_config(AgentPreset::Gemini, "wells").expect("generate gemini config");
+        let gh = gemini["hooks"].as_object().expect("gemini hooks object");
+        assert!(gh.contains_key("BeforeTool"));
+        assert!(gh.contains_key("Notification"));
+        assert!(gh.contains_key("AfterAgent"));
+        assert!(
+            gh["BeforeTool"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--app gemini")
+        );
+
+        let agy = settings_hooks_config(AgentPreset::Agy, "wells").expect("generate agy config");
+        let ah = agy["hooks"].as_object().expect("agy hooks object");
+        assert!(ah.contains_key("PreToolUse"));
+        assert!(ah.contains_key("Notification"));
+        assert!(ah.contains_key("Stop"));
+        assert!(
+            ah["Stop"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--app agy")
+        );
+
+        assert!(settings_hooks_config(AgentPreset::Claude, "   ").is_err());
+        assert!(settings_hooks_config(AgentPreset::Codex, "wells").is_err());
     }
 
     #[test]
     fn merge_claude_settings_from_empty_or_none_creates_all_hooks() {
         for input in [None, Some(""), Some("   \n\t  ")] {
-            let (merged, report) =
-                merge_claude_settings(input, "wells").expect("merge into empty settings");
+            let (merged, report) = merge_settings_hooks(AgentPreset::Claude, input, "wells")
+                .expect("merge into empty settings");
             assert!(report.changed());
             assert_eq!(report.added, vec!["PreToolUse", "Notification", "Stop"]);
             assert!(report.updated.is_empty());
@@ -953,24 +1620,21 @@ mod tests {
         }"#;
 
         let (merged, report) =
-            merge_claude_settings(Some(existing), "/custom/wells").expect("merge existing");
+            merge_settings_hooks(AgentPreset::Claude, Some(existing), "/custom/wells")
+                .expect("merge existing");
         assert!(report.changed());
         assert_eq!(report.added, vec!["PreToolUse", "Notification", "Stop"]);
 
-        // Top-level keys untouched.
         assert_eq!(merged["theme"].as_str(), Some("dark"));
         assert_eq!(
             merged["permissions"]["allow"][0].as_str(),
             Some("Bash(git status)")
         );
-
-        // Unrelated PostToolUse hook untouched.
         assert_eq!(
             merged["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str(),
             Some("echo user-post-tool")
         );
 
-        // Existing PreToolUse user hook preserved alongside appended wells hook.
         let pre = merged["hooks"]["PreToolUse"]
             .as_array()
             .expect("PreToolUse array");
@@ -984,59 +1648,106 @@ mod tests {
             pre[1]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
-                .contains("/custom/wells report --state working --app claude")
+                .contains("/custom/wells hooks ingest --state working --app claude")
         );
     }
 
     #[test]
-    fn merge_claude_settings_is_idempotent_and_updates_bin_in_place() {
-        let (first, r1) = merge_claude_settings(None, "wells").expect("first merge");
-        assert!(r1.changed());
-        assert_eq!(r1.added.len(), 3);
+    fn merge_claude_settings_is_idempotent_and_upgrades_legacy_report_hooks_in_place() {
+        let legacy = r#"{
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "[ -n \"${WELLS_SESSION_ID:-}\" ] && wells report --state working --app claude || true"
+                    }]
+                }],
+                "Notification": [{
+                    "matcher": "",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "[ -n \"${WELLS_SESSION_ID:-}\" ] && wells report --state blocked --app claude --message \"Needs attention\" || true"
+                    }]
+                }],
+                "Stop": [{
+                    "matcher": "",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "[ -n \"${WELLS_SESSION_ID:-}\" ] && wells report --state done --app claude || true"
+                    }]
+                }]
+            }
+        }"#;
 
-        let serialized = serde_json::to_string_pretty(&first).expect("serialize first");
-        let (second, r2) = merge_claude_settings(Some(&serialized), "wells").expect("second merge");
+        let (upgraded, r_upgrade) =
+            merge_settings_hooks(AgentPreset::Claude, Some(legacy), "wells")
+                .expect("upgrade legacy hooks");
+        assert!(r_upgrade.changed());
+        assert!(r_upgrade.added.is_empty());
+        assert_eq!(
+            r_upgrade.updated,
+            vec!["PreToolUse", "Notification", "Stop"]
+        );
+
+        let serialized = serde_json::to_string_pretty(&upgraded).expect("serialize upgraded");
+        let (second, r2) = merge_settings_hooks(AgentPreset::Claude, Some(&serialized), "wells")
+            .expect("second merge");
         assert!(!r2.changed());
-        assert!(r2.added.is_empty());
-        assert!(r2.updated.is_empty());
         assert_eq!(r2.unchanged, vec!["PreToolUse", "Notification", "Stop"]);
-        assert_eq!(first, second, "second merge must produce identical JSON");
+        assert_eq!(upgraded, second);
 
         // Re-running with a different `--wells-bin` updates in place without duplicating entries.
-        let (third, r3) = merge_claude_settings(Some(&serialized), "/opt/homebrew/bin/wells")
-            .expect("third merge with new wells_bin");
+        let (third, r3) = merge_settings_hooks(
+            AgentPreset::Claude,
+            Some(&serialized),
+            "/opt/homebrew/bin/wells",
+        )
+        .expect("third merge with new wells_bin");
         assert!(r3.changed());
         assert!(r3.added.is_empty());
         assert_eq!(r3.updated, vec!["PreToolUse", "Notification", "Stop"]);
         for event in ["PreToolUse", "Notification", "Stop"] {
             let arr = third["hooks"][event].as_array().expect("event array");
-            assert_eq!(
-                arr.len(),
-                1,
-                "event {event} must not have duplicate entries"
-            );
+            assert_eq!(arr.len(), 1, "event {event} must not duplicate entries");
             assert!(
                 arr[0]["hooks"][0]["command"]
                     .as_str()
                     .unwrap()
-                    .contains("/opt/homebrew/bin/wells report")
+                    .contains("/opt/homebrew/bin/wells hooks ingest")
             );
         }
     }
 
     #[test]
-    fn merge_claude_settings_rejects_malformed_or_non_object_json() {
-        let malformed = "{ not valid json";
-        assert!(merge_claude_settings(Some(malformed), "wells").is_err());
-
-        let array_root = r#"["not", "an", "object"]"#;
-        assert!(merge_claude_settings(Some(array_root), "wells").is_err());
-
-        let bad_hooks_type = r#"{"hooks": "not-an-object"}"#;
-        assert!(merge_claude_settings(Some(bad_hooks_type), "wells").is_err());
-
-        let bad_event_type = r#"{"hooks": {"PreToolUse": "not-an-array"}}"#;
-        assert!(merge_claude_settings(Some(bad_event_type), "wells").is_err());
+    fn merge_settings_hooks_rejects_malformed_or_non_object_json() {
+        assert!(
+            merge_settings_hooks(AgentPreset::Claude, Some("{ not valid json"), "wells").is_err()
+        );
+        assert!(
+            merge_settings_hooks(
+                AgentPreset::Claude,
+                Some(r#"["not", "an", "object"]"#),
+                "wells"
+            )
+            .is_err()
+        );
+        assert!(
+            merge_settings_hooks(
+                AgentPreset::Claude,
+                Some(r#"{"hooks": "not-an-object"}"#),
+                "wells"
+            )
+            .is_err()
+        );
+        assert!(
+            merge_settings_hooks(
+                AgentPreset::Claude,
+                Some(r#"{"hooks": {"PreToolUse": "not-an-array"}}"#),
+                "wells"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1045,14 +1756,16 @@ mod tests {
         let settings_path = root.join("nested").join("claude").join("settings.json");
 
         // 1. Dry-run on non-existent path creates nothing.
-        let dry = install_claude_hooks(&settings_path, "wells", true).expect("dry run");
+        let dry = install_settings_hooks(AgentPreset::Claude, &settings_path, "wells", true)
+            .expect("dry run");
         assert!(dry.dry_run);
         assert!(dry.report.changed());
         assert!(!settings_path.exists());
         assert!(!backup_path_for(&settings_path).exists());
 
         // 2. First install creates nested directories & valid settings.json, no backup (file was new).
-        let first = install_claude_hooks(&settings_path, "wells", false).expect("first install");
+        let first = install_settings_hooks(AgentPreset::Claude, &settings_path, "wells", false)
+            .expect("first install");
         assert!(!first.dry_run);
         assert!(first.report.changed());
         assert!(first.backup_path.is_none());
@@ -1064,8 +1777,9 @@ mod tests {
         // 3. Overwrite settings.json with user-only config, then install -> backup created with original content!
         let user_original = "{\n  \"theme\": \"solarized\"\n}\n";
         fs::write(&settings_path, user_original).expect("seed user settings");
-        let second = install_claude_hooks(&settings_path, "/bin/wells", false)
-            .expect("install over existing");
+        let second =
+            install_settings_hooks(AgentPreset::Claude, &settings_path, "/bin/wells", false)
+                .expect("install over existing");
         let bak_path = second
             .backup_path
             .as_ref()
@@ -1077,14 +1791,61 @@ mod tests {
         );
 
         // 4. Re-running with identical wells_bin is a true no-op and preserves original backup.
-        let third = install_claude_hooks(&settings_path, "/bin/wells", false)
-            .expect("idempotent reinstall");
+        let third =
+            install_settings_hooks(AgentPreset::Claude, &settings_path, "/bin/wells", false)
+                .expect("idempotent reinstall");
         assert!(!third.report.changed());
         assert!(third.backup_path.is_none());
         assert_eq!(
             fs::read_to_string(bak_path).expect("original backup still intact"),
             user_original
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wrapper_install_writes_executable_script_idempotently_with_backup() {
+        let root = unique_temp_dir("wrapper-install");
+        let script_path = root.join("hooks").join("codex-notify.sh");
+
+        let dry = install_preset_hooks(AgentPreset::Codex, &script_path, "wells", true)
+            .expect("dry run wrapper");
+        assert!(dry.dry_run);
+        assert!(dry.report.changed());
+        assert_eq!(dry.report.added, vec!["codex"]);
+        assert!(!script_path.exists());
+
+        let first = install_preset_hooks(AgentPreset::Codex, &script_path, "wells", false)
+            .expect("install wrapper");
+        assert!(first.report.changed());
+        assert!(first.backup_path.is_none());
+        assert!(script_path.exists());
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&script_path)
+                .expect("wrapper metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "wrapper script must be executable");
+        }
+
+        // Idempotent reinstall.
+        let second = install_preset_hooks(AgentPreset::Codex, &script_path, "wells", false)
+            .expect("idempotent wrapper reinstall");
+        assert!(!second.report.changed());
+        assert_eq!(second.report.unchanged, vec!["codex"]);
+        assert!(second.backup_path.is_none());
+
+        // Update with a new binary path writes backup and updates in place.
+        let third = install_preset_hooks(AgentPreset::Codex, &script_path, "/opt/bin/wells", false)
+            .expect("update wrapper bin");
+        assert!(third.report.changed());
+        assert_eq!(third.report.updated, vec!["codex"]);
+        assert!(third.backup_path.is_some());
+        let updated_content = fs::read_to_string(&script_path).expect("read updated wrapper");
+        assert!(updated_content.contains("/opt/bin/wells hooks ingest --state done --app codex"));
 
         let _ = fs::remove_dir_all(&root);
     }

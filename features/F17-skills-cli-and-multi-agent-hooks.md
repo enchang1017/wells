@@ -1,7 +1,7 @@
 # F17 — Agent-Native `wells skill` CLI & Multi-Agent Hooks
 
 - **Phase**: Phase 4 (Agent-Native & Teams)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F15, F16
 - **Crates**: `crates/wells-cli`
 - **ADR**: [ADR-0011](../docs/adr/ADR-0011-cross-agent-teams-skills-and-needs-you.md)
@@ -32,5 +32,5 @@ Ship a built-in, battle-tested Agent Skill (`SKILL.md`) and `wells skill` instal
   - `wells hooks print` and `wells hooks install --settings-path <tmp>` across supported presets.
 
 ## Definition of Done
-- [ ] Embedded `SKILL.md`, `wells skill` subcommands, and multi-agent `wells hooks` presets implemented.
-- [ ] Unit and integration tests pass via `./scripts/verify.sh`.
+- [x] Embedded `SKILL.md`, `wells skill` subcommands, and multi-agent `wells hooks` presets implemented.
+- [x] Unit and integration tests pass via `./scripts/verify.sh`.
