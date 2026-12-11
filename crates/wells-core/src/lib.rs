@@ -18,6 +18,7 @@ pub mod pid;
 pub mod server;
 pub mod session;
 pub mod statefile;
+pub mod team;
 pub mod vt;
 
 pub use adapters::{
@@ -95,5 +96,15 @@ pub use session::{
     match_wait_conditions, resolve_target_in,
 };
 pub use statefile::{is_temp_state_file, read_json, write_json_atomic};
+pub use team::{
+    DEFAULT_HANDOFF_LINES, ENV_WELLS_TEAMS_CONFIG_DIR, GitWorktreeOutcome, HistoryFilter,
+    ReviveSpec, ReviveTeamOverride, TEAM_RECORD_SCHEMA_VERSION, TEAMS_DIR_NAME, TeamHierarchy,
+    TeamMemberSnapshot, TeamMessage, TeamMessageKind, TeamRecipe, TeamRecipeMember, TeamRecord,
+    TeamStore, build_handoff_payload, build_revive_spawn_params, create_git_worktree,
+    default_teams_config_dir, filter_history, format_team_message, generate_team_id,
+    git_status_short, load_team_recipe, load_team_recipe_from_dir, load_team_recipe_from_path,
+    now_epoch_ms, query_history, slugify_team_component, team_messages_path, team_record_path,
+    teams_dir, validate_team_id,
+};
 pub use vt::{DEFAULT_SCROLLBACK_LINES, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, TerminalScreen};
 pub use wells_protocol::PROTOCOL_VERSION;

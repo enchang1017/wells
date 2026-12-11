@@ -3,6 +3,7 @@ mod hooks;
 mod launchd;
 mod logs;
 mod machine;
+mod team;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -328,6 +329,53 @@ enum Commands {
     Machine {
         #[command(subcommand)]
         action: machine::MachineCommand,
+    },
+
+    /// Orchestrate cross-agent teams (create, spawn, status, msg, broadcast, handoff, promote, revive, up).
+    Team {
+        #[command(subcommand)]
+        action: team::TeamCommand,
+    },
+
+    /// Query persisted session history directly from state storage (works offline without daemon).
+    History {
+        /// Filter by coding-agent kind (agy, claude, codex, grok, gemini, cursor, opencode, shell).
+        #[arg(long, value_name = "KIND")]
+        agent: Option<AgentKind>,
+
+        /// Filter by team ID or team name.
+        #[arg(long, value_name = "TEAM")]
+        team: Option<String>,
+
+        /// Filter by working directory substring (case-insensitive).
+        #[arg(long, value_name = "SUBSTR")]
+        cwd: Option<String>,
+
+        /// Maximum number of newest sessions to display.
+        #[arg(long, short = 'n', value_name = "N")]
+        limit: Option<usize>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Revive a historical session using its persisted native agent session hash.
+    Resume {
+        /// Historical session name, exact ID, or unique ID prefix (newest match wins).
+        target: String,
+
+        /// Assign a new unique name to the resumed session.
+        #[arg(long, value_name = "NAME")]
+        new_name: Option<String>,
+
+        /// Override the working directory for the resumed session.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -736,6 +784,22 @@ fn main() -> ExitCode {
             AgentsCommand::Ls { json } => handle_agents_ls(json),
         },
         Some(Commands::Machine { action }) => machine::run_machine_command(cli.socket, action),
+        Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
+        Some(Commands::History {
+            agent,
+            team,
+            cwd,
+            limit,
+            json,
+        }) => team::handle_history(cli.socket, agent, team, cwd, limit, json),
+        Some(Commands::Resume {
+            target,
+            new_name,
+            cwd,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            team::handle_resume(paths, target, new_name, cwd, json).await
+        }),
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",

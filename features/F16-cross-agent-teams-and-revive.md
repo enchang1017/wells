@@ -1,7 +1,7 @@
 # F16 — Cross-Agent Team Engine, History & Fast Revive
 
 - **Phase**: Phase 4 (Agent-Native & Teams)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F15
 - **Crates**: `crates/wells-core`, `crates/wells-cli`
 - **ADR**: [ADR-0011](../docs/adr/ADR-0011-cross-agent-teams-skills-and-needs-you.md)
@@ -42,5 +42,5 @@ Enable a single Team Lead session (e.g., `agy`) to create and orchestrate a hete
   - `--worktree` spawn inside a temporary git repo creates an isolated worktree and records `worktree_path`.
 
 ## Definition of Done
-- [ ] Team store, mailbox, recipes, history, resume, revive, and worktree isolation implemented cleanly.
-- [ ] Unit and integration tests pass via `./scripts/verify.sh`.
+- [x] Team store, mailbox, recipes, history, resume, revive, and worktree isolation implemented cleanly.
+- [x] Unit and integration tests pass via `./scripts/verify.sh`.

@@ -175,6 +175,43 @@ pub enum CoreError {
         id: String,
     },
 
+    /// Team ID or recipe name contains characters that are unsafe to use as a file name.
+    #[error("team id {id:?} is not a safe identifier (allowed: A-Z a-z 0-9 _ -)")]
+    UnsafeTeamId {
+        /// The rejected team identifier.
+        id: String,
+    },
+
+    /// Requested team could not be found in the persistent team store.
+    #[error("team not found: {target:?}")]
+    TeamNotFound {
+        /// The unresolved team identifier or name.
+        target: String,
+    },
+
+    /// Multiple teams matched a short team ID prefix.
+    #[error("ambiguous team prefix {target:?}; matches: {}", candidates.join(", "))]
+    AmbiguousTeam {
+        /// The ambiguous team prefix.
+        target: String,
+        /// Candidate team IDs that matched.
+        candidates: Vec<String>,
+    },
+
+    /// Invalid team definition, recipe, or operation input.
+    #[error("invalid team configuration: {detail}")]
+    InvalidTeamConfig {
+        /// Human-readable reason.
+        detail: String,
+    },
+
+    /// Git worktree creation failed or target directory is not a valid git repository.
+    #[error("git worktree failed: {detail}")]
+    GitWorktreeFailed {
+        /// Human-readable explanation.
+        detail: String,
+    },
+
     /// The child exited, but `SessionExited` was not written. The session stays running.
     #[error("failed to persist session exit; leaving sessions running")]
     ExitNotPersisted,
