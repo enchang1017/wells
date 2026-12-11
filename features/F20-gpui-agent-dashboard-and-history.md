@@ -1,7 +1,7 @@
 # F20 — `wells-app` (GPUI) Upgrade: Agent Icons, Team Tabs/Grid, Agent Panel & History Revive
 
 - **Phase**: Phase 4 (Agent-Native & Teams)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F16, F18
 - **Crates**: `crates/wells-app`
 - **ADR**: [ADR-0012](../docs/adr/ADR-0012-agent-dashboard-panel-history-ui.md)
@@ -32,5 +32,5 @@ Upgrade the native macOS GPUI desktop client (`wells-app`) into a full Cross-Age
   - `./scripts/bundle-macos-app.sh` builds cleanly on Apple Silicon.
 
 ## Definition of Done
-- [ ] Agent Icons, Team Tabs/Grid, Needs You Quick Reply, Agent Inspector Panel, and History Revive drawer implemented in `wells-app`.
-- [ ] Unit, integration, and `.app` bundle checks pass via `./scripts/verify.sh`.
+- [x] Agent Icons, Team Tabs/Grid, Needs You Quick Reply, Agent Inspector Panel, and History Revive drawer implemented in `wells-app`.
+- [x] Unit, integration, and `.app` bundle checks pass via `./scripts/verify.sh`.

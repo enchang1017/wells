@@ -1,10 +1,109 @@
-//! Pure headless UI state and Attention Inbox reducer for `wells-app`.
+//! Pure headless UI state, Team Hierarchy, Needs You, Inspector, and History ViewModels for `wells-app`.
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use wells_protocol::{AgentState, DaemonEvent, ProcessState, SessionInfo};
+use wells_core::{AgentRegistry, AuditEntry, AuditKind, SessionRecord, TeamRecord};
+use wells_protocol::{
+    AgentKind, AgentState, DaemonEvent, ProcessState, SessionId, SessionInfo, TeamRole,
+};
 
 use crate::layout::{SessionFilter, WorkspaceLayout};
+
+/// Default fallback brand accent RGB when a custom adapter specifies no/invalid hex color.
+pub const DEFAULT_AGENT_ACCENT_RGB: u32 = 0x64748B;
+
+/// Resolved brand icon, badge label, and accent color for a coding agent or shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentVisual {
+    /// Canonical agent kind.
+    pub kind: AgentKind,
+    /// Human-friendly display name (e.g., `"Claude Code"`).
+    pub display_name: String,
+    /// Single-cell Unicode/Nerd glyph from [`AgentRegistry`].
+    pub icon_glyph: String,
+    /// Stable icon asset key (e.g., `"claude"`, `"agy"`).
+    pub icon_key: String,
+    /// Compact 2-3 char uppercase code for crisp GPUI badges (e.g., `"CLD"`, `"AGY"`).
+    pub short_code: String,
+    /// Brand accent color as `#RRGGBB`.
+    pub accent_hex: String,
+    /// Parsed 24-bit RGB accent color for GPUI `rgb(...)`.
+    pub accent_rgb: u32,
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex color string into a `0xRRGGBB` `u32`.
+pub fn parse_hex_rgb(hex: &str) -> Option<u32> {
+    let trimmed = hex.trim();
+    let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(raw, 16).ok()
+}
+
+/// Returns a crisp 2-3 character badge code for `kind`.
+pub fn agent_short_code(kind: &AgentKind) -> String {
+    match kind {
+        AgentKind::Agy => "AGY".to_owned(),
+        AgentKind::Claude => "CLD".to_owned(),
+        AgentKind::Codex => "CDX".to_owned(),
+        AgentKind::Grok => "GRK".to_owned(),
+        AgentKind::Gemini => "GEM".to_owned(),
+        AgentKind::Cursor => "CUR".to_owned(),
+        AgentKind::Opencode => "OPC".to_owned(),
+        AgentKind::Shell => "SH".to_owned(),
+        AgentKind::Custom(name) => {
+            let clean: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(3)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if clean.is_empty() {
+                "AGT".to_owned()
+            } else {
+                clean
+            }
+        }
+    }
+}
+
+/// Resolves brand icon glyph, icon key, display name, and accent RGB using [`AgentRegistry`].
+pub fn resolve_agent_visual(
+    registry: &AgentRegistry,
+    kind: Option<&AgentKind>,
+    command: &[String],
+) -> AgentVisual {
+    let effective_kind = kind
+        .cloned()
+        .unwrap_or_else(|| registry.detect_from_command(command));
+    let short_code = agent_short_code(&effective_kind);
+
+    if let Some(adapter) = registry.get(&effective_kind) {
+        let accent_rgb = parse_hex_rgb(&adapter.accent_hex).unwrap_or(DEFAULT_AGENT_ACCENT_RGB);
+        return AgentVisual {
+            kind: effective_kind,
+            display_name: adapter.display_name.clone(),
+            icon_glyph: adapter.icon_glyph.clone(),
+            icon_key: adapter.icon_key.clone(),
+            short_code,
+            accent_hex: adapter.accent_hex.clone(),
+            accent_rgb,
+        };
+    }
+
+    let name = effective_kind.as_str().to_owned();
+    AgentVisual {
+        kind: effective_kind,
+        display_name: name.clone(),
+        icon_glyph: "●".to_owned(),
+        icon_key: name,
+        short_code,
+        accent_hex: "#64748B".to_owned(),
+        accent_rgb: DEFAULT_AGENT_ACCENT_RGB,
+    }
+}
 
 /// Aggregated Attention Inbox counts across all known sessions.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +128,358 @@ impl AttentionCounts {
     /// Total running sessions needing immediate user attention (`blocked + error`).
     pub const fn needs_attention(&self) -> usize {
         self.blocked + self.error
+    }
+}
+
+/// Top Team Tab descriptor derived from live sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamTabItem {
+    /// `None` represents the global `All` tab; `Some(team_id)` filters to a specific team.
+    pub team_id: Option<String>,
+    /// Human-readable tab label (`"All"` or team name).
+    pub label: String,
+    /// Total sessions belonging to this tab.
+    pub total_count: usize,
+    /// Running sessions belonging to this tab.
+    pub running_count: usize,
+    /// Running sessions in `Blocked` (`Needs You`) state belonging to this tab.
+    pub needs_you_count: usize,
+}
+
+/// Single member row inside a [`SidebarSection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarMemberRow {
+    /// Session ID referencing [`AppState::sessions`].
+    pub session_id: String,
+    /// Tree indentation depth (`0` = Lead or Solo, `1` = direct Worker, `2+` = nested sub-worker).
+    pub depth: usize,
+    /// `true` when this member is the Team Lead.
+    pub is_lead: bool,
+    /// `true` when this member is a team worker.
+    pub is_worker: bool,
+}
+
+/// Grouped sidebar section representing either a Team hierarchy or `Solo Sessions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarSection {
+    /// `Some(team_id)` for a Team section, or `None` for the `Solo` section.
+    pub team_id: Option<String>,
+    /// Section header title (team name or `"Solo"`).
+    pub title: String,
+    /// Number of running `Blocked` (`Needs You`) sessions in this section.
+    pub needs_you_count: usize,
+    /// Number of running sessions in this section.
+    pub running_count: usize,
+    /// Ordered member rows (`LEAD` first, then indented workers).
+    pub rows: Vec<SidebarMemberRow>,
+}
+
+/// Prioritized `Needs You` item rendered in the top Needs You Banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsYouItem {
+    /// Target session ID.
+    pub session_id: String,
+    /// Human-readable session name or short ID.
+    pub display_name: String,
+    /// Optional team ID.
+    pub team_id: Option<String>,
+    /// Optional team display name.
+    pub team_name: Option<String>,
+    /// Resolved agent icon & accent color.
+    pub agent: AgentVisual,
+    /// Human-readable reason / prompt message.
+    pub reason: String,
+    /// `true` when attention was inferred by the daemon stuck detector.
+    pub inferred: bool,
+    /// Epoch ms timestamp when attention was first requested.
+    pub since_ms: u64,
+    /// Suggested one-click quick-reply choices (e.g., `["y", "n"]`).
+    pub choices: Vec<String>,
+}
+
+/// Cached git repository summary loaded asynchronously off the UI thread for the Inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitSummary {
+    /// Current branch name (or detached HEAD short SHA), if available.
+    pub branch: Option<String>,
+    /// Count of modified/untracked files from `git status --short`.
+    pub dirty_count: usize,
+    /// Trimmed `git status --short` output (may be empty when clean).
+    pub short_status: String,
+    /// `true` when `cwd` is inside a git repository.
+    pub is_git_repo: bool,
+}
+
+/// Human-readable audit trail entry shown in the Inspector timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineEntry {
+    /// UNIX epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Short transition label (e.g., `"working -> blocked"` or `"spawned"`).
+    pub label: String,
+    /// Optional detail text (e.g., status message or exit code).
+    pub detail: Option<String>,
+}
+
+impl TimelineEntry {
+    /// Converts a persisted [`AuditEntry`] into a concise UI timeline entry.
+    pub fn from_audit(entry: &AuditEntry) -> Self {
+        match &entry.kind {
+            AuditKind::Spawned { pid } => Self {
+                timestamp_ms: entry.timestamp_ms,
+                label: "spawned".to_owned(),
+                detail: pid.map(|p| format!("pid {p}")),
+            },
+            AuditKind::StatusChanged {
+                from, to, message, ..
+            } => Self {
+                timestamp_ms: entry.timestamp_ms,
+                label: format!("{} -> {}", from.as_str(), to.as_str()),
+                detail: message.clone(),
+            },
+            AuditKind::MetaUpdated { meta } => {
+                let mut parts = Vec::new();
+                if let Some(ref kind) = meta.agent_kind {
+                    parts.push(format!("agent={kind}"));
+                }
+                if !meta.role.is_solo() {
+                    parts.push(format!("role={}", meta.role));
+                }
+                if meta.agent_session_hash.is_some() {
+                    parts.push("hash bound".to_owned());
+                }
+                Self {
+                    timestamp_ms: entry.timestamp_ms,
+                    label: "meta updated".to_owned(),
+                    detail: (!parts.is_empty()).then(|| parts.join(" · ")),
+                }
+            }
+            AuditKind::Exited { exit_code, signal } => {
+                let detail = match (exit_code, signal) {
+                    (Some(code), _) => Some(format!("exit {code}")),
+                    (None, Some(sig)) => Some(format!("signal {sig}")),
+                    (None, None) => None,
+                };
+                Self {
+                    timestamp_ms: entry.timestamp_ms,
+                    label: "exited".to_owned(),
+                    detail,
+                }
+            }
+            AuditKind::Removed => Self {
+                timestamp_ms: entry.timestamp_ms,
+                label: "removed".to_owned(),
+                detail: None,
+            },
+            AuditKind::Lost { reason } => Self {
+                timestamp_ms: entry.timestamp_ms,
+                label: "lost".to_owned(),
+                detail: Some(reason.clone()),
+            },
+        }
+    }
+}
+
+/// Off-UI-thread cached inspector payload returned by `AppBackend`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorData {
+    /// Session ID this cached data belongs to.
+    pub session_id: String,
+    /// Optional git branch & dirty summary for the session's `cwd` / `worktree_path`.
+    pub git: Option<GitSummary>,
+    /// Chronological audit timeline loaded from `SessionStore` (newest last).
+    pub timeline: Vec<TimelineEntry>,
+    /// Persisted `agent_session_hash` fallback if live metadata hasn't synced yet.
+    pub persisted_hash: Option<String>,
+}
+
+/// Complete ViewModel for the right-side dockable Agent Inspector Panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorViewModel {
+    /// Selected session ID.
+    pub session_id: String,
+    /// Session display name (or short ID).
+    pub display_name: String,
+    /// Resolved agent icon, display name, and accent color.
+    pub agent: AgentVisual,
+    /// Team role (`solo`, `lead`, `worker`).
+    pub role: TeamRole,
+    /// Optional team ID.
+    pub team_id: Option<String>,
+    /// Optional team display name.
+    pub team_name: Option<String>,
+    /// Optional parent session ID.
+    pub parent_session_id: Option<String>,
+    /// Vendor-native session/conversation hash, if bound.
+    pub agent_session_hash: Option<String>,
+    /// Synthesized native resume command (or command re-run fallback) formatted for display & copy.
+    pub resume_command: String,
+    /// `true` when `resume_command` uses the vendor's native `--resume <hash>` template.
+    pub has_native_resume: bool,
+    /// Working directory.
+    pub cwd: String,
+    /// Optional isolated git worktree path.
+    pub worktree_path: Option<String>,
+    /// Optional assigned task summary.
+    pub task_summary: Option<String>,
+    /// `true` when the underlying process is currently running.
+    pub process_running: bool,
+    /// Current semantic agent state.
+    pub state: AgentState,
+    /// Cached git branch & dirty summary, when loaded.
+    pub git: Option<GitSummary>,
+    /// Cached audit status timeline, when loaded.
+    pub timeline: Vec<TimelineEntry>,
+    /// `true` when this session belongs to a team and is not already Team Lead.
+    pub can_promote_lead: bool,
+}
+
+/// Active tab inside the Agent History & Team Revive drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryTab {
+    /// Individual historical sessions from `SessionStore`.
+    #[default]
+    Sessions,
+    /// Persisted cross-agent teams from `TeamStore`.
+    Teams,
+}
+
+impl HistoryTab {
+    /// Ordered list of drawer tabs.
+    pub const ALL: [Self; 2] = [Self::Sessions, Self::Teams];
+
+    /// Short human-readable tab label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sessions => "Sessions",
+            Self::Teams => "Teams",
+        }
+    }
+}
+
+/// State and deterministic search filters for the Agent History & Team Revive drawer.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HistoryDrawerState {
+    /// Whether the History & Revive drawer overlay is visible.
+    pub open: bool,
+    /// Active drawer tab (`Sessions` or `Teams`).
+    pub tab: HistoryTab,
+    /// Free-text search filter query.
+    pub query: String,
+    /// Whether keyboard input is currently captured by the drawer's search box.
+    pub search_focused: bool,
+    /// Cached historical session records sorted newest-first.
+    pub sessions: Vec<SessionRecord>,
+    /// Cached historical team records sorted newest-first.
+    pub teams: Vec<TeamRecord>,
+    /// `true` while an asynchronous `RefreshHistory` load is in flight.
+    pub loading: bool,
+}
+
+impl HistoryDrawerState {
+    /// Opens the drawer and focuses the search bar.
+    pub fn open_drawer(&mut self) {
+        self.open = true;
+        self.search_focused = true;
+    }
+
+    /// Closes the drawer and releases search focus.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.search_focused = false;
+    }
+
+    /// Appends text to the search query.
+    pub fn push_str(&mut self, text: &str) {
+        self.query.push_str(text);
+    }
+
+    /// Removes the last character from the search query.
+    pub fn backspace(&mut self) {
+        self.query.pop();
+    }
+
+    /// Clears the current search query.
+    pub fn clear_query(&mut self) {
+        self.query.clear();
+    }
+
+    /// Replaces cached history records with fresh off-thread results, sorted newest-first.
+    pub fn apply_loaded(&mut self, mut sessions: Vec<SessionRecord>, mut teams: Vec<TeamRecord>) {
+        sessions.sort_by(|a, b| (b.created_at_ms, &b.id).cmp(&(a.created_at_ms, &a.id)));
+        teams.sort_by(|a, b| (b.created_at_ms, &b.team_id).cmp(&(a.created_at_ms, &a.team_id)));
+        self.sessions = sessions;
+        self.teams = teams;
+        self.loading = false;
+    }
+
+    /// Returns historical sessions matching `self.query` in newest-first order.
+    pub fn filtered_sessions<'a>(&'a self, registry: &AgentRegistry) -> Vec<&'a SessionRecord> {
+        let needle = self.query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.sessions.iter().collect();
+        }
+        self.sessions
+            .iter()
+            .filter(|rec| {
+                let kind = rec
+                    .meta
+                    .agent_kind
+                    .clone()
+                    .unwrap_or_else(|| registry.detect_from_command(&rec.command));
+                rec.id.as_str().to_ascii_lowercase().contains(&needle)
+                    || rec
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                    || rec.cwd.to_ascii_lowercase().contains(&needle)
+                    || kind.as_str().to_ascii_lowercase().contains(&needle)
+                    || rec
+                        .meta
+                        .team_name
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                    || rec
+                        .meta
+                        .team_id
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                    || rec
+                        .meta
+                        .agent_session_hash
+                        .as_deref()
+                        .is_some_and(|h| h.to_ascii_lowercase().contains(&needle))
+                    || rec
+                        .meta
+                        .task_summary
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                    || rec
+                        .command
+                        .iter()
+                        .any(|arg| arg.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Returns historical teams matching `self.query` in newest-first order.
+    pub fn filtered_teams(&self) -> Vec<&TeamRecord> {
+        let needle = self.query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.teams.iter().collect();
+        }
+        self.teams
+            .iter()
+            .filter(|team| {
+                team.team_id.to_ascii_lowercase().contains(&needle)
+                    || team.name.to_ascii_lowercase().contains(&needle)
+                    || team.cwd.to_ascii_lowercase().contains(&needle)
+                    || team
+                        .notes
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
     }
 }
 
@@ -155,10 +606,48 @@ pub fn split_command_line(input: &str) -> Vec<String> {
     args
 }
 
+/// Formats an argument vector into a shell-copyable command string.
+pub fn format_command_for_copy(argv: &[String]) -> String {
+    if argv.is_empty() {
+        return "$SHELL".to_owned();
+    }
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`'))
+            {
+                let escaped = arg.replace('\'', "'\\''");
+                format!("'{escaped}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Formats an elapsed attention wait duration from `(since_ms, now_ms)`.
+pub fn format_wait_duration(since_ms: u64, now_ms: u64) -> String {
+    let elapsed_secs = now_ms.saturating_sub(since_ms) / 1_000;
+    if elapsed_secs < 60 {
+        format!("{elapsed_secs}s")
+    } else if elapsed_secs < 3_600 {
+        let mins = elapsed_secs / 60;
+        let secs = elapsed_secs % 60;
+        format!("{mins}m {secs:02}s")
+    } else {
+        let hours = elapsed_secs / 3_600;
+        let mins = (elapsed_secs % 3_600) / 60;
+        format!("{hours}h {mins:02}m")
+    }
+}
+
 /// Marks `pane` live only when `session_id` is the session the layout still wants.
 pub fn note_live_pane(
-    attached: &mut [Option<String>; 2],
-    wanted: &[Option<String>; 2],
+    attached: &mut [Option<String>],
+    wanted: &[Option<String>],
     pane: usize,
     session_id: &str,
 ) -> bool {
@@ -177,8 +666,10 @@ pub fn note_live_pane(
 pub struct AppState {
     /// All known sessions sorted in Attention Inbox urgency order.
     pub sessions: Vec<SessionInfo>,
-    /// Persistent workspace layout (split mode, focused pane, pane assignments, filter).
+    /// Persistent workspace layout (pane mode, team tab, inspector open, pane assignments, filter).
     pub layout: WorkspaceLayout,
+    /// Agent adapter registry used to resolve icons, brand colors, and native resume commands.
+    pub registry: AgentRegistry,
     /// Whether the background client is currently connected to `wells-core`.
     pub daemon_connected: bool,
     /// Transient status banner shown in the bottom bar.
@@ -187,8 +678,18 @@ pub struct AppState {
     pub new_session: NewSessionDraft,
     /// Draft text in the bottom quick-reply bar.
     pub quick_reply: String,
-    /// Whether keyboard focus is currently captured by the quick-reply input.
+    /// Whether keyboard focus is currently captured by the bottom quick-reply input.
     pub quick_reply_focused: bool,
+    /// Draft text in the top Needs You Banner inline Quick Reply input.
+    pub banner_reply_draft: String,
+    /// Whether keyboard focus is currently captured by the Needs You Banner Quick Reply input.
+    pub banner_reply_focused: bool,
+    /// Selected index into [`Self::needs_you_queue`] for multi-blocked navigation.
+    pub banner_selected_index: usize,
+    /// Cached asynchronous Inspector data for the currently inspected session.
+    pub inspector_cache: Option<InspectorData>,
+    /// Searchable Agent History & Team Revive drawer state.
+    pub history: HistoryDrawerState,
 }
 
 impl Default for AppState {
@@ -198,18 +699,36 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Creates a new [`AppState`] initialized with the given [`WorkspaceLayout`].
-    pub fn new(mut layout: WorkspaceLayout) -> Self {
+    /// Creates a new [`AppState`] initialized with the given [`WorkspaceLayout`] and default registry.
+    pub fn new(layout: WorkspaceLayout) -> Self {
+        Self::with_registry(layout, AgentRegistry::load_default())
+    }
+
+    /// Creates a new [`AppState`] with an explicit [`AgentRegistry`] (ideal for deterministic tests).
+    pub fn with_registry(mut layout: WorkspaceLayout, registry: AgentRegistry) -> Self {
         layout.normalize();
         Self {
             sessions: Vec::new(),
             layout,
+            registry,
             daemon_connected: false,
             status_banner: None,
             new_session: NewSessionDraft::default(),
             quick_reply: String::new(),
             quick_reply_focused: false,
+            banner_reply_draft: String::new(),
+            banner_reply_focused: false,
+            banner_selected_index: 0,
+            inspector_cache: None,
+            history: HistoryDrawerState::default(),
         }
+    }
+
+    /// Clears focus from all overlay/inline text inputs so keystrokes return to the focused pane.
+    pub fn clear_text_focus(&mut self) {
+        self.quick_reply_focused = false;
+        self.banner_reply_focused = false;
+        self.history.search_focused = false;
     }
 
     /// Looks up a session by exact session ID string.
@@ -217,23 +736,459 @@ impl AppState {
         self.sessions.iter().find(|s| s.id.as_str() == id)
     }
 
-    /// Returns sessions matching the active [`SessionFilter`] in Attention Inbox urgency order.
+    /// Resolves brand icon & accent metadata for `session`.
+    pub fn agent_visual_for(&self, session: &SessionInfo) -> AgentVisual {
+        resolve_agent_visual(
+            &self.registry,
+            session.meta.agent_kind.as_ref(),
+            &session.command,
+        )
+    }
+
+    /// Resolves brand icon & accent metadata for a persisted [`SessionRecord`].
+    pub fn agent_visual_for_record(&self, record: &SessionRecord) -> AgentVisual {
+        resolve_agent_visual(
+            &self.registry,
+            record.meta.agent_kind.as_ref(),
+            &record.command,
+        )
+    }
+
+    /// Derives the top Team Tabs (`All` + each distinct active team sorted deterministically).
+    pub fn team_tabs(&self) -> Vec<TeamTabItem> {
+        let mut all_running = 0usize;
+        let mut all_needs_you = 0usize;
+        let mut by_team: BTreeMap<String, (String, usize, usize, usize)> = BTreeMap::new();
+
+        for session in &self.sessions {
+            let running = !session.process.is_exited();
+            let needs_you = running && session.status.state == AgentState::Blocked;
+            if running {
+                all_running += 1;
+            }
+            if needs_you {
+                all_needs_you += 1;
+            }
+
+            if let Some(ref tid) = session.meta.team_id {
+                let label = session
+                    .meta
+                    .team_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.history
+                            .teams
+                            .iter()
+                            .find(|t| t.team_id == *tid)
+                            .map(|t| t.name.clone())
+                    })
+                    .unwrap_or_else(|| tid.clone());
+                let entry = by_team
+                    .entry(tid.clone())
+                    .or_insert_with(|| (label, 0, 0, 0));
+                entry.1 += 1;
+                if running {
+                    entry.2 += 1;
+                }
+                if needs_you {
+                    entry.3 += 1;
+                }
+            }
+        }
+
+        let mut tabs = Vec::with_capacity(1 + by_team.len());
+        tabs.push(TeamTabItem {
+            team_id: None,
+            label: "All".to_owned(),
+            total_count: self.sessions.len(),
+            running_count: all_running,
+            needs_you_count: all_needs_you,
+        });
+
+        let mut team_tabs: Vec<TeamTabItem> = by_team
+            .into_iter()
+            .map(
+                |(team_id, (label, total_count, running_count, needs_you_count))| TeamTabItem {
+                    team_id: Some(team_id),
+                    label,
+                    total_count,
+                    running_count,
+                    needs_you_count,
+                },
+            )
+            .collect();
+        team_tabs.sort_by(|a, b| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+                .then_with(|| a.team_id.cmp(&b.team_id))
+        });
+
+        tabs.extend(team_tabs);
+        tabs
+    }
+
+    /// Returns sessions matching both the active Team Tab and [`SessionFilter`] in urgency order.
     pub fn filtered_sessions(&self) -> Vec<&SessionInfo> {
+        let active_team = self.layout.active_team_tab.as_deref();
         self.sessions
             .iter()
-            .filter(|session| match self.layout.filter {
-                SessionFilter::All => true,
-                SessionFilter::Attention => {
-                    !session.process.is_exited()
-                        && matches!(
-                            session.status.state,
-                            AgentState::Blocked | AgentState::Error
-                        )
+            .filter(|session| {
+                if let Some(team_tab) = active_team {
+                    let id_match = session.meta.team_id.as_deref() == Some(team_tab);
+                    let name_match = session.meta.team_name.as_deref() == Some(team_tab);
+                    if !id_match && !name_match {
+                        return false;
+                    }
                 }
-                SessionFilter::Running => !session.process.is_exited(),
-                SessionFilter::Exited => session.process.is_exited(),
+                match self.layout.filter {
+                    SessionFilter::All => true,
+                    SessionFilter::Attention => {
+                        !session.process.is_exited()
+                            && matches!(
+                                session.status.state,
+                                AgentState::Blocked | AgentState::Error
+                            )
+                    }
+                    SessionFilter::Running => !session.process.is_exited(),
+                    SessionFilter::Exited => session.process.is_exited(),
+                }
             })
             .collect()
+    }
+
+    /// Builds grouped Team Hierarchy sidebar sections (`LEAD` first, then indented workers)
+    /// followed by a `Solo` section for non-team sessions.
+    pub fn sidebar_sections(&self) -> Vec<SidebarSection> {
+        let visible = self.filtered_sessions();
+        let mut team_groups: BTreeMap<String, Vec<&SessionInfo>> = BTreeMap::new();
+        let mut solo_sessions: Vec<&SessionInfo> = Vec::new();
+
+        for session in visible {
+            if let Some(ref tid) = session.meta.team_id {
+                team_groups.entry(tid.clone()).or_default().push(session);
+            } else {
+                solo_sessions.push(session);
+            }
+        }
+
+        let mut sections: Vec<SidebarSection> = Vec::new();
+
+        for (team_id, members) in team_groups {
+            let team_record = self.history.teams.iter().find(|t| t.team_id == team_id);
+            let title = members
+                .iter()
+                .find_map(|s| {
+                    s.meta
+                        .team_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| team_record.map(|t| t.name.clone()))
+                .unwrap_or_else(|| team_id.clone());
+
+            let running_count = members.iter().filter(|s| !s.process.is_exited()).count();
+            let needs_you_count = members
+                .iter()
+                .filter(|s| !s.process.is_exited() && s.status.state == AgentState::Blocked)
+                .count();
+
+            let recorded_lead_id = team_record.and_then(|t| t.lead_session_id.as_ref());
+            let mut lead: Option<&SessionInfo> = None;
+            let mut workers: Vec<&SessionInfo> = Vec::new();
+
+            // First pass: identify Lead (prefer explicit TeamRole::Lead or recorded lead_session_id).
+            for s in &members {
+                let is_lead = (s.meta.role == TeamRole::Lead
+                    || recorded_lead_id.is_some_and(|lid| lid == &s.id))
+                    && lead.is_none();
+                if is_lead {
+                    lead = Some(*s);
+                } else {
+                    workers.push(*s);
+                }
+            }
+
+            // Build parent-child tree for workers (preserving urgency ordering among siblings).
+            let worker_ids: HashSet<&SessionId> = workers.iter().map(|w| &w.id).collect();
+            let mut children_by_parent: HashMap<&SessionId, Vec<&SessionInfo>> = HashMap::new();
+            let mut top_level_workers: Vec<&SessionInfo> = Vec::new();
+
+            for worker in &workers {
+                match worker.meta.parent_session_id.as_ref() {
+                    Some(parent_id)
+                        if worker_ids.contains(parent_id) && parent_id != &worker.id =>
+                    {
+                        children_by_parent
+                            .entry(parent_id)
+                            .or_default()
+                            .push(*worker);
+                    }
+                    _ => top_level_workers.push(*worker),
+                }
+            }
+
+            let mut rows = Vec::with_capacity(members.len());
+            if let Some(lead_session) = lead {
+                rows.push(SidebarMemberRow {
+                    session_id: lead_session.id.as_str().to_owned(),
+                    depth: 0,
+                    is_lead: true,
+                    is_worker: false,
+                });
+            }
+
+            let mut visited: HashSet<&SessionId> = HashSet::new();
+            fn visit<'a>(
+                member: &'a SessionInfo,
+                depth: usize,
+                children_by_parent: &HashMap<&'a SessionId, Vec<&'a SessionInfo>>,
+                visited: &mut HashSet<&'a SessionId>,
+                rows: &mut Vec<SidebarMemberRow>,
+            ) {
+                if !visited.insert(&member.id) {
+                    return;
+                }
+                rows.push(SidebarMemberRow {
+                    session_id: member.id.as_str().to_owned(),
+                    depth,
+                    is_lead: false,
+                    is_worker: true,
+                });
+                if let Some(children) = children_by_parent.get(&member.id) {
+                    for child in children {
+                        visit(child, depth + 1, children_by_parent, visited, rows);
+                    }
+                }
+            }
+
+            let base_worker_depth = usize::from(lead.is_some());
+            for worker in top_level_workers {
+                visit(
+                    worker,
+                    base_worker_depth,
+                    &children_by_parent,
+                    &mut visited,
+                    &mut rows,
+                );
+            }
+            for worker in workers {
+                if !visited.contains(&worker.id) {
+                    visit(
+                        worker,
+                        base_worker_depth,
+                        &children_by_parent,
+                        &mut visited,
+                        &mut rows,
+                    );
+                }
+            }
+
+            sections.push(SidebarSection {
+                team_id: Some(team_id),
+                title,
+                needs_you_count,
+                running_count,
+                rows,
+            });
+        }
+
+        // Prioritize teams that currently have `Needs You` members, then sort deterministically.
+        sections.sort_by(|a, b| {
+            let a_urgent = a.needs_you_count > 0;
+            let b_urgent = b.needs_you_count > 0;
+            b_urgent
+                .cmp(&a_urgent)
+                .then_with(|| b.needs_you_count.cmp(&a.needs_you_count))
+                .then_with(|| {
+                    a.title
+                        .to_ascii_lowercase()
+                        .cmp(&b.title.to_ascii_lowercase())
+                })
+                .then_with(|| a.team_id.cmp(&b.team_id))
+        });
+
+        if !solo_sessions.is_empty() {
+            let running_count = solo_sessions
+                .iter()
+                .filter(|s| !s.process.is_exited())
+                .count();
+            let needs_you_count = solo_sessions
+                .iter()
+                .filter(|s| !s.process.is_exited() && s.status.state == AgentState::Blocked)
+                .count();
+            let rows = solo_sessions
+                .into_iter()
+                .map(|s| SidebarMemberRow {
+                    session_id: s.id.as_str().to_owned(),
+                    depth: 0,
+                    is_lead: false,
+                    is_worker: false,
+                })
+                .collect();
+            sections.push(SidebarSection {
+                team_id: None,
+                title: "Solo".to_owned(),
+                needs_you_count,
+                running_count,
+                rows,
+            });
+        }
+
+        sections
+    }
+
+    /// Returns all running `Blocked` (`Needs You`) sessions sorted **oldest waiting first**.
+    pub fn needs_you_queue(&self) -> Vec<NeedsYouItem> {
+        let mut items: Vec<NeedsYouItem> = self
+            .sessions
+            .iter()
+            .filter(|s| !s.process.is_exited() && s.status.state == AgentState::Blocked)
+            .map(|s| {
+                let attention = s.status.attention.as_ref();
+                let since_ms = attention
+                    .map(|a| a.since_ms)
+                    .unwrap_or(s.status.updated_at_ms);
+                let reason = attention
+                    .and_then(|a| a.reason.clone())
+                    .or_else(|| s.status.message.clone())
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "Needs your input".to_owned());
+                let inferred = attention.is_some_and(|a| a.inferred);
+                let choices = attention.map(|a| a.choices.clone()).unwrap_or_default();
+                let display_name = s
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| s.id.as_str().chars().take(8).collect());
+                let team_name = s.meta.team_name.clone().or_else(|| {
+                    s.meta.team_id.as_ref().and_then(|tid| {
+                        self.history
+                            .teams
+                            .iter()
+                            .find(|t| &t.team_id == tid)
+                            .map(|t| t.name.clone())
+                    })
+                });
+                NeedsYouItem {
+                    session_id: s.id.as_str().to_owned(),
+                    display_name,
+                    team_id: s.meta.team_id.clone(),
+                    team_name,
+                    agent: self.agent_visual_for(s),
+                    reason,
+                    inferred,
+                    since_ms,
+                    choices,
+                }
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            a.since_ms
+                .cmp(&b.since_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        items
+    }
+
+    /// Returns the currently highlighted Needs You item from the banner queue, if any.
+    pub fn active_needs_you_item(&self) -> Option<NeedsYouItem> {
+        let queue = self.needs_you_queue();
+        if queue.is_empty() {
+            return None;
+        }
+        let idx = self.banner_selected_index.min(queue.len() - 1);
+        queue.into_iter().nth(idx)
+    }
+
+    /// Cycles the active item shown in the top Needs You Banner.
+    pub fn cycle_needs_you_selection(&mut self) {
+        let len = self.needs_you_queue().len();
+        if len == 0 {
+            self.banner_selected_index = 0;
+        } else {
+            self.banner_selected_index = (self.banner_selected_index + 1) % len;
+        }
+    }
+
+    /// Builds the Agent Inspector ViewModel for the currently active/focused session.
+    pub fn inspector_view_model(&self) -> Option<InspectorViewModel> {
+        let active_id = self.layout.active_session_id()?;
+        let session = self.session_by_id(active_id)?;
+        let cache = self
+            .inspector_cache
+            .as_ref()
+            .filter(|c| c.session_id == active_id);
+
+        let agent = self.agent_visual_for(session);
+        let agent_session_hash = session
+            .meta
+            .agent_session_hash
+            .clone()
+            .or_else(|| cache.and_then(|c| c.persisted_hash.clone()));
+
+        let resume_argv = self.registry.build_resume_command_for(
+            Some(&agent.kind),
+            &session.command,
+            agent_session_hash.as_deref(),
+        );
+        let adapter_supports_resume = self
+            .registry
+            .get(&agent.kind)
+            .is_some_and(|a| !a.resume_args.is_empty());
+        let has_native_resume = agent_session_hash
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|h| !h.is_empty())
+            && adapter_supports_resume;
+        let resume_command = format_command_for_copy(&resume_argv);
+
+        let team_name = session.meta.team_name.clone().or_else(|| {
+            session.meta.team_id.as_ref().and_then(|tid| {
+                self.history
+                    .teams
+                    .iter()
+                    .find(|t| &t.team_id == tid)
+                    .map(|t| t.name.clone())
+            })
+        });
+
+        let display_name = session
+            .name
+            .clone()
+            .unwrap_or_else(|| session.id.as_str().chars().take(8).collect());
+        let can_promote_lead =
+            session.meta.team_id.is_some() && session.meta.role != TeamRole::Lead;
+
+        Some(InspectorViewModel {
+            session_id: session.id.as_str().to_owned(),
+            display_name,
+            agent,
+            role: session.meta.role,
+            team_id: session.meta.team_id.clone(),
+            team_name,
+            parent_session_id: session
+                .meta
+                .parent_session_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            agent_session_hash,
+            resume_command,
+            has_native_resume,
+            cwd: session.cwd.clone(),
+            worktree_path: session.meta.worktree_path.clone(),
+            task_summary: session.meta.task_summary.clone(),
+            process_running: !session.process.is_exited(),
+            state: session.status.state,
+            git: cache.and_then(|c| c.git.clone()),
+            timeline: cache.map(|c| c.timeline.clone()).unwrap_or_default(),
+            can_promote_lead,
+        })
     }
 
     /// Computes live Attention Inbox summary counters across all tracked sessions.
@@ -273,6 +1228,15 @@ impl AppState {
             {
                 *slot = None;
                 cleared.push(idx);
+            }
+        }
+        if let Some(ref active_tab) = self.layout.active_team_tab {
+            let exists = self
+                .sessions
+                .iter()
+                .any(|s| s.meta.team_id.as_deref() == Some(active_tab.as_str()));
+            if !exists {
+                self.layout.active_team_tab = None;
             }
         }
         cleared
@@ -335,6 +1299,13 @@ impl AppState {
             DaemonEvent::SessionRemoved { session_id, .. } => {
                 self.sessions.retain(|s| &s.id != session_id);
                 cleared = self.layout.remove_session(session_id.as_str());
+                if self
+                    .inspector_cache
+                    .as_ref()
+                    .is_some_and(|c| c.session_id == session_id.as_str())
+                {
+                    self.inspector_cache = None;
+                }
             }
         }
         cleared
@@ -373,7 +1344,10 @@ pub fn compare_session_urgency(a: &SessionInfo, b: &SessionInfo) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use wells_protocol::{AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, SessionId};
+    use wells_core::SESSION_RECORD_SCHEMA_VERSION;
+    use wells_protocol::{
+        AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, SessionId, SessionMeta,
+    };
 
     use super::*;
 
@@ -408,13 +1382,80 @@ mod tests {
                 updated_at_ms,
                 attention: None,
             },
-            meta: wells_protocol::SessionMeta::default(),
+            meta: SessionMeta::default(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_team_session(
+        id: &str,
+        name: &str,
+        kind: AgentKind,
+        team_id: &str,
+        team_name: &str,
+        role: TeamRole,
+        parent: Option<&str>,
+        state: AgentState,
+        updated_at_ms: u64,
+    ) -> SessionInfo {
+        let mut s = mk_session(id, state, false, updated_at_ms, updated_at_ms);
+        s.name = Some(name.into());
+        s.command = vec![kind.as_str().to_owned()];
+        s.meta = SessionMeta {
+            agent_kind: Some(kind),
+            team_id: Some(team_id.into()),
+            team_name: Some(team_name.into()),
+            role,
+            parent_session_id: parent.map(SessionId::new),
+            agent_session_hash: None,
+            task_summary: None,
+            worktree_path: None,
+        };
+        s
+    }
+
+    #[test]
+    fn agent_visual_maps_all_8_builtin_kinds_and_custom() {
+        let registry = AgentRegistry::builtin();
+        let expected = [
+            (AgentKind::Agy, "◈", "agy", "AGY", 0x6366F1),
+            (AgentKind::Claude, "✦", "claude", "CLD", 0xD97757),
+            (AgentKind::Codex, "⌘", "codex", "CDX", 0x10A37F),
+            (AgentKind::Grok, "𝕏", "grok", "GRK", 0xE5E7EB),
+            (AgentKind::Gemini, "✧", "gemini", "GEM", 0x4285F4),
+            (AgentKind::Cursor, "▸", "cursor", "CUR", 0x38BDF8),
+            (AgentKind::Opencode, "⬡", "opencode", "OPC", 0xA855F7),
+            (AgentKind::Shell, "$", "shell", "SH", 0x94A3B8),
+        ];
+
+        for (kind, glyph, key, code, rgb_val) in expected {
+            let visual = resolve_agent_visual(&registry, Some(&kind), &[]);
+            assert_eq!(visual.kind, kind);
+            assert_eq!(visual.icon_glyph, glyph);
+            assert_eq!(visual.icon_key, key);
+            assert_eq!(visual.short_code, code);
+            assert_eq!(visual.accent_rgb, rgb_val);
+        }
+
+        // Custom unknown kind falls back gracefully.
+        let custom = resolve_agent_visual(&registry, Some(&AgentKind::Custom("aider".into())), &[]);
+        assert_eq!(custom.display_name, "aider");
+        assert_eq!(custom.short_code, "AID");
+        assert_eq!(custom.accent_rgb, DEFAULT_AGENT_ACCENT_RGB);
+
+        // Auto-detection from command when `agent_kind` is None.
+        let detected = resolve_agent_visual(&registry, None, &["codex".into(), "--full".into()]);
+        assert_eq!(detected.kind, AgentKind::Codex);
+        assert_eq!(detected.accent_rgb, 0x10A37F);
+
+        assert_eq!(parse_hex_rgb("#38BDF8"), Some(0x38BDF8));
+        assert_eq!(parse_hex_rgb("not-hex"), None);
     }
 
     #[test]
     fn attention_inbox_sorts_by_urgency_then_recency_then_id() {
-        let mut state = AppState::default();
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
         state.apply_sessions(vec![
             mk_session("s-exited", AgentState::Blocked, true, 900, 900),
             mk_session("s-idle", AgentState::Idle, false, 800, 800),
@@ -453,8 +1494,387 @@ mod tests {
     }
 
     #[test]
+    fn team_tabs_derivation_and_filtering() {
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
+        state.apply_sessions(vec![
+            mk_team_session(
+                "s-zeta-lead",
+                "zeta-lead",
+                AgentKind::Claude,
+                "t-zeta",
+                "Zeta",
+                TeamRole::Lead,
+                None,
+                AgentState::Working,
+                100,
+            ),
+            mk_team_session(
+                "s-alpha-lead",
+                "alpha-lead",
+                AgentKind::Agy,
+                "t-alpha",
+                "Alpha",
+                TeamRole::Lead,
+                None,
+                AgentState::Working,
+                200,
+            ),
+            mk_team_session(
+                "s-alpha-w1",
+                "alpha-w1",
+                AgentKind::Codex,
+                "t-alpha",
+                "Alpha",
+                TeamRole::Worker,
+                Some("s-alpha-lead"),
+                AgentState::Blocked,
+                300,
+            ),
+            mk_session("s-solo", AgentState::Idle, false, 50, 50),
+        ]);
+
+        let tabs = state.team_tabs();
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0].team_id, None);
+        assert_eq!(tabs[0].label, "All");
+        assert_eq!(tabs[0].total_count, 4);
+        assert_eq!(tabs[0].needs_you_count, 1);
+
+        // Teams sorted alphabetically by label.
+        assert_eq!(tabs[1].team_id.as_deref(), Some("t-alpha"));
+        assert_eq!(tabs[1].label, "Alpha");
+        assert_eq!(tabs[1].total_count, 2);
+        assert_eq!(tabs[1].needs_you_count, 1);
+
+        assert_eq!(tabs[2].team_id.as_deref(), Some("t-zeta"));
+        assert_eq!(tabs[2].label, "Zeta");
+        assert_eq!(tabs[2].total_count, 1);
+        assert_eq!(tabs[2].needs_you_count, 0);
+
+        // Filtering by active_team_tab narrows filtered_sessions().
+        state.layout.set_active_team_tab(Some("t-alpha".into()));
+        let alpha_ids: Vec<&str> = state
+            .filtered_sessions()
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(alpha_ids, vec!["s-alpha-w1", "s-alpha-lead"]);
+    }
+
+    #[test]
+    fn sidebar_sections_group_by_team_with_lead_first_nested_workers_and_solo() {
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
+        state.apply_sessions(vec![
+            mk_team_session(
+                "s-a-lead",
+                "a-lead",
+                AgentKind::Agy,
+                "t-a",
+                "Alpha",
+                TeamRole::Lead,
+                None,
+                AgentState::Working,
+                100,
+            ),
+            mk_team_session(
+                "s-b-lead",
+                "b-lead",
+                AgentKind::Claude,
+                "t-b",
+                "Beta",
+                TeamRole::Lead,
+                None,
+                AgentState::Working,
+                110,
+            ),
+            mk_team_session(
+                "s-b-w1",
+                "b-worker-1",
+                AgentKind::Codex,
+                "t-b",
+                "Beta",
+                TeamRole::Worker,
+                Some("s-b-lead"),
+                AgentState::Blocked,
+                200,
+            ),
+            mk_team_session(
+                "s-b-sub",
+                "b-subworker",
+                AgentKind::Gemini,
+                "t-b",
+                "Beta",
+                TeamRole::Worker,
+                Some("s-b-w1"),
+                AgentState::Working,
+                150,
+            ),
+            mk_session("s-solo-1", AgentState::Idle, false, 90, 90),
+        ]);
+
+        let sections = state.sidebar_sections();
+        assert_eq!(sections.len(), 3);
+
+        // Beta has a Blocked worker, so Beta surfaces before Alpha.
+        assert_eq!(sections[0].title, "Beta");
+        assert_eq!(sections[0].needs_you_count, 1);
+        assert_eq!(
+            sections[0]
+                .rows
+                .iter()
+                .map(|r| (r.session_id.as_str(), r.depth, r.is_lead))
+                .collect::<Vec<_>>(),
+            vec![
+                ("s-b-lead", 0, true),
+                ("s-b-w1", 1, false),
+                ("s-b-sub", 2, false),
+            ]
+        );
+
+        assert_eq!(sections[1].title, "Alpha");
+        assert_eq!(sections[1].rows.len(), 1);
+        assert!(sections[1].rows[0].is_lead);
+
+        assert_eq!(sections[2].team_id, None);
+        assert_eq!(sections[2].title, "Solo");
+        assert_eq!(sections[2].rows[0].session_id, "s-solo-1");
+        assert_eq!(sections[2].rows[0].depth, 0);
+    }
+
+    #[test]
+    fn needs_you_queue_sorts_oldest_waiting_first_with_choices_and_inferred_flag() {
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
+        let mut s_newer = mk_session("s-new", AgentState::Blocked, false, 5_000, 1_000);
+        s_newer.status.attention = Some(AttentionInfo {
+            reason: Some("Approve deploy?".into()),
+            choices: vec!["y".into(), "n".into()],
+            since_ms: 4_000,
+            inferred: false,
+        });
+
+        let mut s_older = mk_session("s-old", AgentState::Blocked, false, 6_000, 1_000);
+        s_older.status.attention = Some(AttentionInfo {
+            reason: Some("Continue? [Y/n]".into()),
+            choices: vec!["Y".into(), "n".into()],
+            since_ms: 2_000,
+            inferred: true,
+        });
+
+        let s_exited_blocked = mk_session("s-dead", AgentState::Blocked, true, 1_000, 500);
+        state.apply_sessions(vec![s_newer, s_older, s_exited_blocked]);
+
+        let queue = state.needs_you_queue();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].session_id, "s-old");
+        assert!(queue[0].inferred);
+        assert_eq!(queue[0].reason, "Continue? [Y/n]");
+        assert_eq!(queue[0].choices, vec!["Y", "n"]);
+
+        assert_eq!(queue[1].session_id, "s-new");
+        assert!(!queue[1].inferred);
+        assert_eq!(queue[1].choices, vec!["y", "n"]);
+
+        assert_eq!(
+            state.active_needs_you_item().map(|i| i.session_id),
+            Some("s-old".to_owned())
+        );
+        state.cycle_needs_you_selection();
+        assert_eq!(
+            state.active_needs_you_item().map(|i| i.session_id),
+            Some("s-new".to_owned())
+        );
+
+        assert_eq!(format_wait_duration(10_000, 25_000), "15s");
+        assert_eq!(format_wait_duration(10_000, 145_000), "2m 15s");
+        assert_eq!(format_wait_duration(0, 3_900_000), "1h 05m");
+    }
+
+    #[test]
+    fn inspector_view_model_synthesizes_native_resume_and_fallback() {
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
+        let mut with_hash = mk_team_session(
+            "s-claude",
+            "reviewer",
+            AgentKind::Claude,
+            "t-core",
+            "Core",
+            TeamRole::Worker,
+            Some("s-lead"),
+            AgentState::Working,
+            1_000,
+        );
+        with_hash.meta.agent_session_hash = Some("sess-abc-123".into());
+        with_hash.meta.worktree_path = Some("/repo/.worktrees/f20".into());
+
+        let without_hash = mk_session("s-shell", AgentState::Idle, false, 500, 500);
+
+        state.apply_sessions(vec![with_hash, without_hash]);
+        state.layout.assign_session("s-claude");
+        state.inspector_cache = Some(InspectorData {
+            session_id: "s-claude".into(),
+            git: Some(GitSummary {
+                branch: Some("feat/f20".into()),
+                dirty_count: 2,
+                short_status: " M src/ui.rs\n?? notes.txt".into(),
+                is_git_repo: true,
+            }),
+            timeline: vec![TimelineEntry {
+                timestamp_ms: 1_000,
+                label: "idle -> working".into(),
+                detail: Some("Running checks".into()),
+            }],
+            persisted_hash: None,
+        });
+
+        let vm = state.inspector_view_model().expect("inspector vm");
+        assert_eq!(vm.session_id, "s-claude");
+        assert_eq!(vm.agent.kind, AgentKind::Claude);
+        assert!(vm.has_native_resume);
+        assert_eq!(vm.resume_command, "claude --resume sess-abc-123");
+        assert!(vm.can_promote_lead);
+        assert_eq!(
+            vm.git.as_ref().and_then(|g| g.branch.as_deref()),
+            Some("feat/f20")
+        );
+        assert_eq!(vm.timeline.len(), 1);
+
+        // Without hash falls back to original command.
+        state.layout.assign_session("s-shell");
+        let vm2 = state.inspector_view_model().expect("shell inspector vm");
+        assert!(!vm2.has_native_resume);
+        assert_eq!(vm2.resume_command, "zsh");
+        assert!(!vm2.can_promote_lead);
+        assert!(vm2.git.is_none());
+    }
+
+    #[test]
+    fn history_drawer_filters_sessions_and_teams_deterministically() {
+        let registry = AgentRegistry::builtin();
+        let mut drawer = HistoryDrawerState::default();
+        drawer.open_drawer();
+        assert!(drawer.open);
+        assert!(drawer.search_focused);
+
+        let rec1 = SessionRecord {
+            schema_version: SESSION_RECORD_SCHEMA_VERSION,
+            id: SessionId::new("s-old"),
+            name: Some("api-worker".into()),
+            command: vec!["claude".into()],
+            cwd: "/workspace/api".into(),
+            daemon_pid: None,
+            created_at_ms: 100,
+            process: ProcessState::Exited {
+                exit_code: Some(0),
+                signal: None,
+                exited_at_ms: 200,
+            },
+            status: AgentStatus::default(),
+            meta: SessionMeta {
+                agent_kind: Some(AgentKind::Claude),
+                team_id: Some("t-1".into()),
+                team_name: Some("Backend".into()),
+                role: TeamRole::Worker,
+                agent_session_hash: Some("hash-111111".into()),
+                ..SessionMeta::default()
+            },
+            last_resume_command: Some(vec![
+                "claude".into(),
+                "--resume".into(),
+                "hash-111111".into(),
+            ]),
+            removed_at_ms: None,
+            events: Vec::new(),
+            dropped_events: 0,
+        };
+        let rec2 = SessionRecord {
+            schema_version: SESSION_RECORD_SCHEMA_VERSION,
+            id: SessionId::new("s-new"),
+            name: Some("ui-lead".into()),
+            command: vec!["codex".into()],
+            cwd: "/workspace/web".into(),
+            daemon_pid: None,
+            created_at_ms: 500,
+            process: ProcessState::Exited {
+                exit_code: Some(0),
+                signal: None,
+                exited_at_ms: 600,
+            },
+            status: AgentStatus::default(),
+            meta: SessionMeta {
+                agent_kind: Some(AgentKind::Codex),
+                team_id: Some("t-2".into()),
+                team_name: Some("Frontend".into()),
+                role: TeamRole::Lead,
+                ..SessionMeta::default()
+            },
+            last_resume_command: None,
+            removed_at_ms: None,
+            events: Vec::new(),
+            dropped_events: 0,
+        };
+
+        let team1 = TeamRecord {
+            schema_version: 1,
+            team_id: "t-1".into(),
+            name: "Backend".into(),
+            lead_session_id: None,
+            member_session_ids: vec![SessionId::new("s-old")],
+            cwd: "/workspace/api".into(),
+            created_at_ms: 100,
+            archived_at_ms: None,
+            notes: Some("API migration".into()),
+        };
+        let team2 = TeamRecord {
+            schema_version: 1,
+            team_id: "t-2".into(),
+            name: "Frontend".into(),
+            lead_session_id: Some(SessionId::new("s-new")),
+            member_session_ids: vec![SessionId::new("s-new")],
+            cwd: "/workspace/web".into(),
+            created_at_ms: 500,
+            archived_at_ms: None,
+            notes: None,
+        };
+
+        drawer.apply_loaded(vec![rec1, rec2], vec![team1, team2]);
+        // Newest-first order.
+        let all_ids: Vec<&str> = drawer
+            .filtered_sessions(&registry)
+            .into_iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(all_ids, vec!["s-new", "s-old"]);
+
+        drawer.push_str("hash-111");
+        let matched: Vec<&str> = drawer
+            .filtered_sessions(&registry)
+            .into_iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(matched, vec!["s-old"]);
+
+        drawer.clear_query();
+        drawer.push_str("migration");
+        let matched_teams: Vec<&str> = drawer
+            .filtered_teams()
+            .into_iter()
+            .map(|t| t.team_id.as_str())
+            .collect();
+        assert_eq!(matched_teams, vec!["t-1"]);
+
+        drawer.close();
+        assert!(!drawer.open);
+        assert!(!drawer.search_focused);
+    }
+
+    #[test]
     fn filter_tabs_select_expected_subsets() {
-        let mut state = AppState::default();
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
         state.apply_sessions(vec![
             mk_session("s-blocked", AgentState::Blocked, false, 10, 10),
             mk_session("s-error", AgentState::Error, false, 20, 20),
@@ -487,7 +1907,8 @@ mod tests {
 
     #[test]
     fn daemon_events_update_state_and_clear_removed_pane_bindings() {
-        let mut state = AppState::default();
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
         state.layout.split();
 
         let s1 = mk_session("s-1", AgentState::Idle, false, 100, 100);
@@ -581,12 +2002,14 @@ mod tests {
 
     #[test]
     fn live_pane_requires_the_wanted_session_id() {
-        let mut attached = [None, None];
-        let wanted = [Some("s-1".to_owned()), None];
+        let mut attached = [None, None, None, None];
+        let wanted = [Some("s-1".to_owned()), None, Some("s-3".to_owned()), None];
         assert!(!note_live_pane(&mut attached, &wanted, 0, "s-2"));
         assert_eq!(attached[0], None);
         assert!(note_live_pane(&mut attached, &wanted, 0, "s-1"));
         assert_eq!(attached[0].as_deref(), Some("s-1"));
         assert!(!note_live_pane(&mut attached, &wanted, 1, "s-1"));
+        assert!(note_live_pane(&mut attached, &wanted, 2, "s-3"));
+        assert_eq!(attached[2].as_deref(), Some("s-3"));
     }
 }
