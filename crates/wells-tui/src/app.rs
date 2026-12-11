@@ -14,9 +14,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{self, MissedTickBehavior};
-use wells_core::{CoreError, RuntimePaths, ensure_running};
+use wells_core::{CoreError, RuntimePaths, ensure_running, now_epoch_ms};
 
-use crate::driver::DashboardController;
+use crate::driver::{ControllerUpdate, DashboardController};
 use crate::state::Action;
 use crate::ui;
 
@@ -147,12 +147,12 @@ where
         }
 
         tokio::select! {
-            ev = controller.apply_next_event(), if events_open => {
-                match ev {
-                    Ok(Some(_)) => {
+            update = controller.next_update(events_open) => {
+                match update {
+                    Ok(ControllerUpdate::DaemonEvent(_)) | Ok(ControllerUpdate::BackgroundUpdated) => {
                         needs_redraw = true;
                     }
-                    Ok(None) => {
+                    Ok(ControllerUpdate::EventsClosed) => {
                         events_open = false;
                         needs_redraw = true;
                     }
@@ -171,11 +171,15 @@ where
                         }
                         Event::Key(key) => {
                             let prev_selected = controller.state().selected_id().cloned();
+                            let prev_inspector = controller.state().inspector_open();
                             let action = controller.state_mut().handle_key_event(key);
                             needs_redraw = true;
 
                             if controller.state().selected_id() != prev_selected.as_ref() {
                                 let _ = controller.refresh_selected_preview().await;
+                                controller.refresh_selected_inspector();
+                            } else if controller.state().inspector_open() && !prev_inspector {
+                                controller.refresh_selected_inspector();
                             }
 
                             match action {
@@ -224,10 +228,16 @@ where
                 }
             }
             _ = preview_tick.tick() => {
+                controller.state_mut().set_now_ms(now_epoch_ms());
                 if controller.state().daemon_connected()
                     && controller.state().selected_id().is_some()
                 {
                     let _ = controller.refresh_selected_preview().await;
+                    if controller.state().inspector_open() {
+                        controller.refresh_selected_inspector();
+                    }
+                    needs_redraw = true;
+                } else if !controller.state().needs_you_sessions().is_empty() {
                     needs_redraw = true;
                 }
             }

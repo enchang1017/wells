@@ -1,7 +1,7 @@
 # F19 — `wells-tui` Upgrade: Team Tree Dashboard, Agent Panel, Quick Reply & History
 
 - **Phase**: Phase 4 (Agent-Native & Teams)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F16, F18
 - **Crates**: `crates/wells-tui`
 - **ADR**: [ADR-0012](../docs/adr/ADR-0012-agent-dashboard-panel-history-ui.md)
@@ -32,5 +32,5 @@ Upgrade `wells-tui` (`wells ui`) from a flat session list into an operator-grade
   - Live `TestSandbox` daemon sync: spawn a team (`lead` + `worker`), trigger `Needs You`, submit Quick Reply through TUI driver/backend, and revive an exited session from history.
 
 ## Definition of Done
-- [ ] Team Tree, Agent Badges, Needs You Quick Reply, Agent Panel, and History Revive overlay implemented in `wells-tui`.
-- [ ] Unit and integration tests pass via `./scripts/verify.sh`.
+- [x] Team Tree, Agent Badges, Needs You Quick Reply, Agent Panel, and History Revive overlay implemented in `wells-tui`.
+- [x] Unit and integration tests pass via `./scripts/verify.sh`.
