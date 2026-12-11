@@ -406,6 +406,7 @@ mod tests {
                 app: Some("claude".into()),
                 message: Some(format!("msg-{id}")),
                 updated_at_ms,
+                attention: None,
             },
             meta: wells_protocol::SessionMeta::default(),
         }
@@ -514,6 +515,7 @@ mod tests {
                 app: Some("claude".into()),
                 message: Some("Approve?".into()),
                 updated_at_ms: 200,
+                attention: None,
             },
             timestamp_ms: 200,
         });

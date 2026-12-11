@@ -448,12 +448,14 @@ mod tests {
                 app: app.map(str::to_owned),
                 message: None,
                 updated_at_ms: 100,
+                attention: None,
             },
             current: AgentStatus {
                 state: curr,
                 app: app.map(str::to_owned),
                 message: message.map(str::to_owned),
                 updated_at_ms: 200,
+                attention: None,
             },
             timestamp_ms: 200,
         }

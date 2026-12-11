@@ -182,6 +182,23 @@ impl<'de> Deserialize<'de> for AgentState {
     }
 }
 
+/// Structured human-attention metadata attached to an [`AgentStatus`] when a session
+/// requires user input or approval (either reported explicitly or inferred by the stuck detector).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionInfo {
+    /// Optional human-readable reason describing what action is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional suggested quick-reply choices (e.g., `["y", "n"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// UNIX epoch timestamp in milliseconds when attention was first requested.
+    pub since_ms: u64,
+    /// `true` when attention was inferred by the daemon stuck detector rather than explicitly reported.
+    #[serde(default)]
+    pub inferred: bool,
+}
+
 /// Full semantic agent status snapshot stored on a session.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentStatus {
@@ -195,6 +212,9 @@ pub struct AgentStatus {
     pub message: Option<String>,
     /// UNIX epoch timestamp in milliseconds when status was last updated.
     pub updated_at_ms: u64,
+    /// Optional structured attention metadata when the session needs human action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionInfo>,
 }
 
 /// Error returned when parsing an invalid [`WaitCondition`] string.
@@ -561,6 +581,12 @@ mod tests {
             app: Some("claude".into()),
             message: Some("Approve?".into()),
             updated_at_ms: 1000,
+            attention: Some(AttentionInfo {
+                reason: Some("Approve?".into()),
+                choices: vec!["y".into(), "n".into()],
+                since_ms: 1000,
+                inferred: false,
+            }),
         };
         assert!(WaitCondition::Blocked.matches(&running, &blocked_status));
         assert!(!WaitCondition::Done.matches(&running, &blocked_status));
@@ -591,6 +617,7 @@ mod tests {
                 app: Some("claude".into()),
                 message: Some("Editing files".into()),
                 updated_at_ms: 1_700_000_001_000,
+                attention: None,
             },
             meta: SessionMeta {
                 agent_kind: Some(AgentKind::Claude),
@@ -697,5 +724,55 @@ mod tests {
             serde_json::from_value(legacy_json).expect("legacy SessionInfo must deserialize");
         assert_eq!(legacy.meta, SessionMeta::default());
         assert_eq!(legacy.meta.role, TeamRole::Solo);
+        assert_eq!(legacy.status.attention, None);
+    }
+
+    #[test]
+    fn attention_info_serde_round_trip_and_backwards_compat() {
+        // Legacy AgentStatus without `attention` deserializes cleanly with `attention: None`.
+        let legacy_status: AgentStatus = serde_json::from_value(serde_json::json!({
+            "state": "blocked",
+            "app": "claude",
+            "message": "Approve?",
+            "updated_at_ms": 12345
+        }))
+        .expect("legacy AgentStatus without attention");
+        assert_eq!(legacy_status.state, AgentState::Blocked);
+        assert_eq!(legacy_status.attention, None);
+
+        // `attention: None` is omitted during serialization.
+        let encoded_none = serde_json::to_string(&legacy_status).expect("serialize without attn");
+        assert!(!encoded_none.contains("attention"));
+
+        // Minimal AttentionInfo (only since_ms) defaults reason=None, choices=[], inferred=false.
+        let minimal: AttentionInfo = serde_json::from_value(serde_json::json!({
+            "since_ms": 9999
+        }))
+        .expect("minimal AttentionInfo");
+        assert_eq!(minimal.reason, None);
+        assert!(minimal.choices.is_empty());
+        assert_eq!(minimal.since_ms, 9999);
+        assert!(!minimal.inferred);
+        let encoded_min = serde_json::to_string(&minimal).expect("serialize minimal");
+        assert!(!encoded_min.contains("reason"));
+        assert!(!encoded_min.contains("choices"));
+
+        // Full AttentionInfo with choices and inferred=true round-trips faithfully.
+        let full = AgentStatus {
+            state: AgentState::Blocked,
+            app: Some("codex".into()),
+            message: Some("Proceed with migration? [y/N]".into()),
+            updated_at_ms: 55_000,
+            attention: Some(AttentionInfo {
+                reason: Some("Proceed with migration? [y/N]".into()),
+                choices: vec!["y".into(), "n".into()],
+                since_ms: 50_000,
+                inferred: true,
+            }),
+        };
+        let encoded = serde_json::to_string(&full).expect("serialize full AgentStatus");
+        let decoded: AgentStatus =
+            serde_json::from_str(&encoded).expect("deserialize full AgentStatus");
+        assert_eq!(decoded, full);
     }
 }

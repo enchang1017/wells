@@ -965,6 +965,7 @@ mod tests {
                 app: None,
                 message: None,
                 updated_at_ms: 10,
+                attention: None,
             },
             meta: SessionMeta {
                 agent_kind: Some(AgentKind::Claude),

@@ -20,6 +20,7 @@ fn info(id: &str, name: Option<&str>, created_at_ms: u64) -> SessionInfo {
             app: None,
             message: None,
             updated_at_ms: created_at_ms,
+            attention: None,
         },
         meta: SessionMeta::default(),
     }
@@ -31,6 +32,7 @@ fn status(state: AgentState, app: Option<&str>, message: Option<&str>, at: u64) 
         app: app.map(str::to_owned),
         message: message.map(str::to_owned),
         updated_at_ms: at,
+        attention: None,
     }
 }
 

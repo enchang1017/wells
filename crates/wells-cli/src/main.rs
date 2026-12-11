@@ -1,4 +1,5 @@
 mod attach;
+mod attention;
 mod hooks;
 mod launchd;
 mod logs;
@@ -213,6 +214,38 @@ enum Commands {
         /// Optional short summary of the current task.
         #[arg(long, value_name = "SUMMARY")]
         task: Option<String>,
+
+        /// Optional suggested quick-reply choice (repeatable, e.g. --choice y --choice n).
+        #[arg(long = "choice", value_name = "OPT")]
+        choices: Vec<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List live sessions waiting for human input or approval, sorted oldest-first.
+    Attention {
+        /// Filter attention items to a specific team ID or team name.
+        #[arg(long, value_name = "TEAM")]
+        team: Option<String>,
+
+        /// Output machine-readable JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send a quick reply to a blocked session and transition its state back to working.
+    Reply {
+        /// Session name, exact ID, or unique ID prefix (optionally prefixed with `<machine>:`).
+        target: String,
+
+        /// Reply text to send to the session's PTY stdin.
+        text: String,
+
+        /// Do not append a carriage return (\r) after TEXT.
+        #[arg(long)]
+        no_enter: bool,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -634,6 +667,7 @@ fn main() -> ExitCode {
             message,
             session_hash,
             task,
+            choices,
             json,
         }) => {
             let env_session_id = std::env::var("WELLS_SESSION_ID").ok();
@@ -653,11 +687,31 @@ fn main() -> ExitCode {
                     message,
                     session_hash,
                     task,
+                    choices,
                     json,
                 )
                 .await
             })
         }
+        Some(Commands::Attention { team, json }) => {
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                attention::handle_attention(paths, team, json).await
+            })
+        }
+        Some(Commands::Reply {
+            target,
+            text,
+            no_enter,
+            json,
+        }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                attention::handle_reply(resolved.paths, resolved.session, text, no_enter, json)
+                    .await
+            },
+        ),
         Some(Commands::Events { target, json }) => {
             run_client_command(cli.socket, autostart, move |paths| async move {
                 handle_events(paths, target, json).await
@@ -1194,6 +1248,7 @@ async fn handle_report(
     message: Option<String>,
     session_hash: Option<String>,
     task_summary: Option<String>,
+    choices: Vec<String>,
     as_json: bool,
 ) -> ExitCode {
     let mut client = match DaemonClient::connect(&paths.socket_path).await {
@@ -1212,6 +1267,7 @@ async fn handle_report(
             message,
             session_hash,
             task_summary,
+            choices,
         })
         .await
     {
@@ -2494,6 +2550,7 @@ mod tests {
                 app: None,
                 message: None,
                 updated_at_ms: 1_700_000_000_000,
+                attention: None,
             },
             meta: wells_protocol::SessionMeta::default(),
         }];
@@ -2625,12 +2682,14 @@ mod tests {
                     app: Some("claude".to_owned()),
                     message: None,
                     updated_at_ms: 100,
+                    attention: None,
                 },
                 current: AgentStatus {
                     state: AgentState::Blocked,
                     app: Some("claude".to_owned()),
                     message: Some("Approve?".to_owned()),
                     updated_at_ms: 200,
+                    attention: None,
                 },
                 timestamp_ms: 200,
             },
@@ -2962,6 +3021,55 @@ mod tests {
             Some(Commands::Agents {
                 action: AgentsCommand::Ls { json: true }
             })
+        ));
+    }
+
+    #[test]
+    fn parses_report_choices_attention_and_reply_subcommands() {
+        let report = Cli::try_parse_from([
+            "wells",
+            "report",
+            "--target",
+            "w1",
+            "--state",
+            "needs_you",
+            "--message",
+            "Approve deploy?",
+            "--choice",
+            "y",
+            "--choice",
+            "n",
+        ])
+        .expect("parse report with choices");
+        assert!(matches!(
+            report.command,
+            Some(Commands::Report {
+                state: AgentState::Blocked,
+                ref choices,
+                ..
+            }) if choices == &vec!["y".to_owned(), "n".to_owned()]
+        ));
+
+        let attn = Cli::try_parse_from(["wells", "attention", "--team", "alpha", "--json"])
+            .expect("parse attention");
+        assert!(matches!(
+            attn.command,
+            Some(Commands::Attention {
+                team: Some(ref team),
+                json: true,
+            }) if team == "alpha"
+        ));
+
+        let reply = Cli::try_parse_from(["wells", "reply", "w1", "y", "--no-enter", "--json"])
+            .expect("parse reply");
+        assert!(matches!(
+            reply.command,
+            Some(Commands::Reply {
+                ref target,
+                ref text,
+                no_enter: true,
+                json: true,
+            }) if target == "w1" && text == "y"
         ));
     }
 

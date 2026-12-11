@@ -49,7 +49,7 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 16 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 17 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     json!({
@@ -303,7 +303,8 @@ pub fn openrpc_schema() -> Value {
                     param("app", false, "Optional reporting app name (e.g., claude).", json!({ "type": "string" })),
                     param("message", false, "Optional human-readable status message.", json!({ "type": "string" })),
                     param("session_hash", false, "Optional vendor-native session/conversation hash to bind.", json!({ "type": "string" })),
-                    param("task_summary", false, "Optional short summary of the current task.", json!({ "type": "string" }))
+                    param("task_summary", false, "Optional short summary of the current task.", json!({ "type": "string" })),
+                    param("choices", false, "Optional suggested quick-reply choices (e.g., [\"y\", \"n\"]).", json!({ "type": "array", "items": { "type": "string" } }))
                 ]),
                 result_name: "reportResult",
                 result_desc: "Updated AgentStatus for the session.",
@@ -320,6 +321,33 @@ pub fn openrpc_schema() -> Value {
                     error_ref("SessionNotFound"),
                     error_ref("AmbiguousTarget"),
                     error_ref("InvalidState")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_QUICK_REPLY,
+                summary: "Send a quick reply and clear attention state",
+                description: "Writes reply text (with optional trailing CR) to a running session's PTY stdin, clears any active attention state, and transitions semantic status back to working.",
+                params: json!([
+                    param("target", true, "Session name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("text", true, "UTF-8 reply text to write to PTY stdin.", json!({ "type": "string" })),
+                    param("no_enter", false, "Suppress appending CR after text.", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "quickReplyResult",
+                result_desc: "Bytes written and resulting AgentStatus for the session.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "bytes_written", "status"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "bytes_written": { "type": "integer", "minimum": 0 },
+                        "status": { "$ref": "#/components/schemas/AgentStatus" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("SessionAlreadyExited")
                 ]),
             }),
             rpc_method(MethodSpec {
@@ -529,6 +557,16 @@ pub fn openrpc_schema() -> Value {
                     "type": "string",
                     "enum": ["idle", "working", "blocked", "done", "error", "exited"]
                 },
+                "AttentionInfo": {
+                    "type": "object",
+                    "required": ["since_ms"],
+                    "properties": {
+                        "reason": { "type": "string" },
+                        "choices": { "type": "array", "items": { "type": "string" } },
+                        "since_ms": { "type": "integer", "minimum": 0 },
+                        "inferred": { "type": "boolean", "default": false }
+                    }
+                },
                 "AgentStatus": {
                     "type": "object",
                     "required": ["state", "updated_at_ms"],
@@ -536,7 +574,8 @@ pub fn openrpc_schema() -> Value {
                         "state": { "$ref": "#/components/schemas/AgentState" },
                         "app": { "type": "string" },
                         "message": { "type": "string" },
-                        "updated_at_ms": { "type": "integer", "minimum": 0 }
+                        "updated_at_ms": { "type": "integer", "minimum": 0 },
+                        "attention": { "$ref": "#/components/schemas/AttentionInfo" }
                     }
                 },
                 "ProcessState": {

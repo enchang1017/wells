@@ -628,6 +628,7 @@ mod tests {
                 app: app.map(str::to_owned),
                 message: message.map(str::to_owned),
                 updated_at_ms: 200,
+                attention: None,
             },
             meta: wells_protocol::SessionMeta::default(),
         }

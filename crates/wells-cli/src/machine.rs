@@ -739,6 +739,7 @@ mod tests {
                         app: Some("claude".to_owned()),
                         message: None,
                         updated_at_ms: 1,
+                        attention: None,
                     },
                     meta: SessionMeta {
                         agent_kind: Some(wells_protocol::AgentKind::Claude),
@@ -764,6 +765,7 @@ mod tests {
                         app: Some("codex".to_owned()),
                         message: Some("approve".to_owned()),
                         updated_at_ms: 2,
+                        attention: None,
                     },
                     meta: SessionMeta {
                         agent_kind: Some(wells_protocol::AgentKind::Codex),

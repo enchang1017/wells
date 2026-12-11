@@ -19,12 +19,12 @@ use wells_protocol::{
     ServerShutdownParams, ServerShutdownResult, ServerStatusParams, ServerStatusResult,
     SessionAttachParams, SessionAttachResult, SessionGetParams, SessionGetResult, SessionId,
     SessionInputNotification, SessionKillParams, SessionKillResult, SessionListParams,
-    SessionListResult, SessionOutputNotification, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
-    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
-    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, decode_ndjson_line,
-    encode_ndjson_line, method, notification,
+    SessionListResult, SessionOutputNotification, SessionQuickReplyParams, SessionQuickReplyResult,
+    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
+    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
+    SessionSendParams, SessionSendResult, SessionSnapshotNotification, SessionSpawnParams,
+    SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
+    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::error::CoreError;
@@ -245,6 +245,14 @@ impl DaemonClient {
         params: &SessionReportParams,
     ) -> Result<SessionReportResult, CoreError> {
         self.call(method::SESSION_REPORT, params).await
+    }
+
+    /// Invokes `session.quick_reply`.
+    pub async fn quick_reply(
+        &mut self,
+        params: SessionQuickReplyParams,
+    ) -> Result<SessionQuickReplyResult, CoreError> {
+        self.call(method::SESSION_QUICK_REPLY, &params).await
     }
 
     /// Invokes `session.update_meta`.

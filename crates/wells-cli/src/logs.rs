@@ -319,6 +319,7 @@ mod tests {
                 app: Some("claude".into()),
                 message: Some("Approve?".into()),
                 updated_at_ms: 3_000,
+                attention: None,
             },
             meta: SessionMeta::default(),
             last_resume_command: None,
