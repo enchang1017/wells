@@ -30,7 +30,7 @@
 | **F16** | Cross-Agent Team Engine, History & Fast Revive | Phase 4 (Agent-Native) | F15 | `done` | [F16-cross-agent-teams-and-revive.md](./F16-cross-agent-teams-and-revive.md) |
 | **F17** | Agent-Native `wells skill` CLI & Multi-Agent Hooks | Phase 4 (Agent-Native) | F15, F16 | `done` | [F17-skills-cli-and-multi-agent-hooks.md](./F17-skills-cli-and-multi-agent-hooks.md) |
 | **F18** | Enhanced `Needs You` Queue, Quick Reply & Stuck Detection | Phase 4 (Agent-Native) | F15, F16 | `done` | [F18-needs-you-and-stuck-detection.md](./F18-needs-you-and-stuck-detection.md) |
-| **F19** | `wells-tui` Upgrade: Team Tree Dashboard, Agent Panel & History | Phase 4 (Agent-Native) | F16, F18 | `todo` | [F19-tui-team-dashboard-and-panel.md](./F19-tui-team-dashboard-and-panel.md) |
+| **F19** | `wells-tui` Upgrade: Team Tree Dashboard, Agent Panel & History | Phase 4 (Agent-Native) | F16, F18 | `done` | [F19-tui-team-dashboard-and-panel.md](./F19-tui-team-dashboard-and-panel.md) |
 | **F20** | `wells-app` (GPUI) Upgrade: Agent Icons, Team Tabs/Grid & History | Phase 4 (Agent-Native) | F16, F18 | `todo` | [F20-gpui-agent-dashboard-and-history.md](./F20-gpui-agent-dashboard-and-history.md) |
 
 ---
