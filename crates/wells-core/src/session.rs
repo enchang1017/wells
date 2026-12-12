@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -47,15 +46,9 @@ pub const DEFAULT_WAIT_CONDITIONS: [WaitCondition; 4] = [
     WaitCondition::Exited,
 ];
 
-fn foreground_process_group(fd: i32) -> Option<i32> {
-    let pgid = unsafe { libc::tcgetpgrp(fd) };
-    (pgid > 0).then_some(pgid)
-}
-
 fn process_group_agent(pgid: i32) -> Option<AgentKind> {
     static REGISTRY: std::sync::OnceLock<AgentRegistry> = std::sync::OnceLock::new();
-    let registry = REGISTRY.get_or_init(AgentRegistry::builtin);
-    let mut matched = None;
+    let registry = REGISTRY.get_or_init(AgentRegistry::load_default);
     let mut pids = [0_i32; 256];
     let bytes = unsafe {
         libc::proc_listpids(
@@ -68,6 +61,7 @@ fn process_group_agent(pgid: i32) -> Option<AgentKind> {
     if bytes <= 0 || bytes as usize >= std::mem::size_of_val(&pids) {
         return None;
     }
+    let mut executables = Vec::new();
     for pid in pids[..bytes as usize / std::mem::size_of::<i32>()]
         .iter()
         .copied()
@@ -90,19 +84,22 @@ fn process_group_agent(pgid: i32) -> Option<AgentKind> {
         let path_len =
             unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
         if path_len <= 0 || path_len as usize >= path.len() {
-            return None;
+            continue;
         }
         let executable = unsafe { std::ffi::CStr::from_ptr(path.as_ptr()) }.to_string_lossy();
-        let name = std::path::Path::new(executable.as_ref())
-            .file_name()?
-            .to_string_lossy();
-        let kind = registry
-            .list()
-            .iter()
-            .filter(|adapter| adapter.kind != AgentKind::Shell)
-            .find(|adapter| adapter.matches_binary(&name))
-            .map(|adapter| adapter.kind.clone());
-        let kind = kind?;
+        executables.push(PathBuf::from(executable.as_ref()));
+    }
+    classify_process_group(&executables, registry)
+}
+
+fn classify_process_group(executables: &[PathBuf], registry: &AgentRegistry) -> Option<AgentKind> {
+    let mut matched = None;
+    for executable in executables {
+        let Some(kind) = detect_agent_executable(executable, registry) else {
+            // Shells, wrappers, and unrelated helpers may share a process group. They should not
+            // hide a recognized agent that appears later in the bounded PID scan.
+            continue;
+        };
         if matched.as_ref().is_some_and(|prior| prior != &kind) {
             return None;
         }
@@ -111,13 +108,71 @@ fn process_group_agent(pgid: i32) -> Option<AgentKind> {
     matched
 }
 
+fn detect_agent_executable(executable: &Path, registry: &AgentRegistry) -> Option<AgentKind> {
+    let basename = executable.file_name()?.to_string_lossy();
+    for adapter in registry
+        .list()
+        .iter()
+        .filter(|adapter| adapter.kind != AgentKind::Shell)
+    {
+        let matches_registered_path = std::iter::once(&adapter.cli_binary)
+            .chain(adapter.detect_binaries.iter())
+            .any(|binary| {
+                let registered = Path::new(binary);
+                (registered.is_absolute() || registered.components().count() > 1)
+                    && registered == executable
+            });
+        if matches_registered_path || adapter.matches_binary(&basename) {
+            return Some(adapter.kind.clone());
+        }
+    }
+    if is_managed_claude_version(executable)
+        && registry
+            .list()
+            .iter()
+            .any(|adapter| adapter.kind == AgentKind::Claude)
+    {
+        return Some(AgentKind::Claude);
+    }
+    None
+}
+
+fn is_managed_claude_version(path: &Path) -> bool {
+    let Some(version) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    path.parent().is_some_and(|parent| {
+        parent.ends_with(".local/share/claude/versions") && is_numeric_release_version(version)
+    })
+}
+
+fn is_numeric_release_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && [major, minor, patch].iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && (*part == "0" || !part.starts_with('0'))
+        })
+}
+
 #[cfg(test)]
 mod foreground_tests {
     use super::*;
+    use crate::adapters::AgentAdapterOverride;
 
     #[test]
     fn foreground_pgid_validation_and_adapter_resolution_are_conservative() {
-        assert_eq!(foreground_process_group(-1), None);
+        assert_eq!(process_group_agent(-1), None);
         assert_eq!(
             AgentRegistry::builtin().detect_from_command(&["claude".into()]),
             AgentKind::Claude
@@ -131,6 +186,95 @@ mod foreground_tests {
     #[test]
     fn process_group_without_agent_returns_unknown() {
         assert_eq!(process_group_agent(i32::MAX), None);
+    }
+
+    #[test]
+    fn process_group_ignores_unknown_helpers_and_rejects_multiple_agents() {
+        let registry = AgentRegistry::builtin();
+        assert_eq!(
+            classify_process_group(
+                &[
+                    PathBuf::from("/usr/bin/unknown-wrapper"),
+                    PathBuf::from("/usr/local/bin/claude"),
+                ],
+                &registry,
+            ),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(
+            classify_process_group(
+                &[
+                    PathBuf::from("/usr/local/bin/claude"),
+                    PathBuf::from("/usr/local/bin/codex"),
+                ],
+                &registry,
+            ),
+            None,
+            "multiple distinct agents in one observed group are ambiguous"
+        );
+        assert_eq!(
+            classify_process_group(
+                &[
+                    PathBuf::from("/usr/local/bin/claude"),
+                    PathBuf::from("/opt/tools/claude-code"),
+                ],
+                &registry,
+            ),
+            Some(AgentKind::Claude),
+            "multiple processes for the same registered agent remain unambiguous"
+        );
+    }
+
+    #[test]
+    fn claude_managed_version_paths_are_strict_and_support_prior_versions() {
+        let registry = AgentRegistry::builtin();
+        for version in ["2.1.345", "1.0.0"] {
+            let path = PathBuf::from(format!(
+                "/Users/test/.local/share/claude/versions/{version}"
+            ));
+            assert_eq!(
+                detect_agent_executable(&path, &registry),
+                Some(AgentKind::Claude)
+            );
+        }
+        for path in [
+            "/Users/test/.local/share/claude/versions/not-a-version",
+            "/Users/test/.local/share/claude/versions/2.1.345-rc.2",
+            "/Users/test/.local/share/claude/versions/02.1.345",
+            "/tmp/claude/versions/2.1.345",
+            "/opt/claude-2.1.345",
+        ] {
+            assert_eq!(
+                detect_agent_executable(Path::new(path), &registry),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicitly_registered_binary_paths_match_exactly() {
+        let registered = PathBuf::from("/opt/custom/agent-runner");
+        let mut registry = AgentRegistry::builtin();
+        registry.apply_overrides(vec![AgentAdapterOverride {
+            kind: AgentKind::Claude,
+            display_name: None,
+            cli_binary: Some(registered.to_string_lossy().into_owned()),
+            icon_glyph: None,
+            icon_key: None,
+            accent_hex: None,
+            resume_args: None,
+            detect_binaries: Some(vec!["claude".into()]),
+        }]);
+        assert_eq!(
+            detect_agent_executable(&registered, &registry),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(
+            detect_agent_executable(Path::new("/tmp/agent-runner"), &registry),
+            None,
+            "matching filename alone is not enough for explicitly registered paths"
+        );
     }
 }
 
@@ -222,15 +366,10 @@ struct SessionEntry {
 
 impl SessionEntry {
     fn observe_foreground_agent(&self) -> Option<AgentKind> {
-        let pty = self.pty.try_lock().ok()?;
-        let source_fd = pty.as_ref()?.master.as_raw_fd()?;
-        let fd = unsafe { libc::dup(source_fd) };
-        if fd < 0 {
-            return None;
-        }
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        drop(pty);
-        let foreground_pgid = foreground_process_group(fd.as_raw_fd())?;
+        let foreground_pgid = {
+            let pty = self.pty.try_lock().ok()?;
+            pty.as_ref()?.master.process_group_leader()?
+        };
         process_group_agent(foreground_pgid)
     }
 
