@@ -790,6 +790,26 @@ impl WellsAppView {
                     self.spawning_panes.remove(&pane_id);
                     self.state.status_banner = Some(message);
                 }
+                BackendEvent::SessionAdopted(session) => {
+                    self.state.upsert_session((*session).clone());
+                    self.adoption_succeeded(&session);
+                    if self.state.layout.inspector_open
+                        && self
+                            .state
+                            .layout
+                            .active_session_id()
+                            .is_some_and(|id| id == session.id.as_str())
+                    {
+                        self.request_inspector_refresh(true);
+                    }
+                }
+                BackendEvent::AdoptSessionFailed {
+                    session_id,
+                    message,
+                } => {
+                    self.adoption_failed(&session_id, &message);
+                    self.state.status_banner = Some(message.clone());
+                }
                 BackendEvent::HistoryLoaded { sessions, teams } => {
                     self.state.history.apply_loaded(sessions, teams);
                 }
@@ -2816,6 +2836,8 @@ impl WellsAppView {
         let promote_team_id = vm.team_id.clone();
         let promote_target = vm.session_id.clone();
         let running = vm.process_running;
+        let adopt_session_id = vm.session_id.clone();
+        let adopt_cwd = vm.cwd.clone();
 
         let role_label = match vm.role {
             TeamRole::Lead => "LEAD",
@@ -3135,6 +3157,31 @@ impl WellsAppView {
                             }))
                             .child("Revive"),
                     )
+                    .when(vm.team_id.is_none() && running, |row| {
+                        let session_id = adopt_session_id.clone();
+                        let cwd = adopt_cwd.clone();
+                        row.child(
+                            div()
+                                .id("inspector-adopt-team-btn")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(0x66D6FF22))
+                                .border_1()
+                                .border_color(rgb(COLOR_ACCENT_SKY))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(COLOR_ACCENT_SKY))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.focus_handle.focus(window, cx);
+                                    view.open_adopt_launcher(session_id.clone(), cwd.clone());
+                                    cx.notify();
+                                }))
+                                .child("Add to Team"),
+                        )
+                    })
                     .when(vm.can_promote_lead, |row| {
                         let tid = promote_team_id.clone().unwrap_or_default();
                         let target = promote_target.clone();

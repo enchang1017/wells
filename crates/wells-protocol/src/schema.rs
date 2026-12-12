@@ -49,7 +49,7 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 17 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 18 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     json!({
@@ -379,6 +379,28 @@ pub fn openrpc_schema() -> Value {
                     error_ref("SessionNotFound"),
                     error_ref("AmbiguousTarget")
                 ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_ADOPT,
+                summary: "Adopt a live standalone session into a team",
+                description: "Atomically adds an exact live standalone session ID to an existing team or creates a team with that session as lead, preserving the running PTY.",
+                params: json!([
+                    param("session_id", true, "Exact stable ID of the live standalone session.", json!({ "$ref": "#/components/schemas/SessionId" })),
+                    param("team", true, "Exact team ID when create_team is false; otherwise the new team name.", json!({ "type": "string" })),
+                    param("create_team", false, "Create a new team with the adopted session as lead (default false).", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "adoptResult",
+                result_desc: "Updated session and team identity.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session", "team_id", "team_name"],
+                    "properties": {
+                        "session": { "$ref": "#/components/schemas/SessionInfo" },
+                        "team_id": { "type": "string" },
+                        "team_name": { "type": "string" }
+                    }
+                }),
+                errors: json!([error_ref("InvalidParams"), error_ref("SessionNotFound"), error_ref("SessionAlreadyExited"), error_ref("InvalidState"), error_ref("InternalError")]),
             }),
             rpc_method(MethodSpec {
                 name: method::SESSION_WAIT,

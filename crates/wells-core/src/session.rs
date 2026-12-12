@@ -12,13 +12,14 @@ use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_sy
 use tokio::sync::{Notify, broadcast};
 use wells_protocol::{
     AgentKind, AgentState, AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent,
-    JsonRpcError, ProcessState, SessionAttachParams, SessionGetResult, SessionId, SessionInfo,
-    SessionKillParams, SessionKillResult, SessionListParams, SessionListResult, SessionMeta,
-    SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
-    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
-    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
+    JsonRpcError, ProcessState, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
+    SessionGetResult, SessionId, SessionInfo, SessionKillParams, SessionKillResult,
+    SessionListParams, SessionListResult, SessionMeta, SessionQuickReplyParams,
+    SessionQuickReplyResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
+    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
+    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
+    SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult,
+    SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
 };
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
@@ -27,6 +28,7 @@ use crate::keys::encode_send_payload;
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
 use crate::persist::SessionStore;
 use crate::stuck::{STUCK_TRAILING_LINES, should_infer_needs_you};
+use crate::team::{TeamStore, validate_team_id};
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
@@ -479,6 +481,7 @@ impl EventSink {
 pub struct SessionManager {
     socket_path: PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<SessionEntry>>>,
+    adoption_lock: Mutex<()>,
     sink: EventSink,
 }
 
@@ -494,6 +497,7 @@ impl SessionManager {
         Self {
             socket_path,
             sessions: Mutex::new(HashMap::new()),
+            adoption_lock: Mutex::new(()),
             sink: EventSink { tx, store },
         }
     }
@@ -1482,6 +1486,113 @@ impl SessionManager {
         })
     }
 
+    /// Atomically adopts an exact live standalone session into a team. Team persistence is
+    /// committed before the metadata event is persisted and broadcast; failures roll back both.
+    pub fn adopt_session(
+        &self,
+        store: &TeamStore,
+        params: SessionAdoptParams,
+    ) -> Result<SessionAdoptResult, JsonRpcError> {
+        // TeamStore performs file-backed read/modify/write. Serialize adoption operations so
+        // concurrent joins cannot overwrite each other's member lists.
+        let _adoption = self
+            .adoption_lock
+            .lock()
+            .expect("session adoption mutex poisoned");
+        if params.team.trim().is_empty() {
+            return Err(JsonRpcError::invalid_params("team must not be empty"));
+        }
+        // Exact map lookup is deliberate: names and prefixes are never accepted for adoption.
+        let entry = self
+            .sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .get(&params.session_id)
+            .cloned()
+            .ok_or_else(|| JsonRpcError::session_not_found(params.session_id.as_str()))?;
+        let mut state = entry.state.lock().expect("session state mutex poisoned");
+        validate_adoptable(&state.process, &state.meta, params.session_id.as_str())?;
+
+        let (team, previous_team, created) = if params.create_team {
+            let team = store
+                .create_team(&params.team, &entry.cwd, Some(entry.id.clone()), None)
+                .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?;
+            (team, None, true)
+        } else {
+            validate_team_id(&params.team)
+                .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?;
+            let team = store
+                .load(&params.team)
+                .map_err(|err| JsonRpcError::internal_error(err.to_string()))?
+                .ok_or_else(|| JsonRpcError::invalid_params("team ID was not found"))?;
+            if team.is_archived() {
+                return Err(JsonRpcError::invalid_state("team is archived"));
+            }
+            if team.member_session_ids.contains(&entry.id) {
+                return Err(JsonRpcError::invalid_state(
+                    "session is already a member of this team",
+                ));
+            }
+            let session_cwd = std::fs::canonicalize(&entry.cwd).map_err(|err| {
+                JsonRpcError::invalid_params(format!("session folder is unavailable: {err}"))
+            })?;
+            let team_cwd = std::fs::canonicalize(&team.cwd).map_err(|err| {
+                JsonRpcError::invalid_params(format!("team folder is unavailable: {err}"))
+            })?;
+            if session_cwd != team_cwd {
+                return Err(JsonRpcError::invalid_params(
+                    "session and team use different folders",
+                ));
+            }
+            let previous = team.clone();
+            let updated = store
+                .add_member(&team.team_id, entry.id.clone(), false)
+                .map_err(|err| JsonRpcError::internal_error(err.to_string()))?;
+            (updated, Some(previous), false)
+        };
+
+        let previous_meta = state.meta.clone();
+        apply_adoption_meta(
+            &mut state.meta,
+            &team.team_id,
+            &team.name,
+            team.lead_session_id.clone(),
+            created,
+        );
+        let event = DaemonEvent::SessionMetaUpdated {
+            session_id: entry.id.clone(),
+            name: entry.name.clone(),
+            meta: state.meta.clone(),
+            timestamp_ms: current_unix_ms(),
+        };
+        if let Err(err) = self.sink.persist_only(&event) {
+            state.meta = previous_meta;
+            let rollback = if created {
+                store.remove_team(&team.team_id)
+            } else if let Some(previous) = previous_team.as_ref() {
+                store.save(previous)
+            } else {
+                Ok(())
+            };
+            if let Err(rollback_err) = rollback {
+                return Err(JsonRpcError::internal_error(format!(
+                    "metadata persistence failed ({err}); team rollback failed ({rollback_err})"
+                )));
+            }
+            return Err(JsonRpcError::internal_error(format!(
+                "failed to persist adopted session: {err}"
+            )));
+        }
+        drop(state);
+        let session = entry.snapshot_info();
+        let _ = self.sink.tx.send(event);
+        Ok(SessionAdoptResult {
+            session,
+            team_id: team.team_id,
+            team_name: team.name,
+        })
+    }
+
     /// Blocks until the target session satisfies one of `params.states` (or defaults to
     /// `[Blocked, Done, Error, Exited]` when empty) without polling or TOCTOU races.
     ///
@@ -1900,6 +2011,39 @@ fn normalize_opt_string(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+fn validate_adoptable(
+    process: &ProcessState,
+    meta: &SessionMeta,
+    stable_id: &str,
+) -> Result<(), JsonRpcError> {
+    if !process.is_running() {
+        return Err(JsonRpcError::session_already_exited(stable_id));
+    }
+    if meta.team_id.is_some() {
+        return Err(JsonRpcError::invalid_state(
+            "session already belongs to a team",
+        ));
+    }
+    Ok(())
+}
+
+fn apply_adoption_meta(
+    meta: &mut SessionMeta,
+    team_id: &str,
+    team_name: &str,
+    existing_lead: Option<SessionId>,
+    created: bool,
+) {
+    meta.team_id = Some(team_id.to_owned());
+    meta.team_name = Some(team_name.to_owned());
+    meta.role = if created {
+        TeamRole::Lead
+    } else {
+        TeamRole::Worker
+    };
+    meta.parent_session_id = if created { None } else { existing_lead };
+}
+
 fn any_exit_persist_failed(entries: &[Arc<SessionEntry>]) -> bool {
     entries.iter().any(|entry| {
         entry.exit_persist_failed.load(Ordering::Acquire) && !entry.is_fully_terminated()
@@ -2058,6 +2202,57 @@ mod tests {
     use wells_protocol::error_code;
 
     use super::*;
+
+    #[test]
+    fn adoption_validation_accepts_only_running_standalone_sessions() {
+        let running = ProcessState::Running { pid: 123 };
+        let exited = ProcessState::Exited {
+            exit_code: Some(0),
+            signal: None,
+            exited_at_ms: 1,
+        };
+        assert!(validate_adoptable(&running, &SessionMeta::default(), "stable-id").is_ok());
+        assert_eq!(
+            validate_adoptable(&exited, &SessionMeta::default(), "stable-id")
+                .unwrap_err()
+                .code,
+            error_code::SESSION_ALREADY_EXITED
+        );
+        assert_eq!(
+            validate_adoptable(
+                &running,
+                &SessionMeta {
+                    team_id: Some("existing".into()),
+                    ..Default::default()
+                },
+                "stable-id",
+            )
+            .unwrap_err()
+            .code,
+            error_code::INVALID_STATE
+        );
+    }
+
+    #[test]
+    fn adoption_metadata_makes_new_team_lead_and_preserves_existing_lead() {
+        let lead = SessionId::new("old-lead");
+        let mut existing_meta = SessionMeta::default();
+        apply_adoption_meta(
+            &mut existing_meta,
+            "alpha-id",
+            "Alpha",
+            Some(lead.clone()),
+            false,
+        );
+        assert_eq!(existing_meta.team_id.as_deref(), Some("alpha-id"));
+        assert_eq!(existing_meta.role, TeamRole::Worker);
+        assert_eq!(existing_meta.parent_session_id, Some(lead));
+
+        let mut new_meta = SessionMeta::default();
+        apply_adoption_meta(&mut new_meta, "fresh-id", "Fresh", None, true);
+        assert_eq!(new_meta.role, TeamRole::Lead);
+        assert!(new_meta.parent_session_id.is_none());
+    }
 
     #[test]
     fn resolve_target_exact_name_exact_id_unique_prefix_ambiguous_and_not_found() {
