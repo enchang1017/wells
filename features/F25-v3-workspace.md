@@ -6,8 +6,8 @@
 
 ## Definition of Done
 
-- [ ] 比對 V3 側欄、分頁、Dashboard、Workflow 及操作入口
-- [ ] 涵蓋 Standalone、空狀態、長名稱與窄視窗，不偽造資料
+- [x] 比對 V3 側欄、分頁、Dashboard、Workflow 及操作入口
+- [x] 涵蓋 Standalone、空狀態、長名稱與窄視窗，不偽造資料
 - [ ] 驗證互動和視覺差異並保留驗收記錄
 
 ## 導覽與窗格資訊
@@ -18,3 +18,5 @@
 - 單窗格一般狀態僅保留分頁標題。分割時顯示可讀名稱與必要狀態，維持回到底部、異常與關閉操作。Session ID、啟動命令和連線細節在 Inspector 查閱。
 
 參考 [VS Code 預設鍵位](https://code.visualstudio.com/docs/reference/default-keybindings) 與 [Herdr 指令](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md)。本機 Herdr 使用自訂 picker-plus，不假設所有使用者安裝該套件。
+
+原生視覺驗收待確認。程式碼已對照 V3 結構，窄視窗、長名稱、分割和空狀態仍需檢視實際畫面。
