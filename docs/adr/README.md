@@ -26,3 +26,4 @@
 | [ADR-0012](./ADR-0012-agent-dashboard-panel-history-ui.md) | TUI 與 GPUI 的 Agent Team Dashboard、Agent Panel 與 History Revive UI | Accepted | 2026-12-11 |
 | [ADR-0013](./ADR-0013-recursive-split-tree-and-native-tabs.md) | `wells-app` 遞迴二元分割樹（Recursive Split Tree）與原生分頁（Tabs） | Accepted | 2026-12-12 |
 | [ADR-0014](./ADR-0014-team-workspace.md) | Team-first workspace, native activity and terminal navigation | Accepted | 2026-12-12 |
+| [ADR-0015](./ADR-0015-workspace-corrections.md) | Foreground identity, team adoption and native UI verification | Accepted | 2026-12-13 |

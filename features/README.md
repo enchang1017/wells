@@ -34,6 +34,35 @@
 | **F20** | `wells-app` (GPUI) Upgrade: Agent Icons, Team Tabs/Grid & History | Phase 4 (Agent-Native) | F16, F18 | `done` | [F20-gpui-agent-dashboard-and-history.md](./F20-gpui-agent-dashboard-and-history.md) |
 | **F21** | `wells-app` True Recursive Split Tree & Native Terminal Tabs | Phase 4 (Agent-Native) | F20 | `done` | [F21-recursive-split-tree-and-tabs.md](./F21-recursive-split-tree-and-tabs.md) |
 | **F22** | Native Team workspace | Phase 5 | F16, F17, F18, F21 | `done` | [F22-team-workspace.md](./F22-team-workspace.md) |
+| **F23** | Shell 內的前景 Agent 辨識 | Phase 6 | F22 | `in_progress` | [F23-foreground-agent.md](./F23-foreground-agent.md) |
+| **F24** | 既有 Session 建立或加入 Team | Phase 6 | F22 | `in_progress` | [F24-adopt-session.md](./F24-adopt-session.md) |
+| **F25** | V3 原生工作區視覺一致性 | Phase 6 | F22 | `in_progress` | [F25-v3-workspace.md](./F25-v3-workspace.md) |
+| **F26** | GUI 互動與視覺回歸測試 | Phase 6 | F22 | `in_progress` | [F26-gui-regression.md](./F26-gui-regression.md) |
+| **F27** | 專案空間與團隊分離 | Phase 7 | F23, F24, F25, F26 | `pending` | [F27-spaces.md](./F27-spaces.md) |
+| **F28** | 分頁與窗格管理 | Phase 7 | F27 | `pending` | [F28-tabs.md](./F28-tabs.md) |
+| **F29** | 背景工作預覽與收納 | Phase 7 | F27 | `pending` | [F29-peek.md](./F29-peek.md) |
+| **F30** | 全域 Agent 導航與未讀狀態 | Phase 7 | F29 | `pending` | [F30-attention.md](./F30-attention.md) |
+| **F31** | 終端搜尋與文字精度 | Phase 7 | F28 | `pending` | [F31-terminal.md](./F31-terminal.md) |
+| **F32** | 圖片及檔案貼上 | Phase 7 | F31 | `pending` | [F32-media.md](./F32-media.md) |
+| **F33** | 指令面板與快捷鍵 | Phase 7 | F23, F24, F25, F26 | `pending` | [F33-actions.md](./F33-actions.md) |
+| **F34** | 設定與外觀 | Phase 7 | F33 | `pending` | [F34-preferences.md](./F34-preferences.md) |
+| **F35** | 終端位址與標籤 | Phase 8 | F23, F24, F25, F26 | `pending` | [F35-addresses.md](./F35-addresses.md) |
+| **F36** | 單一工作範本與首次訊息 | Phase 8 | F35 | `pending` | [F36-templates.md](./F36-templates.md) |
+| **F37** | 草稿保護與訊息投遞 | Phase 8 | F35 | `pending` | [F37-delivery.md](./F37-delivery.md) |
+| **F38** | 父子工作監督 | Phase 8 | F37 | `pending` | [F38-supervision.md](./F38-supervision.md) |
+| **F39** | 保留終端與故障恢復 | Phase 8 | F35 | `pending` | [F39-recovery.md](./F39-recovery.md) |
+| **F40** | 多視窗共享版面 | Phase 8 | F27, F39 | `pending` | [F40-shared-layout.md](./F40-shared-layout.md) |
+| **F41** | 桌面自動化與診斷 | Phase 8 | F33, F35 | `pending` | [F41-desktop-cli.md](./F41-desktop-cli.md) |
+| **F42** | Agent 操作指南與相容流程 | Phase 8 | F38, F41 | `pending` | [F42-skill-workflows.md](./F42-skill-workflows.md) |
+| **F43** | 遠端機器管理介面 | Phase 9 | F35 | `pending` | [F43-machines.md](./F43-machines.md) |
+| **F44** | 遠端空間與終端重連 | Phase 9 | F40, F43 | `pending` | [F44-remote-spaces.md](./F44-remote-spaces.md) |
+| **F45** | 標準輸入輸出傳輸與非互動命令 | Phase 9 | F43 | `pending` | [F45-transport.md](./F45-transport.md) |
+| **F46** | 跨機器檔案工作流 | Phase 9 | F45, F32 | `pending` | [F46-files.md](./F46-files.md) |
+| **F47** | 可自訂版面 | Phase 10 | F34, F41 | `pending` | [F47-layouts.md](./F47-layouts.md) |
+| **F48** | 擴充面板與權限 | Phase 10 | F47 | `pending` | [F48-extensions.md](./F48-extensions.md) |
+| **F49** | 內建面板與通知收件匣 | Phase 10 | F48 | `pending` | [F49-panels.md](./F49-panels.md) |
+| **F50** | 安裝、更新及回退 | Phase 11 | F34, F39 | `pending` | [F50-distribution.md](./F50-distribution.md) |
+| **F51** | Herdr 遷移與替代驗收 | Phase 11 | F30, F36, F42, F44, F46, F49, F50 | `pending` | [F51-migration.md](./F51-migration.md) |
 
 ---
 
@@ -77,4 +106,67 @@ flowchart LR
     F20 --> F21[Recursive splits and tabs]
     F21 --> F22[Native Team workspace]
     F17 --> F22
+    F22 --> F23
+    F22 --> F24
+    F22 --> F25
+    F22 --> F26
+    F23 --> F27
+    F24 --> F27
+    F25 --> F27
+    F26 --> F27
+    F27 --> F28
+    F27 --> F29
+    F29 --> F30
+    F28 --> F31
+    F31 --> F32
+    F23 --> F33
+    F24 --> F33
+    F25 --> F33
+    F26 --> F33
+    F33 --> F34
+    F23 --> F35
+    F24 --> F35
+    F25 --> F35
+    F26 --> F35
+    F35 --> F36
+    F35 --> F37
+    F37 --> F38
+    F35 --> F39
+    F27 --> F40
+    F39 --> F40
+    F33 --> F41
+    F35 --> F41
+    F38 --> F42
+    F41 --> F42
+    F35 --> F43
+    F40 --> F44
+    F43 --> F44
+    F43 --> F45
+    F45 --> F46
+    F32 --> F46
+    F34 --> F47
+    F41 --> F47
+    F47 --> F48
+    F48 --> F49
+    F34 --> F50
+    F39 --> F50
+    F30 --> F51
+    F36 --> F51
+    F42 --> F51
+    F44 --> F51
+    F46 --> F51
+    F49 --> F51
+    F50 --> F51
 ```
+
+## Herdr 替代範圍與順序
+
+以 macOS 日常操作為範圍。比對本機 hc 0.1.23、herdr-app 0.1.21 的指令清單，以及 [Herdr Desktop](https://github.com/herdrdev/herdr-app/blob/master/README.md)、[Core](https://github.com/herdrdev/herdr-core/blob/master/README.md) 和 [桌面指令](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md)。這是規劃，不表示已達成相容。其他桌面作業系統、第三方手機客戶端及直接執行 Herdr 外掛不在這次 macOS 驗收範圍。
+
+先完成 F23–F26。後續按照依賴圖領取，優先順序如下。
+
+- F27–F34 讓日常工作可以在 Wells 內完成。沿用 F21 的分割樹與 F22 的團隊，不用 Team 代替 Space。
+- F35–F42 在 F03–F07、F11、F15–F18 之上補足終端控制、恢復及 Agent 工作流。
+- F43–F46 擴充 F14，從遠端清單走到實際操作與檔案傳輸。
+- F47–F49 先確立版面和擴充權限，再交付可替換的面板。
+- F50–F51 驗證發行、遷移及回退。以 GUI、CLI、遠端與自動化工作流逐項比對，記錄不支援情況及重現步驟。
