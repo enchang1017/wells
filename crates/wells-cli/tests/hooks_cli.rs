@@ -1,8 +1,12 @@
 use std::fs;
-use std::process::Stdio;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use wells_core::RuntimePaths;
+use wells_core::activity::{ActivityKind, ActivityState, read_activity};
 use wells_test_harness::{TestSandbox, wait_until};
 
 fn wells_bin() -> &'static str {
@@ -57,6 +61,44 @@ fn find_session_in_ls(sandbox: &TestSandbox, name: &str) -> Option<Value> {
         .iter()
         .find(|s| s["name"].as_str() == Some(name))
         .cloned()
+}
+
+fn invoke_hook(
+    sandbox: &TestSandbox,
+    command: &str,
+    session_id: Option<&str>,
+    payload: Value,
+) -> Child {
+    let mut process = sandbox.command("/bin/sh");
+    process.env_remove("WELLS_SESSION_ID");
+    if let Some(session_id) = session_id {
+        process.env("WELLS_SESSION_ID", session_id);
+    }
+    let mut child = process
+        .args(["-c", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch installed hook");
+    // The shell may exit before reading when the environment guard rejects the event.
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes());
+    child
+}
+
+fn expect_hook_success(child: Child) {
+    let output = child.wait_with_output().expect("wait for installed hook");
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]
@@ -124,8 +166,8 @@ async fn hooks_install_merges_idempotently_and_executes_against_live_daemon() {
     assert_eq!(first_json["changed"].as_bool(), Some(true));
     assert_eq!(
         first_json["added"].as_array().map(Vec::len),
-        Some(3),
-        "expected PreToolUse, Notification, Stop added"
+        Some(8),
+        "expected Claude status and activity hooks added"
     );
 
     // Backup file must exist and contain original user settings verbatim.
@@ -159,7 +201,7 @@ async fn hooks_install_merges_idempotently_and_executes_against_live_daemon() {
     let second_json: Value =
         serde_json::from_slice(&second_out.stdout).expect("valid second install JSON");
     assert_eq!(second_json["changed"].as_bool(), Some(false));
-    assert_eq!(second_json["unchanged"].as_array().map(Vec::len), Some(3));
+    assert_eq!(second_json["unchanged"].as_array().map(Vec::len), Some(8));
 
     // Verify merged settings JSON structure: user keys/hooks preserved, zero duplicate wells hooks.
     let merged: Value = serde_json::from_str(
@@ -284,6 +326,155 @@ async fn hooks_install_merges_idempotently_and_executes_against_live_daemon() {
         blocked["status"]["message"].as_str(),
         Some("Needs attention")
     );
+
+    let paths = RuntimePaths::resolve_with_env(
+        Some(sandbox.socket_path()),
+        wells_core::current_uid(),
+        |key| sandbox.env_vars().remove(key),
+    )
+    .expect("resolve sandbox runtime paths");
+    let installed_command = |event: &str| {
+        merged["hooks"][event][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("installed Wells hook")
+    };
+    let start = json!({
+        "hook_event_name": "SubagentStart",
+        "session_id": "claude-parent-id",
+        "agent_id": "native-child-id",
+        "agent_type": "Explore"
+    });
+    for invalid in [
+        None,
+        Some("claude-live"),
+        Some(&session_id[..4]),
+        Some("../escape"),
+    ] {
+        expect_hook_success(invoke_hook(
+            &sandbox,
+            installed_command("SubagentStart"),
+            invalid,
+            start.clone(),
+        ));
+    }
+    assert!(read_activity(&paths, &session_id).unwrap().is_empty());
+
+    let task = invoke_hook(
+        &sandbox,
+        installed_command("TaskCompleted"),
+        Some(&session_id),
+        json!({
+            "hook_event_name": "TaskCompleted",
+            "session_id": "claude-parent-id",
+            "task_id": "1",
+            "task_subject": "private task subject",
+            "task_description": "private task description"
+        }),
+    );
+    let teammate = invoke_hook(
+        &sandbox,
+        installed_command("TeammateIdle"),
+        Some(&session_id),
+        json!({
+            "hook_event_name": "TeammateIdle",
+            "session_id": "claude-parent-id",
+            "teammate_name": "researcher"
+        }),
+    );
+    expect_hook_success(invoke_hook(
+        &sandbox,
+        installed_command("SubagentStart"),
+        Some(&session_id),
+        start,
+    ));
+    expect_hook_success(task);
+    expect_hook_success(teammate);
+    let observed = read_activity(&paths, &session_id).expect("read concurrent observations");
+    assert_eq!(observed.len(), 3);
+    let child = observed
+        .iter()
+        .find(|a| a.kind == ActivityKind::Subagent)
+        .unwrap();
+    assert_eq!(child.state, ActivityState::Running);
+    assert_eq!(child.started_at_ms, Some(child.updated_at_ms));
+    assert!(
+        observed
+            .iter()
+            .any(|a| a.kind == ActivityKind::Task && a.state == ActivityState::Completed)
+    );
+    assert!(
+        observed
+            .iter()
+            .any(|a| a.kind == ActivityKind::Teammate && a.state == ActivityState::Idle)
+    );
+
+    expect_hook_success(invoke_hook(
+        &sandbox,
+        installed_command("PreToolUse"),
+        Some(&session_id),
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "claude-parent-id",
+            "agent_id": "native-child-id"
+        }),
+    ));
+    expect_hook_success(invoke_hook(
+        &sandbox,
+        installed_command("SubagentStop"),
+        Some(&session_id),
+        json!({
+            "hook_event_name": "SubagentStop",
+            "session_id": "claude-parent-id",
+            "agent_id": "native-child-id",
+            "last_assistant_message": "private last assistant response",
+            "agent_transcript_path": "/private/child/transcript"
+        }),
+    ));
+    let updated = read_activity(&paths, &session_id).expect("read stop observation");
+    let finished = updated
+        .iter()
+        .find(|a| a.kind == ActivityKind::Subagent)
+        .unwrap();
+    assert_eq!(finished.state, ActivityState::Completed);
+    assert_eq!(finished.started_at_ms, child.started_at_ms);
+    assert_eq!(finished.role.as_deref(), Some("Explore"));
+    assert_eq!(finished.model, None);
+    assert_eq!(updated.len(), 3);
+    assert_eq!(
+        find_session_in_ls(&sandbox, "claude-live").unwrap()["status"],
+        blocked["status"]
+    );
+    let listed = sandbox
+        .command(wells_bin())
+        .args(["ls", "--json"])
+        .output()
+        .unwrap();
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["sessions"].as_array().map(Vec::len), Some(1));
+
+    let snapshot = sandbox
+        .root_dir()
+        .join("d.sock.activity")
+        .join(format!("{session_id}.json"));
+    assert_eq!(
+        snapshot
+            .parent()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        snapshot.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let contents = fs::read_to_string(snapshot).expect("read private snapshot");
+    assert!(!contents.contains("private"));
+    assert!(!contents.contains("transcript"));
+    assert!(read_activity(&paths, "deadbeef").unwrap().is_empty());
 
     stop_daemon_and_assert_clean(&mut sandbox);
 }

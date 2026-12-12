@@ -1533,3 +1533,198 @@ async fn recursive_split_three_concurrent_panes_and_detach_preserves_daemon_sess
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero process leaks");
 }
+
+async fn wait_for_launcher_event<T>(
+    backend: &AppBackend,
+    description: &'static str,
+    mut select: impl FnMut(BackendEvent) -> Option<T>,
+) -> T {
+    wait_until(
+        Duration::from_secs(3),
+        Duration::from_millis(10),
+        description,
+        || {
+            let mut matched = None;
+            while let Some(event) = backend.try_recv() {
+                if let Some(value) = select(event) {
+                    matched = Some(value);
+                    break;
+                }
+            }
+            async { matched }
+        },
+    )
+    .await
+    .expect(description)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_folder_launch_attaches_lead_and_joins_the_selected_same_folder_team() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use wells_app::backend::{FolderLaunch, LaunchDestination};
+
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().join("project");
+    let alias = sandbox.root_dir().join("alias");
+    let login_bin = sandbox.root_dir().join("login-bin");
+    let executable = "wells-test-launch-adapter";
+    fs::create_dir(&cwd).expect("create folder");
+    symlink(&cwd, &alias).expect("create folder alias");
+    fs::create_dir(&login_bin).expect("create login PATH folder");
+    symlink("/bin/sleep", login_bin.join(executable)).expect("install CLI fixture on login PATH");
+    let shadow = cwd.join(executable);
+    fs::write(&shadow, "#!/bin/sh\nexit 71\n").expect("create cwd-local executable");
+    fs::set_permissions(&shadow, fs::Permissions::from_mode(0o700)).expect("make it executable");
+    let store = TeamStore::open(&paths).expect("open TeamStore");
+    let other = store
+        .create_team("Other Team", alias.to_str().unwrap(), None, None)
+        .expect("create separate same-folder team");
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: [("PATH".into(), login_bin.to_str().unwrap().into())].into(),
+    });
+    wait_for_launcher_event(&backend, "daemon connection", |event| {
+        matches!(event, BackendEvent::Connected(true)).then_some(())
+    })
+    .await;
+
+    let request = |destination, command| FolderLaunch {
+        cwd: cwd.to_str().unwrap().into(),
+        destination,
+        name: None,
+        command,
+        agent_kind: None,
+    };
+    let send = |pane_id, request| {
+        assert!(backend.send(BackendCommand::LaunchIntoPane {
+            pane_id: PaneId(pane_id),
+            request,
+            cols: 80,
+            rows: 24,
+        }));
+    };
+
+    send(
+        1,
+        request(
+            LaunchDestination::NewTeam("Failed Team".into()),
+            vec!["/nonexistent/wells-test-command".into()],
+        ),
+    );
+    wait_for_launcher_event(&backend, "spawn rejected", |event| {
+        matches!(
+            event,
+            BackendEvent::PaneSpawnFailed {
+                pane_id: PaneId(1),
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    assert_eq!(store.list_teams(false).unwrap().len(), 1);
+
+    let running_command = || vec!["/bin/sleep".into(), "30".into()];
+    send(
+        1,
+        FolderLaunch {
+            agent_kind: Some(AgentKind::Codex),
+            ..request(
+                LaunchDestination::NewTeam("Lead Team".into()),
+                vec![executable.into(), "30".into()],
+            )
+        },
+    );
+    let lead = wait_for_launcher_event(&backend, "launch lead", |event| {
+        if let BackendEvent::PaneSpawned {
+            pane_id: PaneId(1),
+            session,
+        } = event
+        {
+            return Some(session);
+        }
+        None
+    })
+    .await;
+    assert_eq!(lead.meta.role, TeamRole::Lead);
+    assert_eq!(lead.cwd, cwd.canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(
+        lead.command[0],
+        login_bin.join(executable).to_str().unwrap()
+    );
+    assert!(lead.process.is_running());
+    assert!(lead.meta.parent_session_id.is_none());
+    let team_id = lead.meta.team_id.clone().expect("lead team ID");
+    assert_ne!(team_id, other.team_id);
+
+    wait_for_launcher_event(&backend, "lead pane attached to real PTY", |event| {
+        matches!(event,
+            BackendEvent::PaneSnapshot { pane_id: PaneId(1), session_id, .. }
+            if session_id == lead.id
+        )
+        .then_some(())
+    })
+    .await;
+
+    assert!(backend.send(BackendCommand::InspectLaunchFolder {
+        request_id: 17,
+        cwd: sandbox.root_dir().to_str().unwrap().into(),
+        preferred_team: Some(team_id.clone()),
+    }));
+    let folder = wait_for_launcher_event(&backend, "same-folder suggestions", |event| {
+        if let BackendEvent::LaunchFolderInspected {
+            request_id: 17,
+            result,
+        } = event
+        {
+            return Some(result.expect("resolve team folder over the fallback"));
+        }
+        None
+    })
+    .await;
+    assert_eq!(folder.teams.len(), 2);
+    assert!(
+        folder
+            .teams
+            .iter()
+            .any(|team| team.team_id == other.team_id)
+    );
+    assert!(folder.teams.iter().any(|team| team.team_id == team_id));
+
+    send(
+        2,
+        request(
+            LaunchDestination::ExistingTeam(team_id.clone()),
+            running_command(),
+        ),
+    );
+    let worker = wait_for_launcher_event(&backend, "launch worker", |event| {
+        if let BackendEvent::PaneSpawned {
+            pane_id: PaneId(2),
+            session,
+        } = event
+        {
+            return Some(session);
+        }
+        None
+    })
+    .await;
+    assert_eq!(worker.meta.team_id.as_deref(), Some(team_id.as_str()));
+    assert_eq!(worker.meta.role, TeamRole::Worker);
+    assert_eq!(worker.meta.parent_session_id.as_ref(), Some(&lead.id));
+
+    let team = store.load(&team_id).unwrap().expect("launched team");
+    assert_eq!(team.lead_session_id.as_ref(), Some(&lead.id));
+    assert_eq!(team.member_session_ids, [lead.id, worker.id]);
+    assert_eq!(store.load(&other.team_id).unwrap(), Some(other));
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}

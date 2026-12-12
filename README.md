@@ -91,7 +91,7 @@ Never hunt across 10 tabs for the one agent waiting on a permission prompt:
 
 ### 5. Dual Control Surfaces: `wells ui` (TUI) &amp; `Wells.app` (GPUI)
 - **`wells ui` (`ratatui`)**: Team Tree sidebar (`👑 LEAD` + worker hierarchy), per-agent glyphs &amp; brand colors, `NEEDS YOU` strip with inline Quick Reply, toggleable Agent Inspector Panel (`i`), and History/Revive modal (`H`).
-- **`Wells.app` (GPUI 0.3 / Metal)**: Native macOS desktop client with zero WebView/Electron overhead, Agent Icons, Team Tabs + `Single / Split / 2×2 Grid` layouts persisted in `~/.config/wells/layout.json`, dockable Agent Inspector with one-click `Copy Resume Cmd`, and a searchable History &amp; Team Revive drawer.
+- **`Wells.app` (GPUI 0.3 / Metal)**: Start a CLI in a project folder and organize sessions by team. The sidebar links to each team’s Dashboard and Workflow. Terminal tabs and nested splits remain attached to the workspace. Use `⌘P` to find a team or session.
 - **Multi-Machine SSH Federation**: `wells machine add user@host` aggregates remote `wells` daemons over transparent SSH Unix socket forwarding.
 
 ---
@@ -213,11 +213,17 @@ wells history --team alpha
 wells team revive alpha
 ```
 
-### 4. Launch TUI or Desktop Dashboard
+### 4. Launch the TUI or native workspace
 ```bash
 wells ui                    # Terminal dashboard (ratatui)
-open /Applications/Wells.app # Native macOS GPUI app
+open /Applications/Wells.app # Installed app
+# From a checkout after scripts/bundle-macos-app.sh
+open target/release/Wells.app
 ```
+
+Use **⌘N** to launch a session. Projects can have several teams in the same directory. Choose the existing team to add a teammate, or create a new team with its own lead. A session with no assigned team remains accessible.
+
+For Claude Code, inspect `wells hooks print claude` before opting in with `wells hooks install claude`. Install the updated preset again to add activity events to an older setup. The app can only show native collaborators reported by the provider. Their activity links back to the owning CLI. An independent Wells session has its own terminal. Installing the optional `wells` Skill is a separate step for agents that should orchestrate other CLIs.
 
 ---
 
@@ -251,7 +257,10 @@ open /Applications/Wells.app # Native macOS GPUI app
 | | `H` | Open History &amp; Revive modal (`Tab`: Sessions/Teams, `Enter`: Revive) |
 | | `n` / `K` / `d` / `R` / `?` / `q` | New session / Kill / Remove / Refresh / Help / Quit |
 | **`Wells.app` (GPUI)** | `⌘N` | Spawn new session |
-| | `⌘D` / `⌘G` | Toggle 2-Pane Split / Switch to 2×2 Grid |
+| | `⌘P` | Search all teams and sessions |
+| | `⌘D` / `⌘⇧D` | Split right / split down |
+| | `⌘T` / `⌘1`–`⌘9` | New terminal tab / select tab |
+| | `⌘W` / `⌘⇧W` | Detach the pane / terminate its session and close the pane |
 | | `⌘I` / `⌘H` | Toggle Agent Inspector Panel / History &amp; Team Revive Drawer |
 | | `⌘R` / `⌘V` | Refresh sessions &amp; history / Paste to active input or terminal |
 
@@ -269,8 +278,8 @@ open /Applications/Wells.app # Native macOS GPUI app
 
 - **Engineering &amp; Agent Operating Manual**: [AGENTS.md](AGENTS.md)
 - **System Architecture &amp; Sequence Flows**: [docs/architecture.md](docs/architecture.md)
-- **Architecture Decision Records (`ADR-0001` – `ADR-0012`)**: [docs/adr/README.md](docs/adr/README.md)
-- **Feature Board (`F00` – `F20`)**: [features/README.md](features/README.md)
+- **Architecture Decision Records (`ADR-0001` – `ADR-0014`)**: [docs/adr/README.md](docs/adr/README.md)
+- **Feature Board (`F00` – `F22`)**: [features/README.md](features/README.md)
 
 ## License
 

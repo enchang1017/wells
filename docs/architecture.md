@@ -14,7 +14,7 @@ flowchart TB
         CLI["wells CLI\n(run / ls / attach / read / send / wait / report)"]
         AgentCLI["Coding Agents as Clients\n(agents spawning sub-agents via CLI / RPC)"]
         FutureTUI["Phase 3: wells-tui\n(ratatui dashboard)"]
-        FutureGUI["Phase 3: wells-app\n(macOS GPUI native app)"]
+        FutureGUI["wells-app\n(macOS GPUI native app)"]
     end
 
     subgraph Transport["Local IPC Layer (macOS)"]
@@ -45,6 +45,8 @@ flowchart TB
     FutureTUI --> Sock
     FutureGUI --> Sock
     Hook -->|out-of-band RPC| Sock
+    Hook -->|optional child events| Activity["Local session activity metadata"]
+    Activity -->|read only| FutureGUI
 
     Sock --> RPC
     RPC --> Registry
@@ -240,3 +242,9 @@ flowchart TB
 2. **Protocol/Contract tests**: JSON-RPC request/response/error/notification compatibility and OpenRPC schema validation.
 3. **Real-OS Integration tests**: Actual macOS Unix sockets, real PTYs, real child processes, signal delivery, and timeout enforcement.
 4. **Hygiene & Leak checks**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, zero orphaned child processes or leftover sockets after test teardown.
+
+## Team workspace
+
+[ADR-0014](adr/ADR-0014-team-workspace.md) describes how Wells.app maps live sessions and provider events to the team sidebar. A working directory is a launch default. The persisted team ID distinguishes two groups sharing that directory, and each managed session ID identifies a terminal target. The native workflow displays observed parent relationships. A provider may omit a parent, model or usage figure.
+
+The optional Claude activity path carries metadata from the local hooks to the app. It is separate from terminal input and does not create a daemon session for a provider child. The CLI and the desktop client must resolve the same local state directory. The Skill teaches an agent to use the Wells CLI and is independent of this telemetry.

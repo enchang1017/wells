@@ -33,6 +33,7 @@
 | **F19** | `wells-tui` Upgrade: Team Tree Dashboard, Agent Panel & History | Phase 4 (Agent-Native) | F16, F18 | `done` | [F19-tui-team-dashboard-and-panel.md](./F19-tui-team-dashboard-and-panel.md) |
 | **F20** | `wells-app` (GPUI) Upgrade: Agent Icons, Team Tabs/Grid & History | Phase 4 (Agent-Native) | F16, F18 | `done` | [F20-gpui-agent-dashboard-and-history.md](./F20-gpui-agent-dashboard-and-history.md) |
 | **F21** | `wells-app` True Recursive Split Tree & Native Terminal Tabs | Phase 4 (Agent-Native) | F20 | `done` | [F21-recursive-split-tree-and-tabs.md](./F21-recursive-split-tree-and-tabs.md) |
+| **F22** | Native Team workspace | Phase 5 | F16, F17, F18, F21 | `done` | [F22-team-workspace.md](./F22-team-workspace.md) |
 
 ---
 
@@ -73,4 +74,7 @@ flowchart LR
     F18 --> F19
     F16 --> F20[F20 GPUI Agent Dashboard]
     F18 --> F20
+    F20 --> F21[Recursive splits and tabs]
+    F21 --> F22[Native Team workspace]
+    F17 --> F22
 ```
