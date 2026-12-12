@@ -2179,6 +2179,7 @@ mod tests {
                 parent_session_id: None,
                 agent_session_hash: Some("agy_h_1234".to_owned()),
                 task_summary: Some("Orchestrate".to_owned()),
+                foreground_agent: None,
                 worktree_path: None,
             },
         };
@@ -2210,6 +2211,7 @@ mod tests {
                 parent_session_id: Some(SessionId::new("lead0001")),
                 agent_session_hash: Some("cl_h_5678".to_owned()),
                 task_summary: Some("API routes".to_owned()),
+                foreground_agent: None,
                 worktree_path: Some("/tmp/repo/.worktrees/wells-squad-claude-api".to_owned()),
             },
         };

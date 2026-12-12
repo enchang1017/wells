@@ -626,6 +626,7 @@ mod tests {
                 agent_session_hash: Some("sess_01234567".into()),
                 task_summary: Some("Run suite".into()),
                 worktree_path: None,
+                foreground_agent: None,
             },
         }
     }

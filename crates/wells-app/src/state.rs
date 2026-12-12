@@ -769,7 +769,15 @@ impl AppState {
     pub fn agent_visual_for(&self, session: &SessionInfo) -> AgentVisual {
         resolve_agent_visual(
             &self.registry,
-            session.meta.agent_kind.as_ref(),
+            if session.meta.agent_kind.as_ref() == Some(&AgentKind::Shell) {
+                session
+                    .meta
+                    .foreground_agent
+                    .as_ref()
+                    .or(session.meta.agent_kind.as_ref())
+            } else {
+                session.meta.agent_kind.as_ref()
+            },
             &session.command,
         )
     }
@@ -1436,6 +1444,7 @@ mod tests {
             parent_session_id: parent.map(SessionId::new),
             agent_session_hash: None,
             task_summary: None,
+            foreground_agent: None,
             worktree_path: None,
         };
         s

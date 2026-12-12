@@ -416,6 +416,7 @@ Events:
             parent_session_id: Some(SessionId::new("lead0001")),
             agent_session_hash: Some("sess_abcdef01".into()),
             task_summary: Some("Implement F15".into()),
+            foreground_agent: None,
             worktree_path: Some("/tmp/repo/.worktrees/f15".into()),
         };
         enriched.last_resume_command = Some(vec![

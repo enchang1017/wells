@@ -1408,6 +1408,7 @@ mod tests {
                 agent_session_hash: hash.map(ToOwned::to_owned),
                 task_summary: Some("Work on feature".to_owned()),
                 worktree_path: None,
+                foreground_agent: None,
             },
         }
     }

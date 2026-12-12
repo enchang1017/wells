@@ -183,10 +183,17 @@ impl WellsAppView {
             .unwrap_or(TERMINAL_CELL_WIDTH_PX);
 
         let poll_task = cx.spawn(async move |this, cx| {
+            let mut last_session_refresh = std::time::Instant::now();
             loop {
                 cx.background_executor().timer(BACKEND_POLL_INTERVAL).await;
                 let alive = this
                     .update(cx, |view, cx| {
+                        if view.state.daemon_connected
+                            && last_session_refresh.elapsed() >= Duration::from_millis(750)
+                        {
+                            view.backend.send(BackendCommand::Refresh);
+                            last_session_refresh = std::time::Instant::now();
+                        }
                         if view.drain_backend_events() {
                             cx.notify();
                         }
