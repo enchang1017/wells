@@ -18,12 +18,12 @@ use wells_protocol::{
     DaemonEvent, EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcError,
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
-    ServerStatusParams, ServerStatusResult, SessionAttachParams, SessionAttachResult,
-    SessionGetParams, SessionId, SessionInputNotification, SessionKillParams, SessionListParams,
-    SessionOutputNotification, SessionQuickReplyParams, SessionReadParams, SessionRemoveParams,
-    SessionReportParams, SessionResizeParams, SessionSendParams, SessionSpawnParams,
-    SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method,
-    notification,
+    ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAttachParams,
+    SessionAttachResult, SessionGetParams, SessionId, SessionInputNotification, SessionKillParams,
+    SessionListParams, SessionOutputNotification, SessionQuickReplyParams, SessionReadParams,
+    SessionRemoveParams, SessionReportParams, SessionResizeParams, SessionSendParams,
+    SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line,
+    encode_ndjson_line, method, notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -39,6 +39,7 @@ use crate::pid::{
 };
 use crate::session::{AttachSession, SessionManager, event_matches_filter};
 use crate::stuck::{stuck_threshold_from_env, sweep_interval_for_threshold};
+use crate::team::TeamStore;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -85,6 +86,7 @@ pub struct DaemonState {
     socket_path: PathBuf,
     server_version: String,
     sessions: Arc<SessionManager>,
+    team_store: Option<TeamStore>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_force: AtomicBool,
 }
@@ -107,6 +109,9 @@ impl DaemonState {
         store: Option<Arc<SessionStore>>,
     ) -> (Self, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let team_store = store
+            .as_ref()
+            .and_then(|store| TeamStore::open_at(store.state_dir()).ok());
         let sessions = Arc::new(SessionManager::with_store(socket_path.clone(), store));
         let state = Self {
             started_at: Instant::now(),
@@ -114,6 +119,7 @@ impl DaemonState {
             socket_path,
             server_version: server_version.into(),
             sessions,
+            team_store,
             shutdown_tx,
             shutdown_force: AtomicBool::new(false),
         };
@@ -309,6 +315,19 @@ impl DaemonState {
                 Ok(params) => match self.sessions.update_meta(params) {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
                     Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_ADOPT => match req.parse_params::<SessionAdoptParams>() {
+                Ok(params) => match &self.team_store {
+                    Some(store) => match self.sessions.adopt_session(store, params) {
+                        Ok(result) => typed_ok_outcome(req.id, &result, false),
+                        Err(err) => error_outcome(req.id, err),
+                    },
+                    None => error_outcome(
+                        req.id,
+                        JsonRpcError::internal_error("team store is unavailable"),
+                    ),
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },

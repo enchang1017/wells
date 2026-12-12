@@ -19,9 +19,9 @@ use wells_core::{
 };
 use wells_protocol::{
     AgentKind, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, EventsNotification, EventsSubscribeParams,
-    SessionAttachParams, SessionId, SessionInfo, SessionKillParams, SessionListParams,
-    SessionQuickReplyParams, SessionReadParams, SessionRemoveParams, SessionSendParams,
-    SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
+    SessionAdoptParams, SessionAttachParams, SessionId, SessionInfo, SessionKillParams,
+    SessionListParams, SessionQuickReplyParams, SessionReadParams, SessionRemoveParams,
+    SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
 };
 
 use crate::launch::{AutostartGate, daemon_launch_env, resolve_spawn_cwd};
@@ -140,6 +140,15 @@ pub enum BackendCommand {
         /// Session ID or name to promote.
         target: String,
     },
+    /// Adopt an already-running standalone session into a new or existing team.
+    AdoptSession {
+        /// Stable live session ID to adopt.
+        session_id: String,
+        /// Existing team ID, or a new team name when `create_team` is true.
+        team: String,
+        /// Create a new team and make the session its lead.
+        create_team: bool,
+    },
     /// Revive a single persisted session via `build_revive_spawn_params` + `session.spawn`.
     ReviveSession {
         /// Historical session ID (or name) to revive.
@@ -240,6 +249,10 @@ pub enum BackendEvent {
         /// Human-readable failure.
         message: String,
     },
+    /// Existing live session was adopted into a team without replacing its terminal pane.
+    SessionAdopted(Box<SessionInfo>),
+    /// Adoption failed for the requested live session.
+    AdoptSessionFailed { session_id: String, message: String },
     /// Initial ANSI-formatted terminal snapshot received after `session.attach`.
     PaneSnapshot {
         /// Target pane identifier.
@@ -1242,6 +1255,22 @@ async fn dispatch_command(
         BackendCommand::PromoteLead { team_id, target } => {
             handle_promote_lead(config, event_tx, conn, team_id, target, shutdown_rx).await
         }
+        BackendCommand::AdoptSession {
+            session_id,
+            team,
+            create_team,
+        } => {
+            handle_adopt_session(
+                config,
+                event_tx,
+                conn,
+                session_id,
+                team,
+                create_team,
+                shutdown_rx,
+            )
+            .await
+        }
         BackendCommand::ReviveSession { session_id } => {
             handle_revive_session(config, event_tx, conn, session_id, shutdown_rx).await
         }
@@ -1376,6 +1405,50 @@ async fn dispatch_command(
                 "Remove failed",
             )
         }
+    }
+}
+
+async fn handle_adopt_session(
+    config: &AppBackendConfig,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
+    conn: &mut ConnectedSession,
+    session_id: String,
+    target: String,
+    create_team: bool,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Dispatch {
+    let failed_session_id = session_id.clone();
+    let fail = |message: String| {
+        let _ = event_tx.send(BackendEvent::AdoptSessionFailed {
+            session_id: failed_session_id.clone(),
+            message,
+        });
+        Dispatch::Done
+    };
+    match with_shutdown(
+        shutdown_rx,
+        conn.rpc_client.session_adopt(&SessionAdoptParams {
+            session_id: SessionId::new(session_id.clone()),
+            team: target.clone(),
+            create_team,
+        }),
+    )
+    .await
+    {
+        Err(()) => Dispatch::Shutdown,
+        Ok(Ok(result)) => {
+            let _ = event_tx.send(BackendEvent::SessionAdopted(Box::new(result.session)));
+            spawn_refresh_history(config.paths.clone(), event_tx.clone());
+            Dispatch::Done
+        }
+        Ok(Err(err)) if is_connection_broken(&err) => {
+            let _ = event_tx.send(BackendEvent::AdoptSessionFailed {
+                session_id,
+                message: "Connection lost while adopting; the daemon may have completed the operation. Refresh sessions before retrying.".into(),
+            });
+            Dispatch::Disconnected(None)
+        }
+        Ok(Err(err)) => fail(err.to_string()),
     }
 }
 
@@ -2410,6 +2483,7 @@ fn accept_offline(
         | BackendCommand::SendText { .. }
         | BackendCommand::QuickReply { .. }
         | BackendCommand::PromoteLead { .. }
+        | BackendCommand::AdoptSession { .. }
         | BackendCommand::ReviveSession { .. }
         | BackendCommand::ReviveTeam { .. }
         | BackendCommand::Refresh

@@ -296,6 +296,17 @@ impl TeamStore {
         write_json_atomic(&path, record)
     }
 
+    /// Removes an exact team record. Used to roll back a multi-file daemon operation before it
+    /// publishes corresponding live metadata.
+    pub fn remove_team(&self, team_id: &str) -> Result<(), CoreError> {
+        let path = team_record_path(&self.state_dir, team_id)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Loads a team record by exact `team_id`, returning `Ok(None)` if it does not exist.
     pub fn load(&self, team_id: &str) -> Result<Option<TeamRecord>, CoreError> {
         let path = team_record_path(&self.state_dir, team_id)?;

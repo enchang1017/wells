@@ -17,14 +17,15 @@ use wells_protocol::{
     EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcMessage,
     JsonRpcNotification, JsonRpcRequest, RequestId, ServerPingParams, ServerPingResult,
     ServerShutdownParams, ServerShutdownResult, ServerStatusParams, ServerStatusResult,
-    SessionAttachParams, SessionAttachResult, SessionGetParams, SessionGetResult, SessionId,
-    SessionInputNotification, SessionKillParams, SessionKillResult, SessionListParams,
-    SessionListResult, SessionOutputNotification, SessionQuickReplyParams, SessionQuickReplyResult,
-    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
-    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
-    SessionSendParams, SessionSendResult, SessionSnapshotNotification, SessionSpawnParams,
-    SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
-    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
+    SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
+    SessionGetParams, SessionGetResult, SessionId, SessionInputNotification, SessionKillParams,
+    SessionKillResult, SessionListParams, SessionListResult, SessionOutputNotification,
+    SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
+    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, decode_ndjson_line,
+    encode_ndjson_line, method, notification,
 };
 
 use crate::error::CoreError;
@@ -261,6 +262,14 @@ impl DaemonClient {
         params: &SessionUpdateMetaParams,
     ) -> Result<SessionUpdateMetaResult, CoreError> {
         self.call(method::SESSION_UPDATE_META, params).await
+    }
+
+    /// Invokes `session.adopt` to register an already-running session as a team member.
+    pub async fn session_adopt(
+        &mut self,
+        params: &SessionAdoptParams,
+    ) -> Result<SessionAdoptResult, CoreError> {
+        self.call(method::SESSION_ADOPT, params).await
     }
 
     /// Invokes `session.wait` without an artificial 5s client timeout.

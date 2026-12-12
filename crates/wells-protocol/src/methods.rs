@@ -9,7 +9,7 @@ use crate::types::{
     AgentKind, AgentState, AgentStatus, SessionId, SessionInfo, TeamRole, WaitCondition,
 };
 
-/// RPC method name constants for all 17 request/response methods.
+/// RPC method name constants for all 18 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -36,6 +36,8 @@ pub mod method {
     pub const SESSION_QUICK_REPLY: &str = "session.quick_reply";
     /// Update a session's agent identity, team metadata, task summary, or native session hash.
     pub const SESSION_UPDATE_META: &str = "session.update_meta";
+    /// Adopt an existing live standalone session into a team without respawning it.
+    pub const SESSION_ADOPT: &str = "session.adopt";
     /// Block until a session reaches one of the requested states or exits.
     pub const SESSION_WAIT: &str = "session.wait";
     /// Terminate a session's process group (`SIGTERM` -> grace -> `SIGKILL`).
@@ -55,8 +57,8 @@ pub const METHOD_SESSION_UPDATE_META: &str = method::SESSION_UPDATE_META;
 /// Top-level alias for [`method::SESSION_QUICK_REPLY`].
 pub const METHOD_SESSION_QUICK_REPLY: &str = method::SESSION_QUICK_REPLY;
 
-/// Complete list of all 17 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 17] = [
+/// Complete list of all 18 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 18] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -69,6 +71,7 @@ pub const ALL_METHODS: [&str; 17] = [
     method::SESSION_REPORT,
     method::SESSION_QUICK_REPLY,
     method::SESSION_UPDATE_META,
+    method::SESSION_ADOPT,
     method::SESSION_WAIT,
     method::SESSION_KILL,
     method::SESSION_REMOVE,
@@ -427,6 +430,24 @@ pub struct SessionUpdateMetaParams {
 pub struct SessionUpdateMetaResult {
     /// Updated session metadata snapshot.
     pub session: SessionInfo,
+}
+
+/// Parameters for `session.adopt`. `session_id` and `team_id` are exact stable IDs; when
+/// `create_team` is true, `team` is instead the requested new team name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAdoptParams {
+    pub session_id: SessionId,
+    pub team: String,
+    #[serde(default)]
+    pub create_team: bool,
+}
+
+/// Result for `session.adopt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAdoptResult {
+    pub session: SessionInfo,
+    pub team_id: String,
+    pub team_name: String,
 }
 
 /// Parameters for `session.wait`.

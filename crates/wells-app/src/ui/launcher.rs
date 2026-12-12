@@ -41,6 +41,8 @@ pub(super) struct Launcher {
     field: LauncherField,
     select_all: bool,
     pending_pane: Option<(PaneId, u64)>,
+    adopt_session_id: Option<String>,
+    pending_adoption: bool,
     error: Option<String>,
 }
 
@@ -63,6 +65,8 @@ impl Default for Launcher {
             field: LauncherField::Folder,
             select_all: false,
             pending_pane: None,
+            adopt_session_id: None,
+            pending_adoption: false,
             error: None,
         }
     }
@@ -84,6 +88,12 @@ impl Launcher {
     }
 
     fn cycle_focus(&mut self, reverse: bool) {
+        if self.adopt_session_id.is_some() {
+            if self.destination == Destination::NewTeam {
+                self.focus(LauncherField::Team);
+            }
+            return;
+        }
         let mut fields = vec![LauncherField::Folder];
         if self.destination == Destination::NewTeam {
             fields.push(LauncherField::Team);
@@ -117,6 +127,10 @@ impl Launcher {
             } else {
                 Destination::NewTeam
             });
+        if self.adopt_session_id.is_some() {
+            // Adoption must always be an explicit user choice, even when there is only one team.
+            self.destination = Destination::Select;
+        }
         self.inspected = Some(folder);
         if self.destination != Destination::NewTeam && self.field == LauncherField::Team {
             self.focus(LauncherField::Folder);
@@ -192,6 +206,23 @@ impl Launcher {
 }
 
 impl WellsAppView {
+    pub(super) fn open_adopt_launcher(&mut self, session_id: String, cwd: String) {
+        if self.launcher.pending_pane.is_some() || self.launcher.pending_adoption {
+            return;
+        }
+        self.state.clear_text_focus();
+        self.state.history.close();
+        self.launcher = Launcher {
+            open: true,
+            folder: cwd,
+            adopt_session_id: Some(session_id),
+            select_all: false,
+            ..Launcher::default()
+        };
+        self.backend.send(BackendCommand::RefreshHistory);
+        self.inspect_launcher_folder(false);
+    }
+
     pub(super) fn open_launcher(&mut self, team_id: Option<String>) {
         if self.launcher.pending_pane.is_some() {
             return;
@@ -315,6 +346,12 @@ impl WellsAppView {
     }
 
     fn launcher_edit(&mut self, text: Option<&str>) {
+        if self.launcher.adopt_session_id.is_some()
+            && (self.launcher.field != LauncherField::Team
+                || self.launcher.destination != Destination::NewTeam)
+        {
+            return;
+        }
         let field = self.launcher.field;
         let replace = std::mem::take(&mut self.launcher.select_all);
         let value = self.launcher.field_mut();
@@ -335,6 +372,10 @@ impl WellsAppView {
     }
 
     fn submit_launcher(&mut self) {
+        if self.launcher.adopt_session_id.is_some() {
+            self.submit_adoption();
+            return;
+        }
         if self.launcher.checking || self.launcher.pending_pane.is_some() {
             return;
         }
@@ -380,6 +421,64 @@ impl WellsAppView {
         }) {
             self.spawning_panes.remove(&pane_id);
             self.launcher_spawn_failed(pane_id, "The Wells daemon connection is unavailable.");
+        }
+    }
+
+    fn submit_adoption(&mut self) {
+        if self.launcher.checking || self.launcher.pending_adoption {
+            return;
+        }
+        let Some(session_id) = self.launcher.adopt_session_id.clone() else {
+            return;
+        };
+        if !self.state.daemon_connected {
+            self.launcher.error = Some("Waiting for the Wells daemon to connect.".into());
+            return;
+        }
+        let team = match &self.launcher.destination {
+            Destination::Existing(id) => (id.clone(), false),
+            Destination::NewTeam => {
+                let name = self.launcher.team_name.trim();
+                let name = if name.is_empty() {
+                    self.launcher.suggested_team_name()
+                } else {
+                    name.to_owned()
+                };
+                if self.launcher.inspected.as_ref().is_some_and(|folder| {
+                    folder.teams.iter().any(|candidate| candidate.name == name)
+                }) {
+                    self.launcher.error = Some("Choose a distinct team name.".into());
+                    return;
+                }
+                (name, true)
+            }
+            Destination::Select | Destination::Standalone => {
+                self.launcher.error = Some("Choose a team to adopt this session into.".into());
+                return;
+            }
+        };
+        self.launcher.error = None;
+        self.launcher.pending_adoption = self.backend.send(BackendCommand::AdoptSession {
+            session_id,
+            team: team.0,
+            create_team: team.1,
+        });
+        if !self.launcher.pending_adoption {
+            self.launcher.error = Some("The Wells daemon connection is unavailable.".into());
+        }
+    }
+
+    pub(super) fn adoption_succeeded(&mut self, session: &SessionInfo) {
+        if self.launcher.adopt_session_id.as_deref() == Some(session.id.as_str()) {
+            self.launcher = Launcher::default();
+            self.state.status_banner = Some("Session added to team".into());
+        }
+    }
+
+    pub(super) fn adoption_failed(&mut self, session_id: &str, message: &str) {
+        if self.launcher.adopt_session_id.as_deref() == Some(session_id) {
+            self.launcher.pending_adoption = false;
+            self.launcher.error = Some(message.to_owned());
         }
     }
 
@@ -430,7 +529,7 @@ impl WellsAppView {
             return false;
         }
         cx.stop_propagation();
-        if self.launcher.pending_pane.is_some() {
+        if self.launcher.pending_pane.is_some() || self.launcher.pending_adoption {
             return true;
         }
         let key = &event.keystroke;
@@ -467,24 +566,38 @@ impl WellsAppView {
 
     pub(super) fn render_launcher(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let launcher = &self.launcher;
-        let pending = launcher.pending_pane.is_some();
+        let adopting = launcher.adopt_session_id.is_some();
+        let pending = launcher.pending_pane.is_some() || launcher.pending_adoption;
         let can_submit = !pending
             && !launcher.checking
             && launcher.inspected.is_some()
-            && launcher.destination != Destination::Select;
+            && launcher.destination != Destination::Select
+            && (!adopting || launcher.destination != Destination::Standalone);
         let action = if pending {
-            "Launching…"
+            if adopting {
+                "Adding…"
+            } else {
+                "Launching…"
+            }
         } else {
-            match launcher.destination {
-                Destination::Select | Destination::Standalone => "Launch Session",
-                Destination::NewTeam => "Create Team & Launch",
-                Destination::Existing(_) => "Join Team & Launch",
+            if adopting {
+                match launcher.destination {
+                    Destination::NewTeam => "Create Team & Add Session",
+                    Destination::Existing(_) => "Add Session to Team",
+                    _ => "Choose Team",
+                }
+            } else {
+                match launcher.destination {
+                    Destination::Select | Destination::Standalone => "Launch Session",
+                    Destination::NewTeam => "Create Team & Launch",
+                    Destination::Existing(_) => "Join Team & Launch",
+                }
             }
         };
 
         workspace_overlay("folder-launcher-backdrop")
             .on_click(cx.listener(|view, _, _, cx| {
-                if view.launcher.pending_pane.is_none() {
+                if view.launcher.pending_pane.is_none() && !view.launcher.pending_adoption {
                     view.launcher.open = false;
                     cx.notify();
                 }
@@ -506,38 +619,47 @@ impl WellsAppView {
                     .flex_col()
                     .gap_3()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
-                        if launcher.require_preferred_team {
-                            "Add Teammate"
-                        } else {
-                            "Open Folder"
-                        },
-                    ))
                     .child(
                         div()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .child(self.launcher_input(
-                                LauncherField::Folder,
-                                "Working Folder",
-                                &launcher.folder,
-                                "/path/to/project",
-                                cx,
-                            ))
-                            .child(
-                                launcher_button("launcher-browse", false)
-                                    .h(px(33.))
-                                    .child("Browse…")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        if view.launcher.pending_pane.is_none() {
-                                            view.browse_launcher_folder(cx);
-                                        }
-                                    })),
-                            ),
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if adopting {
+                                "Add Existing Session to Team"
+                            } else if launcher.require_preferred_team {
+                                "Add Teammate"
+                            } else {
+                                "Open Folder"
+                            }),
                     )
+                    .when(!adopting, |form| {
+                        form.child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap_2()
+                                .child(self.launcher_input(
+                                    LauncherField::Folder,
+                                    "Working Folder",
+                                    &launcher.folder,
+                                    "/path/to/project",
+                                    cx,
+                                ))
+                                .child(
+                                    launcher_button("launcher-browse", false)
+                                        .h(px(33.))
+                                        .child("Browse…")
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            if view.launcher.pending_pane.is_none()
+                                                && !view.launcher.pending_adoption
+                                            {
+                                                view.browse_launcher_folder(cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(launcher.inspected.as_ref(), |form, folder| {
-                        form.child(self.render_launcher_destinations(&folder.teams, cx))
+                        form.child(self.render_launcher_destinations(&folder.teams, adopting, cx))
                     })
                     .when(
                         launcher.inspected.is_some()
@@ -552,8 +674,10 @@ impl WellsAppView {
                             ))
                         },
                     )
-                    .child(self.render_launcher_agents(cx))
-                    .when(launcher.agent.is_none(), |form| {
+                    .when(!adopting, |form| {
+                        form.child(self.render_launcher_agents(cx))
+                    })
+                    .when(!adopting && launcher.agent.is_none(), |form| {
                         form.child(self.launcher_input(
                             LauncherField::Command,
                             "Command",
@@ -562,13 +686,15 @@ impl WellsAppView {
                             cx,
                         ))
                     })
-                    .child(self.launcher_input(
-                        LauncherField::Name,
-                        "Session Name",
-                        &launcher.name,
-                        "Optional",
-                        cx,
-                    ))
+                    .when(!adopting, |form| {
+                        form.child(self.launcher_input(
+                            LauncherField::Name,
+                            "Session Name",
+                            &launcher.name,
+                            "Optional",
+                            cx,
+                        ))
+                    })
                     .when(launcher.checking, |form| {
                         form.child(
                             div()
@@ -594,7 +720,9 @@ impl WellsAppView {
                                 launcher_button("launcher-cancel", false)
                                     .child("Cancel")
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        if view.launcher.pending_pane.is_none() {
+                                        if view.launcher.pending_pane.is_none()
+                                            && !view.launcher.pending_adoption
+                                        {
                                             view.launcher.open = false;
                                             cx.notify();
                                         }
@@ -676,7 +804,7 @@ impl WellsAppView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.launcher.pending_pane.is_none() {
+                        if view.launcher.pending_pane.is_none() && !view.launcher.pending_adoption {
                             view.focus_handle.focus(window, cx);
                             view.launcher.focus(field);
                             cx.notify();
@@ -686,7 +814,12 @@ impl WellsAppView {
             )
     }
 
-    fn render_launcher_destinations(&self, teams: &[TeamRecord], cx: &mut Context<Self>) -> Div {
+    fn render_launcher_destinations(
+        &self,
+        teams: &[TeamRecord],
+        adopting: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .flex_col()
@@ -719,12 +852,14 @@ impl WellsAppView {
                         Destination::NewTeam,
                         cx,
                     ))
-                    .child(self.launcher_destination_button(
-                        "launcher-standalone".into(),
-                        "Standalone".into(),
-                        Destination::Standalone,
-                        cx,
-                    )),
+                    .when(!adopting, |list| {
+                        list.child(self.launcher_destination_button(
+                            "launcher-standalone".into(),
+                            "Standalone".into(),
+                            Destination::Standalone,
+                            cx,
+                        ))
+                    }),
             )
     }
 
@@ -741,7 +876,13 @@ impl WellsAppView {
                 if view.launcher.pending_pane.is_none() {
                     view.launcher.destination = destination.clone();
                     view.launcher.error = None;
-                    if view.launcher.field == LauncherField::Team
+                    if view.launcher.adopt_session_id.is_some() {
+                        if destination == Destination::NewTeam {
+                            view.launcher.focus(LauncherField::Team);
+                        } else {
+                            view.launcher.focus(LauncherField::Folder);
+                        }
+                    } else if view.launcher.field == LauncherField::Team
                         && destination != Destination::NewTeam
                     {
                         view.launcher.focus(LauncherField::Folder);
@@ -777,7 +918,9 @@ impl WellsAppView {
                         .child(super::brand::icon(&kind, 16.))
                         .child(label)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            if view.launcher.pending_pane.is_none() {
+                            if view.launcher.pending_pane.is_none()
+                                && !view.launcher.pending_adoption
+                            {
                                 view.launcher.agent = Some(kind.clone());
                                 view.launcher.error = None;
                                 if view.launcher.field == LauncherField::Command {
@@ -913,5 +1056,20 @@ mod tests {
         });
         assert_eq!(launcher.destination, Destination::Select);
         assert!(launcher.request(&AgentRegistry::builtin()).is_err());
+    }
+
+    #[test]
+    fn adopting_session_requires_an_explicit_team_choice() {
+        let mut launcher = Launcher {
+            adopt_session_id: Some("stable-session-id".into()),
+            ..Launcher::default()
+        };
+        launcher.apply_folder(LaunchFolder {
+            cwd: "/project/wells".into(),
+            teams: vec![team("existing-team", "Wells")],
+        });
+
+        assert_eq!(launcher.destination, Destination::Select);
+        assert!(launcher.inspected.is_some());
     }
 }
