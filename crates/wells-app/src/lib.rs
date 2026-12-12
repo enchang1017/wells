@@ -4,6 +4,7 @@
 //! encoding, and daemon synchronization are exported here so they can be verified headlessly.
 
 pub mod backend;
+mod keymap;
 pub mod launch;
 pub mod layout;
 pub mod state;

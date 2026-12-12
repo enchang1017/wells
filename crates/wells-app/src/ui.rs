@@ -504,6 +504,10 @@ impl WellsAppView {
     }
 
     fn open_new_tab(&mut self) {
+        self.open_new_tab_command(Vec::new());
+    }
+
+    fn open_new_tab_command(&mut self, command: Vec<String>) {
         self.show_terminal();
         self.state.history.close();
 
@@ -529,7 +533,7 @@ impl WellsAppView {
         self.backend.send(BackendCommand::SpawnIntoPane {
             pane_id,
             name: None,
-            command: Vec::new(),
+            command,
             cwd,
             cols,
             rows,
@@ -553,24 +557,6 @@ impl WellsAppView {
 
     fn close_focused_pane(&mut self, window: &mut Window) {
         let pane_id = self.state.layout.focused_pane_id();
-        self.close_pane_by_id(pane_id, window);
-    }
-
-    fn kill_and_close_focused_pane(&mut self, window: &mut Window) {
-        let pane_id = self.state.layout.focused_pane_id();
-        if let Some(session_id) = self
-            .state
-            .layout
-            .session_for_pane(pane_id)
-            .map(str::to_owned)
-            && self
-                .state
-                .session_by_id(&session_id)
-                .is_some_and(|s| !s.process.is_exited())
-        {
-            self.backend
-                .send(BackendCommand::Kill { target: session_id });
-        }
         self.close_pane_by_id(pane_id, window);
     }
 
@@ -617,6 +603,49 @@ impl WellsAppView {
         self.state.layout.navigate_focus(dir);
         self.save_layout();
         self.request_inspector_refresh(false);
+    }
+
+    fn cycle_workspace_tab(&mut self, delta: isize) {
+        let count = self.state.layout.tabs.len();
+        if count < 2 {
+            return;
+        }
+        let next =
+            (self.state.layout.active_tab as isize + delta).rem_euclid(count as isize) as usize;
+        self.select_workspace_tab(next);
+    }
+
+    fn cycle_agent_focus(&mut self, delta: isize) {
+        let sessions: Vec<String> = self
+            .state
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str().to_owned())
+            .collect();
+        if sessions.is_empty() {
+            return;
+        }
+        let active = self.state.layout.active_session_id();
+        let index = active.and_then(|id| sessions.iter().position(|session| session == id));
+        let start = index.map_or(if delta > 0 { -1 } else { 0 }, |i| i as isize);
+        let next = (start + delta).rem_euclid(sessions.len() as isize) as usize;
+        self.focus_session_in_workspace(sessions[next].clone());
+    }
+
+    fn send_terminal_edit(&mut self, bytes: &[u8]) {
+        if let Some(pane_id) = terminal_input_target(&self.state, &self.surface) {
+            self.backend.send(BackendCommand::SendRawInput {
+                pane_id,
+                bytes: bytes.to_vec(),
+            });
+        }
+    }
+
+    fn terminal_edit_target_available(&self) -> bool {
+        self.surface.is_terminal()
+            && !self.state.history.open
+            && !self.state.quick_reply_focused
+            && !self.state.banner_reply_focused
     }
 
     fn drain_backend_events(&mut self) -> bool {
@@ -1285,20 +1314,58 @@ impl WellsAppView {
             return;
         }
 
-        // Directional split-pane focus navigation: `⌘⌥←/→/↑/↓`.
-        if self.surface.is_terminal() && cmd && alt && !ctrl && !shift {
-            let dir = match key.to_ascii_lowercase().as_str() {
-                "left" => Some(NavDirection::Left),
-                "right" => Some(NavDirection::Right),
-                "up" => Some(NavDirection::Up),
-                "down" => Some(NavDirection::Down),
-                _ => None,
-            };
-            if let Some(dir) = dir {
-                self.navigate_pane_focus(dir);
-                cx.notify();
-                return;
+        let resolved_action = crate::keymap::resolve(cmd, shift, ctrl, alt, key);
+        let is_terminal_edit = matches!(
+            resolved_action,
+            Some(
+                crate::keymap::Action::TerminalLineStart
+                    | crate::keymap::Action::TerminalLineEnd
+                    | crate::keymap::Action::TerminalClearLine
+                    | crate::keymap::Action::TerminalWordLeft
+                    | crate::keymap::Action::TerminalWordRight
+                    | crate::keymap::Action::TerminalDeleteWord
+            )
+        );
+        if let Some(action) =
+            resolved_action.filter(|_| !is_terminal_edit || self.terminal_edit_target_available())
+        {
+            use crate::keymap::Action;
+            match action {
+                Action::Hide => cx.hide(),
+                Action::HideOthers => cx.hide_other_apps(),
+                Action::ClosePane if self.state.history.open => self.state.history.close(),
+                Action::ClosePane => self.close_focused_pane(window),
+                Action::CloseTab => self.close_tab_by_index(self.state.layout.active_tab, window),
+                Action::NewTab => self.open_new_tab(),
+                Action::NewClaudeTab => self.open_new_tab_command(vec!["claude".to_owned()]),
+                Action::SplitRight if self.surface.is_terminal() => {
+                    self.split_focused_pane(SplitAxis::Horizontal)
+                }
+                Action::SplitDown if self.surface.is_terminal() => {
+                    self.split_focused_pane(SplitAxis::Vertical)
+                }
+                Action::NextTab => self.cycle_workspace_tab(1),
+                Action::PreviousTab => self.cycle_workspace_tab(-1),
+                Action::NextAgent => self.cycle_agent_focus(1),
+                Action::PreviousAgent => self.cycle_agent_focus(-1),
+                Action::ToggleSidebar => self.state.sidebar_visible = !self.state.sidebar_visible,
+                Action::History => self.toggle_history_drawer(),
+                Action::SelectTab(index) => self.select_workspace_tab(index - 1),
+                Action::GoLeft => self.navigate_pane_focus(NavDirection::Left),
+                Action::GoRight => self.navigate_pane_focus(NavDirection::Right),
+                Action::GoUp => self.navigate_pane_focus(NavDirection::Up),
+                Action::GoDown => self.navigate_pane_focus(NavDirection::Down),
+                Action::TerminalLineStart => self.send_terminal_edit(b"\x01"),
+                Action::TerminalLineEnd => self.send_terminal_edit(b"\x05"),
+                Action::TerminalClearLine => self.send_terminal_edit(b"\x15"),
+                Action::TerminalWordLeft => self.send_terminal_edit(b"\x1bb"),
+                Action::TerminalWordRight => self.send_terminal_edit(b"\x1bf"),
+                Action::TerminalDeleteWord => self.send_terminal_edit(b"\x17"),
+                _ => return,
             }
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
 
         // macOS Command shortcuts.
@@ -1309,60 +1376,8 @@ impl WellsAppView {
                     cx.notify();
                     return;
                 }
-                "d" if self.surface.is_terminal() => {
-                    let axis = if shift {
-                        SplitAxis::Vertical
-                    } else {
-                        SplitAxis::Horizontal
-                    };
-                    self.split_focused_pane(axis);
-                    cx.notify();
-                    return;
-                }
-                "t" if !shift => {
-                    self.open_new_tab();
-                    cx.notify();
-                    return;
-                }
-                "w" => {
-                    if self.state.history.open {
-                        self.state.history.close();
-                    } else if !self.surface.is_terminal() {
-                        self.show_terminal();
-                    } else if shift {
-                        self.kill_and_close_focused_pane(window);
-                    } else {
-                        self.close_focused_pane(window);
-                    }
-                    cx.notify();
-                    return;
-                }
-                "[" if !shift && self.surface.is_terminal() => {
-                    self.cycle_pane_focus(-1);
-                    cx.notify();
-                    return;
-                }
-                "]" if !shift && self.surface.is_terminal() => {
-                    self.cycle_pane_focus(1);
-                    cx.notify();
-                    return;
-                }
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if !shift => {
-                    if let Ok(num) = key.parse::<usize>()
-                        && num >= 1
-                    {
-                        self.select_workspace_tab(num - 1);
-                        cx.notify();
-                    }
-                    return;
-                }
                 "i" if !shift && self.surface.is_terminal() => {
                     self.toggle_inspector();
-                    cx.notify();
-                    return;
-                }
-                "h" if !shift => {
-                    self.toggle_history_drawer();
                     cx.notify();
                     return;
                 }
@@ -3774,7 +3789,9 @@ impl Render for WellsAppView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
-            .child(self.render_team_sidebar(&teams, cx))
+            .when(self.state.sidebar_visible, |root| {
+                root.child(self.render_team_sidebar(&teams, cx))
+            })
             .child(
                 div()
                     .flex_1()

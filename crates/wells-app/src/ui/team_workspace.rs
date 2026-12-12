@@ -258,7 +258,7 @@ impl WellsAppView {
                         )),
                     )
                     .child(
-                        button("workspace-history", "History  ⌘H").on_click(cx.listener(
+                        button("workspace-history", "History  ⌘Y").on_click(cx.listener(
                             |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
                                 view.toggle_history_drawer();

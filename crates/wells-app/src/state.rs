@@ -689,6 +689,8 @@ pub struct AppState {
     pub inspector_cache: Option<InspectorData>,
     /// Searchable Agent History & Team Revive drawer state.
     pub history: HistoryDrawerState,
+    /// Whether the workspace team sidebar is visible.
+    pub sidebar_visible: bool,
 }
 
 impl Default for AppState {
@@ -721,6 +723,7 @@ impl AppState {
             banner_selected_index: 0,
             inspector_cache: None,
             history: HistoryDrawerState::default(),
+            sidebar_visible: true,
         }
     }
 
