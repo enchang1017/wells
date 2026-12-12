@@ -184,7 +184,7 @@ impl WellsAppView {
                     .border_color(rgb(COLOR_BORDER))
                     .child(div().text_sm().font_weight(FontWeight::BOLD).child("Wells"))
                     .child(
-                        button("workspace-search", "Search  ⌘P")
+                        button("workspace-search", "Go to  ⌘P")
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);

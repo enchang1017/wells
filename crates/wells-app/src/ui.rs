@@ -1588,17 +1588,11 @@ impl WellsAppView {
                     .and_then(|sid| self.state.session_by_id(sid));
                 let agent_visual = focused_session.map(|s| self.state.agent_visual_for(s));
 
-                let label = tab
-                    .title
-                    .clone()
-                    .or_else(|| {
-                        focused_session.map(|s| {
-                            s.name
-                                .clone()
-                                .unwrap_or_else(|| short_session_id(s.id.as_str()))
-                        })
-                    })
-                    .unwrap_or_else(|| format!("Tab {}", idx + 1));
+                let label = workspace_tab_label(
+                    tab.title.as_deref(),
+                    focused_session.and_then(|session| session.name.as_deref()),
+                    idx + 1,
+                );
 
                 let tab_id = tab.id;
                 div()
@@ -2070,6 +2064,19 @@ impl WellsAppView {
             && self.state.live_panes.get(&pane_id).map(String::as_str) == bound_id;
         let is_spawning = self.spawning_panes.contains(&pane_id);
         let follow_tail = self.panes.get(&pane_id).is_none_or(|rt| rt.follow_tail);
+        let single_pane = self.state.layout.active_tab().pane_count() == 1;
+        let exceptional = session.is_some_and(|session| {
+            matches!(
+                session.status.state,
+                AgentState::Blocked | AgentState::Error
+            ) || session.process.is_exited()
+        });
+        let show_header = !single_pane
+            || exceptional
+            || can_close_pane
+            || self.has_non_empty_selection(pane_id)
+            || !follow_tail
+            || is_spawning;
 
         let close_btn = can_close_pane.then(|| {
             div()
@@ -2099,17 +2106,12 @@ impl WellsAppView {
         let header = match session {
             Some(s) => {
                 let (state_label, state_color) = session_state_badge(s);
-                let agent = self.state.agent_visual_for(s);
-                let display_name = s
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| short_session_id(s.id.as_str()));
-                let cmd_text = if s.command.is_empty() {
-                    "$SHELL".to_owned()
-                } else {
-                    s.command.join(" ")
-                };
-                let team_label = s.meta.team_name.clone().or_else(|| s.meta.team_id.clone());
+                let display_name = team_model::human_session_title(
+                    s.name.as_deref(),
+                    &self.state.agent_visual_for(s).display_name,
+                    &s.cwd,
+                    pane_number,
+                );
                 let is_lead = s.meta.role == TeamRole::Lead;
 
                 div()
@@ -2132,62 +2134,32 @@ impl WellsAppView {
                             .flex_1()
                             .child(
                                 div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if is_focused {
-                                        rgb(COLOR_ACCENT_SKY)
-                                    } else {
-                                        rgb(COLOR_TEXT_MUTED)
-                                    })
-                                    .child(format!("P{pane_number}")),
-                            )
-                            .child(render_agent_badge(&agent))
-                            .child(
-                                div()
-                                    .flex_none()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(COLOR_TEXT_PRIMARY))
                                     .child(display_name),
                             )
-                            .when(is_lead, |row| row.child(render_lead_badge()))
-                            .when_some(team_label, |row, team| {
+                            .when(!single_pane && is_lead, |row| {
+                                row.child(render_lead_badge())
+                            })
+                            .when(!single_pane || exceptional, |row| {
                                 row.child(
                                     div()
                                         .flex_none()
-                                        .px_1()
-                                        .rounded_sm()
+                                        .px_2()
+                                        .rounded_full()
                                         .bg(rgb(COLOR_BG_INPUT))
                                         .border_1()
-                                        .border_color(rgb(COLOR_BORDER))
+                                        .border_color(rgb(state_color))
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                        .child(team),
+                                        .text_color(rgb(state_color))
+                                        .child(state_label),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px_2()
-                                    .rounded_full()
-                                    .bg(rgb(COLOR_BG_INPUT))
-                                    .border_1()
-                                    .border_color(rgb(state_color))
-                                    .text_xs()
-                                    .text_color(rgb(state_color))
-                                    .child(state_label),
-                            )
-                            .child(
-                                self.apply_mono_font(div())
-                                    .min_w(px(0.0))
-                                    .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_MUTED))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(cmd_text),
-                            ),
+                            }),
                     )
                     .child(
                         div()
@@ -2253,16 +2225,18 @@ impl WellsAppView {
                                         .child("↓ Bottom"),
                                 )
                             })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if is_attached {
-                                        rgb(COLOR_ACCENT_EMERALD)
-                                    } else {
-                                        rgb(COLOR_TEXT_MUTED)
-                                    })
-                                    .child(if is_attached { "● LIVE" } else { "○ IDLE" }),
-                            )
+                            .when(!single_pane, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if is_attached {
+                                            rgb(COLOR_ACCENT_EMERALD)
+                                        } else {
+                                            rgb(COLOR_TEXT_MUTED)
+                                        })
+                                        .child(if is_attached { "● LIVE" } else { "○ IDLE" }),
+                                )
+                            })
                             .when_some(close_btn, |row, btn| row.child(btn)),
                     )
             }
@@ -2282,9 +2256,9 @@ impl WellsAppView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(COLOR_TEXT_MUTED))
                         .child(if is_spawning {
-                            format!("P{pane_number} — Starting shell...")
+                            format!("Pane {pane_number} — Starting shell...")
                         } else {
-                            format!("P{pane_number} — Unassigned")
+                            format!("Pane {pane_number} — Unassigned")
                         }),
                 )
                 .when_some(close_btn, |row, btn| row.child(btn)),
@@ -2405,7 +2379,7 @@ impl WellsAppView {
         let view = cx.entity();
         div()
             .on_children_prepainted(move |bounds, window, cx| {
-                let Some(body) = bounds.get(1).copied() else {
+                let Some(body) = bounds.get(usize::from(show_header)).copied() else {
                     return;
                 };
                 let width = body.size.width.as_f32();
@@ -2445,7 +2419,7 @@ impl WellsAppView {
                 view.request_inspector_refresh(false);
                 cx.notify();
             }))
-            .child(header)
+            .when(show_header, |pane| pane.child(header))
             .child(body)
     }
 
@@ -3887,6 +3861,14 @@ fn short_session_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+fn workspace_tab_label(title: Option<&str>, session_name: Option<&str>, index: usize) -> String {
+    title
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| session_name.filter(|name| !name.trim().is_empty()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Terminal {index}"))
+}
+
 /// Returns `true` when GPUI's scroll container is positioned at the bottom.
 ///
 /// In GPUI 0.3.0, `ScrollHandle::offset().y` is `<= 0.0` (`0.0` at the top, `-max_y` at the
@@ -3897,7 +3879,20 @@ pub(crate) fn is_scrolled_to_bottom(offset_y: f32, max_y: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, Surface, is_scrolled_to_bottom, terminal_input_target};
+    use super::{
+        AppState, Surface, is_scrolled_to_bottom, terminal_input_target, workspace_tab_label,
+    };
+
+    #[test]
+    fn workspace_tabs_use_human_fallback_labels() {
+        assert_eq!(workspace_tab_label(None, None, 1), "Terminal 1");
+        assert_eq!(workspace_tab_label(None, Some(" "), 2), "Terminal 2");
+        assert_eq!(
+            workspace_tab_label(Some("Review"), Some("Claude"), 2),
+            "Review"
+        );
+        assert_eq!(workspace_tab_label(None, Some("Claude"), 2), "Claude");
+    }
 
     #[test]
     fn terminal_input_requires_visible_and_current_live_pane() {

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use wells_core::activity::{ActivityState, NativeActivity};
 use wells_protocol::{AgentKind, ProcessState, SessionInfo, TeamRole};
 
-use super::{session_state_badge, short_session_id};
+use super::session_state_badge;
 use crate::state::{AgentVisual, AppState};
 
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
@@ -148,9 +148,12 @@ pub(super) fn teams<'a>(
                     .parent_session_id
                     .as_ref()
                     .map(|parent| Destination::Terminal(parent.as_str().to_owned())),
-                title: session.name.clone().unwrap_or_else(|| {
-                    format!("{} · {}", agent.display_name, short_session_id(sid))
-                }),
+                title: human_session_title(
+                    session.name.as_deref(),
+                    &agent.display_name,
+                    &session.cwd,
+                    members.len() + 1,
+                ),
                 role,
                 is_lead,
                 agent: agent.clone(),
@@ -217,6 +220,23 @@ pub(super) fn teams<'a>(
             .then_with(|| a.id.cmp(&b.id))
     });
     result
+}
+
+pub(super) fn human_session_title(
+    name: Option<&str>,
+    agent_name: &str,
+    cwd: &str,
+    ordinal: usize,
+) -> String {
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        return name.to_owned();
+    }
+    let folder = std::path::Path::new(cwd)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("workspace");
+    format!("{agent_name} · {folder} · {ordinal}")
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -371,6 +391,22 @@ mod tests {
     use wells_protocol::{AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, SessionId, SessionMeta};
 
     use super::*;
+
+    #[test]
+    fn unnamed_sessions_use_human_agent_name_instead_of_session_hash() {
+        assert_eq!(
+            human_session_title(None, "Claude Code", "/work/release", 1),
+            "Claude Code · release · 1"
+        );
+        assert_eq!(
+            human_session_title(Some("  "), "Shell", "/work/release", 2),
+            "Shell · release · 2"
+        );
+        assert_eq!(
+            human_session_title(Some("Release review"), "Shell", "/work/release", 3),
+            "Release review"
+        );
+    }
 
     fn session(id: &str, team: Option<&str>, role: TeamRole, parent: Option<&str>) -> SessionInfo {
         SessionInfo {
