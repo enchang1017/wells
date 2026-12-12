@@ -24,7 +24,7 @@ use wells_protocol::{
 };
 
 use crate::launch::{AutostartGate, daemon_launch_env, resolve_spawn_cwd};
-use crate::layout::MAX_PANES;
+use crate::layout::PaneId;
 use crate::state::{GitSummary, InspectorData, TimelineEntry};
 use crate::terminal::TERMINAL_SCROLLBACK_LINES;
 
@@ -57,6 +57,22 @@ pub enum BackendCommand {
         /// Initial width in columns. `0` falls back to [`DEFAULT_COLS`].
         cols: u16,
         /// Initial height in rows. `0` falls back to [`DEFAULT_ROWS`].
+        rows: u16,
+    },
+    /// Spawn a new managed PTY session (inheriting optional `cwd`) and immediately attach it
+    /// to `pane_id` for live terminal streaming (`⌘D`, `⌘⇧D`, `⌘T`).
+    SpawnIntoPane {
+        /// Target split pane to attach the newly spawned session into.
+        pane_id: PaneId,
+        /// Optional human-readable unique session name.
+        name: Option<String>,
+        /// Command argv (`empty` lets the daemon default to `$SHELL`).
+        command: Vec<String>,
+        /// Optional working directory inherited from the previously focused pane.
+        cwd: Option<String>,
+        /// Initial width in columns. `0` falls back to stored pane size or [`DEFAULT_COLS`].
+        cols: u16,
+        /// Initial height in rows. `0` falls back to stored pane size or [`DEFAULT_ROWS`].
         rows: u16,
     },
     /// Send text (with trailing Enter) to `target` via `session.send`.
@@ -103,31 +119,31 @@ pub enum BackendCommand {
     },
     /// Forward raw terminal keystroke bytes to an attached pane via `session.input`.
     SendRawInput {
-        /// Pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
         /// Raw bytes encoded for PTY stdin.
         bytes: Vec<u8>,
     },
     /// Notify the daemon of updated terminal dimensions for an attached pane.
     Resize {
-        /// Pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
         /// New width in columns.
         cols: u16,
         /// New height in rows.
         rows: u16,
     },
-    /// Attach `pane` (`0..MAX_PANES`) to `target` for live streaming terminal I/O.
+    /// Attach `pane_id` to `target` for live streaming terminal I/O.
     AttachPane {
-        /// Pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
         /// Session ID, name, or unique prefix.
         target: String,
     },
-    /// Detach `pane` (`0..MAX_PANES`) from its currently attached session.
+    /// Detach `pane_id` from its currently attached session (never kills the daemon session).
     DetachPane {
-        /// Pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
     },
     /// Terminate a running session via `session.kill`.
     Kill {
@@ -163,10 +179,24 @@ pub enum BackendEvent {
     },
     /// Off-UI-thread Inspector details (git summary & audit timeline) for one session.
     InspectorLoaded(InspectorData),
+    /// A session spawned via [`BackendCommand::SpawnIntoPane`] is ready and being attached.
+    PaneSpawned {
+        /// Target pane identifier that owns the newly spawned session.
+        pane_id: PaneId,
+        /// Spawned session metadata from `wells-core`.
+        session: Box<SessionInfo>,
+    },
+    /// [`BackendCommand::SpawnIntoPane`] failed before attaching.
+    PaneSpawnFailed {
+        /// Target pane identifier that failed to spawn.
+        pane_id: PaneId,
+        /// Human-readable failure.
+        message: String,
+    },
     /// Initial ANSI-formatted terminal snapshot received after `session.attach`.
     PaneSnapshot {
-        /// Target pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
         /// Attached session ID.
         session_id: SessionId,
         /// Raw ANSI snapshot bytes for `TerminalGrid::feed`.
@@ -176,8 +206,8 @@ pub enum BackendEvent {
     },
     /// Live raw PTY output chunk for an attached pane.
     PaneOutput {
-        /// Target pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
         /// Attached session ID.
         session_id: SessionId,
         /// Raw PTY output bytes for `TerminalGrid::feed`.
@@ -185,15 +215,15 @@ pub enum BackendEvent {
     },
     /// Attached pane stream closed (session exited or detached).
     PaneDetached {
-        /// Target pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
         /// Detached session ID.
         session_id: SessionId,
     },
     /// `session.attach` failed. A previously live pane was left in place.
     AttachFailed {
-        /// Target pane index (`0..MAX_PANES`).
-        pane: usize,
+        /// Target pane identifier.
+        pane_id: PaneId,
         /// Target that failed to attach.
         target: String,
         /// Human-readable failure.
@@ -351,20 +381,20 @@ struct ActivePane {
 
 enum PaneStreamMsg {
     Snapshot {
-        pane: usize,
+        pane_id: PaneId,
         generation: u64,
         session_id: SessionId,
         bytes: Vec<u8>,
         scrollback_lines: Vec<String>,
     },
     Output {
-        pane: usize,
+        pane_id: PaneId,
         generation: u64,
         session_id: SessionId,
         bytes: Vec<u8>,
     },
     Closed {
-        pane: usize,
+        pane_id: PaneId,
         generation: u64,
         session_id: SessionId,
         error: bool,
@@ -396,10 +426,10 @@ async fn run_backend_loop(
     event_tx: std_mpsc::Sender<BackendEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut desired_panes: [Option<String>; MAX_PANES] = std::array::from_fn(|_| None);
-    let mut pane_sizes: [(u16, u16); MAX_PANES] = [(DEFAULT_COLS, DEFAULT_ROWS); MAX_PANES];
-    let mut active_panes: [Option<ActivePane>; MAX_PANES] = std::array::from_fn(|_| None);
-    let mut reattach_budget = [REATTACH_BUDGET; MAX_PANES];
+    let mut desired_panes: HashMap<PaneId, String> = HashMap::new();
+    let mut pane_sizes: HashMap<PaneId, (u16, u16)> = HashMap::new();
+    let mut active_panes: HashMap<PaneId, ActivePane> = HashMap::new();
+    let mut reattach_budget: HashMap<PaneId, u8> = HashMap::new();
     let mut next_gen: u64 = 1;
     let (pane_tx, mut pane_rx) = tokio_mpsc::unbounded_channel::<PaneStreamMsg>();
     let mut autostart = AutostartGate::default();
@@ -780,10 +810,10 @@ async fn replay_queued(
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
     conn: &mut ConnectedSession,
-    desired_panes: &mut [Option<String>; MAX_PANES],
-    pane_sizes: &mut [(u16, u16); MAX_PANES],
-    active_panes: &mut [Option<ActivePane>; MAX_PANES],
-    reattach_budget: &mut [u8; MAX_PANES],
+    desired_panes: &mut HashMap<PaneId, String>,
+    pane_sizes: &mut HashMap<PaneId, (u16, u16)>,
+    active_panes: &mut HashMap<PaneId, ActivePane>,
+    reattach_budget: &mut HashMap<PaneId, u8>,
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -822,24 +852,31 @@ async fn replay_queued(
 async fn reattach_desired(
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
-    desired_panes: &mut [Option<String>; MAX_PANES],
-    pane_sizes: &[(u16, u16); MAX_PANES],
-    active_panes: &mut [Option<ActivePane>; MAX_PANES],
-    reattach_budget: &mut [u8; MAX_PANES],
+    desired_panes: &mut HashMap<PaneId, String>,
+    pane_sizes: &HashMap<PaneId, (u16, u16)>,
+    active_panes: &mut HashMap<PaneId, ActivePane>,
+    reattach_budget: &mut HashMap<PaneId, u8>,
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
-    for pane in 0..MAX_PANES {
-        let Some(target) = desired_panes[pane].clone() else {
+    let entries: Vec<(PaneId, String)> = desired_panes
+        .iter()
+        .map(|(&pane_id, target)| (pane_id, target.clone()))
+        .collect();
+    for (pane_id, target) in entries {
+        if active_panes.contains_key(&pane_id) {
             continue;
-        };
-        let (cols, rows) = pane_sizes[pane];
+        }
+        let (cols, rows) = pane_sizes
+            .get(&pane_id)
+            .copied()
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
         match with_shutdown(
             shutdown_rx,
             attach_pane(
                 &config.paths,
-                pane,
+                pane_id,
                 &target,
                 cols,
                 rows,
@@ -852,12 +889,12 @@ async fn reattach_desired(
         {
             Err(()) => return false,
             Ok(Ok(())) => {
-                reattach_budget[pane] = REATTACH_BUDGET;
+                reattach_budget.insert(pane_id, REATTACH_BUDGET);
             }
             Ok(Err(err)) if is_connection_broken(&err) => return false,
             Ok(Err(err)) => {
                 let _ = event_tx.send(BackendEvent::AttachFailed {
-                    pane,
+                    pane_id,
                     target,
                     message: format!("Attach failed: {err}"),
                 });
@@ -873,10 +910,10 @@ async fn dispatch_command(
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
     conn: &mut ConnectedSession,
-    desired_panes: &mut [Option<String>; MAX_PANES],
-    pane_sizes: &mut [(u16, u16); MAX_PANES],
-    active_panes: &mut [Option<ActivePane>; MAX_PANES],
-    reattach_budget: &mut [u8; MAX_PANES],
+    desired_panes: &mut HashMap<PaneId, String>,
+    pane_sizes: &mut HashMap<PaneId, (u16, u16)>,
+    active_panes: &mut HashMap<PaneId, ActivePane>,
+    reattach_budget: &mut HashMap<PaneId, u8>,
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -946,6 +983,101 @@ async fn dispatch_command(
                 "Spawn failed",
             )
         }
+        BackendCommand::SpawnIntoPane {
+            pane_id,
+            name,
+            command,
+            cwd,
+            cols,
+            rows,
+        } => {
+            let (stored_cols, stored_rows) = pane_sizes
+                .get(&pane_id)
+                .copied()
+                .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+            let cols = if cols == 0 { stored_cols } else { cols };
+            let rows = if rows == 0 { stored_rows } else { rows };
+            pane_sizes.insert(pane_id, (cols, rows));
+            let retry = BackendCommand::SpawnIntoPane {
+                pane_id,
+                name: name.clone(),
+                command: command.clone(),
+                cwd: cwd.clone(),
+                cols,
+                rows,
+            };
+            let effective_cwd = cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(spawn_cwd_string);
+            let spawned = match with_shutdown(
+                shutdown_rx,
+                conn.rpc_client.session_spawn(&SessionSpawnParams {
+                    name,
+                    command,
+                    cwd: effective_cwd,
+                    env: BTreeMap::new(),
+                    cols: Some(cols),
+                    rows: Some(rows),
+                    ..Default::default()
+                }),
+            )
+            .await
+            {
+                Err(()) => return Dispatch::Shutdown,
+                Ok(Ok(res)) => res.session,
+                Ok(Err(err)) if is_connection_broken(&err) => {
+                    return Dispatch::Disconnected(Some(retry));
+                }
+                Ok(Err(err)) => {
+                    let _ = event_tx.send(BackendEvent::PaneSpawnFailed {
+                        pane_id,
+                        message: format!("Spawn failed: {err}"),
+                    });
+                    return Dispatch::Done;
+                }
+            };
+
+            let target = spawned.id.as_str().to_owned();
+            let _ = event_tx.send(BackendEvent::PaneSpawned {
+                pane_id,
+                session: Box::new(spawned),
+            });
+            desired_panes.insert(pane_id, target.clone());
+            reattach_budget.insert(pane_id, REATTACH_BUDGET);
+
+            match with_shutdown(
+                shutdown_rx,
+                attach_pane(
+                    &config.paths,
+                    pane_id,
+                    &target,
+                    cols,
+                    rows,
+                    next_gen,
+                    active_panes,
+                    pane_tx,
+                ),
+            )
+            .await
+            {
+                Err(()) => Dispatch::Shutdown,
+                Ok(Ok(())) => Dispatch::Done,
+                Ok(Err(err)) if is_connection_broken(&err) => {
+                    Dispatch::Disconnected(Some(BackendCommand::AttachPane { pane_id, target }))
+                }
+                Ok(Err(err)) => {
+                    let _ = event_tx.send(BackendEvent::AttachFailed {
+                        pane_id,
+                        target,
+                        message: format!("Attach failed: {err}"),
+                    });
+                    Dispatch::Done
+                }
+            }
+        }
         BackendCommand::SendText { target, text } => {
             let retry = BackendCommand::SendText {
                 target: target.clone(),
@@ -1005,11 +1137,11 @@ async fn dispatch_command(
         BackendCommand::ReviveTeam { team_id } => {
             handle_revive_team(config, event_tx, conn, team_id, shutdown_rx).await
         }
-        BackendCommand::SendRawInput { pane, bytes } => {
-            if pane >= MAX_PANES || bytes.is_empty() {
+        BackendCommand::SendRawInput { pane_id, bytes } => {
+            if bytes.is_empty() {
                 return Dispatch::Done;
             }
-            let Some(active) = active_panes[pane].as_mut() else {
+            let Some(active) = active_panes.get_mut(&pane_id) else {
                 return Dispatch::Done;
             };
             match with_shutdown(shutdown_rx, active.writer.send_input(&bytes)).await {
@@ -1024,12 +1156,16 @@ async fn dispatch_command(
                 }
             }
         }
-        BackendCommand::Resize { pane, cols, rows } => {
-            if pane >= MAX_PANES || cols == 0 || rows == 0 {
+        BackendCommand::Resize {
+            pane_id,
+            cols,
+            rows,
+        } => {
+            if cols == 0 || rows == 0 {
                 return Dispatch::Done;
             }
-            pane_sizes[pane] = (cols, rows);
-            let Some(active) = active_panes[pane].as_mut() else {
+            pane_sizes.insert(pane_id, (cols, rows));
+            let Some(active) = active_panes.get_mut(&pane_id) else {
                 return Dispatch::Done;
             };
             match with_shutdown(shutdown_rx, active.writer.resize(cols, rows)).await {
@@ -1039,18 +1175,18 @@ async fn dispatch_command(
                 Ok(Err(_)) => Dispatch::Done,
             }
         }
-        BackendCommand::AttachPane { pane, target } => {
-            if pane >= MAX_PANES {
-                return Dispatch::Done;
-            }
-            desired_panes[pane] = Some(target.clone());
-            reattach_budget[pane] = REATTACH_BUDGET;
-            let (cols, rows) = pane_sizes[pane];
+        BackendCommand::AttachPane { pane_id, target } => {
+            desired_panes.insert(pane_id, target.clone());
+            reattach_budget.insert(pane_id, REATTACH_BUDGET);
+            let (cols, rows) = pane_sizes
+                .get(&pane_id)
+                .copied()
+                .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
             match with_shutdown(
                 shutdown_rx,
                 attach_pane(
                     &config.paths,
-                    pane,
+                    pane_id,
                     &target,
                     cols,
                     rows,
@@ -1064,11 +1200,11 @@ async fn dispatch_command(
                 Err(()) => Dispatch::Shutdown,
                 Ok(Ok(())) => Dispatch::Done,
                 Ok(Err(err)) if is_connection_broken(&err) => {
-                    Dispatch::Disconnected(Some(BackendCommand::AttachPane { pane, target }))
+                    Dispatch::Disconnected(Some(BackendCommand::AttachPane { pane_id, target }))
                 }
                 Ok(Err(err)) => {
                     let _ = event_tx.send(BackendEvent::AttachFailed {
-                        pane,
+                        pane_id,
                         target,
                         message: format!("Attach failed: {err}"),
                     });
@@ -1076,16 +1212,16 @@ async fn dispatch_command(
                 }
             }
         }
-        BackendCommand::DetachPane { pane } => {
-            if pane < MAX_PANES {
-                desired_panes[pane] = None;
-                if let Some(prev) = active_panes[pane].take() {
-                    prev.reader_task.abort();
-                    let _ = event_tx.send(BackendEvent::PaneDetached {
-                        pane,
-                        session_id: prev.session_id,
-                    });
-                }
+        BackendCommand::DetachPane { pane_id } => {
+            desired_panes.remove(&pane_id);
+            pane_sizes.remove(&pane_id);
+            reattach_budget.remove(&pane_id);
+            if let Some(prev) = active_panes.remove(&pane_id) {
+                prev.reader_task.abort();
+                let _ = event_tx.send(BackendEvent::PaneDetached {
+                    pane_id,
+                    session_id: prev.session_id,
+                });
             }
             Dispatch::Done
         }
@@ -1649,26 +1785,26 @@ async fn handle_pane_msg(
     pane_msg: PaneStreamMsg,
     config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
-    desired_panes: &mut [Option<String>; MAX_PANES],
-    pane_sizes: &[(u16, u16); MAX_PANES],
-    active_panes: &mut [Option<ActivePane>; MAX_PANES],
-    reattach_budget: &mut [u8; MAX_PANES],
+    desired_panes: &mut HashMap<PaneId, String>,
+    pane_sizes: &HashMap<PaneId, (u16, u16)>,
+    active_panes: &mut HashMap<PaneId, ActivePane>,
+    reattach_budget: &mut HashMap<PaneId, u8>,
     next_gen: &mut u64,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Dispatch {
     match pane_msg {
         PaneStreamMsg::Snapshot {
-            pane,
+            pane_id,
             generation,
             session_id,
             bytes,
             scrollback_lines,
         } => {
-            if is_current_generation(active_panes, pane, generation) {
-                reattach_budget[pane] = REATTACH_BUDGET;
+            if is_current_generation(active_panes, pane_id, generation) {
+                reattach_budget.insert(pane_id, REATTACH_BUDGET);
                 let _ = event_tx.send(BackendEvent::PaneSnapshot {
-                    pane,
+                    pane_id,
                     session_id,
                     bytes,
                     scrollback_lines,
@@ -1677,14 +1813,14 @@ async fn handle_pane_msg(
             Dispatch::Done
         }
         PaneStreamMsg::Output {
-            pane,
+            pane_id,
             generation,
             session_id,
             bytes,
         } => {
-            if is_current_generation(active_panes, pane, generation) {
+            if is_current_generation(active_panes, pane_id, generation) {
                 let _ = event_tx.send(BackendEvent::PaneOutput {
-                    pane,
+                    pane_id,
                     session_id,
                     bytes,
                 });
@@ -1692,37 +1828,44 @@ async fn handle_pane_msg(
             Dispatch::Done
         }
         PaneStreamMsg::Closed {
-            pane,
+            pane_id,
             generation,
             session_id,
             error,
         } => {
-            if !is_current_generation(active_panes, pane, generation) {
+            if !is_current_generation(active_panes, pane_id, generation) {
                 return Dispatch::Done;
             }
-            active_panes[pane] = None;
-            let _ = event_tx.send(BackendEvent::PaneDetached { pane, session_id });
+            active_panes.remove(&pane_id);
+            let _ = event_tx.send(BackendEvent::PaneDetached {
+                pane_id,
+                session_id,
+            });
             if !error {
                 return Dispatch::Done;
             }
-            let Some(target) = desired_panes[pane].clone() else {
+            let Some(target) = desired_panes.get(&pane_id).cloned() else {
                 return Dispatch::Done;
             };
-            if reattach_budget[pane] == 0 {
+            let budget = reattach_budget.entry(pane_id).or_insert(REATTACH_BUDGET);
+            if *budget == 0 {
                 let _ = event_tx.send(BackendEvent::AttachFailed {
-                    pane,
+                    pane_id,
                     target,
                     message: "Attach stream failed".to_owned(),
                 });
                 return Dispatch::Done;
             }
-            reattach_budget[pane] -= 1;
-            let (cols, rows) = pane_sizes[pane];
+            *budget -= 1;
+            let (cols, rows) = pane_sizes
+                .get(&pane_id)
+                .copied()
+                .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
             match with_shutdown(
                 shutdown_rx,
                 attach_pane(
                     &config.paths,
-                    pane,
+                    pane_id,
                     &target,
                     cols,
                     rows,
@@ -1738,7 +1881,7 @@ async fn handle_pane_msg(
                 Ok(Err(err)) if is_connection_broken(&err) => Dispatch::Disconnected(None),
                 Ok(Err(err)) => {
                     let _ = event_tx.send(BackendEvent::AttachFailed {
-                        pane,
+                        pane_id,
                         target,
                         message: format!("Attach failed: {err}"),
                     });
@@ -1787,12 +1930,12 @@ async fn connect_daemon(paths: &RuntimePaths) -> Result<ConnectedSession, CoreEr
 #[allow(clippy::too_many_arguments)]
 async fn attach_pane(
     paths: &RuntimePaths,
-    pane: usize,
+    pane_id: PaneId,
     target: &str,
     cols: u16,
     rows: u16,
     next_gen: &mut u64,
-    active_panes: &mut [Option<ActivePane>; MAX_PANES],
+    active_panes: &mut HashMap<PaneId, ActivePane>,
     pane_tx: &tokio_mpsc::UnboundedSender<PaneStreamMsg>,
 ) -> Result<(), CoreError> {
     let mut client = DaemonClient::connect(&paths.socket_path).await?;
@@ -1820,7 +1963,7 @@ async fn attach_pane(
             rows,
         })
         .await?;
-    if let Some(prev) = active_panes[pane].take() {
+    if let Some(prev) = active_panes.remove(&pane_id) {
         prev.reader_task.abort();
     }
     let (info, mut reader, writer) = attach.split();
@@ -1839,7 +1982,7 @@ async fn attach_pane(
                     let scrollback_lines = pending_scrollback.take().unwrap_or_default();
                     if tx
                         .send(PaneStreamMsg::Snapshot {
-                            pane,
+                            pane_id,
                             generation,
                             session_id: reader_session_id.clone(),
                             bytes: snap.data,
@@ -1853,7 +1996,7 @@ async fn attach_pane(
                 Ok(AttachEvent::Output(bytes)) => {
                     if tx
                         .send(PaneStreamMsg::Output {
-                            pane,
+                            pane_id,
                             generation,
                             session_id: reader_session_id.clone(),
                             bytes,
@@ -1865,7 +2008,7 @@ async fn attach_pane(
                 }
                 Ok(AttachEvent::Closed) => {
                     let _ = tx.send(PaneStreamMsg::Closed {
-                        pane,
+                        pane_id,
                         generation,
                         session_id: reader_session_id,
                         error: false,
@@ -1874,7 +2017,7 @@ async fn attach_pane(
                 }
                 Err(_) => {
                     let _ = tx.send(PaneStreamMsg::Closed {
-                        pane,
+                        pane_id,
                         generation,
                         session_id: reader_session_id,
                         error: true,
@@ -1885,12 +2028,15 @@ async fn attach_pane(
         }
     });
 
-    active_panes[pane] = Some(ActivePane {
-        generation,
-        session_id,
-        writer,
-        reader_task,
-    });
+    active_panes.insert(
+        pane_id,
+        ActivePane {
+            generation,
+            session_id,
+            writer,
+            reader_task,
+        },
+    );
     Ok(())
 }
 
@@ -1901,8 +2047,8 @@ async fn wait_offline(
     delay: Duration,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<BackendCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
-    desired_panes: &mut [Option<String>; MAX_PANES],
-    pane_sizes: &mut [(u16, u16); MAX_PANES],
+    desired_panes: &mut HashMap<PaneId, String>,
+    pane_sizes: &mut HashMap<PaneId, (u16, u16)>,
     queued: &mut VecDeque<BackendCommand>,
 ) -> bool {
     if shutdown_requested(shutdown_rx) {
@@ -1937,21 +2083,27 @@ async fn wait_offline(
 
 fn accept_offline(
     cmd: BackendCommand,
-    desired_panes: &mut [Option<String>; MAX_PANES],
-    pane_sizes: &mut [(u16, u16); MAX_PANES],
+    desired_panes: &mut HashMap<PaneId, String>,
+    pane_sizes: &mut HashMap<PaneId, (u16, u16)>,
     queued: &mut VecDeque<BackendCommand>,
 ) {
     match cmd {
-        BackendCommand::AttachPane { pane, target } if pane < MAX_PANES => {
-            desired_panes[pane] = Some(target);
+        BackendCommand::AttachPane { pane_id, target } => {
+            desired_panes.insert(pane_id, target);
         }
-        BackendCommand::DetachPane { pane } if pane < MAX_PANES => {
-            desired_panes[pane] = None;
+        BackendCommand::DetachPane { pane_id } => {
+            desired_panes.remove(&pane_id);
+            pane_sizes.remove(&pane_id);
         }
-        BackendCommand::Resize { pane, cols, rows } if pane < MAX_PANES && cols > 0 && rows > 0 => {
-            pane_sizes[pane] = (cols, rows);
+        BackendCommand::Resize {
+            pane_id,
+            cols,
+            rows,
+        } if cols > 0 && rows > 0 => {
+            pane_sizes.insert(pane_id, (cols, rows));
         }
         BackendCommand::Spawn { .. }
+        | BackendCommand::SpawnIntoPane { .. }
         | BackendCommand::Kill { .. }
         | BackendCommand::SendText { .. }
         | BackendCommand::QuickReply { .. }
@@ -1963,29 +2115,24 @@ fn accept_offline(
         BackendCommand::RefreshHistory
         | BackendCommand::RefreshInspector { .. }
         | BackendCommand::SendRawInput { .. }
-        | BackendCommand::AttachPane { .. }
-        | BackendCommand::DetachPane { .. }
         | BackendCommand::Resize { .. }
         | BackendCommand::Shutdown => {}
     }
 }
 
 fn is_current_generation(
-    active_panes: &[Option<ActivePane>; MAX_PANES],
-    pane: usize,
+    active_panes: &HashMap<PaneId, ActivePane>,
+    pane_id: PaneId,
     gen_id: u64,
 ) -> bool {
-    pane < MAX_PANES
-        && active_panes[pane]
-            .as_ref()
-            .is_some_and(|active| active.generation == gen_id)
+    active_panes
+        .get(&pane_id)
+        .is_some_and(|active| active.generation == gen_id)
 }
 
-fn teardown_all_panes(active_panes: &mut [Option<ActivePane>; MAX_PANES]) {
-    for slot in active_panes.iter_mut() {
-        if let Some(active) = slot.take() {
-            active.reader_task.abort();
-        }
+fn teardown_all_panes(active_panes: &mut HashMap<PaneId, ActivePane>) {
+    for (_, active) in active_panes.drain() {
+        active.reader_task.abort();
     }
 }
 
@@ -2082,9 +2229,9 @@ mod tests {
     }
 
     #[test]
-    fn offline_queue_keeps_spawn_kill_text_quick_reply_revive_and_4pane_resize() {
-        let mut desired: [Option<String>; MAX_PANES] = std::array::from_fn(|_| None);
-        let mut sizes = [(DEFAULT_COLS, DEFAULT_ROWS); MAX_PANES];
+    fn offline_queue_keeps_spawn_into_pane_kill_text_quick_reply_revive_and_dynamic_panes() {
+        let mut desired: HashMap<PaneId, String> = HashMap::new();
+        let mut sizes: HashMap<PaneId, (u16, u16)> = HashMap::new();
         let mut queued = VecDeque::new();
         accept_offline(
             BackendCommand::Spawn {
@@ -2092,6 +2239,19 @@ mod tests {
                 command: vec!["sleep".into()],
                 cols: 80,
                 rows: 24,
+            },
+            &mut desired,
+            &mut sizes,
+            &mut queued,
+        );
+        accept_offline(
+            BackendCommand::SpawnIntoPane {
+                pane_id: PaneId(7),
+                name: Some("split-q".into()),
+                command: Vec::new(),
+                cwd: Some("/tmp".into()),
+                cols: 90,
+                rows: 30,
             },
             &mut desired,
             &mut sizes,
@@ -2138,7 +2298,7 @@ mod tests {
         );
         accept_offline(
             BackendCommand::Resize {
-                pane: 3,
+                pane_id: PaneId(12),
                 cols: 100,
                 rows: 40,
             },
@@ -2148,15 +2308,15 @@ mod tests {
         );
         accept_offline(
             BackendCommand::AttachPane {
-                pane: 2,
-                target: "s-3".into(),
+                pane_id: PaneId(9),
+                target: "s-9".into(),
             },
             &mut desired,
             &mut sizes,
             &mut queued,
         );
-        assert_eq!(queued.len(), 6);
-        assert_eq!(sizes[3], (100, 40));
-        assert_eq!(desired[2].as_deref(), Some("s-3"));
+        assert_eq!(queued.len(), 7);
+        assert_eq!(sizes.get(&PaneId(12)), Some(&(100, 40)));
+        assert_eq!(desired.get(&PaneId(9)).map(String::as_str), Some("s-9"));
     }
 }

@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wells_app::{
-    AppBackend, AppBackendConfig, AppState, BackendCommand, BackendEvent, TerminalGrid,
+    AppBackend, AppBackendConfig, AppState, BackendCommand, BackendEvent, ClosePaneOutcome, PaneId,
+    SplitAxis, TerminalGrid,
 };
 use wells_core::{
     DaemonClient, DaemonServer, MockNotifier, NotificationConfig, Notifier, RuntimePaths,
@@ -94,11 +96,11 @@ fn drain_into_state(
                 state.inspector_cache = Some(data.clone());
             }
             BackendEvent::PaneSnapshot {
-                pane,
+                pane_id,
                 bytes,
                 scrollback_lines,
                 ..
-            } if *pane == 0 => {
+            } if *pane_id == PaneId(1) => {
                 *seen_snapshot = true;
                 grid.reset();
                 grid.feed(bytes);
@@ -106,10 +108,12 @@ fn drain_into_state(
                     grid.seed_scrollback_prefix(scrollback_lines);
                 }
             }
-            BackendEvent::PaneOutput { pane, bytes, .. } if *pane == 0 => {
+            BackendEvent::PaneOutput { pane_id, bytes, .. } if *pane_id == PaneId(1) => {
                 grid.feed(bytes);
             }
-            BackendEvent::Banner(message) | BackendEvent::AttachFailed { message, .. } => {
+            BackendEvent::Banner(message)
+            | BackendEvent::AttachFailed { message, .. }
+            | BackendEvent::PaneSpawnFailed { message, .. } => {
                 state.status_banner = Some(message.clone());
             }
             _ => {}
@@ -206,7 +210,7 @@ async fn app_backend_syncs_events_attaches_live_terminal_and_survives_client_clo
     let echo_id = state.sessions[0].id.as_str().to_owned();
 
     assert!(backend.send(BackendCommand::AttachPane {
-        pane: 0,
+        pane_id: PaneId(1),
         target: echo_id.clone(),
     }));
 
@@ -221,7 +225,7 @@ async fn app_backend_syncs_events_attaches_live_terminal_and_survives_client_clo
     .await;
 
     assert!(backend.send(BackendCommand::SendRawInput {
-        pane: 0,
+        pane_id: PaneId(1),
         bytes: b"hello-gpui\r".to_vec(),
     }));
 
@@ -571,7 +575,7 @@ async fn app_backend_quick_reply_clears_blocked_attention_and_writes_pty() {
     let target_id = state.needs_you_queue()[0].session_id.clone();
 
     assert!(backend.send(BackendCommand::AttachPane {
-        pane: 0,
+        pane_id: PaneId(1),
         target: target_id.clone(),
     }));
     wait_for(
@@ -901,7 +905,7 @@ async fn failed_attach_keeps_the_previous_pane_writer() {
     let echo_id = state.sessions[0].id.as_str().to_owned();
 
     assert!(backend.send(BackendCommand::AttachPane {
-        pane: 0,
+        pane_id: PaneId(1),
         target: echo_id,
     }));
     wait_for(
@@ -915,7 +919,7 @@ async fn failed_attach_keeps_the_previous_pane_writer() {
     .await;
 
     assert!(backend.send(BackendCommand::AttachPane {
-        pane: 0,
+        pane_id: PaneId(1),
         target: "missing-session".into(),
     }));
     wait_for(
@@ -934,7 +938,7 @@ async fn failed_attach_keeps_the_previous_pane_writer() {
     .await;
 
     assert!(backend.send(BackendCommand::SendRawInput {
-        pane: 0,
+        pane_id: PaneId(1),
         bytes: b"still-live\r".to_vec(),
     }));
     wait_for(
@@ -1023,7 +1027,7 @@ async fn attach_hydrates_preexisting_scrollback_lines_above_viewport() {
     .await;
 
     assert!(backend.send(BackendCommand::AttachPane {
-        pane: 0,
+        pane_id: PaneId(1),
         target: spawned.id.as_str().to_owned(),
     }));
 
@@ -1161,7 +1165,7 @@ async fn attach_preserves_tui_modes_and_forwards_encoded_mouse_wheel() {
     .await;
 
     assert!(backend.send(BackendCommand::AttachPane {
-        pane: 0,
+        pane_id: PaneId(1),
         target: spawned.id.as_str().to_owned(),
     }));
 
@@ -1205,7 +1209,7 @@ async fn attach_preserves_tui_modes_and_forwards_encoded_mouse_wheel() {
     assert_eq!(wheel_bytes, b"\x1b[<64;10;5M");
 
     assert!(backend.send(BackendCommand::SendRawInput {
-        pane: 0,
+        pane_id: PaneId(1),
         bytes: wheel_bytes,
     }));
 
@@ -1218,6 +1222,312 @@ async fn attach_preserves_tui_modes_and_forwards_encoded_mouse_wheel() {
         |_, grid, _| grid.plain_text().contains("WHEEL_OK:E[<64;10;5M"),
     )
     .await;
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_into_pane_inherits_cwd_and_streams_directly_to_target_pane() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+
+    let nested_dir = sandbox.root_dir().join("inherited-workspace");
+    fs::create_dir_all(&nested_dir).expect("create nested cwd");
+    let nested_cwd = fs::canonicalize(&nested_dir)
+        .expect("canonicalize nested cwd")
+        .to_string_lossy()
+        .into_owned();
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut pane_grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
+    let mut spawned_for_pane: HashMap<PaneId, String> = HashMap::new();
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "daemon connected",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::Connected(c) = ev {
+                    state.daemon_connected = c;
+                }
+            }
+            let ok = state.daemon_connected;
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("connected");
+
+    let target_pane = state.layout.split_focused(SplitAxis::Horizontal);
+    assert!(backend.send(BackendCommand::SpawnIntoPane {
+        pane_id: target_pane,
+        name: Some("split-cwd".into()),
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf 'CWD:%s\\nREADY_SPLIT\\n' \"$(pwd -P)\"; sleep 30".into(),
+        ],
+        cwd: Some(nested_cwd.clone()),
+        cols: 80,
+        rows: 24,
+    }));
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "SpawnIntoPane streamed inherited cwd directly to target PaneId",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::PaneSpawned { pane_id, session } => {
+                        spawned_for_pane.insert(pane_id, session.id.as_str().to_owned());
+                        state.upsert_session(*session);
+                    }
+                    BackendEvent::PaneSnapshot { pane_id, bytes, .. } => {
+                        let grid = pane_grids.entry(pane_id).or_default();
+                        grid.reset();
+                        grid.feed(&bytes);
+                    }
+                    BackendEvent::PaneOutput { pane_id, bytes, .. } => {
+                        pane_grids.entry(pane_id).or_default().feed(&bytes);
+                    }
+                    _ => {}
+                }
+            }
+            let text = pane_grids
+                .get(&target_pane)
+                .map(TerminalGrid::plain_text)
+                .unwrap_or_default();
+            let ok = spawned_for_pane.contains_key(&target_pane)
+                && text.contains("READY_SPLIT")
+                && text.contains("inherited-workspace");
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("target pane received inherited cwd output");
+
+    let sid = spawned_for_pane
+        .get(&target_pane)
+        .expect("spawned session id");
+    let info = state.session_by_id(sid).expect("session tracked in state");
+    assert_eq!(info.cwd, nested_cwd);
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursive_split_three_concurrent_panes_and_detach_preserves_daemon_session() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+
+    let echo_script = sandbox
+        .mock_agents()
+        .write_interactive_echo("split-echo")
+        .expect("write interactive_echo mock agent");
+    let echo_cmd = vec![echo_script.to_string_lossy().into_owned()];
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut pane_grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
+    let mut pane_sessions: HashMap<PaneId, String> = HashMap::new();
+    let mut detached_panes: Vec<PaneId> = Vec::new();
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "daemon connected",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::Connected(c) = ev {
+                    state.daemon_connected = c;
+                }
+            }
+            let ok = state.daemon_connected;
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("connected");
+
+    // Build a 3-pane L-shaped recursive split tree: P1 | (P2 / P3).
+    let p1 = state.layout.focused_pane_id();
+    let p2 = state.layout.split_focused(SplitAxis::Horizontal);
+    let p3 = state.layout.split_focused(SplitAxis::Vertical);
+    assert_eq!(state.layout.pane_ids(), vec![p1, p2, p3]);
+
+    for (idx, pane_id) in [p1, p2, p3].into_iter().enumerate() {
+        assert!(backend.send(BackendCommand::SpawnIntoPane {
+            pane_id,
+            name: Some(format!("pane-agent-{}", idx + 1)),
+            command: echo_cmd.clone(),
+            cwd: Some(cwd.clone()),
+            cols: 80,
+            rows: 24,
+        }));
+    }
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "all 3 concurrent panes receive READY",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::PaneSpawned { pane_id, session } => {
+                        let sid = session.id.as_str().to_owned();
+                        pane_sessions.insert(pane_id, sid.clone());
+                        state.layout.assign_session_to_pane(pane_id, Some(sid));
+                        state.upsert_session(*session);
+                    }
+                    BackendEvent::PaneSnapshot { pane_id, bytes, .. } => {
+                        let grid = pane_grids.entry(pane_id).or_default();
+                        grid.reset();
+                        grid.feed(&bytes);
+                    }
+                    BackendEvent::PaneOutput { pane_id, bytes, .. } => {
+                        pane_grids.entry(pane_id).or_default().feed(&bytes);
+                    }
+                    BackendEvent::PaneDetached { pane_id, .. } => {
+                        detached_panes.push(pane_id);
+                    }
+                    _ => {}
+                }
+            }
+            let ok = [p1, p2, p3].iter().all(|pid| {
+                pane_sessions.contains_key(pid)
+                    && pane_grids
+                        .get(pid)
+                        .is_some_and(|g| g.plain_text().contains("READY"))
+            });
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("all 3 panes attached and ready");
+
+    // Send distinct inputs to each pane concurrently and verify independent routing.
+    for (pane_id, token) in [(p1, "alpha"), (p2, "beta"), (p3, "gamma")] {
+        assert!(backend.send(BackendCommand::SendRawInput {
+            pane_id,
+            bytes: format!("{token}\r").into_bytes(),
+        }));
+    }
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "each pane independently echoed its own token",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput { pane_id, bytes, .. } = ev {
+                    pane_grids.entry(pane_id).or_default().feed(&bytes);
+                }
+            }
+            let ok = [(p1, "ECHO:alpha"), (p2, "ECHO:beta"), (p3, "ECHO:gamma")]
+                .iter()
+                .all(|(pid, expected)| {
+                    pane_grids
+                        .get(pid)
+                        .is_some_and(|g| g.plain_text().contains(expected))
+                });
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("all 3 panes echoed independently");
+
+    // Close P2 in layout -> detach P2 only -> P2's daemon session MUST stay alive!
+    let p2_session_id = pane_sessions.get(&p2).expect("p2 session id").clone();
+    assert_eq!(
+        state.layout.close_pane(p2),
+        ClosePaneOutcome::ClosedPane {
+            detached: vec![p2],
+            new_focus: p3,
+        }
+    );
+    assert!(backend.send(BackendCommand::DetachPane { pane_id: p2 }));
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "P2 detached event received",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneDetached { pane_id, .. } = ev {
+                    detached_panes.push(pane_id);
+                }
+            }
+            let ok = detached_panes.contains(&p2);
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("P2 detached");
+
+    // P3 must continue working after P2 is closed & detached.
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id: p3,
+        bytes: b"after-close\r".to_vec(),
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "P3 remains interactive after P2 closed",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput { pane_id, bytes, .. } = ev {
+                    pane_grids.entry(pane_id).or_default().feed(&bytes);
+                }
+            }
+            let ok = pane_grids
+                .get(&p3)
+                .is_some_and(|g| g.plain_text().contains("ECHO:after-close"));
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("P3 still live");
+
+    // Verify P2's session is STILL running in the daemon after pane close/detach.
+    let mut verify_rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let listed = verify_rpc
+        .session_list(&SessionListParams {
+            include_exited: true,
+        })
+        .await
+        .expect("session.list");
+    let p2_info = listed
+        .sessions
+        .iter()
+        .find(|s| s.id.as_str() == p2_session_id)
+        .expect("P2 session still registered in daemon");
+    assert!(
+        p2_info.process.is_running(),
+        "closing/detaching a split pane must keep its background daemon session alive"
+    );
+    drop(verify_rpc);
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;

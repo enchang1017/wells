@@ -1,13 +1,16 @@
 //! Native macOS GPUI desktop view (`WellsAppView`) for `wells-app`.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Div, ElementId, FocusHandle, Focusable, FontFallbacks, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent,
-    ScrollHandle, SharedString, Task, Window, WindowControlArea, div, font, point, prelude::*, px,
-    rgb, rgba,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId, FocusHandle, Focusable,
+    FontFallbacks, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, ScrollEvent, ScrollHandle, SharedString, Task, Window, WindowControlArea,
+    div, font, point, prelude::*, px, rgb, rgba,
 };
 use wells_core::{RuntimePaths, now_epoch_ms};
 use wells_protocol::{
@@ -15,7 +18,10 @@ use wells_protocol::{
 };
 
 use crate::backend::{AppBackend, BackendCommand, BackendEvent};
-use crate::layout::{MAX_PANES, PaneMode, SessionFilter, WorkspaceLayout};
+use crate::layout::{
+    ClosePaneOutcome, DEFAULT_SPLIT_RATIO, NavDirection, PaneId, SessionFilter, SplitAxis,
+    SplitNode, WorkspaceLayout,
+};
 use crate::state::{
     AgentVisual, AppState, HistoryTab, InspectorViewModel, NeedsYouItem, SidebarMemberRow,
     format_wait_duration, note_live_pane,
@@ -51,26 +57,57 @@ const COLOR_TEXT_MUTED: u32 = 0x6E7681;
 /// Width of the dockable right-side Agent Inspector panel.
 const INSPECTOR_WIDTH: f32 = 320.0;
 
+/// Width/height of interactive draggable split dividers in logical pixels.
+const SPLIT_DIVIDER_PX: f32 = 4.0;
+
 /// Polling cadence for draining [`AppBackend`] updates into GPUI (120 FPS responsive batching).
 const BACKEND_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
-/// Root GPUI desktop view connecting Team Tabs, Needs You Banner, Team Hierarchy sidebar,
-/// 1/2/4-pane terminal workspace, dockable Agent Inspector panel, and History Revive drawer
-/// to [`AppBackend`].
+/// Per-pane runtime terminal state owned by [`WellsAppView`], keyed dynamically by [`PaneId`].
+struct PaneRuntime {
+    grid: TerminalGrid,
+    scroll_handle: ScrollHandle,
+    follow_tail: bool,
+    measured: (u16, u16),
+    pending_attach: Option<String>,
+    wheel_accum_y: f32,
+    selection: Option<TermSelection>,
+}
+
+impl Default for PaneRuntime {
+    fn default() -> Self {
+        Self {
+            grid: TerminalGrid::default(),
+            scroll_handle: ScrollHandle::new(),
+            follow_tail: true,
+            measured: (DEFAULT_COLS, DEFAULT_ROWS),
+            pending_attach: None,
+            wheel_accum_y: 0.0,
+            selection: None,
+        }
+    }
+}
+
+/// Active mouse drag session resizing a [`SplitNode::Split`] divider.
+#[derive(Debug, Clone)]
+struct ActiveSplitDrag {
+    path: Vec<bool>,
+    axis: SplitAxis,
+}
+
+/// Root GPUI desktop view connecting Workspace Tabs, Team Filter chips, Needs You Banner,
+/// Team Hierarchy sidebar, recursive split-tree terminal panes, dockable Agent Inspector panel,
+/// and History Revive drawer to [`AppBackend`].
 pub struct WellsAppView {
     state: AppState,
     backend: AppBackend,
     layout_path: Option<PathBuf>,
     persist_layout: bool,
-    panes: [TerminalGrid; MAX_PANES],
-    attached_sessions: [Option<String>; MAX_PANES],
-    pending_attach: [Option<String>; MAX_PANES],
-    measured: [(u16, u16); MAX_PANES],
-    scroll_handles: [ScrollHandle; MAX_PANES],
-    follow_tail: [bool; MAX_PANES],
-    wheel_accum_y: [f32; MAX_PANES],
-    selections: [Option<TermSelection>; MAX_PANES],
-    selecting_pane: Option<usize>,
+    panes: HashMap<PaneId, PaneRuntime>,
+    spawning_panes: HashSet<PaneId>,
+    selecting_pane: Option<PaneId>,
+    dragging_split: Option<ActiveSplitDrag>,
+    split_bounds: Rc<RefCell<HashMap<Vec<bool>, Bounds<Pixels>>>>,
     terminal_font_family: SharedString,
     terminal_font_fallbacks: FontFallbacks,
     terminal_char_width: f32,
@@ -131,20 +168,21 @@ impl WellsAppView {
             }
         });
 
+        let mut panes = HashMap::new();
+        for pane_id in state.layout.all_pane_ids() {
+            panes.insert(pane_id, PaneRuntime::default());
+        }
+
         Self {
             state,
             backend,
             layout_path,
             persist_layout,
-            panes: std::array::from_fn(|_| TerminalGrid::default()),
-            attached_sessions: std::array::from_fn(|_| None),
-            pending_attach: std::array::from_fn(|_| None),
-            measured: [(DEFAULT_COLS, DEFAULT_ROWS); MAX_PANES],
-            scroll_handles: std::array::from_fn(|_| ScrollHandle::new()),
-            follow_tail: [true; MAX_PANES],
-            wheel_accum_y: [0.0; MAX_PANES],
-            selections: [None; MAX_PANES],
+            panes,
+            spawning_panes: HashSet::new(),
             selecting_pane: None,
+            dragging_split: None,
+            split_bounds: Rc::new(RefCell::new(HashMap::new())),
             terminal_font_family,
             terminal_font_fallbacks,
             terminal_char_width,
@@ -159,6 +197,28 @@ impl WellsAppView {
         text_style.font_family = Some(self.terminal_font_family.clone());
         text_style.font_fallbacks = Some(self.terminal_font_fallbacks.clone());
         el
+    }
+
+    fn ensure_pane_runtimes(&mut self) {
+        let valid: HashSet<PaneId> = self.state.layout.all_pane_ids().into_iter().collect();
+        for &pane_id in &valid {
+            self.panes.entry(pane_id).or_default();
+        }
+        self.panes.retain(|pane_id, _| valid.contains(pane_id));
+        self.state
+            .live_panes
+            .retain(|pane_id, _| valid.contains(pane_id));
+        self.spawning_panes
+            .retain(|pane_id| valid.contains(pane_id));
+        if let Some(sel_pane) = self.selecting_pane
+            && !valid.contains(&sel_pane)
+        {
+            self.selecting_pane = None;
+        }
+    }
+
+    fn pane_runtime_mut(&mut self, pane_id: PaneId) -> &mut PaneRuntime {
+        self.panes.entry(pane_id).or_default()
     }
 
     fn save_layout(&self) {
@@ -196,76 +256,269 @@ impl WellsAppView {
         });
     }
 
-    fn assign_and_attach(&mut self, pane: usize, session_id: String) {
-        if pane >= MAX_PANES {
+    fn assign_and_attach(&mut self, pane_id: PaneId, session_id: String) {
+        if !self.state.layout.contains_pane(pane_id) {
             return;
         }
-        let already_live = self.attached_sessions[pane].as_deref() == Some(session_id.as_str())
-            && self.state.layout.pane_sessions[pane].as_deref() == Some(session_id.as_str());
-        self.state.layout.assign_session_to_pane(pane, &session_id);
+        let already_live = self
+            .state
+            .live_panes
+            .get(&pane_id)
+            .is_some_and(|id| id == &session_id)
+            && self.state.layout.session_for_pane(pane_id) == Some(session_id.as_str());
+        self.spawning_panes.remove(&pane_id);
+        self.state
+            .layout
+            .assign_session_to_pane(pane_id, Some(session_id.clone()));
         self.save_layout();
         self.request_inspector_refresh(false);
         if already_live {
             return;
         }
-        self.clear_pane_interaction(pane);
-        self.pending_attach[pane] = Some(session_id.clone());
+        self.clear_pane_interaction(pane_id);
+        self.pane_runtime_mut(pane_id).pending_attach = Some(session_id.clone());
         self.backend.send(BackendCommand::AttachPane {
-            pane,
+            pane_id,
             target: session_id,
         });
     }
 
     fn focus_session_in_workspace(&mut self, session_id: String) {
-        let visible = self.state.layout.visible_pane_count();
-        for pane in 0..visible {
-            if self.state.layout.pane_sessions[pane].as_deref() == Some(session_id.as_str()) {
-                self.state.layout.focus_pane(pane);
-                self.save_layout();
-                self.request_inspector_refresh(false);
-                return;
-            }
+        if let Some(existing_pane) = self.state.layout.find_pane_by_session(&session_id) {
+            self.state.layout.focus_pane(existing_pane);
+            self.save_layout();
+            self.sync_pane_attachments();
+            self.request_inspector_refresh(false);
+            return;
         }
-        let focused = self.state.layout.focused_pane;
+        let focused = self.state.layout.focused_pane_id();
         self.assign_and_attach(focused, session_id);
     }
 
     fn sync_pane_attachments(&mut self) {
-        // Auto-select the highest-priority session into pane 0 if nothing is bound yet.
-        if self.state.layout.pane_sessions[0].is_none()
-            && let Some(first) = self.state.sessions.first()
-        {
-            self.state.layout.pane_sessions[0] = Some(first.id.as_str().to_owned());
+        // Auto-select the highest-priority session into an empty single-pane active tab.
+        let active_panes = self.state.layout.pane_ids();
+        if active_panes.len() == 1 {
+            let sole = active_panes[0];
+            if self.state.layout.session_for_pane(sole).is_none()
+                && !self.spawning_panes.contains(&sole)
+                && let Some(first) = self.state.sessions.first()
+            {
+                self.state
+                    .layout
+                    .assign_session_to_pane(sole, Some(first.id.as_str().to_owned()));
+            }
         }
 
-        let visible = self.state.layout.visible_pane_count();
-        for pane in 0..MAX_PANES {
-            if pane >= visible {
-                self.pending_attach[pane] = None;
-                if self.attached_sessions[pane].take().is_some() {
-                    self.backend.send(BackendCommand::DetachPane { pane });
-                }
-                continue;
-            }
+        let all_panes = self.state.layout.all_pane_ids();
+        let valid_set: HashSet<PaneId> = all_panes.iter().copied().collect();
 
-            match self.state.layout.pane_sessions[pane].clone() {
+        // Detach any live pane that no longer exists in the layout.
+        let stale_panes: Vec<PaneId> = self
+            .state
+            .live_panes
+            .keys()
+            .copied()
+            .filter(|pid| !valid_set.contains(pid))
+            .collect();
+        self.cleanup_detached_panes(stale_panes);
+
+        for pane_id in all_panes {
+            self.panes.entry(pane_id).or_default();
+            match self
+                .state
+                .layout
+                .session_for_pane(pane_id)
+                .map(str::to_owned)
+            {
                 Some(target) => {
-                    let live = self.attached_sessions[pane].as_deref() == Some(target.as_str());
-                    let pending = self.pending_attach[pane].as_deref() == Some(target.as_str());
+                    let live = self
+                        .state
+                        .live_panes
+                        .get(&pane_id)
+                        .is_some_and(|id| id == &target);
+                    let pending = self
+                        .panes
+                        .get(&pane_id)
+                        .and_then(|rt| rt.pending_attach.as_deref())
+                        == Some(target.as_str());
                     if !live && !pending {
-                        self.pending_attach[pane] = Some(target.clone());
+                        self.pane_runtime_mut(pane_id).pending_attach = Some(target.clone());
                         self.backend
-                            .send(BackendCommand::AttachPane { pane, target });
+                            .send(BackendCommand::AttachPane { pane_id, target });
                     }
                 }
                 None => {
-                    self.pending_attach[pane] = None;
-                    if self.attached_sessions[pane].take().is_some() {
-                        self.backend.send(BackendCommand::DetachPane { pane });
+                    if let Some(rt) = self.panes.get_mut(&pane_id) {
+                        rt.pending_attach = None;
+                    }
+                    if self.state.live_panes.remove(&pane_id).is_some() {
+                        self.backend.send(BackendCommand::DetachPane { pane_id });
                     }
                 }
             }
         }
+        self.request_inspector_refresh(false);
+    }
+
+    fn cleanup_detached_panes(&mut self, detached: Vec<PaneId>) {
+        for pane_id in detached {
+            self.panes.remove(&pane_id);
+            self.state.live_panes.remove(&pane_id);
+            self.spawning_panes.remove(&pane_id);
+            if self.selecting_pane == Some(pane_id) {
+                self.selecting_pane = None;
+            }
+            self.backend.send(BackendCommand::DetachPane { pane_id });
+        }
+    }
+
+    fn split_focused_pane(&mut self, axis: SplitAxis) {
+        self.state.clear_text_focus();
+        self.state.new_session.close();
+        self.state.history.close();
+
+        let cwd = self.state.focused_session_cwd();
+        let prev_pane = self.state.layout.focused_pane_id();
+        let (prev_cols, prev_rows) = self
+            .panes
+            .get(&prev_pane)
+            .map(|rt| rt.measured)
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+        let (cols, rows) = match axis {
+            SplitAxis::Horizontal => ((prev_cols / 2).max(20), prev_rows.max(6)),
+            SplitAxis::Vertical => (prev_cols.max(20), (prev_rows / 2).max(6)),
+        };
+
+        let new_pane_id = self.state.layout.split_focused(axis);
+        let mut rt = PaneRuntime {
+            measured: (cols, rows),
+            ..PaneRuntime::default()
+        };
+        rt.grid.resize(cols, rows);
+        self.panes.insert(new_pane_id, rt);
+        self.spawning_panes.insert(new_pane_id);
+        self.save_layout();
+        self.request_inspector_refresh(false);
+
+        self.backend.send(BackendCommand::SpawnIntoPane {
+            pane_id: new_pane_id,
+            name: None,
+            command: Vec::new(),
+            cwd,
+            cols,
+            rows,
+        });
+    }
+
+    fn open_new_tab(&mut self) {
+        self.state.clear_text_focus();
+        self.state.new_session.close();
+        self.state.history.close();
+
+        let cwd = self.state.focused_session_cwd();
+        let prev_pane = self.state.layout.focused_pane_id();
+        let (cols, rows) = self
+            .panes
+            .get(&prev_pane)
+            .map(|rt| rt.measured)
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+
+        let (_tab_id, pane_id) = self.state.layout.new_tab(None);
+        let mut rt = PaneRuntime {
+            measured: (cols, rows),
+            ..PaneRuntime::default()
+        };
+        rt.grid.resize(cols, rows);
+        self.panes.insert(pane_id, rt);
+        self.spawning_panes.insert(pane_id);
+        self.save_layout();
+        self.request_inspector_refresh(false);
+
+        self.backend.send(BackendCommand::SpawnIntoPane {
+            pane_id,
+            name: None,
+            command: Vec::new(),
+            cwd,
+            cols,
+            rows,
+        });
+    }
+
+    fn close_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window) {
+        self.dragging_split = None;
+        match self.state.layout.close_pane(pane_id) {
+            ClosePaneOutcome::ClosedPane { detached, .. }
+            | ClosePaneOutcome::ClosedTab { detached, .. } => {
+                self.cleanup_detached_panes(detached);
+                self.save_layout();
+                self.request_inspector_refresh(false);
+            }
+            ClosePaneOutcome::CloseWindow => {
+                window.remove_window();
+            }
+        }
+    }
+
+    fn close_focused_pane(&mut self, window: &mut Window) {
+        let pane_id = self.state.layout.focused_pane_id();
+        self.close_pane_by_id(pane_id, window);
+    }
+
+    fn kill_and_close_focused_pane(&mut self, window: &mut Window) {
+        let pane_id = self.state.layout.focused_pane_id();
+        if let Some(session_id) = self
+            .state
+            .layout
+            .session_for_pane(pane_id)
+            .map(str::to_owned)
+            && self
+                .state
+                .session_by_id(&session_id)
+                .is_some_and(|s| !s.process.is_exited())
+        {
+            self.backend
+                .send(BackendCommand::Kill { target: session_id });
+        }
+        self.close_pane_by_id(pane_id, window);
+    }
+
+    fn close_tab_by_index(&mut self, index: usize, window: &mut Window) {
+        self.dragging_split = None;
+        match self.state.layout.close_tab(index) {
+            ClosePaneOutcome::ClosedTab { detached, .. }
+            | ClosePaneOutcome::ClosedPane { detached, .. } => {
+                self.cleanup_detached_panes(detached);
+                self.save_layout();
+                self.request_inspector_refresh(false);
+            }
+            ClosePaneOutcome::CloseWindow => {
+                window.remove_window();
+            }
+        }
+    }
+
+    fn select_workspace_tab(&mut self, index: usize) {
+        if self.state.layout.select_tab(index) {
+            self.dragging_split = None;
+            self.state.clear_text_focus();
+            self.save_layout();
+            self.sync_pane_attachments();
+            self.request_inspector_refresh(false);
+        }
+    }
+
+    fn cycle_pane_focus(&mut self, delta: isize) {
+        self.state.clear_text_focus();
+        self.state.layout.cycle_focus(delta);
+        self.save_layout();
+        self.request_inspector_refresh(false);
+    }
+
+    fn navigate_pane_focus(&mut self, dir: NavDirection) {
+        self.state.clear_text_focus();
+        self.state.layout.navigate_focus(dir);
+        self.save_layout();
         self.request_inspector_refresh(false);
     }
 
@@ -281,18 +534,23 @@ impl WellsAppView {
                     } else {
                         self.state.status_banner =
                             Some("Disconnected — reconnecting to wells daemon...".to_owned());
-                        self.attached_sessions = std::array::from_fn(|_| None);
-                        self.pending_attach = std::array::from_fn(|_| None);
+                        self.state.live_panes.clear();
+                        self.spawning_panes.clear();
+                        for rt in self.panes.values_mut() {
+                            rt.pending_attach = None;
+                        }
                     }
                 }
                 BackendEvent::SessionsReplaced(sessions) => {
                     let cleared = self.state.apply_sessions(sessions);
-                    for pane in cleared {
-                        self.panes[pane].reset();
-                        self.clear_pane_interaction(pane);
-                        self.attached_sessions[pane] = None;
-                        self.pending_attach[pane] = None;
-                        self.backend.send(BackendCommand::DetachPane { pane });
+                    for pane_id in cleared {
+                        if let Some(rt) = self.panes.get_mut(&pane_id) {
+                            rt.grid.reset();
+                            rt.pending_attach = None;
+                        }
+                        self.clear_pane_interaction(pane_id);
+                        self.state.live_panes.remove(&pane_id);
+                        self.backend.send(BackendCommand::DetachPane { pane_id });
                     }
                     self.sync_pane_attachments();
                 }
@@ -309,22 +567,49 @@ impl WellsAppView {
                         .active_session_id()
                         .is_some_and(|id| id == daemon_event.session_id().as_str());
                     let cleared = self.state.apply_event(&daemon_event);
-                    for pane in cleared {
-                        self.panes[pane].reset();
-                        self.clear_pane_interaction(pane);
-                        self.attached_sessions[pane] = None;
-                        self.pending_attach[pane] = None;
-                        self.backend.send(BackendCommand::DetachPane { pane });
+                    for pane_id in cleared {
+                        if let Some(rt) = self.panes.get_mut(&pane_id) {
+                            rt.grid.reset();
+                            rt.pending_attach = None;
+                        }
+                        self.clear_pane_interaction(pane_id);
+                        self.state.live_panes.remove(&pane_id);
+                        self.backend.send(BackendCommand::DetachPane { pane_id });
                     }
-                    if let Some(id) = newly_spawned_id
-                        && self.state.layout.active_session_id().is_none()
-                    {
-                        let focused = self.state.layout.focused_pane;
-                        self.assign_and_attach(focused, id);
+                    if let Some(id) = newly_spawned_id {
+                        let focused = self.state.layout.focused_pane_id();
+                        if self.state.layout.active_session_id().is_none()
+                            && !self.spawning_panes.contains(&focused)
+                        {
+                            self.assign_and_attach(focused, id);
+                        }
                     }
                     if touches_inspected && self.state.layout.inspector_open {
                         self.request_inspector_refresh(true);
                     }
+                }
+                BackendEvent::PaneSpawned { pane_id, session } => {
+                    self.spawning_panes.remove(&pane_id);
+                    let sid = session.id.as_str().to_owned();
+                    let label = session
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| short_session_id(&sid));
+                    self.state.upsert_session(*session);
+                    if self.state.layout.contains_pane(pane_id) {
+                        self.state
+                            .layout
+                            .assign_session_to_pane(pane_id, Some(sid.clone()));
+                        self.clear_pane_interaction(pane_id);
+                        self.pane_runtime_mut(pane_id).pending_attach = Some(sid);
+                        self.save_layout();
+                        self.request_inspector_refresh(false);
+                    }
+                    self.state.status_banner = Some(format!("Spawned {label}"));
+                }
+                BackendEvent::PaneSpawnFailed { pane_id, message } => {
+                    self.spawning_panes.remove(&pane_id);
+                    self.state.status_banner = Some(message);
                 }
                 BackendEvent::HistoryLoaded { sessions, teams } => {
                     self.state.history.apply_loaded(sessions, teams);
@@ -333,66 +618,85 @@ impl WellsAppView {
                     self.state.inspector_cache = Some(data);
                 }
                 BackendEvent::PaneSnapshot {
-                    pane,
+                    pane_id,
                     session_id,
                     bytes,
                     scrollback_lines,
                 } => {
-                    self.accept_snapshot(pane, &session_id, &bytes, &scrollback_lines);
+                    self.accept_snapshot(pane_id, &session_id, &bytes, &scrollback_lines);
                 }
                 BackendEvent::PaneOutput {
-                    pane,
+                    pane_id,
                     session_id,
                     bytes,
                 } => {
-                    if pane < MAX_PANES
-                        && self.attached_sessions[pane].as_deref() == Some(session_id.as_str())
-                        && self.state.layout.pane_sessions[pane].as_deref()
-                            == Some(session_id.as_str())
+                    if self
+                        .state
+                        .live_panes
+                        .get(&pane_id)
+                        .is_some_and(|id| id == session_id.as_str())
+                        && self.state.layout.session_for_pane(pane_id) == Some(session_id.as_str())
+                        && let Some(rt) = self.panes.get_mut(&pane_id)
                     {
-                        let was_alt = self.panes[pane].alternate_screen();
-                        self.panes[pane].feed(&bytes);
-                        let is_alt = self.panes[pane].alternate_screen();
+                        let was_alt = rt.grid.alternate_screen();
+                        rt.grid.feed(&bytes);
+                        let is_alt = rt.grid.alternate_screen();
                         if was_alt != is_alt {
-                            self.clear_pane_interaction(pane);
-                            self.follow_tail[pane] = true;
+                            rt.selection = None;
+                            rt.wheel_accum_y = 0.0;
+                            rt.follow_tail = true;
                             if is_alt {
-                                self.scroll_handles[pane].set_offset(point(px(0.0), px(0.0)));
+                                rt.scroll_handle.set_offset(point(px(0.0), px(0.0)));
                             } else {
-                                self.follow_output(pane);
+                                rt.scroll_handle.scroll_to_bottom();
                             }
-                        } else if !is_alt {
-                            self.follow_output(pane);
+                            if self.selecting_pane == Some(pane_id) {
+                                self.selecting_pane = None;
+                            }
+                        } else if !is_alt && rt.follow_tail {
+                            rt.scroll_handle.scroll_to_bottom();
                         }
                     }
                 }
-                BackendEvent::PaneDetached { pane, session_id } => {
-                    if pane < MAX_PANES
-                        && self.attached_sessions[pane].as_deref() == Some(session_id.as_str())
+                BackendEvent::PaneDetached {
+                    pane_id,
+                    session_id,
+                } => {
+                    if self
+                        .state
+                        .live_panes
+                        .get(&pane_id)
+                        .is_some_and(|id| id == session_id.as_str())
                     {
-                        self.attached_sessions[pane] = None;
+                        self.state.live_panes.remove(&pane_id);
                     }
                 }
                 BackendEvent::AttachFailed {
-                    pane,
+                    pane_id,
                     target,
                     message,
                 } => {
-                    if pane < MAX_PANES {
-                        self.state.status_banner = Some(message);
-                        if let Some(live) = self.attached_sessions[pane].clone() {
-                            self.pending_attach[pane] = None;
-                            if self.state.layout.pane_sessions[pane].as_deref()
-                                != Some(live.as_str())
-                            {
-                                self.state.layout.pane_sessions[pane] = Some(live);
+                    self.state.status_banner = Some(message);
+                    if self.state.layout.contains_pane(pane_id) {
+                        if let Some(live) = self.state.live_panes.get(&pane_id).cloned() {
+                            if let Some(rt) = self.panes.get_mut(&pane_id) {
+                                rt.pending_attach = None;
+                            }
+                            if self.state.layout.session_for_pane(pane_id) != Some(live.as_str()) {
+                                self.state
+                                    .layout
+                                    .assign_session_to_pane(pane_id, Some(live));
                                 self.save_layout();
                             }
-                        } else if self.state.layout.pane_sessions[pane].as_deref()
+                        } else if self.state.layout.session_for_pane(pane_id)
                             == Some(target.as_str())
-                            || self.pending_attach[pane].as_deref() == Some(target.as_str())
+                            || self
+                                .panes
+                                .get(&pane_id)
+                                .and_then(|rt| rt.pending_attach.as_deref())
+                                == Some(target.as_str())
                         {
-                            self.pending_attach[pane] = Some(target);
+                            self.pane_runtime_mut(pane_id).pending_attach = Some(target);
                         }
                     }
                 }
@@ -402,35 +706,6 @@ impl WellsAppView {
             }
         }
         changed
-    }
-
-    fn set_pane_mode(&mut self, mode: PaneMode) {
-        self.state.layout.set_pane_mode(mode);
-        // Auto-populate any newly revealed unassigned panes with visible sessions.
-        let visible = self.state.layout.visible_pane_count();
-        for pane in 0..visible {
-            if self.state.layout.pane_sessions[pane].is_some() {
-                continue;
-            }
-            if let Some(candidate) = self.state.filtered_sessions().into_iter().find(|s| {
-                !self.state.layout.pane_sessions[..visible]
-                    .iter()
-                    .any(|slot| slot.as_deref() == Some(s.id.as_str()))
-            }) {
-                self.state.layout.pane_sessions[pane] = Some(candidate.id.as_str().to_owned());
-            }
-        }
-        self.save_layout();
-        self.sync_pane_attachments();
-    }
-
-    fn toggle_split(&mut self) {
-        let next = if self.state.layout.pane_mode == PaneMode::Single {
-            PaneMode::Split
-        } else {
-            PaneMode::Single
-        };
-        self.set_pane_mode(next);
     }
 
     fn toggle_inspector(&mut self) {
@@ -456,8 +731,12 @@ impl WellsAppView {
     fn submit_new_session(&mut self) {
         let (name, command) = self.state.new_session.to_spawn_args();
         self.state.new_session.close();
-        let pane = self.state.layout.focused_pane.min(MAX_PANES - 1);
-        let (cols, rows) = self.measured[pane];
+        let pane_id = self.state.layout.focused_pane_id();
+        let (cols, rows) = self
+            .panes
+            .get(&pane_id)
+            .map(|rt| rt.measured)
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
         self.backend.send(BackendCommand::Spawn {
             name,
             command,
@@ -468,54 +747,61 @@ impl WellsAppView {
 
     fn accept_snapshot(
         &mut self,
-        pane: usize,
+        pane_id: PaneId,
         session_id: &SessionId,
         bytes: &[u8],
         scrollback_lines: &[String],
     ) {
         if !note_live_pane(
-            &mut self.attached_sessions,
-            &self.state.layout.pane_sessions,
-            pane,
+            &mut self.state.live_panes,
+            &self.state.layout,
+            pane_id,
             session_id.as_str(),
         ) {
             return;
         }
-        self.pending_attach[pane] = None;
-        self.clear_pane_interaction(pane);
-        self.panes[pane].reset();
-        self.panes[pane].feed(bytes);
-        if self.panes[pane].alternate_screen() {
-            self.scroll_handles[pane].set_offset(point(px(0.0), px(0.0)));
-            self.follow_tail[pane] = true;
+        self.clear_pane_interaction(pane_id);
+        let rt = self.pane_runtime_mut(pane_id);
+        rt.pending_attach = None;
+        rt.grid.reset();
+        rt.grid.feed(bytes);
+        if rt.grid.alternate_screen() {
+            rt.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            rt.follow_tail = true;
         } else {
-            self.panes[pane].seed_scrollback_prefix(scrollback_lines);
-            self.follow_tail[pane] = true;
-            self.follow_output(pane);
+            rt.grid.seed_scrollback_prefix(scrollback_lines);
+            rt.follow_tail = true;
+            rt.scroll_handle.scroll_to_bottom();
         }
     }
 
-    fn clear_pane_interaction(&mut self, pane: usize) {
-        if pane < MAX_PANES {
-            self.selections[pane] = None;
-            self.wheel_accum_y[pane] = 0.0;
-            if self.selecting_pane == Some(pane) {
-                self.selecting_pane = None;
-            }
+    fn clear_pane_interaction(&mut self, pane_id: PaneId) {
+        if let Some(rt) = self.panes.get_mut(&pane_id) {
+            rt.selection = None;
+            rt.wheel_accum_y = 0.0;
+        }
+        if self.selecting_pane == Some(pane_id) {
+            self.selecting_pane = None;
         }
     }
 
-    fn has_non_empty_selection(&self, pane: usize) -> bool {
-        pane < MAX_PANES && self.selections[pane].is_some_and(|sel| !sel.is_empty())
+    fn has_non_empty_selection(&self, pane_id: PaneId) -> bool {
+        self.panes
+            .get(&pane_id)
+            .and_then(|rt| rt.selection)
+            .is_some_and(|sel| !sel.is_empty())
     }
 
     fn pane_cell_from_window_pos(
         &self,
-        pane: usize,
+        pane_id: PaneId,
         pos: gpui::Point<gpui::Pixels>,
         round_col: bool,
     ) -> TermCellPos {
-        let bounds = self.scroll_handles[pane].bounds();
+        let Some(rt) = self.panes.get(&pane_id) else {
+            return TermCellPos { line: 0, col: 0 };
+        };
+        let bounds = rt.scroll_handle.bounds();
         let local_x = (pos.x - bounds.origin.x).as_f32()
             + if round_col {
                 self.terminal_char_width * 0.5
@@ -523,8 +809,8 @@ impl WellsAppView {
                 0.0
             };
         let local_y = (pos.y - bounds.origin.y).as_f32();
-        let offset_y = self.scroll_handles[pane].offset().y.as_f32();
-        let line_count = self.panes[pane].rendered_line_count();
+        let offset_y = rt.scroll_handle.offset().y.as_f32();
+        let line_count = rt.grid.rendered_line_count();
         pixel_to_cell(
             local_x,
             local_y,
@@ -536,17 +822,17 @@ impl WellsAppView {
         )
     }
 
-    fn copy_pane_selection(&mut self, pane: usize, cx: &mut Context<Self>) -> bool {
-        if pane >= MAX_PANES {
+    fn copy_pane_selection(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
+        let Some(rt) = self.panes.get(&pane_id) else {
             return false;
-        }
-        let Some(sel) = self.selections[pane] else {
+        };
+        let Some(sel) = rt.selection else {
             return false;
         };
         if sel.is_empty() {
             return false;
         }
-        let rendered = self.panes[pane].rendered_lines();
+        let rendered = rt.grid.rendered_lines();
         let text = extract_selected_text(&rendered, &sel);
         if text.is_empty() {
             return false;
@@ -557,15 +843,15 @@ impl WellsAppView {
         true
     }
 
-    fn select_all_in_pane(&mut self, pane: usize) -> bool {
-        if pane >= MAX_PANES {
+    fn select_all_in_pane(&mut self, pane_id: PaneId) -> bool {
+        let Some(rt) = self.panes.get_mut(&pane_id) else {
             return false;
-        }
-        let line_count = self.panes[pane].rendered_line_count();
+        };
+        let line_count = rt.grid.rendered_line_count();
         if line_count == 0 {
             return false;
         }
-        self.selections[pane] = Some(TermSelection {
+        rt.selection = Some(TermSelection {
             anchor: TermCellPos { line: 0, col: 0 },
             focus: TermCellPos {
                 line: line_count - 1,
@@ -576,10 +862,15 @@ impl WellsAppView {
         true
     }
 
-    fn handle_terminal_scroll(&mut self, pane: usize, event: &ScrollEvent, cx: &mut Context<Self>) {
-        if pane >= MAX_PANES {
+    fn handle_terminal_scroll(
+        &mut self,
+        pane_id: PaneId,
+        event: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rt) = self.panes.get_mut(&pane_id) else {
             return;
-        }
+        };
         // In GPUI 0.3.0 (`div.rs`), `scroll_offset.y += delta_y` where `0.0` is the top
         // (earlier lines) and `-max_y` is the bottom (latest lines), so `dy > 0.0` scrolls UP
         // and `dy < 0.0` scrolls DOWN.
@@ -589,29 +880,27 @@ impl WellsAppView {
             .y
             .as_f32();
 
-        if self.panes[pane].wants_pty_wheel() {
-            if (dy > 0.0 && self.wheel_accum_y[pane] < 0.0)
-                || (dy < 0.0 && self.wheel_accum_y[pane] > 0.0)
-            {
-                self.wheel_accum_y[pane] = 0.0;
+        if rt.grid.wants_pty_wheel() {
+            if (dy > 0.0 && rt.wheel_accum_y < 0.0) || (dy < 0.0 && rt.wheel_accum_y > 0.0) {
+                rt.wheel_accum_y = 0.0;
             }
-            self.wheel_accum_y[pane] += dy;
+            rt.wheel_accum_y += dy;
 
             let step = TERMINAL_LINE_HEIGHT_PX;
-            let raw_ticks = (self.wheel_accum_y[pane].abs() / step).floor() as usize;
+            let raw_ticks = (rt.wheel_accum_y.abs() / step).floor() as usize;
             if raw_ticks > 0 {
-                let scroll_up = self.wheel_accum_y[pane] > 0.0;
+                let scroll_up = rt.wheel_accum_y > 0.0;
                 let consumed = raw_ticks as f32 * step;
                 if scroll_up {
-                    self.wheel_accum_y[pane] -= consumed;
+                    rt.wheel_accum_y -= consumed;
                 } else {
-                    self.wheel_accum_y[pane] += consumed;
+                    rt.wheel_accum_y += consumed;
                 }
                 let ticks = raw_ticks.min(6);
-                let bounds = self.scroll_handles[pane].bounds();
+                let bounds = rt.scroll_handle.bounds();
                 let local_x = (event.position.x - bounds.origin.x).as_f32();
                 let local_y = (event.position.y - bounds.origin.y).as_f32();
-                let (cols, rows) = self.panes[pane].size();
+                let (cols, rows) = rt.grid.size();
                 let col_0 = ((local_x - TERMINAL_PADDING_PX).max(0.0) / self.terminal_char_width)
                     .floor() as u16;
                 let row_0 = ((local_y - TERMINAL_PADDING_PX).max(0.0) / TERMINAL_LINE_HEIGHT_PX)
@@ -619,49 +908,47 @@ impl WellsAppView {
                 let col_1 = col_0.min(cols.saturating_sub(1)).saturating_add(1);
                 let row_1 = row_0.min(rows.saturating_sub(1)).saturating_add(1);
                 if let Some(bytes) = encode_mouse_wheel(
-                    self.panes[pane].mouse_protocol_mode(),
-                    self.panes[pane].mouse_protocol_encoding(),
-                    self.panes[pane].alternate_screen(),
-                    self.panes[pane].application_cursor(),
+                    rt.grid.mouse_protocol_mode(),
+                    rt.grid.mouse_protocol_encoding(),
+                    rt.grid.alternate_screen(),
+                    rt.grid.application_cursor(),
                     scroll_up,
                     col_1,
                     row_1,
                     ticks,
                 ) {
                     self.backend
-                        .send(BackendCommand::SendRawInput { pane, bytes });
+                        .send(BackendCommand::SendRawInput { pane_id, bytes });
                 }
             }
             cx.stop_propagation();
             return;
         }
 
-        // Normal screen: GPUI's built-in `overflow_y_scroll` handler already updated
-        // `scroll_handles[pane].offset().y += dy` before this listener ran.
-        let offset_y = self.scroll_handles[pane].offset().y.as_f32();
-        let max_y = self.scroll_handles[pane].max_offset().y.as_f32();
+        let offset_y = rt.scroll_handle.offset().y.as_f32();
+        let max_y = rt.scroll_handle.max_offset().y.as_f32();
         let at_bottom = if dy > 0.0 && max_y > 0.5 && offset_y > -max_y + 0.5 {
             false
         } else {
             is_scrolled_to_bottom(offset_y, max_y)
         };
-        self.follow_tail[pane] = at_bottom;
+        rt.follow_tail = at_bottom;
         cx.notify();
     }
 
     fn handle_terminal_mouse_down(
         &mut self,
-        pane: usize,
+        pane_id: PaneId,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if pane >= MAX_PANES {
+        if !self.state.layout.contains_pane(pane_id) {
             return;
         }
         self.focus_handle.focus(window, cx);
         self.state.clear_text_focus();
-        self.state.layout.focus_pane(pane);
+        self.state.layout.focus_pane(pane_id);
         self.save_layout();
         self.request_inspector_refresh(false);
 
@@ -671,16 +958,16 @@ impl WellsAppView {
             _ => SelectionMode::Line,
         };
         let cell = self.pane_cell_from_window_pos(
-            pane,
+            pane_id,
             event.position,
             matches!(mode, SelectionMode::Char),
         );
-        self.selections[pane] = Some(TermSelection {
+        self.pane_runtime_mut(pane_id).selection = Some(TermSelection {
             anchor: cell,
             focus: cell,
             mode,
         });
-        self.selecting_pane = Some(pane);
+        self.selecting_pane = Some(pane_id);
         cx.notify();
     }
 
@@ -690,26 +977,65 @@ impl WellsAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane) = self.selecting_pane else {
+        if let Some(drag) = self.dragging_split.clone() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.dragging_split = None;
+                self.save_layout();
+                cx.notify();
+                return;
+            }
+            let bounds = self.split_bounds.borrow().get(&drag.path).copied();
+            if let Some(bounds) = bounds {
+                let raw_ratio = match drag.axis {
+                    SplitAxis::Horizontal => {
+                        let width = bounds.size.width.as_f32();
+                        if width > 1.0 {
+                            (event.position.x - bounds.origin.x).as_f32() / width
+                        } else {
+                            DEFAULT_SPLIT_RATIO
+                        }
+                    }
+                    SplitAxis::Vertical => {
+                        let height = bounds.size.height.as_f32();
+                        if height > 1.0 {
+                            (event.position.y - bounds.origin.y).as_f32() / height
+                        } else {
+                            DEFAULT_SPLIT_RATIO
+                        }
+                    }
+                };
+                if self.state.layout.set_split_ratio(&drag.path, raw_ratio) {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let Some(pane_id) = self.selecting_pane else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.selecting_pane = None;
-            if self.selections[pane].is_some_and(|sel| sel.is_empty()) {
-                self.selections[pane] = None;
+            if let Some(rt) = self.panes.get_mut(&pane_id)
+                && rt.selection.is_some_and(|sel| sel.is_empty())
+            {
+                rt.selection = None;
             }
             cx.notify();
             return;
         }
-        if let Some(mut sel) = self.selections[pane] {
+        let current_sel = self.panes.get(&pane_id).and_then(|rt| rt.selection);
+        if let Some(mut sel) = current_sel {
             let next_focus = self.pane_cell_from_window_pos(
-                pane,
+                pane_id,
                 event.position,
                 matches!(sel.mode, SelectionMode::Char),
             );
             if sel.focus != next_focus {
                 sel.focus = next_focus;
-                self.selections[pane] = Some(sel);
+                if let Some(rt) = self.panes.get_mut(&pane_id) {
+                    rt.selection = Some(sel);
+                }
                 cx.notify();
             }
         }
@@ -721,62 +1047,68 @@ impl WellsAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane) = self.selecting_pane.take() else {
+        if self.dragging_split.take().is_some() {
+            self.save_layout();
+            cx.notify();
+            return;
+        }
+        let Some(pane_id) = self.selecting_pane.take() else {
             return;
         };
-        if self.selections[pane].is_some_and(|sel| sel.is_empty()) {
-            self.selections[pane] = None;
+        if let Some(rt) = self.panes.get_mut(&pane_id)
+            && rt.selection.is_some_and(|sel| sel.is_empty())
+        {
+            rt.selection = None;
         }
         cx.notify();
     }
 
-    fn follow_output(&mut self, pane: usize) {
-        if pane < MAX_PANES && self.follow_tail[pane] {
-            self.scroll_handles[pane].scroll_to_bottom();
-        }
-    }
-
-    fn snap_pane_to_bottom(&mut self, pane: usize) -> bool {
-        if pane >= MAX_PANES {
+    fn snap_pane_to_bottom(&mut self, pane_id: PaneId) -> bool {
+        let Some(rt) = self.panes.get_mut(&pane_id) else {
             return false;
-        }
-        let changed = !self.follow_tail[pane];
-        self.follow_tail[pane] = true;
-        self.scroll_handles[pane].scroll_to_bottom();
+        };
+        let changed = !rt.follow_tail;
+        rt.follow_tail = true;
+        rt.scroll_handle.scroll_to_bottom();
         changed
     }
 
-    fn scroll_pane_by_page(&mut self, pane: usize, direction_up: bool) {
-        if pane >= MAX_PANES {
+    fn scroll_pane_by_page(&mut self, pane_id: PaneId, direction_up: bool) {
+        let Some(rt) = self.panes.get_mut(&pane_id) else {
             return;
-        }
-        let page_rows = f32::from(self.measured[pane].1.saturating_sub(2).max(1));
+        };
+        let page_rows = f32::from(rt.measured.1.saturating_sub(2).max(1));
         let page_px = page_rows * TERMINAL_LINE_HEIGHT_PX;
-        let max_y = self.scroll_handles[pane].max_offset().y.as_f32().max(0.0);
-        let cur = self.scroll_handles[pane].offset();
+        let max_y = rt.scroll_handle.max_offset().y.as_f32().max(0.0);
+        let cur = rt.scroll_handle.offset();
         let delta = if direction_up { page_px } else { -page_px };
         let next_y = (cur.y.as_f32() + delta).clamp(-max_y, 0.0);
-        self.scroll_handles[pane].set_offset(point(cur.x, px(next_y)));
-        self.follow_tail[pane] = is_scrolled_to_bottom(next_y, max_y);
+        rt.scroll_handle.set_offset(point(cur.x, px(next_y)));
+        rt.follow_tail = is_scrolled_to_bottom(next_y, max_y);
     }
 
-    fn apply_measured_size(&mut self, pane: usize, width_px: f32, height_px: f32) -> bool {
-        if pane >= MAX_PANES {
+    fn apply_measured_size(&mut self, pane_id: PaneId, width_px: f32, height_px: f32) -> bool {
+        if !self.state.layout.contains_pane(pane_id) {
             return false;
         }
         let Some((cols, rows)) = fit_terminal_cells(width_px, height_px) else {
             return false;
         };
-        if self.measured[pane] == (cols, rows) {
+        let rt = self.pane_runtime_mut(pane_id);
+        if rt.measured == (cols, rows) {
             return false;
         }
-        self.measured[pane] = (cols, rows);
-        self.panes[pane].resize(cols, rows);
-        self.backend
-            .send(BackendCommand::Resize { pane, cols, rows });
-        if self.follow_tail[pane] {
-            self.scroll_handles[pane].scroll_to_bottom();
+        rt.measured = (cols, rows);
+        rt.grid.resize(cols, rows);
+        let follow = rt.follow_tail;
+        if follow {
+            rt.scroll_handle.scroll_to_bottom();
         }
+        self.backend.send(BackendCommand::Resize {
+            pane_id,
+            cols,
+            rows,
+        });
         true
     }
 
@@ -827,20 +1159,37 @@ impl WellsAppView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let key_char = ks.key_char.as_deref();
         let cmd = ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
         let ctrl = ks.modifiers.control;
         let alt = ks.modifiers.alt;
+
+        // Directional split-pane focus navigation: `⌘⌥←/→/↑/↓`.
+        if cmd && alt && !ctrl && !shift {
+            let dir = match key.to_ascii_lowercase().as_str() {
+                "left" => Some(NavDirection::Left),
+                "right" => Some(NavDirection::Right),
+                "up" => Some(NavDirection::Up),
+                "down" => Some(NavDirection::Down),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                self.navigate_pane_focus(dir);
+                cx.notify();
+                return;
+            }
+        }
 
         // macOS Command shortcuts.
         if cmd && !ctrl && !alt {
             match key.to_ascii_lowercase().as_str() {
-                "n" => {
+                "n" if !shift => {
                     self.state.clear_text_focus();
                     self.state.history.close();
                     self.state.new_session.open_fresh();
@@ -848,26 +1197,59 @@ impl WellsAppView {
                     return;
                 }
                 "d" => {
-                    self.toggle_split();
+                    let axis = if shift {
+                        SplitAxis::Vertical
+                    } else {
+                        SplitAxis::Horizontal
+                    };
+                    self.split_focused_pane(axis);
                     cx.notify();
                     return;
                 }
-                "g" => {
-                    self.set_pane_mode(PaneMode::Grid);
+                "t" if !shift => {
+                    self.open_new_tab();
                     cx.notify();
                     return;
                 }
-                "i" => {
+                "w" => {
+                    if shift {
+                        self.kill_and_close_focused_pane(window);
+                    } else {
+                        self.close_focused_pane(window);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "[" if !shift => {
+                    self.cycle_pane_focus(-1);
+                    cx.notify();
+                    return;
+                }
+                "]" if !shift => {
+                    self.cycle_pane_focus(1);
+                    cx.notify();
+                    return;
+                }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if !shift => {
+                    if let Ok(num) = key.parse::<usize>()
+                        && num >= 1
+                    {
+                        self.select_workspace_tab(num - 1);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "i" if !shift => {
                     self.toggle_inspector();
                     cx.notify();
                     return;
                 }
-                "h" => {
+                "h" if !shift => {
                     self.toggle_history_drawer();
                     cx.notify();
                     return;
                 }
-                "r" => {
+                "r" if !shift => {
                     self.backend.send(BackendCommand::Refresh);
                     self.backend.send(BackendCommand::RefreshHistory);
                     self.request_inspector_refresh(true);
@@ -875,27 +1257,27 @@ impl WellsAppView {
                     cx.notify();
                     return;
                 }
-                "c" => {
-                    let pane = self.state.layout.focused_pane;
-                    if self.copy_pane_selection(pane, cx) {
+                "c" if !shift => {
+                    let pane_id = self.state.layout.focused_pane_id();
+                    if self.copy_pane_selection(pane_id, cx) {
                         cx.notify();
                     }
                     return;
                 }
-                "a" => {
+                "a" if !shift => {
                     if !self.state.new_session.open
                         && !self.state.history.open
                         && !self.state.banner_reply_focused
                         && !self.state.quick_reply_focused
                     {
-                        let pane = self.state.layout.focused_pane;
-                        if self.select_all_in_pane(pane) {
+                        let pane_id = self.state.layout.focused_pane_id();
+                        if self.select_all_in_pane(pane_id) {
                             cx.notify();
                         }
                     }
                     return;
                 }
-                "v" => {
+                "v" if !shift => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let single_line = text.replace(['\r', '\n'], " ");
                         if self.state.new_session.open {
@@ -907,12 +1289,17 @@ impl WellsAppView {
                         } else if self.state.quick_reply_focused {
                             self.state.quick_reply.push_str(&single_line);
                         } else {
-                            let pane = self.state.layout.focused_pane;
-                            self.selections[pane] = None;
-                            self.snap_pane_to_bottom(pane);
-                            let bracketed = self.panes[pane].bracketed_paste();
+                            let pane_id = self.state.layout.focused_pane_id();
+                            if let Some(rt) = self.panes.get_mut(&pane_id) {
+                                rt.selection = None;
+                            }
+                            self.snap_pane_to_bottom(pane_id);
+                            let bracketed = self
+                                .panes
+                                .get(&pane_id)
+                                .is_some_and(|rt| rt.grid.bracketed_paste());
                             self.backend.send(BackendCommand::SendRawInput {
-                                pane,
+                                pane_id,
                                 bytes: encode_paste_for_mode(&text, bracketed),
                             });
                         }
@@ -920,7 +1307,18 @@ impl WellsAppView {
                     }
                     return;
                 }
-                _ => return,
+                _ => {
+                    if !shift {
+                        if key_char == Some("[") {
+                            self.cycle_pane_focus(-1);
+                            cx.notify();
+                        } else if key_char == Some("]") {
+                            self.cycle_pane_focus(1);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
             }
         }
 
@@ -1026,14 +1424,14 @@ impl WellsAppView {
         if ks.modifiers.shift && !cmd && !ctrl && !alt {
             match key.to_ascii_lowercase().as_str() {
                 "pageup" => {
-                    let pane = self.state.layout.focused_pane;
-                    self.scroll_pane_by_page(pane, true);
+                    let pane_id = self.state.layout.focused_pane_id();
+                    self.scroll_pane_by_page(pane_id, true);
                     cx.notify();
                     return;
                 }
                 "pagedown" => {
-                    let pane = self.state.layout.focused_pane;
-                    self.scroll_pane_by_page(pane, false);
+                    let pane_id = self.state.layout.focused_pane_id();
+                    self.scroll_pane_by_page(pane_id, false);
                     cx.notify();
                     return;
                 }
@@ -1043,11 +1441,15 @@ impl WellsAppView {
 
         // Forward raw terminal keystrokes to the focused attached pane.
         if let Some(bytes) = encode_keystroke(key, key_char, ctrl, alt, cmd) {
-            let pane = self.state.layout.focused_pane;
-            let cleared_sel = self.selections[pane].take().is_some();
-            let snapped = self.snap_pane_to_bottom(pane);
+            let pane_id = self.state.layout.focused_pane_id();
+            let cleared_sel = self
+                .panes
+                .get_mut(&pane_id)
+                .and_then(|rt| rt.selection.take())
+                .is_some();
+            let snapped = self.snap_pane_to_bottom(pane_id);
             self.backend
-                .send(BackendCommand::SendRawInput { pane, bytes });
+                .send(BackendCommand::SendRawInput { pane_id, bytes });
             if snapped || cleared_sel {
                 cx.notify();
             }
@@ -1057,7 +1459,6 @@ impl WellsAppView {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let counts = self.state.attention_counts();
         let connected = self.state.daemon_connected;
-        let current_mode = self.state.layout.pane_mode;
         let inspector_open = self.state.layout.inspector_open;
         let history_open = self.state.history.open;
 
@@ -1145,60 +1546,62 @@ impl WellsAppView {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    // Layout mode segmented control: Single / Split / Grid 2x2.
+                    // Native terminal split actions: Split Right (`⌘D`) and Split Down (`⇧⌘D`).
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .id("toolbar-split-h-btn")
+                            .px_2()
+                            .py_1()
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(COLOR_BORDER))
                             .bg(rgb(COLOR_BG_INPUT))
-                            .p(px(2.0))
-                            .gap(px(2.0))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .children(PaneMode::ALL.into_iter().map(|mode| {
-                                let active = mode == current_mode;
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!(
-                                        "mode-{}",
-                                        mode.label()
-                                    ))))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_sm()
-                                    .bg(if active {
-                                        rgba(0x38BDF826)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_xs()
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        rgb(COLOR_ACCENT_SKY)
-                                    } else {
-                                        rgb(COLOR_TEXT_SECONDARY)
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        cx.stop_propagation();
-                                        view.focus_handle.focus(window, cx);
-                                        view.set_pane_mode(mode);
-                                        cx.notify();
-                                    }))
-                                    .child(mode.label())
-                            })),
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.focus_handle.focus(window, cx);
+                                view.split_focused_pane(SplitAxis::Horizontal);
+                                cx.notify();
+                            }))
+                            .child("Split ⌘D"),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-split-v-btn")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(COLOR_BORDER))
+                            .bg(rgb(COLOR_BG_INPUT))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.focus_handle.focus(window, cx);
+                                view.split_focused_pane(SplitAxis::Vertical);
+                                cx.notify();
+                            }))
+                            .child("Split ↓ ⇧⌘D"),
                     )
                     // Inspector panel toggle button.
                     .child(
@@ -1336,49 +1739,68 @@ impl WellsAppView {
             )
     }
 
-    fn render_team_tabs_bar(&self, cx: &mut Context<Self>) -> Div {
-        let tabs = self.state.team_tabs();
-        let active_tab = self.state.layout.active_team_tab.as_deref();
+    fn render_workspace_tabs_bar(&self, cx: &mut Context<Self>) -> Div {
+        let active_tab_idx = self.state.layout.active_tab;
+        let tab_count = self.state.layout.tabs.len();
+        let team_tabs = self.state.team_tabs();
+        let active_team_tab = self.state.layout.active_team_tab.as_deref();
+        let show_team_chips = team_tabs.len() > 1;
 
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .h(px(34.0))
-            .px_3()
-            .bg(rgb(COLOR_BG_SIDEBAR))
-            .border_b_1()
-            .border_color(rgb(COLOR_BORDER))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(COLOR_TEXT_MUTED))
-                    .pr_2()
-                    .child("TEAMS"),
-            )
-            .children(tabs.into_iter().map(|tab| {
-                let selected = tab.team_id.as_deref() == active_tab;
-                let tab_key = tab.team_id.clone().unwrap_or_else(|| "__all__".to_owned());
-                let next_tab_value = tab.team_id.clone();
+        let workspace_tabs: Vec<gpui::Stateful<Div>> = self
+            .state
+            .layout
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let selected = idx == active_tab_idx;
+                let pane_ids = tab.pane_ids();
+                let pane_count = pane_ids.len();
 
+                let tab_needs_you = pane_ids.iter().any(|&pid| {
+                    tab.root
+                        .session_for_pane(pid)
+                        .and_then(|sid| self.state.session_by_id(sid))
+                        .is_some_and(|s| {
+                            !s.process.is_exited() && s.status.state == AgentState::Blocked
+                        })
+                });
+
+                let focused_session = tab
+                    .active_session_id()
+                    .and_then(|sid| self.state.session_by_id(sid));
+                let agent_visual = focused_session.map(|s| self.state.agent_visual_for(s));
+
+                let label = tab
+                    .title
+                    .clone()
+                    .or_else(|| {
+                        focused_session.map(|s| {
+                            s.name
+                                .clone()
+                                .unwrap_or_else(|| short_session_id(s.id.as_str()))
+                        })
+                    })
+                    .unwrap_or_else(|| format!("Tab {}", idx + 1));
+
+                let tab_id = tab.id;
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
-                        "team-tab-{tab_key}"
+                        "ws-tab-{tab_id}"
                     ))))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .max_w(px(210.0))
                     .px_2()
                     .py(px(3.0))
                     .rounded_md()
                     .border_1()
                     .border_color(if selected {
                         rgb(COLOR_ACCENT_SKY)
-                    } else if tab.needs_you_count > 0 {
-                        rgba(0xF59E0B55)
+                    } else if tab_needs_you {
+                        rgba(0xF59E0B66)
                     } else {
                         rgb(COLOR_BORDER_SUBTLE)
                     })
@@ -1394,7 +1816,7 @@ impl WellsAppView {
                         FontWeight::MEDIUM
                     })
                     .text_color(if selected {
-                        rgb(COLOR_ACCENT_SKY)
+                        rgb(COLOR_TEXT_PRIMARY)
                     } else {
                         rgb(COLOR_TEXT_SECONDARY)
                     })
@@ -1402,32 +1824,216 @@ impl WellsAppView {
                     .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
-                        view.state
-                            .layout
-                            .set_active_team_tab(next_tab_value.clone());
-                        view.save_layout();
+                        view.select_workspace_tab(idx);
                         cx.notify();
                     }))
-                    .when(tab.needs_you_count > 0, |pill| {
+                    .when(tab_needs_you, |pill| {
                         pill.child(
                             div()
+                                .flex_none()
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
                                 .bg(rgb(COLOR_ACCENT_AMBER)),
                         )
                     })
-                    .child(tab.label)
+                    .when_some(agent_visual, |pill, vis| {
+                        pill.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(vis.accent_rgb))
+                                .child(vis.icon_glyph),
+                        )
+                    })
                     .child(
                         div()
-                            .px(px(4.0))
-                            .rounded_sm()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label),
+                    )
+                    .when(pane_count > 1, |pill| {
+                        pill.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .child(format!("· {pane_count}")),
+                        )
+                    })
+                    .when(tab_count > 1, |pill| {
+                        pill.child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "ws-tab-close-{tab_id}"
+                                ))))
+                                .flex_none()
+                                .ml(px(2.0))
+                                .px(px(3.0))
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(rgb(COLOR_BG_INPUT))
+                                        .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                })
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.focus_handle.focus(window, cx);
+                                    view.close_tab_by_index(idx, window);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        )
+                    })
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .h(px(34.0))
+            .px_3()
+            .bg(rgb(COLOR_BG_SIDEBAR))
+            .border_b_1()
+            .border_color(rgb(COLOR_BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .overflow_hidden()
+                    .children(workspace_tabs)
+                    .child(
+                        div()
+                            .id("ws-tab-new-btn")
+                            .flex_none()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(COLOR_BORDER_SUBTLE))
                             .bg(rgb(COLOR_BG_INPUT))
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_MUTED))
-                            .child(format!("{}/{}", tab.running_count, tab.total_count)),
-                    )
-            }))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.focus_handle.focus(window, cx);
+                                view.open_new_tab();
+                                cx.notify();
+                            }))
+                            .child("+"),
+                    ),
+            )
+            .when(show_team_chips, |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_none()
+                        .pl_2()
+                        .border_l_1()
+                        .border_color(rgb(COLOR_BORDER))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .pr_1()
+                                .child("TEAM"),
+                        )
+                        .children(team_tabs.into_iter().map(|tab| {
+                            let selected = tab.team_id.as_deref() == active_team_tab;
+                            let tab_key =
+                                tab.team_id.clone().unwrap_or_else(|| "__all__".to_owned());
+                            let next_tab_value = tab.team_id.clone();
+
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "team-tab-{tab_key}"
+                                ))))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if selected {
+                                    rgb(COLOR_ACCENT_SKY)
+                                } else if tab.needs_you_count > 0 {
+                                    rgba(0xF59E0B55)
+                                } else {
+                                    rgb(COLOR_BORDER_SUBTLE)
+                                })
+                                .bg(if selected {
+                                    rgb(COLOR_BG_CARD_ACTIVE)
+                                } else {
+                                    rgb(COLOR_BG_ELEVATED)
+                                })
+                                .text_xs()
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    rgb(COLOR_ACCENT_SKY)
+                                } else {
+                                    rgb(COLOR_TEXT_SECONDARY)
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.focus_handle.focus(window, cx);
+                                    view.state
+                                        .layout
+                                        .set_active_team_tab(next_tab_value.clone());
+                                    view.save_layout();
+                                    cx.notify();
+                                }))
+                                .when(tab.needs_you_count > 0, |pill| {
+                                    pill.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(rgb(COLOR_ACCENT_AMBER)),
+                                    )
+                                })
+                                .child(tab.label)
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded_sm()
+                                        .bg(rgb(COLOR_BG_INPUT))
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_MUTED))
+                                        .child(format!(
+                                            "{}/{}",
+                                            tab.running_count, tab.total_count
+                                        )),
+                                )
+                        })),
+                )
+            })
     }
 
     fn render_needs_you_banner(
@@ -1708,8 +2314,19 @@ impl WellsAppView {
         let active_filter = self.state.layout.filter;
         let sections = self.state.sidebar_sections();
         let active_session_id = self.state.layout.active_session_id().map(str::to_owned);
-        let pane_sessions = self.state.layout.pane_sessions.clone();
-        let visible_panes = self.state.layout.visible_pane_count();
+        let active_tab_panes: Vec<(usize, Option<String>)> = self
+            .state
+            .layout
+            .pane_ids()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pid)| {
+                (
+                    idx,
+                    self.state.layout.session_for_pane(pid).map(str::to_owned),
+                )
+            })
+            .collect();
 
         let filter_row = div()
             .flex()
@@ -1817,9 +2434,9 @@ impl WellsAppView {
                         let session = self.state.session_by_id(&row.session_id)?;
                         let is_active =
                             active_session_id.as_deref() == Some(row.session_id.as_str());
-                        let bound_badge = (0..visible_panes).find_map(|idx| {
-                            (pane_sessions[idx].as_deref() == Some(row.session_id.as_str()))
-                                .then(|| pane_badge_label(idx))
+                        let bound_badge = active_tab_panes.iter().find_map(|(idx, sid)| {
+                            (sid.as_deref() == Some(row.session_id.as_str()))
+                                .then(|| format!("P{}", idx + 1))
                         });
                         Some(self.render_sidebar_member_row(
                             session,
@@ -1881,7 +2498,7 @@ impl WellsAppView {
         session: &SessionInfo,
         row: &SidebarMemberRow,
         is_active: bool,
-        bound_badge: Option<&'static str>,
+        bound_badge: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
         let indent_px = (row.depth.min(3) as f32) * 14.0;
@@ -1913,7 +2530,7 @@ impl WellsAppView {
         session: &SessionInfo,
         is_lead: bool,
         is_active: bool,
-        bound_badge: Option<&'static str>,
+        bound_badge: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let id = session.id.as_str().to_owned();
@@ -1964,7 +2581,7 @@ impl WellsAppView {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus_handle.focus(window, cx);
                 view.state.clear_text_focus();
-                let focused = view.state.layout.focused_pane;
+                let focused = view.state.layout.focused_pane_id();
                 view.assign_and_attach(focused, click_id.clone());
                 cx.notify();
             }))
@@ -2096,15 +2713,49 @@ impl WellsAppView {
             )
     }
 
-    fn render_terminal_pane(&self, pane: usize, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let is_focused = self.state.layout.focused_pane == pane
+    fn render_terminal_pane(
+        &self,
+        pane_id: PaneId,
+        pane_number: usize,
+        can_close_pane: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let is_focused = self.state.layout.focused_pane_id() == pane_id
             && !self.state.quick_reply_focused
             && !self.state.banner_reply_focused
             && !self.state.new_session.open
             && !self.state.history.open;
-        let bound_id = self.state.layout.pane_sessions[pane].as_deref();
+        let bound_id = self.state.layout.session_for_pane(pane_id);
         let session = bound_id.and_then(|id| self.state.session_by_id(id));
-        let is_attached = bound_id.is_some() && self.attached_sessions[pane].as_deref() == bound_id;
+        let is_attached = bound_id.is_some()
+            && self.state.live_panes.get(&pane_id).map(String::as_str) == bound_id;
+        let is_spawning = self.spawning_panes.contains(&pane_id);
+        let follow_tail = self.panes.get(&pane_id).is_none_or(|rt| rt.follow_tail);
+
+        let close_btn = can_close_pane.then(|| {
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "pane-close-btn-{}",
+                    pane_id.0
+                ))))
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded_sm()
+                .text_xs()
+                .text_color(rgb(COLOR_TEXT_MUTED))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(rgb(COLOR_BG_CARD_HOVER))
+                        .text_color(rgb(COLOR_TEXT_PRIMARY))
+                })
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.focus_handle.focus(window, cx);
+                    view.close_pane_by_id(pane_id, window);
+                    cx.notify();
+                }))
+                .child("×")
+        });
 
         let header = match session {
             Some(s) => {
@@ -2127,7 +2778,7 @@ impl WellsAppView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(34.0))
+                    .h(px(32.0))
                     .px_3()
                     .bg(rgb(COLOR_BG_ELEVATED))
                     .border_b_1()
@@ -2150,7 +2801,7 @@ impl WellsAppView {
                                     } else {
                                         rgb(COLOR_TEXT_MUTED)
                                     })
-                                    .child(format!("P{}", pane + 1)),
+                                    .child(format!("P{pane_number}")),
                             )
                             .child(render_agent_badge(&agent))
                             .child(
@@ -2206,11 +2857,12 @@ impl WellsAppView {
                             .items_center()
                             .gap_2()
                             .flex_none()
-                            .when(self.has_non_empty_selection(pane), |row| {
+                            .when(self.has_non_empty_selection(pane_id), |row| {
                                 row.child(
                                     div()
                                         .id(ElementId::Name(SharedString::from(format!(
-                                            "pane-copy-btn-{pane}"
+                                            "pane-copy-btn-{}",
+                                            pane_id.0
                                         ))))
                                         .px_2()
                                         .py(px(1.0))
@@ -2226,19 +2878,20 @@ impl WellsAppView {
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             cx.stop_propagation();
                                             view.focus_handle.focus(window, cx);
-                                            view.state.layout.focus_pane(pane);
-                                            if view.copy_pane_selection(pane, cx) {
+                                            view.state.layout.focus_pane(pane_id);
+                                            if view.copy_pane_selection(pane_id, cx) {
                                                 cx.notify();
                                             }
                                         }))
                                         .child("Copy ⌘C"),
                                 )
                             })
-                            .when(!self.follow_tail[pane], |row| {
+                            .when(!follow_tail, |row| {
                                 row.child(
                                     div()
                                         .id(ElementId::Name(SharedString::from(format!(
-                                            "pane-bottom-btn-{pane}"
+                                            "pane-bottom-btn-{}",
+                                            pane_id.0
                                         ))))
                                         .px_2()
                                         .py(px(1.0))
@@ -2254,8 +2907,8 @@ impl WellsAppView {
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             cx.stop_propagation();
                                             view.focus_handle.focus(window, cx);
-                                            view.state.layout.focus_pane(pane);
-                                            view.snap_pane_to_bottom(pane);
+                                            view.state.layout.focus_pane(pane_id);
+                                            view.snap_pane_to_bottom(pane_id);
                                             cx.notify();
                                         }))
                                         .child("↓ Bottom"),
@@ -2270,7 +2923,8 @@ impl WellsAppView {
                                         rgb(COLOR_TEXT_MUTED)
                                     })
                                     .child(if is_attached { "● LIVE" } else { "○ IDLE" }),
-                            ),
+                            )
+                            .when_some(close_btn, |row, btn| row.child(btn)),
                     )
             }
             None => div()
@@ -2278,7 +2932,7 @@ impl WellsAppView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(34.0))
+                .h(px(32.0))
                 .px_3()
                 .bg(rgb(COLOR_BG_ELEVATED))
                 .border_b_1()
@@ -2288,110 +2942,126 @@ impl WellsAppView {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(COLOR_TEXT_MUTED))
-                        .child(format!("Pane {} — Unassigned", pane + 1)),
-                ),
+                        .child(if is_spawning {
+                            format!("P{pane_number} — Starting shell...")
+                        } else {
+                            format!("P{pane_number} — Unassigned")
+                        }),
+                )
+                .when_some(close_btn, |row, btn| row.child(btn)),
         };
 
-        let body = if session.is_some() {
-            let rendered = self.panes[pane].rendered_lines();
-            let wants_pty_wheel = self.panes[pane].wants_pty_wheel();
-            let selection_range = self.selections[pane]
-                .filter(|sel| !sel.is_empty())
-                .map(|sel| sel.normalized(&rendered));
-            let line_h = px(TERMINAL_LINE_HEIGHT_PX);
-            self.apply_mono_font(div())
-                .id(ElementId::Name(SharedString::from(format!(
-                    "term-scroll-{pane}"
-                ))))
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .cursor_text()
-                .when(wants_pty_wheel, |el| el.overflow_hidden())
-                .when(!wants_pty_wheel, |el| el.overflow_y_scroll())
-                .track_scroll(&self.scroll_handles[pane])
-                .on_scroll(cx.listener(move |view, event: &ScrollEvent, _window, cx| {
-                    view.handle_terminal_scroll(pane, event, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                        view.handle_terminal_mouse_down(pane, event, window, cx);
-                    }),
-                )
-                .p(px(TERMINAL_PADDING_PX))
-                .bg(rgb(COLOR_BG_BASE))
-                .text_size(px(TERMINAL_FONT_PX))
-                .line_height(line_h)
-                .flex()
-                .flex_col()
-                .child(
-                    div().flex().flex_col().w_full().flex_shrink_0().children(
-                        rendered
-                            .into_iter()
-                            .enumerate()
-                            .map(move |(line_idx, line)| {
-                                let line = apply_selection_to_line(
-                                    &line,
-                                    line_idx,
-                                    selection_range,
-                                    SELECTION_BG_RGB,
-                                );
-                                if line.runs.is_empty() {
-                                    div().h(line_h).flex_shrink_0().child(" ")
-                                } else {
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_shrink_0()
-                                        .h(line_h)
-                                        .whitespace_nowrap()
-                                        .children(line.runs.into_iter().map(|run| {
-                                            let mut span = div()
-                                                .text_color(rgb(run.fg))
-                                                .whitespace_nowrap()
-                                                .child(run.text);
-                                            if let Some(bg) = run.bg {
-                                                span = span.bg(rgb(bg));
-                                            }
-                                            if run.bold {
-                                                span = span.font_weight(FontWeight::BOLD);
-                                            }
-                                            if run.dim {
-                                                span = span.opacity(0.65);
-                                            }
-                                            span
-                                        }))
-                                }
+        let body =
+            if session.is_some()
+                && let Some(rt) = self.panes.get(&pane_id)
+            {
+                let rendered = rt.grid.rendered_lines();
+                let wants_pty_wheel = rt.grid.wants_pty_wheel();
+                let selection_range = rt
+                    .selection
+                    .filter(|sel| !sel.is_empty())
+                    .map(|sel| sel.normalized(&rendered));
+                let line_h = px(TERMINAL_LINE_HEIGHT_PX);
+                self.apply_mono_font(div())
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "term-scroll-{}",
+                        pane_id.0
+                    ))))
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .cursor_text()
+                    .when(wants_pty_wheel, |el| el.overflow_hidden())
+                    .when(!wants_pty_wheel, |el| el.overflow_y_scroll())
+                    .track_scroll(&rt.scroll_handle)
+                    .on_scroll(cx.listener(move |view, event: &ScrollEvent, _window, cx| {
+                        view.handle_terminal_scroll(pane_id, event, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            view.handle_terminal_mouse_down(pane_id, event, window, cx);
+                        }),
+                    )
+                    .p(px(TERMINAL_PADDING_PX))
+                    .bg(rgb(COLOR_BG_BASE))
+                    .text_size(px(TERMINAL_FONT_PX))
+                    .line_height(line_h)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div().flex().flex_col().w_full().flex_shrink_0().children(
+                            rendered
+                                .into_iter()
+                                .enumerate()
+                                .map(move |(line_idx, line)| {
+                                    let line = apply_selection_to_line(
+                                        &line,
+                                        line_idx,
+                                        selection_range,
+                                        SELECTION_BG_RGB,
+                                    );
+                                    if line.runs.is_empty() {
+                                        div().h(line_h).flex_shrink_0().child(" ")
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_shrink_0()
+                                            .h(line_h)
+                                            .whitespace_nowrap()
+                                            .children(line.runs.into_iter().map(|run| {
+                                                let mut span = div()
+                                                    .text_color(rgb(run.fg))
+                                                    .whitespace_nowrap()
+                                                    .child(run.text);
+                                                if let Some(bg) = run.bg {
+                                                    span = span.bg(rgb(bg));
+                                                }
+                                                if run.bold {
+                                                    span = span.font_weight(FontWeight::BOLD);
+                                                }
+                                                if run.dim {
+                                                    span = span.opacity(0.65);
+                                                }
+                                                span
+                                            }))
+                                    }
+                                }),
+                        ),
+                    )
+            } else {
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "term-empty-{}",
+                        pane_id.0
+                    ))))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .bg(rgb(COLOR_BG_BASE))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .child(if is_spawning {
+                                "Starting Shell..."
+                            } else {
+                                "No Session Attached"
                             }),
-                    ),
-                )
-        } else {
-            div()
-                .id(ElementId::Name(SharedString::from(format!(
-                    "term-empty-{pane}"
-                ))))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .bg(rgb(COLOR_BG_BASE))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
-                        .child("No Session Attached"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(COLOR_TEXT_MUTED))
-                        .child("Click a session in the Team Sidebar or press ⌘N to spawn one."),
-                )
-        };
+                    )
+                    .child(div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
+                        if is_spawning {
+                            "Spawning terminal session in wells daemon..."
+                        } else {
+                            "Click a session in the sidebar, press ⌘D to split, or ⌘N to spawn."
+                        },
+                    ))
+            };
 
         let view = cx.entity();
         div()
@@ -2404,17 +3074,20 @@ impl WellsAppView {
                 let view = view.clone();
                 window.defer(cx, move |_window, cx| {
                     view.update(cx, |this, cx| {
-                        if this.apply_measured_size(pane, width, height) {
+                        if this.apply_measured_size(pane_id, width, height) {
                             cx.notify();
                         }
                     });
                 });
             })
-            .id(ElementId::Name(SharedString::from(format!("pane-{pane}"))))
+            .id(ElementId::Name(SharedString::from(format!(
+                "pane-{}",
+                pane_id.0
+            ))))
             .flex_1()
+            .size_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .h_full()
             .flex()
             .flex_col()
             .border_1()
@@ -2428,7 +3101,7 @@ impl WellsAppView {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus_handle.focus(window, cx);
                 view.state.clear_text_focus();
-                view.state.layout.focus_pane(pane);
+                view.state.layout.focus_pane(pane_id);
                 view.save_layout();
                 view.request_inspector_refresh(false);
                 cx.notify();
@@ -2437,57 +3110,193 @@ impl WellsAppView {
             .child(body)
     }
 
-    fn render_workspace_panes(&self, cx: &mut Context<Self>) -> Div {
-        match self.state.layout.pane_mode {
-            PaneMode::Single => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .p_2()
-                .flex()
-                .flex_row()
-                .child(self.render_terminal_pane(0, cx)),
-            PaneMode::Split => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .p_2()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .child(self.render_terminal_pane(0, cx))
-                .child(self.render_terminal_pane(1, cx)),
-            PaneMode::Grid => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(self.render_terminal_pane(0, cx))
-                        .child(self.render_terminal_pane(1, cx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(self.render_terminal_pane(2, cx))
-                        .child(self.render_terminal_pane(3, cx)),
-                ),
+    fn render_split_node(
+        &self,
+        node: &SplitNode,
+        path: Vec<bool>,
+        pane_numbers: &HashMap<PaneId, usize>,
+        can_close_pane: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        match node {
+            SplitNode::Leaf { pane_id, .. } => {
+                let num = pane_numbers.get(pane_id).copied().unwrap_or(1);
+                div()
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .flex()
+                    .child(self.render_terminal_pane(*pane_id, num, can_close_pane, cx))
+            }
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let mut first_path = path.clone();
+                first_path.push(false);
+                let mut second_path = path.clone();
+                second_path.push(true);
+
+                let first_el =
+                    self.render_split_node(first, first_path, pane_numbers, can_close_pane, cx);
+                let second_el =
+                    self.render_split_node(second, second_path, pane_numbers, can_close_pane, cx);
+
+                let is_dragging = self
+                    .dragging_split
+                    .as_ref()
+                    .is_some_and(|drag| drag.path == path);
+
+                let path_tag: String = if path.is_empty() {
+                    "root".to_owned()
+                } else {
+                    path.iter().map(|&b| if b { '1' } else { '0' }).collect()
+                };
+                let divider_path = path.clone();
+                let split_axis = *axis;
+
+                let divider = match axis {
+                    SplitAxis::Horizontal => div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "split-div-h-{path_tag}"
+                        ))))
+                        .flex_none()
+                        .w(px(SPLIT_DIVIDER_PX))
+                        .h_full()
+                        .mx(px(2.0))
+                        .rounded_full()
+                        .cursor(CursorStyle::ResizeColumn)
+                        .bg(if is_dragging {
+                            rgb(COLOR_ACCENT_SKY)
+                        } else {
+                            rgba(0x212836AA)
+                        })
+                        .hover(|s| s.bg(rgb(COLOR_ACCENT_SKY)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                view.focus_handle.focus(window, cx);
+                                if event.click_count >= 2 {
+                                    view.dragging_split = None;
+                                    view.state
+                                        .layout
+                                        .set_split_ratio(&divider_path, DEFAULT_SPLIT_RATIO);
+                                    view.save_layout();
+                                } else {
+                                    view.dragging_split = Some(ActiveSplitDrag {
+                                        path: divider_path.clone(),
+                                        axis: split_axis,
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    SplitAxis::Vertical => div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "split-div-v-{path_tag}"
+                        ))))
+                        .flex_none()
+                        .h(px(SPLIT_DIVIDER_PX))
+                        .w_full()
+                        .my(px(2.0))
+                        .rounded_full()
+                        .cursor(CursorStyle::ResizeRow)
+                        .bg(if is_dragging {
+                            rgb(COLOR_ACCENT_SKY)
+                        } else {
+                            rgba(0x212836AA)
+                        })
+                        .hover(|s| s.bg(rgb(COLOR_ACCENT_SKY)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                view.focus_handle.focus(window, cx);
+                                if event.click_count >= 2 {
+                                    view.dragging_split = None;
+                                    view.state
+                                        .layout
+                                        .set_split_ratio(&divider_path, DEFAULT_SPLIT_RATIO);
+                                    view.save_layout();
+                                } else {
+                                    view.dragging_split = Some(ActiveSplitDrag {
+                                        path: divider_path.clone(),
+                                        axis: split_axis,
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                };
+
+                let bounds_map = self.split_bounds.clone();
+                let bounds_path = path;
+                let container = div()
+                    .on_children_prepainted(move |bounds, _window, _cx| {
+                        if let (Some(first_b), Some(second_b)) = (bounds.first(), bounds.get(2)) {
+                            let combined = first_b.union(second_b);
+                            bounds_map
+                                .borrow_mut()
+                                .insert(bounds_path.clone(), combined);
+                        }
+                    })
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .flex();
+                let container = match axis {
+                    SplitAxis::Horizontal => container.flex_row(),
+                    SplitAxis::Vertical => container.flex_col(),
+                };
+
+                container
+                    .child(
+                        div()
+                            .flex_basis(px(0.0))
+                            .flex_grow(*ratio)
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .flex()
+                            .child(first_el),
+                    )
+                    .child(divider)
+                    .child(
+                        div()
+                            .flex_basis(px(0.0))
+                            .flex_grow(1.0 - *ratio)
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .flex()
+                            .child(second_el),
+                    )
+            }
         }
+    }
+
+    fn render_workspace_panes(&self, cx: &mut Context<Self>) -> Div {
+        let active_tab = self.state.layout.active_tab();
+        let pane_ids = active_tab.pane_ids();
+        let can_close_pane = pane_ids.len() > 1;
+        let pane_numbers: HashMap<PaneId, usize> = pane_ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pid)| (pid, idx + 1))
+            .collect();
+        let root = active_tab.root.clone();
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .p_2()
+            .flex()
+            .flex_row()
+            .child(self.render_split_node(&root, Vec::new(), &pane_numbers, can_close_pane, cx))
     }
 
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> Div {
@@ -3806,6 +4615,9 @@ impl Focusable for WellsAppView {
 
 impl Render for WellsAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_pane_runtimes();
+        self.split_bounds.borrow_mut().clear();
+
         let needs_you_queue = self.state.needs_you_queue();
         let active_needs_you = if needs_you_queue.is_empty() {
             None
@@ -3831,7 +4643,7 @@ impl Render for WellsAppView {
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .child(self.render_toolbar(cx))
-            .child(self.render_team_tabs_bar(cx))
+            .child(self.render_workspace_tabs_bar(cx))
             .when_some(active_needs_you, |root, (item, total)| {
                 root.child(self.render_needs_you_banner(item, total, cx))
             })
@@ -3895,15 +4707,6 @@ fn render_lead_badge() -> Div {
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(COLOR_ACCENT_GOLD))
         .child("★ LEAD")
-}
-
-fn pane_badge_label(idx: usize) -> &'static str {
-    match idx {
-        0 => "P1",
-        1 => "P2",
-        2 => "P3",
-        _ => "P4",
-    }
 }
 
 fn status_counter_pill(label: String, fg: u32, bg: gpui::Rgba) -> Div {

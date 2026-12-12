@@ -8,7 +8,7 @@ use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, ProcessState, SessionId, SessionInfo, TeamRole,
 };
 
-use crate::layout::{SessionFilter, WorkspaceLayout};
+use crate::layout::{PaneId, SessionFilter, WorkspaceLayout};
 
 /// Default fallback brand accent RGB when a custom adapter specifies no/invalid hex color.
 pub const DEFAULT_AGENT_ACCENT_RGB: u32 = 0x64748B;
@@ -644,20 +644,17 @@ pub fn format_wait_duration(since_ms: u64, now_ms: u64) -> String {
     }
 }
 
-/// Marks `pane` live only when `session_id` is the session the layout still wants.
+/// Marks `pane_id` live only when `session_id` is the session the layout still wants.
 pub fn note_live_pane(
-    attached: &mut [Option<String>],
-    wanted: &[Option<String>],
-    pane: usize,
+    attached: &mut HashMap<PaneId, String>,
+    layout: &WorkspaceLayout,
+    pane_id: PaneId,
     session_id: &str,
 ) -> bool {
-    if pane >= attached.len() || pane >= wanted.len() {
+    if layout.session_for_pane(pane_id) != Some(session_id) {
         return false;
     }
-    if wanted[pane].as_deref() != Some(session_id) {
-        return false;
-    }
-    attached[pane] = Some(session_id.to_owned());
+    attached.insert(pane_id, session_id.to_owned());
     true
 }
 
@@ -666,8 +663,10 @@ pub fn note_live_pane(
 pub struct AppState {
     /// All known sessions sorted in Attention Inbox urgency order.
     pub sessions: Vec<SessionInfo>,
-    /// Persistent workspace layout (pane mode, team tab, inspector open, pane assignments, filter).
+    /// Persistent workspace layout (recursive split tree tabs, team filter, inspector open).
     pub layout: WorkspaceLayout,
+    /// Currently attached live pane -> session ID map.
+    pub live_panes: HashMap<PaneId, String>,
     /// Agent adapter registry used to resolve icons, brand colors, and native resume commands.
     pub registry: AgentRegistry,
     /// Whether the background client is currently connected to `wells-core`.
@@ -710,6 +709,7 @@ impl AppState {
         Self {
             sessions: Vec::new(),
             layout,
+            live_panes: HashMap::new(),
             registry,
             daemon_connected: false,
             status_banner: None,
@@ -722,6 +722,35 @@ impl AppState {
             inspector_cache: None,
             history: HistoryDrawerState::default(),
         }
+    }
+
+    /// Returns the working directory of the currently focused pane's session (preferring
+    /// `worktree_path` when set), used to inherit `cwd` on `⌘D`, `⌘⇧D`, and `⌘T`.
+    pub fn focused_session_cwd(&self) -> Option<String> {
+        let active_id = self.layout.active_session_id()?;
+        let session = self.session_by_id(active_id)?;
+        let cwd = session
+            .meta
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| session.cwd.trim());
+        if cwd.is_empty() {
+            None
+        } else {
+            Some(cwd.to_owned())
+        }
+    }
+
+    /// Inserts or updates `session` in [`Self::sessions`] and re-sorts by urgency.
+    pub fn upsert_session(&mut self, session: SessionInfo) {
+        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+            *existing = session;
+        } else {
+            self.sessions.push(session);
+        }
+        self.sort_sessions();
     }
 
     /// Clears focus from all overlay/inline text inputs so keystrokes return to the focused pane.
@@ -1216,19 +1245,19 @@ impl AppState {
     /// Replaces the full session list (e.g. after `session.list`), sorts by urgency,
     /// and clears any pane bindings pointing at sessions that no longer exist.
     ///
-    /// Returns the pane indices whose bindings were cleared.
-    pub fn apply_sessions(&mut self, sessions: Vec<SessionInfo>) -> Vec<usize> {
+    /// Returns the [`PaneId`]s whose bindings were cleared.
+    pub fn apply_sessions(&mut self, sessions: Vec<SessionInfo>) -> Vec<PaneId> {
         self.sessions = sessions;
         self.sort_sessions();
 
-        let mut cleared = Vec::new();
-        for (idx, slot) in self.layout.pane_sessions.iter_mut().enumerate() {
-            if let Some(bound_id) = slot.as_deref()
-                && !self.sessions.iter().any(|s| s.id.as_str() == bound_id)
-            {
-                *slot = None;
-                cleared.push(idx);
-            }
+        let existing_ids: HashSet<String> = self
+            .sessions
+            .iter()
+            .map(|s| s.id.as_str().to_owned())
+            .collect();
+        let cleared = self.layout.retain_sessions(|id| existing_ids.contains(id));
+        for pane_id in &cleared {
+            self.live_panes.remove(pane_id);
         }
         if let Some(ref active_tab) = self.layout.active_team_tab {
             let exists = self
@@ -1245,17 +1274,12 @@ impl AppState {
     /// Applies an incremental [`DaemonEvent`], preserving existing pane selections stably
     /// unless a session was removed.
     ///
-    /// Returns the pane indices whose bindings were cleared (non-empty only on `SessionRemoved`).
-    pub fn apply_event(&mut self, event: &DaemonEvent) -> Vec<usize> {
+    /// Returns the [`PaneId`]s whose bindings were cleared (non-empty only on `SessionRemoved`).
+    pub fn apply_event(&mut self, event: &DaemonEvent) -> Vec<PaneId> {
         let mut cleared = Vec::new();
         match event {
             DaemonEvent::SessionSpawned { session, .. } => {
-                if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
-                    *existing = session.clone();
-                } else {
-                    self.sessions.push(session.clone());
-                }
-                self.sort_sessions();
+                self.upsert_session(session.clone());
             }
             DaemonEvent::SessionStatusChanged {
                 session_id,
@@ -1298,7 +1322,10 @@ impl AppState {
             }
             DaemonEvent::SessionRemoved { session_id, .. } => {
                 self.sessions.retain(|s| &s.id != session_id);
-                cleared = self.layout.remove_session(session_id.as_str());
+                cleared = self.layout.remove_session_panes(session_id.as_str());
+                for pane_id in &cleared {
+                    self.live_panes.remove(pane_id);
+                }
                 if self
                     .inspector_cache
                     .as_ref()
@@ -1713,7 +1740,13 @@ mod tests {
         let without_hash = mk_session("s-shell", AgentState::Idle, false, 500, 500);
 
         state.apply_sessions(vec![with_hash, without_hash]);
-        state.layout.assign_session("s-claude");
+        state
+            .layout
+            .assign_session_to_focused(Some("s-claude".into()));
+        assert_eq!(
+            state.focused_session_cwd().as_deref(),
+            Some("/repo/.worktrees/f20")
+        );
         state.inspector_cache = Some(InspectorData {
             session_id: "s-claude".into(),
             git: Some(GitSummary {
@@ -1743,7 +1776,10 @@ mod tests {
         assert_eq!(vm.timeline.len(), 1);
 
         // Without hash falls back to original command.
-        state.layout.assign_session("s-shell");
+        state
+            .layout
+            .assign_session_to_focused(Some("s-shell".into()));
+        assert_eq!(state.focused_session_cwd().as_deref(), Some("/tmp"));
         let vm2 = state.inspector_view_model().expect("shell inspector vm");
         assert!(!vm2.has_native_resume);
         assert_eq!(vm2.resume_command, "zsh");
@@ -1907,9 +1943,12 @@ mod tests {
 
     #[test]
     fn daemon_events_update_state_and_clear_removed_pane_bindings() {
+        use crate::layout::SplitAxis;
+
         let mut state =
             AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
-        state.layout.split();
+        let p1 = state.layout.focused_pane_id();
+        let p2 = state.layout.split_focused(SplitAxis::Horizontal);
 
         let s1 = mk_session("s-1", AgentState::Idle, false, 100, 100);
         let s2 = mk_session("s-2", AgentState::Working, false, 150, 150);
@@ -1923,8 +1962,8 @@ mod tests {
             timestamp_ms: 150,
         });
 
-        state.layout.assign_session_to_pane(0, "s-1");
-        state.layout.assign_session_to_pane(1, "s-2");
+        state.layout.assign_session_to_pane(p1, Some("s-1".into()));
+        state.layout.assign_session_to_pane(p2, Some("s-2".into()));
 
         // Status change promotes s-1 to #1 while preserving pane bindings.
         state.apply_event(&DaemonEvent::SessionStatusChanged {
@@ -1941,8 +1980,8 @@ mod tests {
             timestamp_ms: 200,
         });
         assert_eq!(state.sessions[0].id.as_str(), "s-1");
-        assert_eq!(state.layout.pane_sessions[0].as_deref(), Some("s-1"));
-        assert_eq!(state.layout.pane_sessions[1].as_deref(), Some("s-2"));
+        assert_eq!(state.layout.session_for_pane(p1), Some("s-1"));
+        assert_eq!(state.layout.session_for_pane(p2), Some("s-2"));
 
         // Exit demotes s-1 below running s-2.
         state.apply_event(&DaemonEvent::SessionExited {
@@ -1955,15 +1994,15 @@ mod tests {
         assert_eq!(state.sessions[0].id.as_str(), "s-2");
         assert!(state.session_by_id("s-1").unwrap().process.is_exited());
 
-        // Removal clears pane 0 binding and returns [0].
+        // Removal clears p1 binding and returns [p1].
         let cleared = state.apply_event(&DaemonEvent::SessionRemoved {
             session_id: SessionId::new("s-1"),
             name: None,
             timestamp_ms: 400,
         });
-        assert_eq!(cleared, vec![0]);
-        assert_eq!(state.layout.pane_sessions[0], None);
-        assert_eq!(state.layout.pane_sessions[1].as_deref(), Some("s-2"));
+        assert_eq!(cleared, vec![p1]);
+        assert_eq!(state.layout.session_for_pane(p1), None);
+        assert_eq!(state.layout.session_for_pane(p2), Some("s-2"));
         assert_eq!(state.sessions.len(), 1);
     }
 
@@ -2002,14 +2041,22 @@ mod tests {
 
     #[test]
     fn live_pane_requires_the_wanted_session_id() {
-        let mut attached = [None, None, None, None];
-        let wanted = [Some("s-1".to_owned()), None, Some("s-3".to_owned()), None];
-        assert!(!note_live_pane(&mut attached, &wanted, 0, "s-2"));
-        assert_eq!(attached[0], None);
-        assert!(note_live_pane(&mut attached, &wanted, 0, "s-1"));
-        assert_eq!(attached[0].as_deref(), Some("s-1"));
-        assert!(!note_live_pane(&mut attached, &wanted, 1, "s-1"));
-        assert!(note_live_pane(&mut attached, &wanted, 2, "s-3"));
-        assert_eq!(attached[2].as_deref(), Some("s-3"));
+        use crate::layout::SplitAxis;
+
+        let mut layout = WorkspaceLayout::default();
+        let p1 = layout.focused_pane_id();
+        let p2 = layout.split_focused(SplitAxis::Horizontal);
+        let p3 = layout.split_focused(SplitAxis::Vertical);
+        layout.assign_session_to_pane(p1, Some("s-1".into()));
+        layout.assign_session_to_pane(p3, Some("s-3".into()));
+
+        let mut attached = HashMap::new();
+        assert!(!note_live_pane(&mut attached, &layout, p1, "s-2"));
+        assert!(!attached.contains_key(&p1));
+        assert!(note_live_pane(&mut attached, &layout, p1, "s-1"));
+        assert_eq!(attached.get(&p1).map(String::as_str), Some("s-1"));
+        assert!(!note_live_pane(&mut attached, &layout, p2, "s-1"));
+        assert!(note_live_pane(&mut attached, &layout, p3, "s-3"));
+        assert_eq!(attached.get(&p3).map(String::as_str), Some("s-3"));
     }
 }
