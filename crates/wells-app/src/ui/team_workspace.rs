@@ -155,9 +155,14 @@ impl WellsAppView {
         cx.notify();
     }
 
-    pub(super) fn render_team_sidebar(&self, teams: &[Team<'_>], cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_team_sidebar(
+        &self,
+        teams: &[Team<'_>],
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(if compact { 220.0 } else { SIDEBAR_WIDTH }))
             .flex_none()
             .flex()
             .flex_col()
@@ -175,7 +180,7 @@ impl WellsAppView {
                     })
                     .h(px(43.0))
                     .flex_none()
-                    .pl(px(80.0))
+                    .pl(px(if compact { 58.0 } else { 80.0 }))
                     .pr_3()
                     .flex()
                     .items_center()
@@ -184,7 +189,7 @@ impl WellsAppView {
                     .border_color(rgb(COLOR_BORDER))
                     .child(div().text_sm().font_weight(FontWeight::BOLD).child("Wells"))
                     .child(
-                        button("workspace-search", "Go to  ⌘P")
+                        button("workspace-search", if compact { "⌘P" } else { "Go to  ⌘P" })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
@@ -200,9 +205,11 @@ impl WellsAppView {
                     .px_3()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_1()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(COLOR_TEXT_SECONDARY))
@@ -210,13 +217,15 @@ impl WellsAppView {
                     )
                     .child(self.render_agents_button(cx))
                     .child(
-                        button("workspace-open-folder", "Open Folder").on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                view.open_launcher(None);
-                                cx.notify();
-                            },
-                        )),
+                        button(
+                            "workspace-open-folder",
+                            if compact { "Folder" } else { "Open Folder" },
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.focus_handle.focus(window, cx);
+                            view.open_launcher(None);
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
@@ -232,9 +241,21 @@ impl WellsAppView {
                             div()
                                 .px_2()
                                 .py_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
                                 .text_xs()
                                 .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                .child("Open a folder to launch a session."),
+                                .child("Open a folder to launch a session.")
+                                .child(
+                                    button("workspace-empty-open-folder", "Open Folder").on_click(
+                                        cx.listener(|view, _, window, cx| {
+                                            view.focus_handle.focus(window, cx);
+                                            view.open_launcher(None);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
                         )
                     }),
             )
@@ -271,6 +292,7 @@ impl WellsAppView {
     }
 
     fn render_team_group(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
+        let team_title = team.name.to_owned();
         let mut group = div()
             .flex()
             .flex_col()
@@ -326,6 +348,14 @@ impl WellsAppView {
                                     .flex_col()
                                     .child(
                                         ellipsis(team.name.to_owned())
+                                            .id(format!("sidebar-team-name-{id}"))
+                                            .tooltip({
+                                                let title = team_title.clone();
+                                                move |_, cx| {
+                                                    cx.new(|_| TextTooltip(title.clone().into()))
+                                                        .into()
+                                                }
+                                            })
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(if selected {
@@ -779,11 +809,11 @@ impl WellsAppView {
             )
     }
 
-    pub(super) fn render_workspace_status(&self) -> Div {
+    pub(super) fn render_workspace_status(&self, compact: bool) -> Div {
         let connected = self.state.daemon_connected;
         div()
             .flex_none()
-            .h(px(28.0))
+            .h(px(if compact { 24.0 } else { 28.0 }))
             .px_3()
             .flex()
             .items_center()
@@ -821,6 +851,9 @@ impl WellsAppView {
     }
 
     fn render_dashboard(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
+        if team.members.is_empty() {
+            return self.render_empty_team_state(team, cx);
+        }
         let live_now = self.state.daemon_connected.then(now_epoch_ms);
         let native_count = team
             .members
@@ -878,6 +911,7 @@ impl WellsAppView {
                     div()
                         .flex()
                         .flex_col()
+                        .min_w(px(0.0))
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(COLOR_BORDER))
@@ -891,8 +925,8 @@ impl WellsAppView {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                .child(div().flex_1().child("Member"))
-                                .child(div().flex_1().child("Task"))
+                                .child(div().flex_1().min_w(px(0.0)).child("Member"))
+                                .child(div().flex_1().min_w(px(0.0)).child("Task"))
                                 .child(div().w(px(86.0)).child("State"))
                                 .child(div().w(px(DASHBOARD_TIMING_WIDTH)).child("Elapsed"))
                                 .child(div().w(px(DASHBOARD_TIMING_WIDTH)).child("Last report")),
@@ -903,6 +937,9 @@ impl WellsAppView {
                                 .map(|branch| {
                                     let member = &team.members[branch.member];
                                     let target = member.destination.clone();
+                                    let dashboard_name_id =
+                                        format!("dashboard-name-{}", branch.member);
+                                    let member_title = member.title.clone();
                                     div()
                                         .id(format!("dashboard-member-{target:?}"))
                                         .flex()
@@ -935,6 +972,17 @@ impl WellsAppView {
                                                         .flex_col()
                                                         .child(
                                                             ellipsis(member.title.clone())
+                                                                .id(dashboard_name_id)
+                                                                .tooltip(move |_, cx| {
+                                                                    cx.new(|_| {
+                                                                        TextTooltip(
+                                                                            member_title
+                                                                                .clone()
+                                                                                .into(),
+                                                                        )
+                                                                    })
+                                                                    .into()
+                                                                })
                                                                 .text_sm(),
                                                         )
                                                         .child(
@@ -1003,7 +1051,7 @@ impl WellsAppView {
     fn render_workflow(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
         let graph = graph_layout(&team_model::branches(&team.members));
         if graph.is_empty() {
-            return empty_surface("This team has no workflow yet.");
+            return self.render_empty_team_state(team, cx);
         }
         let width = graph.iter().map(|node| node.x).fold(0.0, f32::max) + CARD_WIDTH + 48.0;
         let height = graph.iter().map(|node| node.y).fold(0.0, f32::max) + CARD_HEIGHT + 48.0;
@@ -1027,6 +1075,8 @@ impl WellsAppView {
                         .children(graph.iter().map(|node| {
                             let member = &team.members[node.member];
                             let target = member.destination.clone();
+                            let workflow_name_id = format!("workflow-name-{target:?}");
+                            let member_title = member.title.clone();
                             div()
                                 .id(format!("workflow-member-{target:?}"))
                                 .absolute()
@@ -1067,6 +1117,13 @@ impl WellsAppView {
                                         .child(
                                             ellipsis(member.title.clone())
                                                 .flex_1()
+                                                .id(workflow_name_id)
+                                                .tooltip(move |_, cx| {
+                                                    cx.new(|_| {
+                                                        TextTooltip(member_title.clone().into())
+                                                    })
+                                                    .into()
+                                                })
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD),
                                         )
@@ -1093,6 +1150,50 @@ impl WellsAppView {
                         })),
                 ),
         )
+    }
+
+    fn render_empty_team_state(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
+        let team_id = team.id.map(str::to_owned);
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .max_w(px(420.0))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("No active sessions in this team"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .child("Add a session to start using this workspace."),
+                    )
+                    .child(
+                        button("empty-team-add-session", "Add Session").on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.focus_handle.focus(window, cx);
+                                view.open_launcher(team_id.clone());
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
     }
 }
 
@@ -1326,6 +1427,20 @@ impl Render for SimpleTooltip {
             .bg(rgb(COLOR_BG_BASE))
             .text_xs()
             .child(self.0)
+    }
+}
+
+pub(super) struct TextTooltip(pub(super) SharedString);
+
+impl gpui::Render for TextTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+        div()
+            .max_w(px(360.0))
+            .p_2()
+            .rounded_md()
+            .bg(rgb(COLOR_BG_BASE))
+            .text_xs()
+            .child(self.0.clone())
     }
 }
 

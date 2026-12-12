@@ -44,7 +44,7 @@ mod team_workspace;
 use agents_panel::AgentsPanelState;
 use launcher::Launcher;
 use team_model::Surface;
-use team_workspace::{Palette, button};
+use team_workspace::{Palette, TextTooltip, button};
 
 // Cold slate team workspace palette.
 const COLOR_BG_BASE: u32 = DEFAULT_BG_RGB; // #0D1117
@@ -1631,7 +1631,7 @@ impl WellsAppView {
         }
     }
 
-    fn render_workspace_tabs_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let active_tab_idx = self.state.layout.active_tab;
         let tab_count = self.state.layout.tabs.len();
         let workspace_tabs: Vec<gpui::Stateful<Div>> = self
@@ -1780,10 +1780,26 @@ impl WellsAppView {
             .gap_1()
             .h(px(43.0))
             .flex_none()
-            .px_2()
+            .pl(px(if self.state.sidebar_visible {
+                8.0
+            } else {
+                72.0
+            }))
+            .pr_2()
             .bg(rgb(COLOR_BG_SIDEBAR))
             .border_b_1()
             .border_color(rgb(COLOR_BORDER))
+            .when(!self.state.sidebar_visible, |bar| {
+                bar.child(
+                    button("workspace-show-sidebar", "Teams").on_click(cx.listener(
+                        |view, _, window, cx| {
+                            view.focus_handle.focus(window, cx);
+                            view.state.sidebar_visible = true;
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
             .child(
                 div()
                     .id("terminal-tabs")
@@ -1811,32 +1827,40 @@ impl WellsAppView {
                             window.titlebar_double_click();
                         }
                     })
-                    .size(px(24.0))
+                    .size(px(if compact { 8.0 } else { 24.0 }))
                     .flex_none(),
             )
             .when(self.surface.is_terminal(), |row| {
-                row.child(button("split-right", "Split Right").on_click(cx.listener(
-                    |view, _, window, cx| {
+                row.child(
+                    button(
+                        "split-right",
+                        if compact { "Split →" } else { "Split Right" },
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
                         view.split_focused_pane(SplitAxis::Horizontal);
                         cx.notify();
-                    },
-                )))
-                .child(button("split-down", "Split Down").on_click(cx.listener(
-                    |view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.split_focused_pane(SplitAxis::Vertical);
-                        cx.notify();
-                    },
-                )))
+                    })),
+                )
                 .child(
-                    button("terminal-inspector", "Inspector").on_click(cx.listener(
-                        |view, _, window, cx| {
+                    button("split-down", if compact { "Split ↓" } else { "Split Down" }).on_click(
+                        cx.listener(|view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
-                            view.toggle_inspector();
+                            view.split_focused_pane(SplitAxis::Vertical);
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
+                )
+                .child(
+                    button(
+                        "terminal-inspector",
+                        if compact { "Info" } else { "Inspector" },
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.toggle_inspector();
+                        cx.notify();
+                    })),
                 )
             })
     }
@@ -2785,6 +2809,13 @@ impl WellsAppView {
 
     fn render_inspector_body(&self, vm: InspectorViewModel, cx: &mut Context<Self>) -> Div {
         let copy_cmd = vm.resume_command.clone();
+        let copy_session_id = vm.session_id.clone();
+        let launch_command = self
+            .state
+            .session_by_id(&vm.session_id)
+            .and_then(|session| session.command.first().cloned())
+            .unwrap_or_default();
+        let copy_launch_command = launch_command.clone();
         let revive_id = vm.session_id.clone();
         let kill_id = vm.session_id.clone();
         let promote_team_id = vm.team_id.clone();
@@ -2929,6 +2960,19 @@ impl WellsAppView {
                                     .child(render_agent_badge(&vm.agent))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .id("inspector-display-name")
+                                            .tooltip({
+                                                let title = vm.display_name.clone();
+                                                move |_, cx| {
+                                                    cx.new(|_| TextTooltip(title.clone().into()))
+                                                        .into()
+                                                }
+                                            })
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(COLOR_TEXT_PRIMARY))
@@ -3021,6 +3065,45 @@ impl WellsAppView {
                             ),
                     )
                     .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .child("SESSION ID"),
+                            )
+                            .child(button("inspector-copy-session-id", "Copy ID").on_click(
+                                cx.listener(move |view, _, _window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_session_id.clone(),
+                                    ));
+                                    view.state.status_banner = Some("Copied session ID".to_owned());
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        self.apply_mono_font(
+                            div()
+                                .id("inspector-session-id-value")
+                                .w_full()
+                                .h(px(26.0))
+                                .overflow_scroll()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(COLOR_BG_INPUT))
+                                .border_1()
+                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .child(div().whitespace_nowrap().child(vm.session_id.clone())),
+                        ),
+                    )
+                    .child(
                         self.apply_mono_font(div())
                             .text_xs()
                             .text_color(if vm.agent_session_hash.is_some() {
@@ -3033,6 +3116,48 @@ impl WellsAppView {
                                     "No vendor session hash bound yet".to_owned()
                                 }),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .child("LAUNCH EXECUTABLE"),
+                            )
+                            .child(
+                                button("inspector-copy-launch-executable", "Copy Path").on_click(
+                                    cx.listener(move |view, _, _window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_launch_command.clone(),
+                                        ));
+                                        view.state.status_banner =
+                                            Some("Copied launch executable".to_owned());
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        self.apply_mono_font(
+                            div()
+                                .id("inspector-launch-executable-value")
+                                .w_full()
+                                .h(px(26.0))
+                                .overflow_scroll()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(COLOR_BG_INPUT))
+                                .border_1()
+                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .child(div().whitespace_nowrap().child(launch_command)),
+                        ),
                     )
                     .child(
                         self.apply_mono_font(div())
@@ -3678,7 +3803,7 @@ impl WellsAppView {
             )
     }
 
-    fn render_quick_reply_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_quick_reply_bar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let focused = self.state.quick_reply_focused;
         let has_text = !self.state.quick_reply.is_empty();
         let display = if has_text {
@@ -3771,7 +3896,7 @@ impl WellsAppView {
             .when_some(self.state.status_banner.clone(), |bar, banner| {
                 bar.child(
                     div()
-                        .max_w(px(280.0))
+                        .max_w(px(if compact { 110.0 } else { 280.0 }))
                         .text_xs()
                         .text_color(rgb(COLOR_TEXT_SECONDARY))
                         .overflow_hidden()
@@ -3790,10 +3915,11 @@ impl Focusable for WellsAppView {
 }
 
 impl Render for WellsAppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_pane_runtimes();
         self.split_bounds.borrow_mut().clear();
 
+        let compact = window.bounds().size.width.as_f32() < 720.0;
         let teams = team_model::teams(&self.state, &self.native_activity);
         let terminal_visible = self.surface.is_terminal();
         let terminal_or_team = if terminal_visible {
@@ -3824,7 +3950,7 @@ impl Render for WellsAppView {
                                 .flex()
                                 .flex_col()
                                 .child(self.render_workspace_panes(cx))
-                                .child(self.render_quick_reply_bar(cx)),
+                                .child(self.render_quick_reply_bar(compact, cx)),
                         )
                         .when(self.state.layout.inspector_open, |row| {
                             row.child(self.render_inspector_panel(cx))
@@ -3846,7 +3972,7 @@ impl Render for WellsAppView {
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .when(self.state.sidebar_visible, |root| {
-                root.child(self.render_team_sidebar(&teams, cx))
+                root.child(self.render_team_sidebar(&teams, compact, cx))
             })
             .child(
                 div()
@@ -3855,10 +3981,10 @@ impl Render for WellsAppView {
                     .min_h(px(0.0))
                     .flex()
                     .flex_col()
-                    .child(self.render_workspace_tabs_bar(cx))
+                    .child(self.render_workspace_tabs_bar(compact, cx))
                     .child(terminal_or_team)
                     .when(!terminal_visible, |body| {
-                        body.child(self.render_workspace_status())
+                        body.child(self.render_workspace_status(compact))
                     }),
             )
             .when(self.state.history.open, |root| {
@@ -4069,5 +4195,49 @@ mod tests {
         assert!(view.read_with(cx, |view, _| !view.state.quick_reply_focused
             && !view.state.banner_reply_focused
             && !view.state.history.search_focused));
+    }
+
+    #[gpui::test]
+    fn native_keyboard_shortcuts_dispatch_split_tab_and_agents_panel_actions(
+        cx: &mut TestAppContext,
+    ) {
+        let sandbox = TestSandbox::new().expect("test sandbox");
+        let paths = sandbox_paths(&sandbox);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WellsAppView::new_for_ui_test(paths, None, window, cx));
+
+        cx.simulate_keystrokes("cmd-d");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.layout.all_pane_ids().len()),
+            2
+        );
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.layout.all_pane_ids().len()),
+            1
+        );
+
+        let removed_tab = view.update(cx, |view, _| {
+            view.state.layout.new_tab(None);
+            let (tab_id, _) = view.state.layout.new_tab(None);
+            assert_eq!(view.state.layout.active_tab, 2);
+            tab_id
+        });
+        cx.simulate_keystrokes("cmd-shift-w");
+        assert!(view.read_with(cx, |view, _| {
+            view.state.layout.tabs.len() == 2
+                && view.state.layout.active_tab == 1
+                && view
+                    .state
+                    .layout
+                    .tabs
+                    .iter()
+                    .all(|tab| tab.id != removed_tab)
+        }));
+
+        cx.simulate_keystrokes("cmd-shift-a");
+        assert!(view.read_with(cx, |view, _| view.agents_panel.open));
+        cx.simulate_keystrokes("escape");
+        assert!(!view.read_with(cx, |view, _| view.agents_panel.open));
     }
 }
