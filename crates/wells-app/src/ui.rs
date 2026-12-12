@@ -41,7 +41,7 @@ mod team_model;
 mod team_workspace;
 
 use launcher::Launcher;
-use team_model::Surface;
+use team_model::{Destination, Surface};
 use team_workspace::{Palette, button};
 
 // Cold slate team workspace palette.
@@ -137,6 +137,7 @@ pub struct WellsAppView {
     surface: Surface,
     folded_teams: HashSet<String>,
     palette: Palette,
+    recent_destinations: Vec<Destination>,
     skill_open: bool,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
@@ -269,6 +270,7 @@ impl WellsAppView {
             surface: Surface::Terminal,
             folded_teams: HashSet::new(),
             palette: Palette::default(),
+            recent_destinations: Vec::new(),
             skill_open: false,
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
@@ -369,6 +371,7 @@ impl WellsAppView {
     }
 
     fn focus_session_in_workspace(&mut self, session_id: String) {
+        self.record_recent_destination(Destination::Terminal(session_id.clone()));
         self.show_terminal();
         if let Some(existing_pane) = self.state.layout.find_pane_by_session(&session_id) {
             self.state.layout.focus_pane(existing_pane);
@@ -594,6 +597,9 @@ impl WellsAppView {
             self.show_terminal();
         }
         if self.state.layout.select_tab(index) {
+            if let Some(session_id) = self.state.layout.active_session_id() {
+                self.record_recent_destination(Destination::Terminal(session_id.to_owned()));
+            }
             if let Some(id) = self.selected_team_id().map(str::to_owned) {
                 self.folded_teams.remove(&id);
             }
@@ -608,6 +614,9 @@ impl WellsAppView {
     fn cycle_pane_focus(&mut self, delta: isize) {
         self.state.clear_text_focus();
         self.state.layout.cycle_focus(delta);
+        if let Some(session_id) = self.state.layout.active_session_id() {
+            self.record_recent_destination(Destination::Terminal(session_id.to_owned()));
+        }
         self.save_layout();
         self.request_inspector_refresh(false);
     }
@@ -615,6 +624,9 @@ impl WellsAppView {
     fn navigate_pane_focus(&mut self, dir: NavDirection) {
         self.state.clear_text_focus();
         self.state.layout.navigate_focus(dir);
+        if let Some(session_id) = self.state.layout.active_session_id() {
+            self.record_recent_destination(Destination::Terminal(session_id.to_owned()));
+        }
         self.save_layout();
         self.request_inspector_refresh(false);
     }
@@ -1264,6 +1276,12 @@ impl WellsAppView {
         let alt = ks.modifiers.alt;
 
         if self.handle_launcher_key(event, cx) {
+            return;
+        }
+        if cmd && shift && !ctrl && !alt && key.eq_ignore_ascii_case("p") {
+            self.toggle_action_palette();
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("p") {
@@ -2414,7 +2432,15 @@ impl WellsAppView {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus_handle.focus(window, cx);
                 view.state.clear_text_focus();
+                let session_id = view
+                    .state
+                    .layout
+                    .session_for_pane(pane_id)
+                    .map(str::to_owned);
                 view.state.layout.focus_pane(pane_id);
+                if let Some(session_id) = session_id {
+                    view.record_recent_destination(Destination::Terminal(session_id));
+                }
                 view.save_layout();
                 view.request_inspector_refresh(false);
                 cx.notify();

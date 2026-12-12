@@ -358,10 +358,11 @@ pub(super) fn search(teams: &[Team<'_>], query: &str) -> Vec<Hit> {
                 team.name, member.role, member.agent.display_name
             );
             let search_detail = format!(
-                "{detail} {} {} {}",
+                "{detail} {} {} {} {}",
                 member.task.unwrap_or_default(),
                 member.model.unwrap_or_default(),
-                member.state
+                member.state,
+                team.cwd.unwrap_or_default(),
             );
             if let Some(score) = relevance(&terms, &member.title, &search_detail) {
                 hits.push((
@@ -474,6 +475,11 @@ mod tests {
             Destination::Terminal("implementer".into())
         );
         assert_eq!(search(&groups, "shared workflow").len(), 3);
+        assert!(
+            search(&groups, "shared")
+                .iter()
+                .any(|hit| { matches!(&hit.destination, Destination::Terminal(_)) })
+        );
         assert!(search(&groups, "missing").is_empty());
     }
 
