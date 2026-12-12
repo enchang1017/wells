@@ -256,13 +256,20 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `i` | Toggle Agent Inspector Panel (hash, resume cmd, git, timeline) |
 | | `H` | Open History &amp; Revive modal (`Tab`: Sessions/Teams, `Enter`: Revive) |
 | | `n` / `K` / `d` / `R` / `?` / `q` | New session / Kill / Remove / Refresh / Help / Quit |
-| **`Wells.app` (GPUI)** | `⌘N` | Spawn new session |
+| **`Wells.app` (GPUI)** | `⌘N` | Open session launcher |
 | | `⌘P` | Search all teams and sessions |
 | | `⌘D` / `⌘⇧D` | Split right / split down |
-| | `⌘T` / `⌘1`–`⌘9` | New terminal tab / select tab |
-| | `⌘W` / `⌘⇧W` | Detach the pane / terminate its session and close the pane |
-| | `⌘I` / `⌘H` | Toggle Agent Inspector Panel / History &amp; Team Revive Drawer |
+| | `⌘T` / `⌘L` | New terminal tab / new Claude tab |
+| | `⌘1`–`⌘9` / `⌘⇧[` `⌘⇧]` / `Ctrl+Tab` `Ctrl+Shift+Tab` | Select / cycle tabs |
+| | `⌘[` / `⌘]` | Focus the previous / next managed agent session, across tabs |
+| | `⌘W` / `⌘⇧W` | Close focused pane / close active tab; neither sends a kill (closing the last pane or tab closes the window) |
+| | `⌘H` / `⌘⌥H` / `⌘B` | Hide Wells / hide other apps / toggle sidebar |
+| | `⌘I` / `⌘Y` | Toggle Agent Inspector Panel / History &amp; Team Revive Drawer |
+| | `⌘⌥←/→/↑/↓` | Navigate focused pane in the split tree |
+| | `⌥←` / `⌥→` / `⌥⌫` / `⌘←` / `⌘→` / `⌘⌫` | Move by word / delete word / line start / line end / clear line in terminal |
 | | `⌘R` / `⌘V` | Refresh sessions &amp; history / Paste to active input or terminal |
+
+The Herdr profile also defines space cycling (`⌘⌥[` / `⌘⌥]`), pane swaps (`⌘⌥⇧` plus an arrow), split zoom (`⌘⇧Enter`), layout cycling (`⌘⇧L`), space selection (`Ctrl+1`–`Ctrl+9`), tab rename (`F2`), space rename (`⇧F2`), help (`⌘/`), zoom controls (`⌘+`, `⌘-`, `⌘0`), and reopen closed tab (`⌘⌥T`). Wells.app does not currently expose those operations, so these chords remain unbound. Herdr's `⌘P`, `⌘⇧P`, `⌘⇧A`, and `⌘⇧U` are handled by their respective features.
 
 ---
 
