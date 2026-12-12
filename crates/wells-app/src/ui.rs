@@ -1373,12 +1373,13 @@ impl WellsAppView {
             return;
         }
         if cmd && shift && !ctrl && !alt && key.eq_ignore_ascii_case("u") {
-            if let Some(item) = self.state.needs_you_queue().first() {
-                self.state.banner_selected_index = 0;
-                self.focus_session_in_workspace(item.session_id.clone());
-            } else {
-                self.state.status_banner = Some("No agents need your input".to_owned());
-            }
+            self.jump_to_needs_you();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if cmd && !ctrl && !alt && matches!(key, "/" | "?") {
+            self.toggle_action_palette();
             cx.stop_propagation();
             cx.notify();
             return;
