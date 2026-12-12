@@ -13,7 +13,7 @@ use wells_core::RuntimePaths;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/AppIcon.png");
 
-actions!(wells_app, [QuitApp, CloseWindow]);
+actions!(wells_app, [QuitApp]);
 
 fn main() {
     let paths = RuntimePaths::resolve(None).unwrap_or_else(|err| {
@@ -24,18 +24,8 @@ fn main() {
 
     application().run(move |cx: &mut App| {
         install_dock_icon();
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("cmd-w", CloseWindow, None),
-        ]);
+        cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
-        cx.on_action(|_: &CloseWindow, cx| {
-            if let Some(window) = cx.active_window() {
-                let _ = window.update(cx, |_, window, _| {
-                    window.remove_window();
-                });
-            }
-        });
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();

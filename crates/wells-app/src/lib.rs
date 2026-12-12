@@ -13,7 +13,10 @@ pub mod ui;
 pub use backend::{
     AppBackend, AppBackendConfig, BackendCommand, BackendEvent, resolve_wells_cli_binary,
 };
-pub use layout::{LayoutConfig, MAX_PANES, PaneMode, SessionFilter, WorkspaceLayout};
+pub use layout::{
+    ClosePaneOutcome, DEFAULT_SPLIT_RATIO, LayoutConfig, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
+    NavDirection, PaneId, SessionFilter, SplitAxis, SplitNode, WorkspaceLayout, WorkspaceTab,
+};
 pub use state::{
     AgentVisual, AppState, AttentionCounts, GitSummary, HistoryDrawerState, HistoryTab,
     InspectorData, InspectorViewModel, NeedsYouItem, NewSessionDraft, SidebarMemberRow,

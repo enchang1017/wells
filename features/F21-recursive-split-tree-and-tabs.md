@@ -1,7 +1,7 @@
 # F21 — `wells-app` True Recursive Split Tree & Native Terminal Tabs
 
 - **Phase**: Phase 4 (Agent-Native & Polish)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F20
 - **Crate**: `crates/wells-app`
 - **ADR**: [ADR-0013](../docs/adr/ADR-0013-recursive-split-tree-and-native-tabs.md)
@@ -33,6 +33,6 @@ Replace the rigid `Single | Split | Grid 2x2` mode switcher in `wells-app` with 
   - `./scripts/bundle-macos-app.sh` builds cleanly on Apple Silicon.
 
 ## Definition of Done
-- [ ] Rigid `Single | Split | Grid 2x2` mode switcher removed and replaced by recursive split tree + native tabs.
-- [ ] `⌘D`, `⌘⇧D`, `⌘T`, `⌘W`, `⌘⇧W`, `⌘[`/`⌘]`, `⌘⌥Arrows`, `⌘1`–`⌘9`, and draggable split dividers work cleanly.
-- [ ] Unit tests, integration tests, and `.app` bundle build pass via `./scripts/verify.sh`.
+- [x] Rigid `Single | Split | Grid 2x2` mode switcher removed and replaced by recursive split tree + native tabs.
+- [x] `⌘D`, `⌘⇧D`, `⌘T`, `⌘W`, `⌘⇧W`, `⌘[`/`⌘]`, `⌘⌥Arrows`, `⌘1`–`⌘9`, and draggable split dividers work cleanly.
+- [x] Unit tests, integration tests, and `.app` bundle build pass via `./scripts/verify.sh`.
