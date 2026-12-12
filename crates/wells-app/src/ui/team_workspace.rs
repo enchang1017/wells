@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use gpui::{
     Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window,
     WindowControlArea, div, point, prelude::*, px, rgb,
@@ -18,12 +20,45 @@ const GRAPH_COLUMN: f32 = 280.0;
 const GRAPH_ROW: f32 = 128.0;
 const DASHBOARD_TIMING_WIDTH: f32 = 88.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PaletteMode {
+    #[default]
+    Navigate,
+    Actions,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum PaletteAction {
+    NewSession,
+    SplitRight,
+    SplitDown,
+    ToggleInspector,
+    ToggleHistory,
+    Refresh,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum PaletteTarget {
+    Destination(Destination),
+    WorkspaceTab(u64),
+    History,
+    Action(PaletteAction),
+}
+
+struct PaletteResult {
+    title: String,
+    detail: String,
+    badge: &'static str,
+    target: PaletteTarget,
+}
+
 #[derive(Default)]
 pub(super) struct Palette {
     pub(super) open: bool,
     query: String,
     selected: usize,
     select_all: bool,
+    mode: PaletteMode,
     scroll: ScrollHandle,
 }
 
@@ -37,7 +72,13 @@ impl Palette {
         if std::mem::take(&mut self.select_all) {
             self.query.clear();
         }
-        self.query.push_str(text);
+        if self.mode == PaletteMode::Navigate && self.query.is_empty() && text.starts_with('>') {
+            self.mode = PaletteMode::Actions;
+            self.query
+                .push_str(text.trim_start_matches('>').trim_start());
+        } else {
+            self.query.push_str(text);
+        }
         self.reset_selection();
     }
 }
@@ -70,14 +111,20 @@ impl WellsAppView {
         self.dragging_split = None;
         match target {
             Destination::Terminal(session_id) => {
-                if let Some(session) = self.state.session_by_id(session_id) {
-                    if let Some(id) = &session.meta.team_id {
-                        self.folded_teams.remove(id);
+                let team_id = self
+                    .state
+                    .session_by_id(session_id)
+                    .map(|session| session.meta.team_id.clone());
+                if let Some(team_id) = team_id {
+                    self.record_recent_destination(target.clone());
+                    if let Some(id) = team_id {
+                        self.folded_teams.remove(&id);
                     }
                     self.focus_session_in_workspace(session_id.clone());
                 }
             }
             Destination::Surface(surface) => {
+                self.record_recent_destination(target.clone());
                 if let Surface::Dashboard(id) | Surface::Workflow(id) = surface {
                     self.folded_teams.remove(id);
                 }
@@ -100,9 +147,37 @@ impl WellsAppView {
         };
     }
 
+    pub(super) fn toggle_action_palette(&mut self) {
+        if self.palette.open {
+            self.palette.mode = PaletteMode::Actions;
+            self.palette.query.clear();
+            self.palette.reset_selection();
+            return;
+        }
+        self.toggle_palette();
+        self.palette.mode = PaletteMode::Actions;
+    }
+
+    pub(super) fn record_recent_destination(&mut self, destination: Destination) {
+        self.recent_destinations.retain(|item| item != &destination);
+        self.recent_destinations.insert(0, destination);
+        self.recent_destinations.truncate(20);
+    }
+
     pub(super) fn handle_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
+        if key.eq_ignore_ascii_case("p")
+            && keystroke.modifiers.platform
+            && keystroke.modifiers.shift
+        {
+            self.palette.mode = PaletteMode::Actions;
+            self.palette.query.clear();
+            self.palette.reset_selection();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         match (key, keystroke.modifiers.platform) {
             ("escape", _) => self.palette.open = false,
             ("a", true) => self.palette.select_all = true,
@@ -113,15 +188,16 @@ impl WellsAppView {
             }
             ("enter" | "return", false) => {
                 let groups = team_model::teams(&self.state, &self.native_activity);
-                let hits = team_model::search(&groups, &self.palette.query);
-                if let Some(hit) = hits.get(self.palette.selected.min(hits.len().saturating_sub(1)))
+                let results = self.palette_results(&groups);
+                if let Some(result) =
+                    results.get(self.palette.selected.min(results.len().saturating_sub(1)))
                 {
-                    self.select_destination(&hit.destination);
+                    self.execute_palette_target(&result.target);
                 }
             }
             ("up" | "down" | "tab", false) => {
                 let groups = team_model::teams(&self.state, &self.native_activity);
-                let count = team_model::search(&groups, &self.palette.query).len();
+                let count = self.palette_results(&groups).len();
                 if count > 0 {
                     let selected = self.palette.selected.min(count - 1);
                     self.palette.selected = if key == "up" || keystroke.modifiers.shift {
@@ -138,6 +214,9 @@ impl WellsAppView {
                 } else {
                     self.palette.query.pop();
                 }
+                if self.palette.mode == PaletteMode::Actions && self.palette.query.is_empty() {
+                    self.palette.mode = PaletteMode::Navigate;
+                }
                 self.palette.reset_selection();
             }
             _ if !keystroke.modifiers.platform && !keystroke.modifiers.control => {
@@ -153,6 +232,258 @@ impl WellsAppView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn execute_palette_target(&mut self, target: &PaletteTarget) {
+        match target {
+            PaletteTarget::Destination(destination) => self.select_destination(destination),
+            PaletteTarget::WorkspaceTab(id) => {
+                if let Some(index) = self.state.layout.tabs.iter().position(|tab| tab.id == *id) {
+                    self.select_workspace_tab(index);
+                    self.palette.open = false;
+                }
+            }
+            PaletteTarget::History => {
+                self.palette.open = false;
+                self.toggle_history_drawer();
+            }
+            PaletteTarget::Action(action) => {
+                self.palette.open = false;
+                match action {
+                    PaletteAction::NewSession => self.open_launcher(None),
+                    PaletteAction::SplitRight => {
+                        self.show_terminal();
+                        self.split_focused_pane(crate::layout::SplitAxis::Horizontal);
+                    }
+                    PaletteAction::SplitDown => {
+                        self.show_terminal();
+                        self.split_focused_pane(crate::layout::SplitAxis::Vertical);
+                    }
+                    PaletteAction::ToggleInspector => self.toggle_inspector(),
+                    PaletteAction::ToggleHistory => self.toggle_history_drawer(),
+                    PaletteAction::Refresh => {
+                        self.backend.send(crate::backend::BackendCommand::Refresh);
+                        self.backend
+                            .send(crate::backend::BackendCommand::RefreshHistory);
+                        self.request_inspector_refresh(true);
+                        self.state.status_banner =
+                            Some("Refreshing sessions & history...".to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn palette_results(&self, teams: &[Team<'_>]) -> Vec<PaletteResult> {
+        if self.palette.mode == PaletteMode::Actions {
+            return palette_actions(&self.palette.query);
+        }
+        let query = self.palette.query.trim();
+        let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+        let queue = self.state.needs_you_queue();
+        for item in &queue {
+            if let Some(mut result) =
+                self.destination_result(teams, &Destination::Terminal(item.session_id.clone()))
+            {
+                result.badge = "Needs You";
+                result.detail = format!("{} · {}", result.detail, item.reason);
+                if query_matches(&terms, &result.title, &result.detail) {
+                    insert_unique_result(&mut results, &mut seen, result);
+                }
+            }
+        }
+
+        if query.is_empty() {
+            for destination in &self.recent_destinations {
+                if matches!(
+                    destination,
+                    Destination::Surface(Surface::Dashboard(_) | Surface::Workflow(_))
+                ) {
+                    continue;
+                }
+                if let Some(result) = self.destination_result(teams, destination) {
+                    insert_unique_result(&mut results, &mut seen, result);
+                }
+            }
+            if results.is_empty() {
+                for team in teams {
+                    for member in &team.members {
+                        if let Destination::Terminal(id) = &member.destination
+                            && self
+                                .state
+                                .session_by_id(id)
+                                .is_some_and(|session| !session.process.is_exited())
+                            && let Some(result) =
+                                self.destination_result(teams, &member.destination)
+                        {
+                            insert_unique_result(&mut results, &mut seen, result);
+                        }
+                    }
+                }
+            }
+            return results;
+        }
+
+        let lower_query = query.to_lowercase();
+        let dashboard_explicit = lower_query.contains("dashboard");
+        let workflow_explicit = lower_query.contains("workflow");
+        for hit in team_model::search(teams, query) {
+            if !view_is_explicit(&hit.destination, dashboard_explicit, workflow_explicit) {
+                continue;
+            }
+            let result =
+                self.destination_result(teams, &hit.destination)
+                    .unwrap_or(PaletteResult {
+                        title: hit.title,
+                        detail: hit.detail,
+                        badge: hit.badge,
+                        target: PaletteTarget::Destination(hit.destination),
+                    });
+            insert_unique_result(&mut results, &mut seen, result);
+        }
+
+        for (index, tab) in self.state.layout.tabs.iter().enumerate() {
+            let label = tab
+                .title
+                .clone()
+                .or_else(|| {
+                    tab.active_session_id()
+                        .and_then(|id| self.state.session_by_id(id))
+                        .and_then(|session| session.name.clone())
+                })
+                .unwrap_or_else(|| format!("Tab {}", index + 1));
+            let detail = tab
+                .active_session_id()
+                .and_then(|id| self.state.session_by_id(id))
+                .map(|session| {
+                    let agent = self.state.agent_visual_for(session).display_name;
+                    format!("{} · {}", agent, session.cwd)
+                })
+                .unwrap_or_else(|| "Empty workspace tab".to_owned());
+            if query_matches(&terms, &label, &detail) {
+                let target = tab
+                    .active_session_id()
+                    .map(|session_id| {
+                        PaletteTarget::Destination(Destination::Terminal(session_id.to_owned()))
+                    })
+                    .unwrap_or(PaletteTarget::WorkspaceTab(tab.id));
+                insert_unique_result(
+                    &mut results,
+                    &mut seen,
+                    PaletteResult {
+                        title: label,
+                        detail,
+                        badge: "Tab",
+                        target,
+                    },
+                );
+            }
+        }
+        if lower_query.contains("history") {
+            let target = PaletteTarget::History;
+            insert_unique_result(
+                &mut results,
+                &mut seen,
+                PaletteResult {
+                    title: "History".to_owned(),
+                    detail: "Search sessions and revive teams".to_owned(),
+                    badge: "View",
+                    target,
+                },
+            );
+        }
+        results
+    }
+
+    fn destination_result(
+        &self,
+        teams: &[Team<'_>],
+        destination: &Destination,
+    ) -> Option<PaletteResult> {
+        match destination {
+            Destination::Terminal(id) => {
+                let session = self.state.session_by_id(id)?;
+                if session.process.is_exited() {
+                    return None;
+                }
+                let member = teams
+                    .iter()
+                    .flat_map(|team| &team.members)
+                    .find(|member| member.destination == *destination);
+                let agent = self.state.agent_visual_for(session);
+                let title = session
+                    .name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let folder = std::path::Path::new(&session.cwd)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("workspace");
+                        let ordinal = self
+                            .state
+                            .sessions
+                            .iter()
+                            .position(|candidate| candidate.id == session.id)
+                            .map_or(1, |index| index + 1);
+                        format!("{} · {folder} · {ordinal}", agent.display_name)
+                    });
+                let group = session
+                    .meta
+                    .team_id
+                    .as_deref()
+                    .and_then(|id| teams.iter().find(|team| team.id == Some(id)))
+                    .map(|team| readable_team_label(team, teams))
+                    .unwrap_or_else(|| "Standalone".to_owned());
+                let role = member.map_or("Agent", |member| member.role);
+                Some(PaletteResult {
+                    title,
+                    detail: format!("{group} · {role} · {}", session.cwd),
+                    badge: member.map_or("Terminal", |member| member.state),
+                    target: PaletteTarget::Destination(destination.clone()),
+                })
+            }
+            Destination::Surface(Surface::Activity { owner, .. }) => {
+                let member = teams
+                    .iter()
+                    .flat_map(|team| &team.members)
+                    .find(|member| member.destination == *destination)?;
+                let owner = self.state.session_by_id(owner)?;
+                Some(PaletteResult {
+                    title: member.title.clone(),
+                    detail: format!(
+                        "{} · {} · {}",
+                        owner.name.as_deref().unwrap_or("Owner"),
+                        member.role,
+                        owner.cwd
+                    ),
+                    badge: "Activity",
+                    target: PaletteTarget::Destination(destination.clone()),
+                })
+            }
+            Destination::Surface(Surface::Dashboard(id)) => {
+                let team = teams.iter().find(|team| team.id == Some(id.as_str()))?;
+                Some(PaletteResult {
+                    title: format!("Dashboard · {}", readable_team_label(team, teams)),
+                    detail: team.cwd.unwrap_or_default().to_owned(),
+                    badge: "View",
+                    target: PaletteTarget::Destination(destination.clone()),
+                })
+            }
+            Destination::Surface(Surface::Workflow(id)) => {
+                let team = teams.iter().find(|team| team.id == Some(id.as_str()))?;
+                Some(PaletteResult {
+                    title: format!("Workflow · {}", readable_team_label(team, teams)),
+                    detail: team.cwd.unwrap_or_default().to_owned(),
+                    badge: "View",
+                    target: PaletteTarget::Destination(destination.clone()),
+                })
+            }
+            Destination::Surface(Surface::Terminal) => None,
+        }
     }
 
     pub(super) fn render_team_sidebar(&self, teams: &[Team<'_>], cx: &mut Context<Self>) -> Div {
@@ -486,12 +817,19 @@ impl WellsAppView {
         teams: &[Team<'_>],
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let results = team_model::search(teams, &self.palette.query);
+        let results = self.palette_results(teams);
         let selected = self.palette.selected.min(results.len().saturating_sub(1));
         let empty = results.is_empty();
-        modal("workspace-palette", "Search all", cx, |view| {
-            view.palette.open = false
-        })
+        modal(
+            "workspace-palette",
+            if self.palette.mode == PaletteMode::Actions {
+                "Actions"
+            } else {
+                "Go to"
+            },
+            cx,
+            |view| view.palette.open = false,
+        )
         .child(
             div()
                 .flex()
@@ -503,15 +841,20 @@ impl WellsAppView {
                 .bg(rgb(COLOR_BG_INPUT))
                 .border_1()
                 .border_color(rgb(COLOR_ACCENT_SKY))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(COLOR_ACCENT_SKY))
-                        .child("All"),
-                )
+                .child(div().text_sm().text_color(rgb(COLOR_ACCENT_SKY)).child(
+                    if self.palette.mode == PaletteMode::Actions {
+                        "Actions"
+                    } else {
+                        "Go to"
+                    },
+                ))
                 .child(
                     ellipsis(if self.palette.query.is_empty() {
-                        "Search teams, members, and views".to_owned()
+                        if self.palette.mode == PaletteMode::Actions {
+                            "Search actions or type to filter".to_owned()
+                        } else {
+                            "Search Team, folder, tab, or Agent".to_owned()
+                        }
                     } else {
                         format!("{}▏", self.palette.query)
                     })
@@ -540,11 +883,15 @@ impl WellsAppView {
                             .p_3()
                             .text_sm()
                             .text_color(rgb(COLOR_TEXT_SECONDARY))
-                            .child("No matching teams, members, or views."),
+                            .child(if self.palette.mode == PaletteMode::Actions {
+                                "No matching actions."
+                            } else {
+                                "No matching work. Try a Team, folder, tab, or Agent name."
+                            }),
                     )
                 })
                 .children(results.into_iter().enumerate().map(|(index, hit)| {
-                    let target = hit.destination;
+                    let target = hit.target;
                     div()
                         .id(format!("workspace-palette-result-{index}"))
                         .min_h(px(44.0))
@@ -560,7 +907,7 @@ impl WellsAppView {
                         .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
-                            view.select_destination(&target);
+                            view.execute_palette_target(&target);
                             cx.notify();
                         }))
                         .child(
@@ -593,7 +940,7 @@ impl WellsAppView {
             div()
                 .text_xs()
                 .text_color(rgb(COLOR_TEXT_MUTED))
-                .child("↑ ↓ Navigate    ↵ Open    Esc Close"),
+                .child("↑ ↓ Navigate    ↵ Open    Esc Close    ⌘⇧P Actions    ⌘Y History"),
         )
     }
 
@@ -1096,6 +1443,118 @@ impl WellsAppView {
     }
 }
 
+fn query_matches(terms: &[String], title: &str, detail: &str) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let haystack = format!("{title} {detail}").to_lowercase();
+    terms.iter().all(|term| haystack.contains(term))
+}
+
+fn insert_unique_result(
+    results: &mut Vec<PaletteResult>,
+    seen: &mut HashSet<PaletteTarget>,
+    result: PaletteResult,
+) {
+    if seen.insert(result.target.clone()) {
+        results.push(result);
+    }
+}
+
+fn view_is_explicit(destination: &Destination, dashboard: bool, workflow: bool) -> bool {
+    match destination {
+        Destination::Surface(Surface::Dashboard(_)) => dashboard,
+        Destination::Surface(Surface::Workflow(_)) => workflow,
+        _ => true,
+    }
+}
+
+fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String {
+    let base = if team.id == Some(team.name) {
+        "Team"
+    } else {
+        team.name
+    };
+    let matching: Vec<_> = teams
+        .iter()
+        .filter(|candidate| {
+            if candidate.id == Some(candidate.name) {
+                "Team" == base
+            } else {
+                candidate.name == base
+            }
+        })
+        .collect();
+    if matching.len() < 2 {
+        return base.to_owned();
+    }
+    let folder = team
+        .cwd
+        .and_then(|cwd| std::path::Path::new(cwd).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("workspace");
+    let ordinal = matching
+        .iter()
+        .position(|candidate| candidate.id == team.id)
+        .map_or(1, |index| index + 1);
+    format!("{base} · {folder} · {ordinal}")
+}
+
+fn palette_actions(query: &str) -> Vec<PaletteResult> {
+    let actions = [
+        (
+            PaletteAction::NewSession,
+            "New Session",
+            "Launch a terminal session",
+            "⌘N",
+        ),
+        (
+            PaletteAction::SplitRight,
+            "Split Right",
+            "Open a terminal beside the current pane",
+            "⌘D",
+        ),
+        (
+            PaletteAction::SplitDown,
+            "Split Down",
+            "Open a terminal below the current pane",
+            "⌘⇧D",
+        ),
+        (
+            PaletteAction::ToggleInspector,
+            "Toggle Inspector",
+            "Show or hide session details",
+            "⌘I",
+        ),
+        (
+            PaletteAction::ToggleHistory,
+            "Open History",
+            "Search sessions and revive teams",
+            "⌘Y",
+        ),
+        (
+            PaletteAction::Refresh,
+            "Refresh Sessions",
+            "Reload sessions and team history",
+            "⌘R",
+        ),
+    ];
+    let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    actions
+        .into_iter()
+        .filter(|(_, title, detail, shortcut)| {
+            query_matches(&terms, title, &format!("{detail} {shortcut}"))
+        })
+        .map(|(action, title, detail, shortcut)| PaletteResult {
+            title: title.to_owned(),
+            detail: format!("{detail} · {shortcut}"),
+            badge: "Action",
+            target: PaletteTarget::Action(action),
+        })
+        .collect()
+}
+
 struct GraphNode {
     member: usize,
     parent: Option<usize>,
@@ -1356,5 +1815,99 @@ mod tests {
         assert!(nodes[0].x < nodes[1].x);
         assert!(nodes[1].y < nodes[0].y && nodes[0].y < nodes[2].y);
         assert_eq!(nodes[0].y * 2.0, nodes[1].y + nodes[2].y);
+    }
+
+    #[test]
+    fn dashboards_and_workflows_only_appear_for_explicit_searches() {
+        let dashboard = Destination::Surface(Surface::Dashboard("team".to_owned()));
+        let workflow = Destination::Surface(Surface::Workflow("team".to_owned()));
+        let terminal = Destination::Terminal("session".to_owned());
+        assert!(!view_is_explicit(&dashboard, false, false));
+        assert!(!view_is_explicit(&workflow, false, false));
+        assert!(view_is_explicit(&dashboard, true, false));
+        assert!(view_is_explicit(&workflow, false, true));
+        assert!(view_is_explicit(&terminal, false, false));
+    }
+
+    #[test]
+    fn result_insertion_deduplicates_the_same_destination_and_keeps_priority_order() {
+        let target = PaletteTarget::Destination(Destination::Terminal("session".to_owned()));
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+        insert_unique_result(
+            &mut results,
+            &mut seen,
+            PaletteResult {
+                title: "Needs You".to_owned(),
+                detail: "oldest".to_owned(),
+                badge: "Needs You",
+                target: target.clone(),
+            },
+        );
+        insert_unique_result(
+            &mut results,
+            &mut seen,
+            PaletteResult {
+                title: "Recent terminal".to_owned(),
+                detail: "duplicate".to_owned(),
+                badge: "Terminal",
+                target,
+            },
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Needs You");
+    }
+
+    #[test]
+    fn action_search_is_filtered_by_verb_and_shortcut() {
+        let split = palette_actions("split");
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].title, "Split Right");
+        assert_eq!(split[1].title, "Split Down");
+        let history = palette_actions("⌘Y");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].title, "Open History");
+    }
+
+    #[test]
+    fn greater_than_switches_go_palette_to_action_mode() {
+        let mut palette = Palette::default();
+        palette.insert("> split");
+        assert_eq!(palette.mode, PaletteMode::Actions);
+        assert_eq!(palette.query, "split");
+        assert!(query_matches(
+            &["codex".to_owned(), "work".to_owned()],
+            "Codex",
+            "/work/project"
+        ));
+        assert!(!query_matches(
+            &["codex".to_owned(), "other".to_owned()],
+            "Codex",
+            "/work/project"
+        ));
+    }
+
+    #[test]
+    fn same_named_teams_get_distinct_human_labels() {
+        let teams = [
+            Team {
+                id: Some("opaque-a"),
+                name: "Build",
+                cwd: Some("/work/one"),
+                members: Vec::new(),
+                running: 0,
+                needs_attention: 0,
+            },
+            Team {
+                id: Some("opaque-b"),
+                name: "Build",
+                cwd: Some("/work/two"),
+                members: Vec::new(),
+                running: 0,
+                needs_attention: 0,
+            },
+        ];
+        assert_eq!(readable_team_label(&teams[0], &teams), "Build · one · 1");
+        assert_eq!(readable_team_label(&teams[1], &teams), "Build · two · 2");
     }
 }
