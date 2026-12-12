@@ -156,6 +156,31 @@ impl WellsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let backend = AppBackend::start(paths.clone());
+        Self::new_with_backend(paths, layout_path, backend, window, cx)
+    }
+
+    #[cfg(test)]
+    fn new_for_ui_test(
+        paths: RuntimePaths,
+        layout_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        use crate::backend::AppBackendConfig;
+        let mut config = AppBackendConfig::new(paths.clone());
+        config.autostart_daemon = false;
+        let backend = AppBackend::start_with_config(config);
+        Self::new_with_backend(paths, layout_path, backend, window, cx)
+    }
+
+    fn new_with_backend(
+        paths: RuntimePaths,
+        layout_path: Option<PathBuf>,
+        backend: AppBackend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let loaded = layout_path.as_deref().map(WorkspaceLayout::load_from_path);
         let (layout, persist_layout) = match loaded {
             Some(loaded) => (loaded.layout, loaded.persist),
@@ -163,7 +188,6 @@ impl WellsAppView {
         };
         let state = AppState::new(layout);
         let activity_paths = paths.clone();
-        let backend = AppBackend::start(paths);
         backend.send(BackendCommand::RefreshHistory);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -3932,7 +3956,8 @@ pub(crate) fn is_scrolled_to_bottom(offset_y: f32, max_y: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, Surface, is_scrolled_to_bottom, terminal_input_target, workspace_tab_label,
+        AppState, Surface, WellsAppView, is_scrolled_to_bottom, terminal_input_target,
+        workspace_tab_label,
     };
 
     #[test]
@@ -3944,6 +3969,15 @@ mod tests {
             "Review"
         );
         assert_eq!(workspace_tab_label(None, Some("Claude"), 2), "Claude");
+    }
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, point, px};
+    use wells_core::RuntimePaths;
+    use wells_test_harness::TestSandbox;
+
+    fn sandbox_paths(sandbox: &TestSandbox) -> RuntimePaths {
+        let vars = sandbox.env_vars();
+        RuntimePaths::resolve_with_env(Some(sandbox.socket_path()), 0, |key| vars.get(key).cloned())
+            .expect("isolated runtime paths")
     }
 
     #[test]
@@ -3985,5 +4019,55 @@ mod tests {
         assert!(is_scrolled_to_bottom(-496.0, 500.0));
         assert!(is_scrolled_to_bottom(-500.0, 500.0));
         assert!(is_scrolled_to_bottom(-520.0, 500.0));
+    }
+
+    #[gpui::test]
+    fn workspace_modal_uses_gpui_keyboard_dispatch_and_restores_terminal_surface(
+        cx: &mut TestAppContext,
+    ) {
+        let sandbox = TestSandbox::new().expect("test sandbox");
+        let paths = sandbox_paths(&sandbox);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WellsAppView::new_for_ui_test(paths, None, window, cx));
+
+        cx.simulate_click(point(px(190.0), px(21.0)), Modifiers::none());
+        assert!(view.read_with(cx, |view, _| view.palette.open));
+        view.update(cx, |view, _| {
+            let pane = view.state.layout.focused_pane_id();
+            view.state
+                .layout
+                .assign_session_to_pane(pane, Some("modal-wheel".into()));
+            view.state.live_panes.insert(pane, "modal-wheel".into());
+            view.panes
+                .get_mut(&pane)
+                .unwrap()
+                .grid
+                .feed(b"\x1b[?1000h\x1b[?1006h");
+            pane
+        });
+        cx.simulate_event(ScrollEvent {
+            position: point(px(650.0), px(300.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-5.0))),
+            ..Default::default()
+        });
+        assert!(
+            view.read_with(cx, |view, _| {
+                view.palette.open && view.panes.values().all(|pane| pane.wheel_accum_y == 0.0)
+            }),
+            "modal wheel must not reach the underlying terminal"
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(!view.read_with(cx, |view, _| view.palette.open));
+        assert!(view.read_with(cx, |view, _| view.surface.is_terminal()));
+
+        cx.simulate_keystrokes("cmd-p");
+        assert!(view.read_with(cx, |view, _| view.palette.open));
+        cx.simulate_input("workspace");
+        cx.simulate_keystrokes("escape");
+        assert!(!view.read_with(cx, |view, _| view.palette.open));
+        assert!(view.read_with(cx, |view, _| view.surface.is_terminal()));
+        assert!(view.read_with(cx, |view, _| !view.state.quick_reply_focused
+            && !view.state.banner_reply_focused
+            && !view.state.history.search_focused));
     }
 }
