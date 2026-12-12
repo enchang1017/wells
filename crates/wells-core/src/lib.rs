@@ -2,6 +2,7 @@
 //!
 //! Features are tracked in `features/F02-*.md` through `features/F11-*.md`.
 
+pub mod activity;
 pub mod adapters;
 pub mod client;
 pub mod error;

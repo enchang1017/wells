@@ -273,7 +273,11 @@ fn hooks_print_and_install_support_all_six_multi_agent_presets() {
         assert_eq!(install_json["agent"].as_str(), Some(preset));
         assert_eq!(install_json["kind"].as_str(), Some("settings_json"));
         assert_eq!(install_json["changed"].as_bool(), Some(true));
-        assert_eq!(install_json["added"].as_array().map(Vec::len), Some(3));
+        let expected_hooks = if preset == "claude" { 8 } else { 3 };
+        assert_eq!(
+            install_json["added"].as_array().map(Vec::len),
+            Some(expected_hooks)
+        );
 
         let merged: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).expect("read merged"))

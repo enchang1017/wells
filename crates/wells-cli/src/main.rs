@@ -508,6 +508,12 @@ enum HooksCommand {
         json: bool,
     },
 
+    /// Observe a Claude Code activity hook from stdin for the current Wells session.
+    Activity {
+        #[arg(long, value_enum)]
+        event: hooks::ClaudeActivityEvent,
+    },
+
     /// Run an end-to-end self-check for PTY OSC 7501 and detached no-TTY `wells report` hooks.
     Test {
         /// Output machine-readable JSON.
@@ -862,6 +868,7 @@ fn main() -> ExitCode {
                     .await
                 })
             }
+            HooksCommand::Activity { event } => hooks::handle_hooks_activity(cli.socket, event),
             HooksCommand::Test { json } => {
                 run_client_command(cli.socket, autostart, move |paths| async move {
                     hooks::handle_hooks_test(paths, json).await

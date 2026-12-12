@@ -10,6 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
+use wells_core::activity::{
+    ActivityKind, ActivityState, NativeActivity, activity_metadata, record_activity,
+    validate_activity_session_id,
+};
 use wells_core::{DaemonClient, RuntimePaths};
 use wells_protocol::{
     AgentState, SessionRemoveParams, SessionReportParams, SessionSendParams, SessionSpawnParams,
@@ -25,14 +29,21 @@ const MAX_HOOK_STDIN_BYTES: u64 = 64 * 1024;
 /// Maximum UTF-8 characters preserved from an extracted stdin message or task summary.
 const MAX_EXTRACTED_MESSAGE_CHARS: usize = 240;
 
+const HOOK_SESSION_GUARD: &str = "[ -n \"${WELLS_SESSION_ID:-}\" ] && ";
+
 /// Claude Code hook events installed by `wells hooks install claude`.
-const CLAUDE_HOOK_EVENTS: [(&str, &str); 3] = [
+const CLAUDE_HOOK_EVENTS: [(&str, &str); 8] = [
     ("PreToolUse", "hooks ingest --state working --app claude"),
     (
         "Notification",
         "hooks ingest --state blocked --app claude --message \"Needs attention\"",
     ),
     ("Stop", "hooks ingest --state done --app claude"),
+    ("SubagentStart", "hooks activity --event SubagentStart"),
+    ("SubagentStop", "hooks activity --event SubagentStop"),
+    ("TeammateIdle", "hooks activity --event TeammateIdle"),
+    ("TaskCreated", "hooks activity --event TaskCreated"),
+    ("TaskCompleted", "hooks activity --event TaskCompleted"),
 ];
 
 /// Gemini CLI hook events installed by `wells hooks install gemini`.
@@ -204,6 +215,18 @@ pub struct HookStdinPayload {
     pub session_hash: Option<String>,
     pub message: Option<String>,
     pub task_summary: Option<String>,
+    is_claude_child: bool,
+}
+
+/// Claude sends the same event name in hook settings and the stdin payload.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "PascalCase")]
+pub enum ClaudeActivityEvent {
+    SubagentStart,
+    SubagentStop,
+    TeammateIdle,
+    TaskCreated,
+    TaskCompleted,
 }
 
 /// Result of an individual check inside `wells hooks test`.
@@ -231,7 +254,7 @@ pub fn shell_quote(arg: &str) -> String {
 /// Outside a `wells` session (`$WELLS_SESSION_ID` unset/empty), the command is a zero-exit no-op.
 pub fn build_claude_hook_command(wells_bin: &str, report_args: &str) -> String {
     let quoted_bin = shell_quote(wells_bin);
-    format!("[ -n \"${{WELLS_SESSION_ID:-}}\" ] && {quoted_bin} {report_args} || true")
+    format!("{HOOK_SESSION_GUARD}{quoted_bin} {report_args} || true")
 }
 
 /// Returns the standalone `settings.json` snippet containing `wells` hooks for a JSON preset.
@@ -357,11 +380,11 @@ pub fn backup_path_for(settings_path: &Path) -> PathBuf {
 
 /// Returns `true` if a hook command string was installed/managed by `wells`.
 ///
-/// Recognizes both current `wells hooks ingest ...` commands and legacy `wells report ...`
-/// commands so upgrading existing settings files updates entries in place with zero duplicates.
+/// Recognizes generated hook commands and legacy `wells report` status hooks.
 pub fn is_wells_managed_command(cmd: &str) -> bool {
-    if cmd.contains("WELLS_SESSION_ID")
-        && (cmd.contains(" hooks ingest --state ") || cmd.contains(" report --state "))
+    if is_generated_activity_hook(cmd)
+        || (cmd.contains("WELLS_SESSION_ID")
+            && (cmd.contains(" hooks ingest --state ") || cmd.contains(" report --state ")))
     {
         return true;
     }
@@ -383,6 +406,23 @@ pub fn is_wells_managed_command(cmd: &str) -> bool {
         }
     }
     false
+}
+
+fn is_generated_activity_hook(command: &str) -> bool {
+    command
+        .strip_prefix(HOOK_SESSION_GUARD)
+        .and_then(|body| body.strip_suffix(" || true"))
+        .and_then(|body| body.rsplit_once(" hooks activity --event "))
+        .is_some_and(|(bin, event)| {
+            let unquoted = bin
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+                .map(|value| value.replace("'\\''", "'"));
+            let binary = unquoted.as_deref().unwrap_or(bin);
+            !binary.is_empty()
+                && shell_quote(binary) == bin
+                && ClaudeActivityEvent::from_str(event, false).is_ok()
+        })
 }
 
 /// Pure, idempotent JSON merge of `wells` hooks into an existing agent `settings.json`.
@@ -665,11 +705,17 @@ pub fn parse_hook_stdin_payload(raw: &[u8]) -> HookStdinPayload {
 
     let task_summary = extract_first_non_empty_string(&map, &["task_summary", "task"])
         .map(|s| truncate_chars(&s, MAX_EXTRACTED_MESSAGE_CHARS));
+    let is_claude_child = extract_first_non_empty_string(&map, &["agent_id"]).is_some()
+        || map
+            .get("hook_event_name")
+            .and_then(Value::as_str)
+            .is_some_and(|event| ClaudeActivityEvent::from_str(event, false).is_ok());
 
     HookStdinPayload {
         session_hash,
         message,
         task_summary,
+        is_claude_child,
     }
 }
 
@@ -695,17 +741,110 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn read_non_tty_stdin_bounded() -> Vec<u8> {
+fn read_non_tty_stdin_bounded() -> Option<Vec<u8>> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut buf = Vec::new();
-    let _ = stdin
+    let result = stdin
         .lock()
-        .take(MAX_HOOK_STDIN_BYTES)
+        .take(MAX_HOOK_STDIN_BYTES + 1)
         .read_to_end(&mut buf);
-    buf
+    (result.is_ok() && buf.len() as u64 <= MAX_HOOK_STDIN_BYTES).then_some(buf)
+}
+
+fn parse_claude_activity(
+    raw: &[u8],
+    event: ClaudeActivityEvent,
+    observed_at_ms: u64,
+) -> Option<NativeActivity> {
+    let Value::Object(fields) = serde_json::from_slice(raw).ok()? else {
+        return None;
+    };
+    if fields.get("hook_event_name")?.as_str()? != event.to_possible_value()?.get_name() {
+        return None;
+    }
+
+    let (kind, state, id_field) = match event {
+        ClaudeActivityEvent::SubagentStart => {
+            (ActivityKind::Subagent, ActivityState::Running, "agent_id")
+        }
+        ClaudeActivityEvent::SubagentStop => {
+            (ActivityKind::Subagent, ActivityState::Completed, "agent_id")
+        }
+        ClaudeActivityEvent::TeammateIdle => {
+            (ActivityKind::Teammate, ActivityState::Idle, "teammate_name")
+        }
+        ClaudeActivityEvent::TaskCreated => (ActivityKind::Task, ActivityState::Created, "task_id"),
+        ClaudeActivityEvent::TaskCompleted => {
+            (ActivityKind::Task, ActivityState::Completed, "task_id")
+        }
+    };
+    let metadata = |key| {
+        fields
+            .get(key)?
+            .as_str()
+            .and_then(activity_metadata)
+            .map(str::to_owned)
+    };
+    Some(NativeActivity {
+        kind,
+        id: metadata(id_field)?,
+        provider_session_id: metadata("session_id"),
+        role: metadata("agent_type"),
+        model: metadata("model"),
+        state,
+        started_at_ms: (state == ActivityState::Running).then_some(observed_at_ms),
+        updated_at_ms: observed_at_ms,
+    })
+}
+
+/// Reads an observation without autostarting the daemon or reporting a parent status.
+pub fn handle_hooks_activity(socket: Option<PathBuf>, event: ClaudeActivityEvent) -> ExitCode {
+    let Ok(session_id) = std::env::var("WELLS_SESSION_ID") else {
+        return ExitCode::SUCCESS;
+    };
+    if validate_activity_session_id(&session_id).is_err() {
+        return ExitCode::SUCCESS;
+    }
+    let Some(raw) = read_non_tty_stdin_bounded() else {
+        return ExitCode::SUCCESS;
+    };
+    let Some(observation) = parse_claude_activity(&raw, event, wells_core::now_epoch_ms()) else {
+        return ExitCode::SUCCESS;
+    };
+    let Ok(paths) = RuntimePaths::resolve(socket.as_deref()) else {
+        return ExitCode::SUCCESS;
+    };
+    let result = record_activity_for_live_session(&paths, &session_id, observation);
+    if let Err(err) = result {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn record_activity_for_live_session(
+    paths: &RuntimePaths,
+    session_id: &str,
+    observation: NativeActivity,
+) -> Result<(), wells_core::CoreError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let is_exact_live_session = runtime.block_on(async {
+        let Ok(mut client) = DaemonClient::connect(&paths.socket_path).await else {
+            return false;
+        };
+        client.session_get(session_id).await.is_ok_and(|result| {
+            result.session.id.as_str() == session_id && result.session.process.is_running()
+        })
+    });
+    if is_exact_live_session {
+        record_activity(paths, session_id, observation)?;
+    }
+    Ok(())
 }
 
 /// CLI handler for `wells hooks ingest`.
@@ -724,7 +863,11 @@ pub async fn handle_hooks_ingest(
     as_json: bool,
 ) -> ExitCode {
     let raw_stdin = read_non_tty_stdin_bounded();
-    let parsed = parse_hook_stdin_payload(&raw_stdin);
+    let parsed = parse_hook_stdin_payload(raw_stdin.as_deref().unwrap_or_default());
+    // An incomplete Claude payload cannot establish whether this was the parent agent's hook.
+    if app.as_deref() == Some("claude") && (raw_stdin.is_none() || parsed.is_claude_child) {
+        return ExitCode::SUCCESS;
+    }
 
     let session_hash = explicit_session_hash
         .map(|s| s.trim().to_owned())
@@ -1257,7 +1400,12 @@ fn upsert_wells_hook_in_entries(entries: &mut Vec<Value>, desired_cmd: &str) -> 
 fn try_update_hook_command(hook: &mut Value, desired_cmd: &str) -> Option<UpsertStatus> {
     let hook_obj = hook.as_object_mut()?;
     let existing_cmd = hook_obj.get("command").and_then(Value::as_str)?;
-    if !is_wells_managed_command(existing_cmd) {
+    let managed = if is_generated_activity_hook(desired_cmd) {
+        is_generated_activity_hook(existing_cmd)
+    } else {
+        is_wells_managed_command(existing_cmd)
+    };
+    if !managed {
         return None;
     }
     if existing_cmd == desired_cmd {
@@ -1529,7 +1677,17 @@ mod tests {
         let claude = settings_hooks_config(AgentPreset::Claude, "wells")
             .expect("generate claude hooks config");
         let hooks = claude["hooks"].as_object().expect("hooks object");
-        assert_eq!(hooks.len(), 3);
+        assert_eq!(hooks.len(), 8);
+        for event in [
+            "SubagentStart",
+            "SubagentStop",
+            "TeammateIdle",
+            "TaskCreated",
+            "TaskCompleted",
+        ] {
+            let command = hooks[event][0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(command.contains(&format!("wells hooks activity --event {event}")));
+        }
         assert!(
             hooks["PreToolUse"][0]["hooks"][0]["command"]
                 .as_str()
@@ -1581,12 +1739,49 @@ mod tests {
     }
 
     #[test]
+    fn claude_activity_uses_only_allowlisted_metadata_from_the_matching_event() {
+        let raw = br#"{
+            "hook_event_name":"SubagentStop",
+            "agent_id":"agent-1",
+            "session_id":"provider-1",
+            "agent_type":"plugin:reviewer",
+            "model":"unsafe\ntext",
+            "last_assistant_message":"private content",
+            "agent_transcript_path":"/path/to/transcript.jsonl"
+        }"#;
+        let observation = parse_claude_activity(raw, ClaudeActivityEvent::SubagentStop, 123)
+            .expect("metadata from the requested hook");
+        assert_eq!(observation.kind, ActivityKind::Subagent);
+        assert_eq!(observation.state, ActivityState::Completed);
+        assert_eq!(observation.id, "agent-1");
+        assert_eq!(
+            observation.provider_session_id.as_deref(),
+            Some("provider-1")
+        );
+        assert_eq!(observation.role.as_deref(), Some("plugin:reviewer"));
+        assert_eq!(observation.model, None);
+        assert_eq!(observation.started_at_ms, None);
+        assert_eq!(observation.updated_at_ms, 123);
+        assert!(parse_claude_activity(raw, ClaudeActivityEvent::SubagentStart, 123).is_none());
+        for invalid in [
+            b"{".as_slice(),
+            br#"{"agent_id":"child"}"#,
+            br#"{"hook_event_name":"SubagentStop","agent_id":"../../other"}"#,
+            br#"{"hook_event_name":"SubagentStop","agent_id":123}"#,
+        ] {
+            assert!(
+                parse_claude_activity(invalid, ClaudeActivityEvent::SubagentStop, 123).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn merge_claude_settings_from_empty_or_none_creates_all_hooks() {
         for input in [None, Some(""), Some("   \n\t  ")] {
             let (merged, report) = merge_settings_hooks(AgentPreset::Claude, input, "wells")
                 .expect("merge into empty settings");
             assert!(report.changed());
-            assert_eq!(report.added, vec!["PreToolUse", "Notification", "Stop"]);
+            assert_eq!(report.added, claude_event_names());
             assert!(report.updated.is_empty());
             assert!(report.unchanged.is_empty());
             assert_eq!(merged["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
@@ -1624,7 +1819,7 @@ mod tests {
             merge_settings_hooks(AgentPreset::Claude, Some(existing), "/custom/wells")
                 .expect("merge existing");
         assert!(report.changed());
-        assert_eq!(report.added, vec!["PreToolUse", "Notification", "Stop"]);
+        assert_eq!(report.added, claude_event_names());
 
         assert_eq!(merged["theme"].as_str(), Some("dark"));
         assert_eq!(
@@ -1685,7 +1880,7 @@ mod tests {
             merge_settings_hooks(AgentPreset::Claude, Some(legacy), "wells")
                 .expect("upgrade legacy hooks");
         assert!(r_upgrade.changed());
-        assert!(r_upgrade.added.is_empty());
+        assert_eq!(r_upgrade.added, claude_event_names()[3..]);
         assert_eq!(
             r_upgrade.updated,
             vec!["PreToolUse", "Notification", "Stop"]
@@ -1695,7 +1890,7 @@ mod tests {
         let (second, r2) = merge_settings_hooks(AgentPreset::Claude, Some(&serialized), "wells")
             .expect("second merge");
         assert!(!r2.changed());
-        assert_eq!(r2.unchanged, vec!["PreToolUse", "Notification", "Stop"]);
+        assert_eq!(r2.unchanged, claude_event_names());
         assert_eq!(upgraded, second);
 
         // Re-running with a different `--wells-bin` updates in place without duplicating entries.
@@ -1707,17 +1902,48 @@ mod tests {
         .expect("third merge with new wells_bin");
         assert!(r3.changed());
         assert!(r3.added.is_empty());
-        assert_eq!(r3.updated, vec!["PreToolUse", "Notification", "Stop"]);
-        for event in ["PreToolUse", "Notification", "Stop"] {
+        assert_eq!(r3.updated, claude_event_names());
+        for event in claude_event_names() {
             let arr = third["hooks"][event].as_array().expect("event array");
             assert_eq!(arr.len(), 1, "event {event} must not duplicate entries");
             assert!(
                 arr[0]["hooks"][0]["command"]
                     .as_str()
                     .unwrap()
-                    .contains("/opt/homebrew/bin/wells hooks ingest")
+                    .contains("/opt/homebrew/bin/wells hooks ")
             );
         }
+    }
+
+    #[test]
+    fn adding_claude_activity_hooks_preserves_custom_reporting_on_those_events() {
+        let existing = json!({
+            "hooks": {
+                "TaskCompleted": [{
+                    "hooks": [
+                        {"type": "command", "command": "wells report --state working"},
+                        {"type": "command", "command": "wells hooks activity --event TaskCompleted && log-task"},
+                        {"type": "command", "command": format!("{HOOK_SESSION_GUARD}log-task && wells hooks activity --event TaskCompleted || true")}
+                    ]
+                }]
+            }
+        });
+        let config = existing.to_string();
+        let (merged, report) =
+            merge_settings_hooks(AgentPreset::Claude, Some(&config), "/custom wells/bin").unwrap();
+        assert!(report.added.iter().any(|event| event == "TaskCompleted"));
+        let hooks = merged["hooks"]["TaskCompleted"].as_array().unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0], existing["hooks"]["TaskCompleted"][0]);
+        let config = merged.to_string();
+        let (second, report) =
+            merge_settings_hooks(AgentPreset::Claude, Some(&config), "/custom wells/bin").unwrap();
+        assert!(!report.changed());
+        assert_eq!(second, merged);
+    }
+
+    fn claude_event_names() -> Vec<&'static str> {
+        CLAUDE_HOOK_EVENTS.iter().map(|(name, _)| *name).collect()
     }
 
     #[test]

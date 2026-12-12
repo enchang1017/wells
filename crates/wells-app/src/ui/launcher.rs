@@ -1,0 +1,917 @@
+use gpui::{PathPromptOptions, Stateful};
+use wells_core::{AgentRegistry, TeamRecord};
+use wells_protocol::AgentKind;
+
+use super::*;
+use crate::backend::{FolderLaunch, LaunchDestination, LaunchFolder};
+use crate::state::split_command_line;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LauncherField {
+    #[default]
+    Folder,
+    Team,
+    Name,
+    Command,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Destination {
+    Select,
+    Standalone,
+    #[default]
+    NewTeam,
+    Existing(String),
+}
+
+pub(super) struct Launcher {
+    pub(super) open: bool,
+    preferred_team: Option<String>,
+    require_preferred_team: bool,
+    folder: String,
+    inspected: Option<LaunchFolder>,
+    request_id: u64,
+    use_team_folder: bool,
+    checking: bool,
+    destination: Destination,
+    team_name: String,
+    name: String,
+    agent: Option<AgentKind>,
+    command: String,
+    field: LauncherField,
+    select_all: bool,
+    pending_pane: Option<(PaneId, u64)>,
+    error: Option<String>,
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self {
+            open: false,
+            preferred_team: None,
+            require_preferred_team: false,
+            folder: String::new(),
+            inspected: None,
+            request_id: 0,
+            use_team_folder: false,
+            checking: false,
+            destination: Destination::NewTeam,
+            team_name: String::new(),
+            name: String::new(),
+            agent: Some(AgentKind::Claude),
+            command: String::new(),
+            field: LauncherField::Folder,
+            select_all: false,
+            pending_pane: None,
+            error: None,
+        }
+    }
+}
+
+impl Launcher {
+    fn field_mut(&mut self) -> &mut String {
+        match self.field {
+            LauncherField::Folder => &mut self.folder,
+            LauncherField::Team => &mut self.team_name,
+            LauncherField::Name => &mut self.name,
+            LauncherField::Command => &mut self.command,
+        }
+    }
+
+    fn focus(&mut self, field: LauncherField) {
+        self.field = field;
+        self.select_all = false;
+    }
+
+    fn cycle_focus(&mut self, reverse: bool) {
+        let mut fields = vec![LauncherField::Folder];
+        if self.destination == Destination::NewTeam {
+            fields.push(LauncherField::Team);
+        }
+        fields.push(LauncherField::Name);
+        if self.agent.is_none() {
+            fields.push(LauncherField::Command);
+        }
+        let current = fields
+            .iter()
+            .position(|field| *field == self.field)
+            .unwrap_or(0);
+        let offset = if reverse { fields.len() - 1 } else { 1 };
+        self.focus(fields[(current + offset) % fields.len()]);
+    }
+
+    fn apply_folder(&mut self, folder: LaunchFolder) {
+        let preferred = self.preferred_team.as_deref();
+        self.destination = folder
+            .teams
+            .iter()
+            .find(|team| Some(team.team_id.as_str()) == preferred)
+            .or_else(|| {
+                (!self.require_preferred_team)
+                    .then(|| folder.teams.first())
+                    .flatten()
+            })
+            .map(|team| Destination::Existing(team.team_id.clone()))
+            .unwrap_or(if self.require_preferred_team {
+                Destination::Select
+            } else {
+                Destination::NewTeam
+            });
+        self.inspected = Some(folder);
+        if self.destination != Destination::NewTeam && self.field == LauncherField::Team {
+            self.focus(LauncherField::Folder);
+        }
+    }
+
+    fn suggested_team_name(&self) -> String {
+        let Some(folder) = &self.inspected else {
+            return "Team".into();
+        };
+        let base = std::path::Path::new(&folder.cwd)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("Team");
+        if !folder.teams.iter().any(|team| team.name == base) {
+            return base.to_owned();
+        }
+        (2..)
+            .map(|number| format!("{base} {number}"))
+            .find(|candidate| !folder.teams.iter().any(|team| &team.name == candidate))
+            .unwrap_or_else(|| base.to_owned())
+    }
+
+    fn request(&self, registry: &AgentRegistry) -> Result<FolderLaunch, String> {
+        let folder = self
+            .inspected
+            .as_ref()
+            .ok_or("Choose a valid working folder.")?;
+        let destination = match &self.destination {
+            Destination::Select => {
+                return Err("Choose a team or launch a standalone session.".into());
+            }
+            Destination::Standalone => LaunchDestination::Standalone,
+            Destination::NewTeam => {
+                let label = self.team_name.trim();
+                let label = if label.is_empty() {
+                    self.suggested_team_name()
+                } else {
+                    label.to_owned()
+                };
+                if folder.teams.iter().any(|team| team.name == label) {
+                    return Err("Choose a team name that is distinct within this folder.".into());
+                }
+                LaunchDestination::NewTeam(label)
+            }
+            Destination::Existing(id) => LaunchDestination::ExistingTeam(id.clone()),
+        };
+        let command = match &self.agent {
+            None => {
+                let command = split_command_line(&self.command);
+                if command.first().is_none_or(String::is_empty) {
+                    return Err("Enter the command to launch.".into());
+                }
+                command
+            }
+            Some(AgentKind::Shell) => Vec::new(),
+            Some(kind) => {
+                let adapter = registry
+                    .get(kind)
+                    .ok_or("The selected CLI is unavailable.")?;
+                vec![adapter.cli_binary.clone()]
+            }
+        };
+        let name = self.name.trim();
+        Ok(FolderLaunch {
+            cwd: folder.cwd.clone(),
+            destination,
+            name: (!name.is_empty()).then(|| name.to_owned()),
+            command,
+            agent_kind: self.agent.clone(),
+        })
+    }
+}
+
+impl WellsAppView {
+    pub(super) fn open_launcher(&mut self, team_id: Option<String>) {
+        if self.launcher.pending_pane.is_some() {
+            return;
+        }
+        self.state.clear_text_focus();
+        self.state.history.close();
+        let require_preferred_team = team_id.is_some();
+        let preferred_team = team_id.or_else(|| self.selected_team_id().map(str::to_owned));
+        let folder = preferred_team
+            .as_deref()
+            .and_then(|id| self.team_launch_folder(id))
+            .or_else(|| self.state.focused_session_cwd())
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_default();
+
+        self.launcher = Launcher {
+            open: true,
+            folder,
+            preferred_team,
+            require_preferred_team,
+            request_id: self.launcher.request_id,
+            select_all: true,
+            ..Launcher::default()
+        };
+        self.backend.send(BackendCommand::RefreshHistory);
+        self.inspect_launcher_folder(true);
+    }
+
+    fn team_launch_folder(&self, team_id: &str) -> Option<String> {
+        self.state
+            .history
+            .teams
+            .iter()
+            .find(|team| team.team_id == team_id)
+            .map(|team| team.cwd.clone())
+            .or_else(|| {
+                let members = || {
+                    self.state
+                        .sessions
+                        .iter()
+                        .filter(|s| s.meta.team_id.as_deref() == Some(team_id))
+                };
+                members()
+                    .find(|s| s.meta.role == TeamRole::Lead)
+                    .or_else(|| members().next())
+                    .map(|s| s.cwd.clone())
+            })
+    }
+
+    fn inspect_launcher_folder(&mut self, use_team_folder: bool) {
+        let launcher = &mut self.launcher;
+        launcher.inspected = None;
+        launcher.error = None;
+        launcher.request_id = launcher.request_id.wrapping_add(1);
+        launcher.use_team_folder = use_team_folder && launcher.preferred_team.is_some();
+        launcher.checking = (launcher.use_team_folder || !launcher.folder.trim().is_empty())
+            && self.backend.send(BackendCommand::InspectLaunchFolder {
+                request_id: launcher.request_id,
+                cwd: launcher.folder.clone(),
+                preferred_team: if launcher.use_team_folder {
+                    launcher.preferred_team.clone()
+                } else {
+                    None
+                },
+            });
+    }
+
+    pub(super) fn apply_launcher_folder(
+        &mut self,
+        request_id: u64,
+        result: Result<LaunchFolder, String>,
+    ) {
+        let launcher = &mut self.launcher;
+        if request_id != launcher.request_id || !launcher.open {
+            return;
+        }
+        launcher.checking = false;
+        match result {
+            Ok(folder) => {
+                if launcher.use_team_folder {
+                    launcher.folder = folder.cwd.clone();
+                }
+                launcher.apply_folder(folder);
+            }
+            Err(message) => launcher.error = Some(message),
+        }
+    }
+
+    fn browse_launcher_folder(&mut self, cx: &mut Context<Self>) {
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a working folder".into()),
+        });
+        let request_id = self.launcher.request_id;
+        cx.spawn(async move |view, cx| {
+            if let Ok(Ok(Some(paths))) = chooser.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = view.update(cx, |view, cx| {
+                    if view.launcher.open && view.launcher.request_id == request_id {
+                        match path.into_os_string().into_string() {
+                            Ok(folder) => {
+                                view.launcher.folder = folder;
+                                view.launcher.require_preferred_team = false;
+                                view.launcher.focus(LauncherField::Folder);
+                                view.inspect_launcher_folder(false);
+                            }
+                            Err(_) => {
+                                view.launcher.error =
+                                    Some("The working folder path must be valid UTF-8.".into());
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn launcher_edit(&mut self, text: Option<&str>) {
+        let field = self.launcher.field;
+        let replace = std::mem::take(&mut self.launcher.select_all);
+        let value = self.launcher.field_mut();
+        if replace {
+            value.clear();
+        }
+        if let Some(text) = text {
+            value.push_str(text);
+        } else if !replace {
+            value.pop();
+        }
+        if field == LauncherField::Folder {
+            self.launcher.require_preferred_team = false;
+            self.inspect_launcher_folder(false);
+        } else {
+            self.launcher.error = None;
+        }
+    }
+
+    fn submit_launcher(&mut self) {
+        if self.launcher.checking || self.launcher.pending_pane.is_some() {
+            return;
+        }
+        if self.launcher.inspected.is_none() {
+            self.launcher
+                .error
+                .get_or_insert_with(|| "Choose a working folder.".into());
+            return;
+        }
+        if !self.state.daemon_connected {
+            self.launcher.error = Some("Waiting for the Wells daemon to connect.".into());
+            return;
+        }
+        let request = match self.launcher.request(&self.state.registry) {
+            Ok(request) => request,
+            Err(message) => {
+                self.launcher.error = Some(message);
+                return;
+            }
+        };
+        let previous = self.state.layout.focused_pane_id();
+        let previous_tab = self.state.layout.active_tab().id;
+        let (cols, rows) = self
+            .panes
+            .get(&previous)
+            .map(|runtime| runtime.measured)
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+        let (_, pane_id) = self.state.layout.new_tab(None);
+        let mut runtime = PaneRuntime {
+            measured: (cols, rows),
+            ..PaneRuntime::default()
+        };
+        runtime.grid.resize(cols, rows);
+        self.panes.insert(pane_id, runtime);
+        self.spawning_panes.insert(pane_id);
+        self.launcher.pending_pane = Some((pane_id, previous_tab));
+        self.launcher.error = None;
+        if !self.backend.send(BackendCommand::LaunchIntoPane {
+            pane_id,
+            request,
+            cols,
+            rows,
+        }) {
+            self.spawning_panes.remove(&pane_id);
+            self.launcher_spawn_failed(pane_id, "The Wells daemon connection is unavailable.");
+        }
+    }
+
+    pub(super) fn launcher_spawned(&mut self, pane_id: PaneId) {
+        if self
+            .launcher
+            .pending_pane
+            .is_some_and(|(id, _)| id == pane_id)
+        {
+            self.launcher.pending_pane = None;
+            self.launcher.open = false;
+            self.show_terminal();
+        }
+    }
+
+    pub(super) fn launcher_spawn_failed(&mut self, pane_id: PaneId, message: &str) {
+        let Some((pending, previous_tab)) = self.launcher.pending_pane else {
+            return;
+        };
+        if pending != pane_id {
+            return;
+        }
+        self.launcher.pending_pane = None;
+        self.launcher.error = Some(message.to_owned());
+        if self.state.layout.contains_pane(pane_id)
+            && let ClosePaneOutcome::ClosedTab { detached, .. } =
+                self.state.layout.close_pane(pane_id)
+        {
+            self.cleanup_detached_panes(detached);
+            if let Some(index) = self
+                .state
+                .layout
+                .tabs
+                .iter()
+                .position(|tab| tab.id == previous_tab)
+            {
+                self.state.layout.select_tab(index);
+            }
+        }
+    }
+
+    pub(super) fn handle_launcher_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.launcher.open {
+            return false;
+        }
+        cx.stop_propagation();
+        if self.launcher.pending_pane.is_some() {
+            return true;
+        }
+        let key = &event.keystroke;
+        match key.key.as_str() {
+            "escape" => self.launcher.open = false,
+            "tab" => self.launcher.cycle_focus(key.modifiers.shift),
+            "a" if key.modifiers.platform => self.launcher.select_all = true,
+            "c" if key.modifiers.platform && self.launcher.select_all => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.launcher.field_mut().clone()));
+            }
+            "v" if key.modifiers.platform => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.launcher_edit(Some(&text.replace(['\r', '\n'], " ")));
+                }
+            }
+            "enter" | "return" => self.submit_launcher(),
+            "backspace" => self.launcher_edit(None),
+            _ if !key.modifiers.control && !key.modifiers.platform => {
+                if let Some(ch) = key
+                    .key_char
+                    .as_deref()
+                    .or((key.key == "space").then_some(" "))
+                    && !ch.is_empty()
+                    && !ch.chars().any(char::is_control)
+                {
+                    self.launcher_edit(Some(ch));
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn render_launcher(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let launcher = &self.launcher;
+        let pending = launcher.pending_pane.is_some();
+        let can_submit = !pending
+            && !launcher.checking
+            && launcher.inspected.is_some()
+            && launcher.destination != Destination::Select;
+        let action = if pending {
+            "Launching…"
+        } else {
+            match launcher.destination {
+                Destination::Select | Destination::Standalone => "Launch Session",
+                Destination::NewTeam => "Create Team & Launch",
+                Destination::Existing(_) => "Join Team & Launch",
+            }
+        };
+
+        workspace_overlay("folder-launcher-backdrop")
+            .on_click(cx.listener(|view, _, _, cx| {
+                if view.launcher.pending_pane.is_none() {
+                    view.launcher.open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id("folder-launcher")
+                    .w(px(560.))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                        if launcher.require_preferred_team {
+                            "Add Teammate"
+                        } else {
+                            "Open Folder"
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(self.launcher_input(
+                                LauncherField::Folder,
+                                "Working Folder",
+                                &launcher.folder,
+                                "/path/to/project",
+                                cx,
+                            ))
+                            .child(
+                                launcher_button("launcher-browse", false)
+                                    .h(px(33.))
+                                    .child("Browse…")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if view.launcher.pending_pane.is_none() {
+                                            view.browse_launcher_folder(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .when_some(launcher.inspected.as_ref(), |form, folder| {
+                        form.child(self.render_launcher_destinations(&folder.teams, cx))
+                    })
+                    .when(
+                        launcher.inspected.is_some()
+                            && launcher.destination == Destination::NewTeam,
+                        |form| {
+                            form.child(self.launcher_input(
+                                LauncherField::Team,
+                                "Team Name",
+                                &launcher.team_name,
+                                &launcher.suggested_team_name(),
+                                cx,
+                            ))
+                        },
+                    )
+                    .child(self.render_launcher_agents(cx))
+                    .when(launcher.agent.is_none(), |form| {
+                        form.child(self.launcher_input(
+                            LauncherField::Command,
+                            "Command",
+                            &launcher.command,
+                            "Executable and arguments",
+                            cx,
+                        ))
+                    })
+                    .child(self.launcher_input(
+                        LauncherField::Name,
+                        "Session Name",
+                        &launcher.name,
+                        "Optional",
+                        cx,
+                    ))
+                    .when(launcher.checking, |form| {
+                        form.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .child("Checking folder…"),
+                        )
+                    })
+                    .when_some(launcher.error.as_ref(), |form, message| {
+                        form.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(COLOR_ACCENT_RED))
+                                .child(message.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                launcher_button("launcher-cancel", false)
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if view.launcher.pending_pane.is_none() {
+                                            view.launcher.open = false;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                launcher_button("launcher-submit", can_submit)
+                                    .child(action)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.submit_launcher();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn launcher_input(
+        &self,
+        field: LauncherField,
+        title: &'static str,
+        value: &str,
+        placeholder: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let focused = self.launcher.field == field;
+        let selected = focused && self.launcher.select_all && !value.is_empty();
+        let display = if value.is_empty() {
+            if focused {
+                format!("▏ {placeholder}")
+            } else {
+                placeholder.to_owned()
+            }
+        } else if focused && !selected {
+            format!("{value}▏")
+        } else {
+            value.to_owned()
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .child(title),
+            )
+            .child(
+                self.apply_mono_font(div())
+                    .id(ElementId::Name(title.into()))
+                    .w_full()
+                    .h(px(33.))
+                    .px_2()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .cursor_text()
+                    .text_xs()
+                    .border_1()
+                    .border_color(rgb(if focused {
+                        COLOR_ACCENT_SKY
+                    } else {
+                        COLOR_BORDER
+                    }))
+                    .bg(rgb(if selected {
+                        COLOR_BG_CARD_ACTIVE
+                    } else {
+                        COLOR_BG_INPUT
+                    }))
+                    .text_color(rgb(if value.is_empty() {
+                        COLOR_TEXT_MUTED
+                    } else {
+                        COLOR_TEXT_PRIMARY
+                    }))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.launcher.pending_pane.is_none() {
+                            view.focus_handle.focus(window, cx);
+                            view.launcher.focus(field);
+                            cx.notify();
+                        }
+                    }))
+                    .child(display),
+            )
+    }
+
+    fn render_launcher_destinations(&self, teams: &[TeamRecord], cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .child("Team"),
+            )
+            .child(
+                div()
+                    .id("launcher-team-list")
+                    .max_h(px(107.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(teams.iter().map(|team| {
+                        self.launcher_destination_button(
+                            format!("launcher-team-{}", team.team_id).into(),
+                            format!("{} · {}", team.name, team.team_id),
+                            Destination::Existing(team.team_id.clone()),
+                            cx,
+                        )
+                    }))
+                    .child(self.launcher_destination_button(
+                        "launcher-new-team".into(),
+                        "New Team".into(),
+                        Destination::NewTeam,
+                        cx,
+                    ))
+                    .child(self.launcher_destination_button(
+                        "launcher-standalone".into(),
+                        "Standalone".into(),
+                        Destination::Standalone,
+                        cx,
+                    )),
+            )
+    }
+
+    fn launcher_destination_button(
+        &self,
+        id: ElementId,
+        label: String,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        launcher_button(id, self.launcher.destination == destination)
+            .child(label)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if view.launcher.pending_pane.is_none() {
+                    view.launcher.destination = destination.clone();
+                    view.launcher.error = None;
+                    if view.launcher.field == LauncherField::Team
+                        && destination != Destination::NewTeam
+                    {
+                        view.launcher.focus(LauncherField::Folder);
+                    }
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn render_launcher_agents(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .child("CLI"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(self.state.registry.list().iter().map(|adapter| {
+                        let kind = adapter.kind.clone();
+                        let label = adapter.display_name.clone();
+                        launcher_button(
+                            ElementId::Name(format!("launcher-agent-{}", kind.as_str()).into()),
+                            self.launcher.agent.as_ref() == Some(&kind),
+                        )
+                        .child(super::brand::icon(&kind, 16.))
+                        .child(label)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view.launcher.pending_pane.is_none() {
+                                view.launcher.agent = Some(kind.clone());
+                                view.launcher.error = None;
+                                if view.launcher.field == LauncherField::Command {
+                                    view.launcher.focus(LauncherField::Name);
+                                }
+                                cx.notify();
+                            }
+                        }))
+                    }))
+                    .child(
+                        launcher_button("launcher-agent-custom", self.launcher.agent.is_none())
+                            .child("Custom Command")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if view.launcher.pending_pane.is_none() {
+                                    view.launcher.agent = None;
+                                    view.launcher.error = None;
+                                    view.launcher.focus(LauncherField::Command);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+    }
+}
+
+fn launcher_button(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .cursor_pointer()
+        .text_xs()
+        .border_color(rgb(if selected {
+            COLOR_ACCENT_SKY
+        } else {
+            COLOR_BORDER
+        }))
+        .bg(rgb(if selected {
+            COLOR_BG_CARD_ACTIVE
+        } else {
+            COLOR_BG_INPUT
+        }))
+        .text_color(rgb(if selected {
+            COLOR_ACCENT_SKY
+        } else {
+            COLOR_TEXT_PRIMARY
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn team(id: &str, name: &str) -> TeamRecord {
+        TeamRecord {
+            schema_version: wells_core::TEAM_RECORD_SCHEMA_VERSION,
+            team_id: id.into(),
+            name: name.into(),
+            cwd: "/project/wells".into(),
+            lead_session_id: None,
+            member_session_ids: Vec::new(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn launcher_prefers_the_matching_team_id_and_can_create_a_distinct_team() {
+        let registry = AgentRegistry::builtin();
+        let mut launcher = Launcher {
+            preferred_team: Some("wells-first".into()),
+            ..Launcher::default()
+        };
+        launcher.apply_folder(LaunchFolder {
+            cwd: "/project/wells".into(),
+            teams: vec![team("wells-second", "wells"), team("wells-first", "wells")],
+        });
+
+        let join = launcher.request(&registry).unwrap();
+        assert_eq!(
+            join.destination,
+            LaunchDestination::ExistingTeam("wells-first".into())
+        );
+        assert_eq!(join.command, ["claude"]);
+
+        launcher.destination = Destination::NewTeam;
+        let create = launcher.request(&registry).unwrap();
+        assert_eq!(
+            create.destination,
+            LaunchDestination::NewTeam("wells 2".into())
+        );
+        launcher.team_name = "wells".into();
+        assert!(launcher.request(&registry).is_err());
+    }
+
+    #[test]
+    fn launcher_preserves_custom_command_arguments_and_standalone_session_name() {
+        let mut launcher = Launcher::default();
+        launcher.apply_folder(LaunchFolder {
+            cwd: "/project/wells".into(),
+            teams: Vec::new(),
+        });
+        launcher.destination = Destination::Standalone;
+        launcher.name = " local terminal ".into();
+        launcher.agent = None;
+
+        let registry = AgentRegistry::builtin();
+        assert!(launcher.request(&registry).is_err());
+        launcher.command = "/bin/echo 'hello world'".into();
+        let request = launcher.request(&registry).unwrap();
+        assert_eq!(request.destination, LaunchDestination::Standalone);
+        assert_eq!(request.name.as_deref(), Some("local terminal"));
+        assert_eq!(request.command, ["/bin/echo", "hello world"]);
+        assert_eq!(request.agent_kind, None);
+    }
+
+    #[test]
+    fn add_teammate_requires_a_choice_when_the_requested_team_is_absent() {
+        let mut launcher = Launcher {
+            preferred_team: Some("missing-team".into()),
+            require_preferred_team: true,
+            ..Launcher::default()
+        };
+        launcher.apply_folder(LaunchFolder {
+            cwd: "/project/wells".into(),
+            teams: vec![team("another-team", "Wells")],
+        });
+        assert_eq!(launcher.destination, Destination::Select);
+        assert!(launcher.request(&AgentRegistry::builtin()).is_err());
+    }
+}

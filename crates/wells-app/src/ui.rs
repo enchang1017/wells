@@ -12,6 +12,7 @@ use gpui::{
     MouseUpEvent, Pixels, ScrollEvent, ScrollHandle, SharedString, Task, Window, WindowControlArea,
     div, font, point, prelude::*, px, rgb, rgba,
 };
+use wells_core::activity::{NativeActivity, read_activity};
 use wells_core::{RuntimePaths, now_epoch_ms};
 use wells_protocol::{
     AgentState, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, SessionId, SessionInfo, TeamRole,
@@ -19,12 +20,12 @@ use wells_protocol::{
 
 use crate::backend::{AppBackend, BackendCommand, BackendEvent};
 use crate::layout::{
-    ClosePaneOutcome, DEFAULT_SPLIT_RATIO, NavDirection, PaneId, SessionFilter, SplitAxis,
-    SplitNode, WorkspaceLayout,
+    ClosePaneOutcome, DEFAULT_SPLIT_RATIO, NavDirection, PaneId, SplitAxis, SplitNode,
+    WorkspaceLayout,
 };
 use crate::state::{
-    AgentVisual, AppState, HistoryTab, InspectorViewModel, NeedsYouItem, SidebarMemberRow,
-    format_wait_duration, note_live_pane,
+    AgentVisual, AppState, HistoryTab, InspectorViewModel, NeedsYouItem, format_wait_duration,
+    note_live_pane,
 };
 use crate::terminal::{
     DEFAULT_BG_RGB, DEFAULT_FG_RGB, ENV_WELLS_FONT_FAMILY, SELECTION_BG_RGB, SelectionMode,
@@ -34,25 +35,46 @@ use crate::terminal::{
     pixel_to_cell, select_terminal_fonts,
 };
 
-// Zed / Herdr inspired macOS Dark Slate palette.
+mod brand;
+mod launcher;
+mod team_model;
+mod team_workspace;
+
+use launcher::Launcher;
+use team_model::Surface;
+use team_workspace::{Palette, button};
+
+// Cold slate team workspace palette.
 const COLOR_BG_BASE: u32 = DEFAULT_BG_RGB; // #0D1117
-const COLOR_BG_SIDEBAR: u32 = 0x121720;
-const COLOR_BG_ELEVATED: u32 = 0x161D2A;
+const COLOR_BG_SIDEBAR: u32 = 0x0C1520;
+const COLOR_BG_ELEVATED: u32 = 0x101B29;
 const COLOR_BG_CARD_HOVER: u32 = 0x1B2433;
-const COLOR_BG_CARD_ACTIVE: u32 = 0x1D2A3D;
+const COLOR_BG_CARD_ACTIVE: u32 = 0x143043;
 const COLOR_BG_INPUT: u32 = 0x0F1520;
 const COLOR_BORDER: u32 = 0x212836;
 const COLOR_BORDER_SUBTLE: u32 = 0x1B2230;
 
-const COLOR_ACCENT_SKY: u32 = 0x38BDF8;
+const COLOR_ACCENT_SKY: u32 = 0x66D6FF;
 const COLOR_ACCENT_AMBER: u32 = 0xF59E0B;
 const COLOR_ACCENT_RED: u32 = 0xF87171;
 const COLOR_ACCENT_EMERALD: u32 = 0x34D399;
 const COLOR_ACCENT_GOLD: u32 = 0xFBBF24;
 
 const COLOR_TEXT_PRIMARY: u32 = DEFAULT_FG_RGB; // #E6EDF3
-const COLOR_TEXT_SECONDARY: u32 = 0x8B949E;
+const COLOR_TEXT_SECONDARY: u32 = 0x98AABC;
 const COLOR_TEXT_MUTED: u32 = 0x6E7681;
+
+pub(super) fn workspace_overlay(id: &'static str) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x05080ECC))
+        .occlude()
+}
 
 /// Width of the dockable right-side Agent Inspector panel.
 const INSPECTOR_WIDTH: f32 = 320.0;
@@ -62,6 +84,7 @@ const SPLIT_DIVIDER_PX: f32 = 4.0;
 
 /// Polling cadence for draining [`AppBackend`] updates into GPUI (120 FPS responsive batching).
 const BACKEND_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Per-pane runtime terminal state owned by [`WellsAppView`], keyed dynamically by [`PaneId`].
 struct PaneRuntime {
@@ -95,9 +118,7 @@ struct ActiveSplitDrag {
     axis: SplitAxis,
 }
 
-/// Root GPUI desktop view connecting Workspace Tabs, Team Filter chips, Needs You Banner,
-/// Team Hierarchy sidebar, recursive split-tree terminal panes, dockable Agent Inspector panel,
-/// and History Revive drawer to [`AppBackend`].
+/// Root GPUI desktop view connecting the team workspace and terminal panes to the backend.
 pub struct WellsAppView {
     state: AppState,
     backend: AppBackend,
@@ -113,7 +134,14 @@ pub struct WellsAppView {
     terminal_char_width: f32,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
+    surface: Surface,
+    folded_teams: HashSet<String>,
+    palette: Palette,
+    skill_open: bool,
+    launcher: Launcher,
+    native_activity: HashMap<String, Vec<NativeActivity>>,
     _poll_task: Task<()>,
+    _activity_task: Task<()>,
 }
 
 impl WellsAppView {
@@ -131,7 +159,9 @@ impl WellsAppView {
             None => (WorkspaceLayout::default(), false),
         };
         let state = AppState::new(layout);
+        let activity_paths = paths.clone();
         let backend = AppBackend::start(paths);
+        backend.send(BackendCommand::RefreshHistory);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -168,6 +198,54 @@ impl WellsAppView {
             }
         });
 
+        let activity_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ACTIVITY_POLL_INTERVAL).await;
+                let Ok(owners) = this.update(cx, |view, _| {
+                    view.state
+                        .sessions
+                        .iter()
+                        .filter(|session| {
+                            view.state.daemon_connected && !session.process.is_exited()
+                        })
+                        .map(|session| session.id.as_str().to_owned())
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                let paths = activity_paths.clone();
+                let activity = cx
+                    .background_executor()
+                    .spawn(async move {
+                        owners
+                            .into_iter()
+                            .filter_map(|id| {
+                                let activities = read_activity(&paths, &id).unwrap_or_default();
+                                (!activities.is_empty()).then_some((id, activities))
+                            })
+                            .collect::<HashMap<_, _>>()
+                    })
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        let activity = if view.state.daemon_connected {
+                            activity
+                        } else {
+                            HashMap::new()
+                        };
+                        let changed = view.native_activity != activity;
+                        view.native_activity = activity;
+                        if changed || !view.surface.is_terminal() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let mut panes = HashMap::new();
         for pane_id in state.layout.all_pane_ids() {
             panes.insert(pane_id, PaneRuntime::default());
@@ -188,7 +266,14 @@ impl WellsAppView {
             terminal_char_width,
             last_inspected_id: None,
             focus_handle,
+            surface: Surface::Terminal,
+            folded_teams: HashSet::new(),
+            palette: Palette::default(),
+            skill_open: false,
+            launcher: Launcher::default(),
+            native_activity: HashMap::new(),
             _poll_task: poll_task,
+            _activity_task: activity_task,
         }
     }
 
@@ -284,6 +369,7 @@ impl WellsAppView {
     }
 
     fn focus_session_in_workspace(&mut self, session_id: String) {
+        self.show_terminal();
         if let Some(existing_pane) = self.state.layout.find_pane_by_session(&session_id) {
             self.state.layout.focus_pane(existing_pane);
             self.save_layout();
@@ -292,7 +378,14 @@ impl WellsAppView {
             return;
         }
         let focused = self.state.layout.focused_pane_id();
-        self.assign_and_attach(focused, session_id);
+        let pane_id = if self.state.layout.active_session_id().is_none()
+            && !self.spawning_panes.contains(&focused)
+        {
+            focused
+        } else {
+            self.state.layout.new_tab(None).1
+        };
+        self.assign_and_attach(pane_id, session_id);
     }
 
     fn sync_pane_attachments(&mut self) {
@@ -374,8 +467,7 @@ impl WellsAppView {
     }
 
     fn split_focused_pane(&mut self, axis: SplitAxis) {
-        self.state.clear_text_focus();
-        self.state.new_session.close();
+        self.show_terminal();
         self.state.history.close();
 
         let cwd = self.state.focused_session_cwd();
@@ -412,8 +504,7 @@ impl WellsAppView {
     }
 
     fn open_new_tab(&mut self) {
-        self.state.clear_text_focus();
-        self.state.new_session.close();
+        self.show_terminal();
         self.state.history.close();
 
         let cwd = self.state.focused_session_cwd();
@@ -499,7 +590,13 @@ impl WellsAppView {
     }
 
     fn select_workspace_tab(&mut self, index: usize) {
+        if index < self.state.layout.tabs.len() {
+            self.show_terminal();
+        }
         if self.state.layout.select_tab(index) {
+            if let Some(id) = self.selected_team_id().map(str::to_owned) {
+                self.folded_teams.remove(&id);
+            }
             self.dragging_split = None;
             self.state.clear_text_focus();
             self.save_layout();
@@ -535,6 +632,7 @@ impl WellsAppView {
                         self.state.status_banner =
                             Some("Disconnected — reconnecting to wells daemon...".to_owned());
                         self.state.live_panes.clear();
+                        self.native_activity.clear();
                         self.spawning_panes.clear();
                         for rt in self.panes.values_mut() {
                             rt.pending_attach = None;
@@ -589,7 +687,11 @@ impl WellsAppView {
                     }
                 }
                 BackendEvent::PaneSpawned { pane_id, session } => {
+                    self.launcher_spawned(pane_id);
                     self.spawning_panes.remove(&pane_id);
+                    if let Some(id) = &session.meta.team_id {
+                        self.folded_teams.remove(id);
+                    }
                     let sid = session.id.as_str().to_owned();
                     let label = session
                         .name
@@ -608,11 +710,15 @@ impl WellsAppView {
                     self.state.status_banner = Some(format!("Spawned {label}"));
                 }
                 BackendEvent::PaneSpawnFailed { pane_id, message } => {
+                    self.launcher_spawn_failed(pane_id, &message);
                     self.spawning_panes.remove(&pane_id);
                     self.state.status_banner = Some(message);
                 }
                 BackendEvent::HistoryLoaded { sessions, teams } => {
                     self.state.history.apply_loaded(sessions, teams);
+                }
+                BackendEvent::LaunchFolderInspected { request_id, result } => {
+                    self.apply_launcher_folder(request_id, result);
                 }
                 BackendEvent::InspectorLoaded(data) => {
                     self.state.inspector_cache = Some(data);
@@ -721,28 +827,12 @@ impl WellsAppView {
             self.state.history.close();
         } else {
             self.state.clear_text_focus();
-            self.state.new_session.close();
+            self.skill_open = false;
+            self.palette.open = false;
             self.state.history.open_drawer();
             self.state.history.loading = true;
             self.backend.send(BackendCommand::RefreshHistory);
         }
-    }
-
-    fn submit_new_session(&mut self) {
-        let (name, command) = self.state.new_session.to_spawn_args();
-        self.state.new_session.close();
-        let pane_id = self.state.layout.focused_pane_id();
-        let (cols, rows) = self
-            .panes
-            .get(&pane_id)
-            .map(|rt| rt.measured)
-            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
-        self.backend.send(BackendCommand::Spawn {
-            name,
-            command,
-            cols,
-            rows,
-        });
     }
 
     fn accept_snapshot(
@@ -868,6 +958,9 @@ impl WellsAppView {
         event: &ScrollEvent,
         cx: &mut Context<Self>,
     ) {
+        let expected = self.state.layout.session_for_pane(pane_id);
+        let can_send = expected.is_some()
+            && self.state.live_panes.get(&pane_id).map(String::as_str) == expected;
         let Some(rt) = self.panes.get_mut(&pane_id) else {
             return;
         };
@@ -880,7 +973,7 @@ impl WellsAppView {
             .y
             .as_f32();
 
-        if rt.grid.wants_pty_wheel() {
+        if can_send && rt.grid.wants_pty_wheel() {
             if (dy > 0.0 && rt.wheel_accum_y < 0.0) || (dy < 0.0 && rt.wheel_accum_y > 0.0) {
                 rt.wheel_accum_y = 0.0;
             }
@@ -1170,8 +1263,30 @@ impl WellsAppView {
         let ctrl = ks.modifiers.control;
         let alt = ks.modifiers.alt;
 
+        if self.handle_launcher_key(event, cx) {
+            return;
+        }
+        if cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("p") {
+            self.toggle_palette();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.palette.open {
+            self.handle_palette_key(event, cx);
+            return;
+        }
+        if self.skill_open {
+            if key == "escape" || (cmd && key == "w") {
+                self.skill_open = false;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         // Directional split-pane focus navigation: `⌘⌥←/→/↑/↓`.
-        if cmd && alt && !ctrl && !shift {
+        if self.surface.is_terminal() && cmd && alt && !ctrl && !shift {
             let dir = match key.to_ascii_lowercase().as_str() {
                 "left" => Some(NavDirection::Left),
                 "right" => Some(NavDirection::Right),
@@ -1189,14 +1304,12 @@ impl WellsAppView {
         // macOS Command shortcuts.
         if cmd && !ctrl && !alt {
             match key.to_ascii_lowercase().as_str() {
-                "n" if !shift => {
-                    self.state.clear_text_focus();
-                    self.state.history.close();
-                    self.state.new_session.open_fresh();
+                "n" | "o" if !shift => {
+                    self.open_launcher(None);
                     cx.notify();
                     return;
                 }
-                "d" => {
+                "d" if self.surface.is_terminal() => {
                     let axis = if shift {
                         SplitAxis::Vertical
                     } else {
@@ -1212,7 +1325,11 @@ impl WellsAppView {
                     return;
                 }
                 "w" => {
-                    if shift {
+                    if self.state.history.open {
+                        self.state.history.close();
+                    } else if !self.surface.is_terminal() {
+                        self.show_terminal();
+                    } else if shift {
                         self.kill_and_close_focused_pane(window);
                     } else {
                         self.close_focused_pane(window);
@@ -1220,12 +1337,12 @@ impl WellsAppView {
                     cx.notify();
                     return;
                 }
-                "[" if !shift => {
+                "[" if !shift && self.surface.is_terminal() => {
                     self.cycle_pane_focus(-1);
                     cx.notify();
                     return;
                 }
-                "]" if !shift => {
+                "]" if !shift && self.surface.is_terminal() => {
                     self.cycle_pane_focus(1);
                     cx.notify();
                     return;
@@ -1239,7 +1356,7 @@ impl WellsAppView {
                     }
                     return;
                 }
-                "i" if !shift => {
+                "i" if !shift && self.surface.is_terminal() => {
                     self.toggle_inspector();
                     cx.notify();
                     return;
@@ -1257,7 +1374,7 @@ impl WellsAppView {
                     cx.notify();
                     return;
                 }
-                "c" if !shift => {
+                "c" if !shift && self.surface.is_terminal() && !self.state.history.open => {
                     let pane_id = self.state.layout.focused_pane_id();
                     if self.copy_pane_selection(pane_id, cx) {
                         cx.notify();
@@ -1265,7 +1382,7 @@ impl WellsAppView {
                     return;
                 }
                 "a" if !shift => {
-                    if !self.state.new_session.open
+                    if self.surface.is_terminal()
                         && !self.state.history.open
                         && !self.state.banner_reply_focused
                         && !self.state.quick_reply_focused
@@ -1280,16 +1397,17 @@ impl WellsAppView {
                 "v" if !shift => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let single_line = text.replace(['\r', '\n'], " ");
-                        if self.state.new_session.open {
-                            self.state.new_session.push_str(&single_line);
-                        } else if self.state.history.open && self.state.history.search_focused {
-                            self.state.history.push_str(&single_line);
+                        if self.state.history.open {
+                            if self.state.history.search_focused {
+                                self.state.history.push_str(&single_line);
+                            }
                         } else if self.state.banner_reply_focused {
                             self.state.banner_reply_draft.push_str(&single_line);
                         } else if self.state.quick_reply_focused {
                             self.state.quick_reply.push_str(&single_line);
-                        } else {
-                            let pane_id = self.state.layout.focused_pane_id();
+                        } else if let Some(pane_id) =
+                            terminal_input_target(&self.state, &self.surface)
+                        {
                             if let Some(rt) = self.panes.get_mut(&pane_id) {
                                 rt.selection = None;
                             }
@@ -1308,7 +1426,7 @@ impl WellsAppView {
                     return;
                 }
                 _ => {
-                    if !shift {
+                    if !shift && self.surface.is_terminal() {
                         if key_char == Some("[") {
                             self.cycle_pane_focus(-1);
                             cx.notify();
@@ -1320,29 +1438,6 @@ impl WellsAppView {
                     return;
                 }
             }
-        }
-
-        // `+ New Session` modal input handling.
-        if self.state.new_session.open {
-            match key.to_ascii_lowercase().as_str() {
-                "escape" => self.state.new_session.close(),
-                "tab" => self.state.new_session.toggle_focus(),
-                "enter" | "return" => self.submit_new_session(),
-                "backspace" => self.state.new_session.backspace(),
-                "space" => self.state.new_session.push_str(" "),
-                _ => {
-                    if !ctrl
-                        && !cmd
-                        && let Some(ch) = key_char
-                        && !ch.is_empty()
-                        && !ch.chars().all(char::is_control)
-                    {
-                        self.state.new_session.push_str(ch);
-                    }
-                }
-            }
-            cx.notify();
-            return;
         }
 
         // History & Revive drawer input handling.
@@ -1369,6 +1464,14 @@ impl WellsAppView {
                 }
             }
             cx.notify();
+            return;
+        }
+
+        if !self.surface.is_terminal() {
+            if key == "escape" {
+                self.show_terminal();
+                cx.notify();
+            }
             return;
         }
 
@@ -1440,8 +1543,9 @@ impl WellsAppView {
         }
 
         // Forward raw terminal keystrokes to the focused attached pane.
-        if let Some(bytes) = encode_keystroke(key, key_char, ctrl, alt, cmd) {
-            let pane_id = self.state.layout.focused_pane_id();
+        if let Some(pane_id) = terminal_input_target(&self.state, &self.surface)
+            && let Some(bytes) = encode_keystroke(key, key_char, ctrl, alt, cmd)
+        {
             let cleared_sel = self
                 .panes
                 .get_mut(&pane_id)
@@ -1456,296 +1560,9 @@ impl WellsAppView {
         }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let counts = self.state.attention_counts();
-        let connected = self.state.daemon_connected;
-        let inspector_open = self.state.layout.inspector_open;
-        let history_open = self.state.history.open;
-
-        div()
-            .id("wells-titlebar")
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |event, window, _cx| {
-                if event.click_count == 2 {
-                    window.titlebar_double_click();
-                }
-            })
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(44.0))
-            .pl(px(80.0))
-            .pr_3()
-            .bg(rgb(COLOR_BG_ELEVATED))
-            .border_b_1()
-            .border_color(rgb(COLOR_BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
-                            .child("wells"),
-                    )
-                    .child(status_counter_pill(
-                        format!("! {} Needs You", counts.blocked),
-                        if counts.blocked > 0 {
-                            COLOR_ACCENT_AMBER
-                        } else {
-                            COLOR_TEXT_MUTED
-                        },
-                        if counts.blocked > 0 {
-                            rgba(0xF59E0B22)
-                        } else {
-                            rgba(0x21283666)
-                        },
-                    ))
-                    .when(counts.error > 0, |row| {
-                        row.child(status_counter_pill(
-                            format!("x {} Error", counts.error),
-                            COLOR_ACCENT_RED,
-                            rgba(0xF8717122),
-                        ))
-                    })
-                    .child(status_counter_pill(
-                        format!("● {} Working", counts.working),
-                        if counts.working > 0 {
-                            COLOR_ACCENT_SKY
-                        } else {
-                            COLOR_TEXT_MUTED
-                        },
-                        if counts.working > 0 {
-                            rgba(0x38BDF81F)
-                        } else {
-                            rgba(0x21283666)
-                        },
-                    ))
-                    .child(status_counter_pill(
-                        format!("✓ {} Done", counts.done),
-                        if counts.done > 0 {
-                            COLOR_ACCENT_EMERALD
-                        } else {
-                            COLOR_TEXT_MUTED
-                        },
-                        if counts.done > 0 {
-                            rgba(0x34D3991F)
-                        } else {
-                            rgba(0x21283666)
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    // Native terminal split actions: Split Right (`⌘D`) and Split Down (`⇧⌘D`).
-                    .child(
-                        div()
-                            .id("toolbar-split-h-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(COLOR_BORDER))
-                            .bg(rgb(COLOR_BG_INPUT))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.focus_handle.focus(window, cx);
-                                view.split_focused_pane(SplitAxis::Horizontal);
-                                cx.notify();
-                            }))
-                            .child("Split ⌘D"),
-                    )
-                    .child(
-                        div()
-                            .id("toolbar-split-v-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(COLOR_BORDER))
-                            .bg(rgb(COLOR_BG_INPUT))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.focus_handle.focus(window, cx);
-                                view.split_focused_pane(SplitAxis::Vertical);
-                                cx.notify();
-                            }))
-                            .child("Split ↓ ⇧⌘D"),
-                    )
-                    // Inspector panel toggle button.
-                    .child(
-                        div()
-                            .id("toolbar-inspector-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if inspector_open {
-                                rgb(COLOR_ACCENT_SKY)
-                            } else {
-                                rgb(COLOR_BORDER)
-                            })
-                            .bg(if inspector_open {
-                                rgba(0x38BDF824)
-                            } else {
-                                rgb(COLOR_BG_INPUT)
-                            })
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if inspector_open {
-                                rgb(COLOR_ACCENT_SKY)
-                            } else {
-                                rgb(COLOR_TEXT_SECONDARY)
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.focus_handle.focus(window, cx);
-                                view.toggle_inspector();
-                                cx.notify();
-                            }))
-                            .child("Inspector ⌘I"),
-                    )
-                    // History & Revive drawer toggle button.
-                    .child(
-                        div()
-                            .id("toolbar-history-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if history_open {
-                                rgb(COLOR_ACCENT_AMBER)
-                            } else {
-                                rgb(COLOR_BORDER)
-                            })
-                            .bg(if history_open {
-                                rgba(0xF59E0B24)
-                            } else {
-                                rgb(COLOR_BG_INPUT)
-                            })
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if history_open {
-                                rgb(COLOR_ACCENT_AMBER)
-                            } else {
-                                rgb(COLOR_TEXT_SECONDARY)
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.focus_handle.focus(window, cx);
-                                view.toggle_history_drawer();
-                                cx.notify();
-                            }))
-                            .child("History ⌘H"),
-                    )
-                    .child(
-                        div()
-                            .id("toolbar-new-btn")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(COLOR_ACCENT_SKY))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_BG_BASE))
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.focus_handle.focus(window, cx);
-                                view.state.clear_text_focus();
-                                view.state.history.close();
-                                view.state.new_session.open_fresh();
-                                cx.notify();
-                            }))
-                            .child("+ New ⌘N"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded_full()
-                            .bg(if connected {
-                                rgba(0x34D3991A)
-                            } else {
-                                rgba(0xF59E0B1A)
-                            })
-                            .border_1()
-                            .border_color(if connected {
-                                rgba(0x34D39944)
-                            } else {
-                                rgba(0xF59E0B44)
-                            })
-                            .text_xs()
-                            .text_color(if connected {
-                                rgb(COLOR_ACCENT_EMERALD)
-                            } else {
-                                rgb(COLOR_ACCENT_AMBER)
-                            })
-                            .child(if connected {
-                                "● Live"
-                            } else {
-                                "○ Reconnecting"
-                            }),
-                    ),
-            )
-    }
-
     fn render_workspace_tabs_bar(&self, cx: &mut Context<Self>) -> Div {
         let active_tab_idx = self.state.layout.active_tab;
         let tab_count = self.state.layout.tabs.len();
-        let team_tabs = self.state.team_tabs();
-        let active_team_tab = self.state.layout.active_team_tab.as_deref();
-        let show_team_chips = team_tabs.len() > 1;
-
         let workspace_tabs: Vec<gpui::Stateful<Div>> = self
             .state
             .layout
@@ -1753,7 +1570,7 @@ impl WellsAppView {
             .iter()
             .enumerate()
             .map(|(idx, tab)| {
-                let selected = idx == active_tab_idx;
+                let selected = idx == active_tab_idx && self.surface.is_terminal();
                 let pane_ids = tab.pane_ids();
                 let pane_count = pane_ids.len();
 
@@ -1894,144 +1711,67 @@ impl WellsAppView {
 
         div()
             .flex()
-            .flex_row()
             .items_center()
-            .justify_between()
-            .gap_2()
-            .h(px(34.0))
-            .px_3()
+            .gap_1()
+            .h(px(43.0))
+            .flex_none()
+            .px_2()
             .bg(rgb(COLOR_BG_SIDEBAR))
             .border_b_1()
             .border_color(rgb(COLOR_BORDER))
             .child(
                 div()
+                    .id("terminal-tabs")
                     .flex()
-                    .flex_row()
                     .items_center()
                     .gap_1()
                     .min_w(px(0.0))
                     .flex_1()
-                    .overflow_hidden()
-                    .children(workspace_tabs)
-                    .child(
-                        div()
-                            .id("ws-tab-new-btn")
-                            .flex_none()
-                            .px_2()
-                            .py(px(3.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(COLOR_BORDER_SUBTLE))
-                            .bg(rgb(COLOR_BG_INPUT))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                    .text_color(rgb(COLOR_ACCENT_SKY))
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                view.open_new_tab();
-                                cx.notify();
-                            }))
-                            .child("+"),
-                    ),
+                    .overflow_x_scroll()
+                    .children(workspace_tabs),
             )
-            .when(show_team_chips, |bar| {
-                bar.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_none()
-                        .pl_2()
-                        .border_l_1()
-                        .border_color(rgb(COLOR_BORDER))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_TEXT_MUTED))
-                                .pr_1()
-                                .child("TEAM"),
-                        )
-                        .children(team_tabs.into_iter().map(|tab| {
-                            let selected = tab.team_id.as_deref() == active_team_tab;
-                            let tab_key =
-                                tab.team_id.clone().unwrap_or_else(|| "__all__".to_owned());
-                            let next_tab_value = tab.team_id.clone();
-
-                            div()
-                                .id(ElementId::Name(SharedString::from(format!(
-                                    "team-tab-{tab_key}"
-                                ))))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if selected {
-                                    rgb(COLOR_ACCENT_SKY)
-                                } else if tab.needs_you_count > 0 {
-                                    rgba(0xF59E0B55)
-                                } else {
-                                    rgb(COLOR_BORDER_SUBTLE)
-                                })
-                                .bg(if selected {
-                                    rgb(COLOR_BG_CARD_ACTIVE)
-                                } else {
-                                    rgb(COLOR_BG_ELEVATED)
-                                })
-                                .text_xs()
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if selected {
-                                    rgb(COLOR_ACCENT_SKY)
-                                } else {
-                                    rgb(COLOR_TEXT_SECONDARY)
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.focus_handle.focus(window, cx);
-                                    view.state
-                                        .layout
-                                        .set_active_team_tab(next_tab_value.clone());
-                                    view.save_layout();
-                                    cx.notify();
-                                }))
-                                .when(tab.needs_you_count > 0, |pill| {
-                                    pill.child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(rgb(COLOR_ACCENT_AMBER)),
-                                    )
-                                })
-                                .child(tab.label)
-                                .child(
-                                    div()
-                                        .px(px(4.0))
-                                        .rounded_sm()
-                                        .bg(rgb(COLOR_BG_INPUT))
-                                        .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_MUTED))
-                                        .child(format!(
-                                            "{}/{}",
-                                            tab.running_count, tab.total_count
-                                        )),
-                                )
-                        })),
+            .child(
+                button("ws-tab-new-btn", "+").on_click(cx.listener(|view, _, window, cx| {
+                    view.focus_handle.focus(window, cx);
+                    view.open_new_tab();
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .id("terminal-titlebar-drag")
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        }
+                    })
+                    .size(px(24.0))
+                    .flex_none(),
+            )
+            .when(self.surface.is_terminal(), |row| {
+                row.child(button("split-right", "Split Right").on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.split_focused_pane(SplitAxis::Horizontal);
+                        cx.notify();
+                    },
+                )))
+                .child(button("split-down", "Split Down").on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.split_focused_pane(SplitAxis::Vertical);
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    button("terminal-inspector", "Inspector").on_click(cx.listener(
+                        |view, _, window, cx| {
+                            view.focus_handle.focus(window, cx);
+                            view.toggle_inspector();
+                            cx.notify();
+                        },
+                    )),
                 )
             })
     }
@@ -2310,409 +2050,6 @@ impl WellsAppView {
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let active_filter = self.state.layout.filter;
-        let sections = self.state.sidebar_sections();
-        let active_session_id = self.state.layout.active_session_id().map(str::to_owned);
-        let active_tab_panes: Vec<(usize, Option<String>)> = self
-            .state
-            .layout
-            .pane_ids()
-            .into_iter()
-            .enumerate()
-            .map(|(idx, pid)| {
-                (
-                    idx,
-                    self.state.layout.session_for_pane(pid).map(str::to_owned),
-                )
-            })
-            .collect();
-
-        let filter_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .p_2()
-            .border_b_1()
-            .border_color(rgb(COLOR_BORDER_SUBTLE))
-            .children(SessionFilter::ALL.into_iter().map(|filter| {
-                let selected = filter == active_filter;
-                div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "filter-{}",
-                        filter.label()
-                    ))))
-                    .flex_1()
-                    .py_1()
-                    .rounded_sm()
-                    .text_center()
-                    .text_xs()
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .bg(if selected {
-                        rgb(COLOR_BG_CARD_ACTIVE)
-                    } else {
-                        rgb(COLOR_BG_SIDEBAR)
-                    })
-                    .text_color(if selected {
-                        rgb(COLOR_ACCENT_SKY)
-                    } else {
-                        rgb(COLOR_TEXT_SECONDARY)
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.state.layout.filter = filter;
-                        view.save_layout();
-                        cx.notify();
-                    }))
-                    .child(filter.label())
-            }));
-
-        let is_empty = sections.is_empty();
-        let section_blocks: Vec<Div> = sections
-            .into_iter()
-            .map(|section| {
-                let is_team = section.team_id.is_some();
-                let header = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_1()
-                    .pt_1()
-                    .pb(px(2.0))
-                    .child(
-                        div().flex().flex_row().items_center().gap_1().child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if is_team {
-                                    rgb(COLOR_TEXT_PRIMARY)
-                                } else {
-                                    rgb(COLOR_TEXT_SECONDARY)
-                                })
-                                .child(if is_team {
-                                    format!("TEAM · {}", section.title)
-                                } else {
-                                    "SOLO SESSIONS".to_owned()
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .when(section.needs_you_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(rgba(0xF59E0B22))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(COLOR_ACCENT_AMBER))
-                                        .child(format!("! {}", section.needs_you_count)),
-                                )
-                            })
-                            .child(div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
-                                format!("{}/{}", section.running_count, section.rows.len()),
-                            )),
-                    );
-
-                let cards: Vec<Div> = section
-                    .rows
-                    .into_iter()
-                    .filter_map(|row| {
-                        let session = self.state.session_by_id(&row.session_id)?;
-                        let is_active =
-                            active_session_id.as_deref() == Some(row.session_id.as_str());
-                        let bound_badge = active_tab_panes.iter().find_map(|(idx, sid)| {
-                            (sid.as_deref() == Some(row.session_id.as_str()))
-                                .then(|| format!("P{}", idx + 1))
-                        });
-                        Some(self.render_sidebar_member_row(
-                            session,
-                            &row,
-                            is_active,
-                            bound_badge,
-                            cx,
-                        ))
-                    })
-                    .collect();
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(header)
-                    .children(cards)
-            })
-            .collect();
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(self.state.layout.sidebar_width))
-            .h_full()
-            .bg(rgb(COLOR_BG_SIDEBAR))
-            .border_r_1()
-            .border_color(rgb(COLOR_BORDER))
-            .child(filter_row)
-            .child(
-                div()
-                    .id("sidebar-session-list")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(is_empty, |list| {
-                        list.child(
-                            div()
-                                .p_4()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(COLOR_BORDER_SUBTLE))
-                                .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
-                                .child("No matching sessions.\nPress ⌘N to launch a shell or coding agent, or ⌘H for History."),
-                        )
-                    })
-                    .children(section_blocks),
-            )
-    }
-
-    fn render_sidebar_member_row(
-        &self,
-        session: &SessionInfo,
-        row: &SidebarMemberRow,
-        is_active: bool,
-        bound_badge: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let indent_px = (row.depth.min(3) as f32) * 14.0;
-        let card = self.render_session_card(session, row.is_lead, is_active, bound_badge, cx);
-
-        if row.depth == 0 {
-            div().flex().flex_col().child(card)
-        } else {
-            div()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .pl(px(indent_px))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(2.0))
-                        .mr_1()
-                        .my_1()
-                        .rounded_full()
-                        .bg(rgb(COLOR_BORDER)),
-                )
-                .child(div().flex_1().min_w(px(0.0)).child(card))
-        }
-    }
-
-    fn render_session_card(
-        &self,
-        session: &SessionInfo,
-        is_lead: bool,
-        is_active: bool,
-        bound_badge: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let id = session.id.as_str().to_owned();
-        let click_id = id.clone();
-        let action_id = id.clone();
-        let exited = session.process.is_exited();
-        let (state_label, state_color) = session_state_badge(session);
-        let agent = self.state.agent_visual_for(session);
-        let title = session
-            .name
-            .clone()
-            .unwrap_or_else(|| short_session_id(&id));
-        let cmd_preview = if session.command.is_empty() {
-            "$SHELL".to_owned()
-        } else {
-            session.command.join(" ")
-        };
-        let message = session
-            .status
-            .attention
-            .as_ref()
-            .and_then(|a| a.reason.clone())
-            .or_else(|| session.status.message.clone())
-            .unwrap_or_default();
-
-        div()
-            .id(ElementId::Name(SharedString::from(format!("card-{id}"))))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(if is_active {
-                rgb(COLOR_ACCENT_SKY)
-            } else if !exited && session.status.state == AgentState::Blocked {
-                rgba(0xF59E0B77)
-            } else {
-                rgb(COLOR_BORDER_SUBTLE)
-            })
-            .bg(if is_active {
-                rgb(COLOR_BG_CARD_ACTIVE)
-            } else {
-                rgb(COLOR_BG_ELEVATED)
-            })
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.focus_handle.focus(window, cx);
-                view.state.clear_text_focus();
-                let focused = view.state.layout.focused_pane_id();
-                view.assign_and_attach(focused, click_id.clone());
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .bg(rgb(state_color)),
-                            )
-                            .child(render_agent_badge(&agent))
-                            .child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .flex_none()
-                            .when(is_lead, |row| row.child(render_lead_badge()))
-                            .when_some(bound_badge, |row, badge| {
-                                row.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(rgba(0x38BDF824))
-                                        .text_xs()
-                                        .text_color(rgb(COLOR_ACCENT_SKY))
-                                        .child(badge),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(state_color))
-                            .child(state_label),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!(
-                                "card-act-{id}"
-                            ))))
-                            .px_2()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(COLOR_BORDER))
-                            .bg(rgb(COLOR_BG_INPUT))
-                            .text_xs()
-                            .text_color(if exited {
-                                rgb(COLOR_TEXT_SECONDARY)
-                            } else {
-                                rgb(COLOR_ACCENT_RED)
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                            .on_click(cx.listener(move |view, _, _window, cx| {
-                                cx.stop_propagation();
-                                if exited {
-                                    view.backend.send(BackendCommand::Remove {
-                                        target: action_id.clone(),
-                                        force: false,
-                                    });
-                                } else {
-                                    view.backend.send(BackendCommand::Kill {
-                                        target: action_id.clone(),
-                                    });
-                                }
-                                cx.notify();
-                            }))
-                            .child(if exited { "Rm" } else { "Kill" }),
-                    ),
-            )
-            .when(!message.is_empty(), |card| {
-                card.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(message),
-                )
-            })
-            .child(
-                self.apply_mono_font(div())
-                    .text_xs()
-                    .text_color(rgb(COLOR_TEXT_MUTED))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(cmd_preview),
-            )
-    }
-
     fn render_terminal_pane(
         &self,
         pane_id: PaneId,
@@ -2723,7 +2060,9 @@ impl WellsAppView {
         let is_focused = self.state.layout.focused_pane_id() == pane_id
             && !self.state.quick_reply_focused
             && !self.state.banner_reply_focused
-            && !self.state.new_session.open
+            && !self.launcher.open
+            && !self.palette.open
+            && !self.skill_open
             && !self.state.history.open;
         let bound_id = self.state.layout.session_for_pane(pane_id);
         let session = bound_id.and_then(|id| self.state.session_by_id(id));
@@ -4397,214 +3736,6 @@ impl WellsAppView {
                 )
             })
     }
-
-    fn render_new_session_modal(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let draft = &self.state.new_session;
-        let name_focused = !draft.focus_command;
-        let cmd_focused = draft.focus_command;
-
-        let name_display = if draft.name.is_empty() {
-            if name_focused {
-                "▏ Optional name (e.g. reviewer)".to_owned()
-            } else {
-                "Optional name (e.g. reviewer)".to_owned()
-            }
-        } else if name_focused {
-            format!("{}▏", draft.name)
-        } else {
-            draft.name.clone()
-        };
-
-        let cmd_display = if draft.command.is_empty() {
-            if cmd_focused {
-                "▏ Command (blank defaults to $SHELL)".to_owned()
-            } else {
-                "Command (blank defaults to $SHELL)".to_owned()
-            }
-        } else if cmd_focused {
-            format!("{}▏", draft.command)
-        } else {
-            draft.command.clone()
-        };
-
-        div()
-            .id("new-session-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x05080ECC))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|view, _, _window, cx| {
-                view.state.new_session.close();
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("new-session-dialog")
-                    .w(px(460.0))
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(COLOR_BG_ELEVATED))
-                    .border_1()
-                    .border_color(rgb(COLOR_BORDER))
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
-                                    .child("New Session"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_MUTED))
-                                    .child("Tab switch · Enter spawn · Esc close"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                    .child("Session Name (optional)"),
-                            )
-                            .child(
-                                self.apply_mono_font(div())
-                                    .id("modal-name-input")
-                                    .h(px(34.0))
-                                    .px_3()
-                                    .rounded_md()
-                                    .bg(rgb(COLOR_BG_INPUT))
-                                    .border_1()
-                                    .border_color(if name_focused {
-                                        rgb(COLOR_ACCENT_SKY)
-                                    } else {
-                                        rgb(COLOR_BORDER)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(if draft.name.is_empty() {
-                                        rgb(COLOR_TEXT_MUTED)
-                                    } else {
-                                        rgb(COLOR_TEXT_PRIMARY)
-                                    })
-                                    .cursor_text()
-                                    .on_click(cx.listener(|view, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        view.state.new_session.focus_command = false;
-                                        cx.notify();
-                                    }))
-                                    .child(name_display),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                    .child("Command"),
-                            )
-                            .child(
-                                self.apply_mono_font(div())
-                                    .id("modal-cmd-input")
-                                    .h(px(34.0))
-                                    .px_3()
-                                    .rounded_md()
-                                    .bg(rgb(COLOR_BG_INPUT))
-                                    .border_1()
-                                    .border_color(if cmd_focused {
-                                        rgb(COLOR_ACCENT_SKY)
-                                    } else {
-                                        rgb(COLOR_BORDER)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(if draft.command.is_empty() {
-                                        rgb(COLOR_TEXT_MUTED)
-                                    } else {
-                                        rgb(COLOR_TEXT_PRIMARY)
-                                    })
-                                    .cursor_text()
-                                    .on_click(cx.listener(|view, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        view.state.new_session.focus_command = true;
-                                        cx.notify();
-                                    }))
-                                    .child(cmd_display),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("modal-cancel-btn")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(COLOR_BG_INPUT))
-                                    .border_1()
-                                    .border_color(rgb(COLOR_BORDER))
-                                    .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|view, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        view.state.new_session.close();
-                                        cx.notify();
-                                    }))
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id("modal-spawn-btn")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(COLOR_ACCENT_SKY))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_BG_BASE))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|view, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        view.submit_new_session();
-                                        cx.notify();
-                                    }))
-                                    .child("Spawn Session"),
-                            ),
-                    ),
-            )
-    }
 }
 
 impl Focusable for WellsAppView {
@@ -4618,63 +3749,93 @@ impl Render for WellsAppView {
         self.ensure_pane_runtimes();
         self.split_bounds.borrow_mut().clear();
 
-        let needs_you_queue = self.state.needs_you_queue();
-        let active_needs_you = if needs_you_queue.is_empty() {
-            None
+        let teams = team_model::teams(&self.state, &self.native_activity);
+        let terminal_visible = self.surface.is_terminal();
+        let terminal_or_team = if terminal_visible {
+            let needs_you = self.state.needs_you_queue();
+            let active_needs_you = needs_you.get(
+                self.state
+                    .banner_selected_index
+                    .min(needs_you.len().saturating_sub(1)),
+            );
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .when_some(active_needs_you, |body, item| {
+                    body.child(self.render_needs_you_banner(item.clone(), needs_you.len(), cx))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(self.render_workspace_panes(cx))
+                                .child(self.render_quick_reply_bar(cx)),
+                        )
+                        .when(self.state.layout.inspector_open, |row| {
+                            row.child(self.render_inspector_panel(cx))
+                        }),
+                )
         } else {
-            let idx = self
-                .state
-                .banner_selected_index
-                .min(needs_you_queue.len() - 1);
-            Some((needs_you_queue[idx].clone(), needs_you_queue.len()))
+            self.render_team_surface(&teams, cx)
         };
-        let inspector_open = self.state.layout.inspector_open;
 
         div()
             .id("wells-app-root")
             .relative()
             .size_full()
             .flex()
-            .flex_col()
             .bg(rgb(COLOR_BG_BASE))
             .text_color(rgb(COLOR_TEXT_PRIMARY))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
-            .child(self.render_toolbar(cx))
-            .child(self.render_workspace_tabs_bar(cx))
-            .when_some(active_needs_you, |root, (item, total)| {
-                root.child(self.render_needs_you_banner(item, total, cx))
-            })
+            .child(self.render_team_sidebar(&teams, cx))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .min_h(px(0.0))
                     .flex()
-                    .flex_row()
-                    .child(self.render_sidebar(cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(self.render_workspace_panes(cx))
-                            .child(self.render_quick_reply_bar(cx)),
-                    )
-                    .when(inspector_open, |row| {
-                        row.child(self.render_inspector_panel(cx))
+                    .flex_col()
+                    .child(self.render_workspace_tabs_bar(cx))
+                    .child(terminal_or_team)
+                    .when(!terminal_visible, |body| {
+                        body.child(self.render_workspace_status())
                     }),
             )
             .when(self.state.history.open, |root| {
                 root.child(self.render_history_drawer(cx))
             })
-            .when(self.state.new_session.open, |root| {
-                root.child(self.render_new_session_modal(cx))
+            .when(self.palette.open, |root| {
+                root.child(
+                    workspace_overlay("palette-overlay").child(self.render_palette(&teams, cx)),
+                )
+            })
+            .when(self.skill_open, |root| {
+                root.child(workspace_overlay("skill-overlay").child(self.render_skill_guide(cx)))
+            })
+            .when(self.launcher.open, |root| {
+                root.child(self.render_launcher(cx))
             })
     }
+}
+
+fn terminal_input_target(state: &AppState, surface: &Surface) -> Option<PaneId> {
+    let pane_id = state.layout.focused_pane_id();
+    let expected = state.layout.session_for_pane(pane_id)?;
+    (surface.is_terminal() && state.live_panes.get(&pane_id).map(String::as_str) == Some(expected))
+        .then_some(pane_id)
 }
 
 fn render_agent_badge(agent: &AgentVisual) -> Div {
@@ -4709,18 +3870,6 @@ fn render_lead_badge() -> Div {
         .child("★ LEAD")
 }
 
-fn status_counter_pill(label: String, fg: u32, bg: gpui::Rgba) -> Div {
-    div()
-        .px_2()
-        .py_1()
-        .rounded_full()
-        .bg(bg)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(fg))
-        .child(label)
-}
-
 fn session_state_badge(session: &SessionInfo) -> (&'static str, u32) {
     if session.process.is_exited() {
         return ("Exited", COLOR_TEXT_MUTED);
@@ -4748,7 +3897,30 @@ pub(crate) fn is_scrolled_to_bottom(offset_y: f32, max_y: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_scrolled_to_bottom;
+    use super::{AppState, Surface, is_scrolled_to_bottom, terminal_input_target};
+
+    #[test]
+    fn terminal_input_requires_visible_and_current_live_pane() {
+        let mut state = AppState::default();
+        let pane = state.layout.focused_pane_id();
+        state
+            .layout
+            .assign_session_to_pane(pane, Some("session".to_owned()));
+        state.live_panes.insert(pane, "older-session".to_owned());
+        assert_eq!(terminal_input_target(&state, &Surface::Terminal), None);
+
+        state.live_panes.insert(pane, "session".to_owned());
+        assert_eq!(
+            terminal_input_target(&state, &Surface::Terminal),
+            Some(pane)
+        );
+        for surface in [
+            Surface::Dashboard("team".into()),
+            Surface::Workflow("team".into()),
+        ] {
+            assert_eq!(terminal_input_target(&state, &surface), None);
+        }
+    }
 
     #[test]
     fn is_scrolled_to_bottom_respects_gpui_negative_offset_convention() {

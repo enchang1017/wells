@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc as std_mpsc;
@@ -14,10 +15,10 @@ use tokio::task::JoinHandle;
 use wells_core::{
     AgentRegistry, AttachEvent, AttachWriter, CoreError, DaemonClient, ReviveTeamOverride,
     RuntimePaths, SessionRecord, TeamRecord, TeamStore, build_revive_spawn_params,
-    git_status_short, read_json, record_path, resolve_record, scan_records,
+    git_status_short, read_json, record_path, resolve_record, scan_records, team_record_path,
 };
 use wells_protocol::{
-    DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, EventsNotification, EventsSubscribeParams,
+    AgentKind, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, EventsNotification, EventsSubscribeParams,
     SessionAttachParams, SessionId, SessionInfo, SessionKillParams, SessionListParams,
     SessionQuickReplyParams, SessionReadParams, SessionRemoveParams, SessionSendParams,
     SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
@@ -42,6 +43,34 @@ const REATTACH_BUDGET: u8 = 3;
 
 /// Maximum number of audit timeline entries sent to the Inspector UI.
 const MAX_INSPECTOR_TIMELINE: usize = 30;
+
+/// Team membership selected in the folder launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchDestination {
+    /// Launch a session without team membership.
+    Standalone,
+    /// Create a team with this name and launch its lead.
+    NewTeam(String),
+    /// Join a team by its exact persisted ID.
+    ExistingTeam(String),
+}
+
+/// A launcher request targeting an explicit working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderLaunch {
+    pub cwd: String,
+    pub destination: LaunchDestination,
+    pub name: Option<String>,
+    pub command: Vec<String>,
+    pub agent_kind: Option<AgentKind>,
+}
+
+/// Canonical folder and active teams that use that directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchFolder {
+    pub cwd: String,
+    pub teams: Vec<TeamRecord>,
+}
 
 /// Commands sent from the GPUI main thread (or tests) to [`AppBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +102,19 @@ pub enum BackendCommand {
         /// Initial width in columns. `0` falls back to stored pane size or [`DEFAULT_COLS`].
         cols: u16,
         /// Initial height in rows. `0` falls back to stored pane size or [`DEFAULT_ROWS`].
+        rows: u16,
+    },
+    /// Validate a typed folder and find active teams using it.
+    InspectLaunchFolder {
+        request_id: u64,
+        cwd: String,
+        preferred_team: Option<String>,
+    },
+    /// Start a folder session and attach its pane.
+    LaunchIntoPane {
+        pane_id: PaneId,
+        request: FolderLaunch,
+        cols: u16,
         rows: u16,
     },
     /// Send text (with trailing Enter) to `target` via `session.send`.
@@ -179,6 +221,11 @@ pub enum BackendEvent {
     },
     /// Off-UI-thread Inspector details (git summary & audit timeline) for one session.
     InspectorLoaded(InspectorData),
+    /// Result of off-thread folder validation and team discovery.
+    LaunchFolderInspected {
+        request_id: u64,
+        result: Result<LaunchFolder, String>,
+    },
     /// A session spawned via [`BackendCommand::SpawnIntoPane`] is ready and being attached.
     PaneSpawned {
         /// Target pane identifier that owns the newly spawned session.
@@ -928,6 +975,20 @@ async fn dispatch_command(
             spawn_refresh_inspector(config.paths.clone(), session_id, cwd, event_tx.clone());
             Dispatch::Done
         }
+        BackendCommand::InspectLaunchFolder {
+            request_id,
+            cwd,
+            preferred_team,
+        } => {
+            inspect_launch_folder(
+                config.paths.clone(),
+                event_tx.clone(),
+                request_id,
+                cwd,
+                preferred_team,
+            );
+            Dispatch::Done
+        }
         BackendCommand::Refresh => rpc_or_retry(
             BackendCommand::Refresh,
             with_shutdown(
@@ -983,14 +1044,18 @@ async fn dispatch_command(
                 "Spawn failed",
             )
         }
-        BackendCommand::SpawnIntoPane {
+        ref spawn_command @ (BackendCommand::SpawnIntoPane {
             pane_id,
-            name,
-            command,
-            cwd,
             cols,
             rows,
-        } => {
+            ..
+        }
+        | BackendCommand::LaunchIntoPane {
+            pane_id,
+            cols,
+            rows,
+            ..
+        }) => {
             let (stored_cols, stored_rows) = pane_sizes
                 .get(&pane_id)
                 .copied()
@@ -998,53 +1063,99 @@ async fn dispatch_command(
             let cols = if cols == 0 { stored_cols } else { cols };
             let rows = if rows == 0 { stored_rows } else { rows };
             pane_sizes.insert(pane_id, (cols, rows));
-            let retry = BackendCommand::SpawnIntoPane {
-                pane_id,
-                name: name.clone(),
-                command: command.clone(),
-                cwd: cwd.clone(),
-                cols,
-                rows,
-            };
-            let effective_cwd = cwd
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(spawn_cwd_string);
-            let spawned = match with_shutdown(
-                shutdown_rx,
-                conn.rpc_client.session_spawn(&SessionSpawnParams {
-                    name,
-                    command,
-                    cwd: effective_cwd,
-                    env: BTreeMap::new(),
-                    cols: Some(cols),
-                    rows: Some(rows),
-                    ..Default::default()
-                }),
-            )
-            .await
-            {
-                Err(()) => return Dispatch::Shutdown,
-                Ok(Ok(res)) => res.session,
-                Ok(Err(err)) if is_connection_broken(&err) => {
-                    return Dispatch::Disconnected(Some(retry));
+            let (mut params, pending_team, retry) = match spawn_command {
+                BackendCommand::SpawnIntoPane {
+                    name, command, cwd, ..
+                } => {
+                    let effective_cwd = cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(spawn_cwd_string);
+                    (
+                        SessionSpawnParams {
+                            name: name.clone(),
+                            command: command.clone(),
+                            cwd: effective_cwd,
+                            ..Default::default()
+                        },
+                        None,
+                        Some(BackendCommand::SpawnIntoPane {
+                            pane_id,
+                            name: name.clone(),
+                            command: command.clone(),
+                            cwd: cwd.clone(),
+                            cols,
+                            rows,
+                        }),
+                    )
                 }
-                Ok(Err(err)) => {
-                    let _ = event_tx.send(BackendEvent::PaneSpawnFailed {
-                        pane_id,
-                        message: format!("Spawn failed: {err}"),
-                    });
+                BackendCommand::LaunchIntoPane { request, .. } => {
+                    match prepare_folder_launch(config, request.clone()) {
+                        Ok((params, team)) => (params, team, None),
+                        Err(message) => {
+                            pane_spawn_failed(event_tx, pane_id, message);
+                            return Dispatch::Done;
+                        }
+                    }
+                }
+                _ => unreachable!("only pane spawn commands match this arm"),
+            };
+            params.cols = Some(cols);
+            params.rows = Some(rows);
+
+            // Let a submitted launcher request finish if the view closes, so a successful
+            // spawn can still be recorded in TeamStore.
+            let result = if retry.is_some() {
+                let Ok(result) =
+                    with_shutdown(shutdown_rx, conn.rpc_client.session_spawn(&params)).await
+                else {
+                    return Dispatch::Shutdown;
+                };
+                result
+            } else {
+                conn.rpc_client.session_spawn(&params).await
+            };
+            let spawned = match result {
+                Ok(res) => res.session,
+                Err(err) if is_connection_broken(&err) => {
+                    if retry.is_none() {
+                        pane_spawn_failed(
+                            event_tx,
+                            pane_id,
+                            format!(
+                                "Launch result unavailable: {err}. Check for the session before trying again."
+                            ),
+                        );
+                    }
+                    return Dispatch::Disconnected(retry);
+                }
+                Err(err) => {
+                    if let CoreError::RpcError(_) = err
+                        && let Some(team) = pending_team
+                    {
+                        team.remove_empty_new_team();
+                    }
+                    pane_spawn_failed(event_tx, pane_id, format!("Spawn failed: {err}"));
                     return Dispatch::Done;
                 }
             };
 
+            let team_update = pending_team.map(|team| team.add_member(spawned.id.clone()));
             let target = spawned.id.as_str().to_owned();
             let _ = event_tx.send(BackendEvent::PaneSpawned {
                 pane_id,
                 session: Box::new(spawned),
             });
+            if let Some(update) = team_update {
+                if let Err(err) = update {
+                    let _ = event_tx.send(BackendEvent::Banner(format!(
+                        "Session {target} started, but team membership could not be saved: {err}"
+                    )));
+                }
+                spawn_refresh_history(config.paths.clone(), event_tx.clone());
+            }
             desired_panes.insert(pane_id, target.clone());
             reattach_budget.insert(pane_id, REATTACH_BUDGET);
 
@@ -1649,6 +1760,191 @@ async fn handle_revive_team(
     Dispatch::Done
 }
 
+struct PendingTeam {
+    store: TeamStore,
+    record: TeamRecord,
+    is_new: bool,
+}
+
+impl PendingTeam {
+    fn add_member(self, session_id: SessionId) -> Result<TeamRecord, CoreError> {
+        self.store
+            .add_member(&self.record.team_id, session_id, self.is_new)
+    }
+
+    fn remove_empty_new_team(self) {
+        let team_id = &self.record.team_id;
+        if self.is_new
+            && let Ok(Some(record)) = self.store.load(team_id)
+            && record.member_session_ids.is_empty()
+            && let Ok(path) = team_record_path(self.store.state_dir(), team_id)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn canonical_launch_dir(cwd: &str) -> Result<String, String> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return Err("Choose a working folder.".into());
+    }
+    let path = if cwd == "~" || cwd.starts_with("~/") {
+        let home = std::env::var_os("HOME").ok_or("Cannot expand ~ without a home folder.")?;
+        PathBuf::from(home).join(cwd.strip_prefix("~/").unwrap_or(""))
+    } else {
+        PathBuf::from(cwd)
+    };
+    if !path.is_absolute() {
+        return Err("Enter an absolute folder path.".into());
+    }
+    let resolved = path
+        .canonicalize()
+        .map_err(|err| format!("Cannot open {}: {err}", path.display()))?;
+    if !resolved.is_dir() {
+        return Err(format!("{} is a file. Choose a folder.", path.display()));
+    }
+    resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "The working folder path must be valid UTF-8.".into())
+}
+
+fn inspect_launch_folder(
+    paths: RuntimePaths,
+    event_tx: std_mpsc::Sender<BackendEvent>,
+    request_id: u64,
+    cwd: String,
+    preferred_team: Option<String>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = find_launch_folder(&paths, &cwd, preferred_team.as_deref());
+        let _ = event_tx.send(BackendEvent::LaunchFolderInspected { request_id, result });
+    });
+}
+
+fn find_launch_folder(
+    paths: &RuntimePaths,
+    cwd: &str,
+    preferred_team: Option<&str>,
+) -> Result<LaunchFolder, String> {
+    let store = TeamStore::open(paths).map_err(|err| format!("Cannot open teams: {err}"))?;
+    let preferred = preferred_team
+        .map(|id| store.load(id))
+        .transpose()
+        .map_err(|err| format!("Cannot load team: {err}"))?
+        .flatten()
+        .filter(|team| !team.is_archived());
+    let cwd = canonical_launch_dir(preferred.as_ref().map_or(cwd, |team| team.cwd.as_str()))?;
+    let teams = store
+        .list_teams(false)
+        .map_err(|err| format!("Cannot load teams: {err}"))?
+        .into_iter()
+        .filter(|team| canonical_launch_dir(&team.cwd).is_ok_and(|team_cwd| team_cwd == cwd))
+        .collect();
+    Ok(LaunchFolder { cwd, teams })
+}
+
+fn prepare_folder_launch(
+    config: &AppBackendConfig,
+    request: FolderLaunch,
+) -> Result<(SessionSpawnParams, Option<PendingTeam>), String> {
+    let cwd = canonical_launch_dir(&request.cwd)?;
+    let mut params = SessionSpawnParams {
+        cwd: Some(cwd.clone()),
+        name: request.name,
+        command: request.command,
+        agent_kind: request.agent_kind,
+        ..Default::default()
+    };
+    let launcher_path = config.daemon_env.get("PATH").map(String::as_str);
+    resolve_adapter_executable(&mut params, &cwd, launcher_path)?;
+    if request.destination == LaunchDestination::Standalone {
+        return Ok((params, None));
+    }
+
+    let store = TeamStore::open(&config.paths).map_err(|err| err.to_string())?;
+    let (record, is_new) = match request.destination {
+        LaunchDestination::NewTeam(name) => (
+            store
+                .create_team(&name, &cwd, None, None)
+                .map_err(|err| err.to_string())?,
+            true,
+        ),
+        LaunchDestination::ExistingTeam(id) => {
+            let team = store
+                .load(&id)
+                .map_err(|err| err.to_string())?
+                .filter(|team| !team.is_archived())
+                .ok_or_else(|| format!("Team {id} is unavailable."))?;
+            if canonical_launch_dir(&team.cwd)? != cwd {
+                return Err(format!("Team {} now uses a different folder.", team.name));
+            }
+            (team, false)
+        }
+        LaunchDestination::Standalone => unreachable!("standalone launch was already prepared"),
+    };
+    params.team_id = Some(record.team_id.clone());
+    params.team_name = Some(record.name.clone());
+    params.role = Some(if is_new {
+        TeamRole::Lead
+    } else {
+        TeamRole::Worker
+    });
+    params.parent_session_id = record.lead_session_id.clone();
+    Ok((
+        params,
+        Some(PendingTeam {
+            store,
+            record,
+            is_new,
+        }),
+    ))
+}
+
+fn resolve_adapter_executable(
+    params: &mut SessionSpawnParams,
+    cwd: &str,
+    launcher_path: Option<&str>,
+) -> Result<(), String> {
+    let Some(kind) = params.agent_kind.as_ref() else {
+        return Ok(());
+    };
+    let Some(binary) = params.command.first_mut() else {
+        return Ok(());
+    };
+    if kind == &AgentKind::Shell || Path::new(binary).file_name() != Some(binary.as_str().as_ref())
+    {
+        return Ok(());
+    }
+
+    // Use the user's login PATH even when the daemon was started earlier by another client.
+    if let Some(path) = launcher_path
+        && let Some(executable) = std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(binary.as_str()))
+            .find(|candidate| {
+                candidate
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+            .and_then(|candidate| candidate.into_os_string().into_string().ok())
+    {
+        *binary = executable;
+        params.env.insert("PATH".into(), path.to_owned());
+    } else if Path::new(cwd).join(binary.as_str()).exists() {
+        // portable-pty checks cwd before PATH for relative executables.
+        return Err(format!(
+            "{binary} was not found on the login PATH. Use Custom Command to launch an executable from this folder."
+        ));
+    }
+    Ok(())
+}
+
+fn pane_spawn_failed(event_tx: &std_mpsc::Sender<BackendEvent>, pane_id: PaneId, message: String) {
+    let _ = event_tx.send(BackendEvent::PaneSpawnFailed { pane_id, message });
+}
+
 fn spawn_refresh_history(paths: RuntimePaths, event_tx: std_mpsc::Sender<BackendEvent>) {
     tokio::spawn(async move {
         let loaded = tokio::task::spawn_blocking(move || {
@@ -2074,6 +2370,12 @@ async fn wait_offline(
                     Some(BackendCommand::RefreshInspector { session_id, cwd }) => {
                         spawn_refresh_inspector(paths.clone(), session_id, cwd, event_tx.clone());
                     }
+                    Some(BackendCommand::InspectLaunchFolder { request_id, cwd, preferred_team }) => {
+                        inspect_launch_folder(paths.clone(), event_tx.clone(), request_id, cwd, preferred_team);
+                    }
+                    Some(BackendCommand::LaunchIntoPane { pane_id, .. }) => {
+                        pane_spawn_failed(event_tx, pane_id, "Wells is offline. Try again when the daemon connects.".into());
+                    }
                     Some(cmd) => accept_offline(cmd, desired_panes, pane_sizes, queued),
                 }
             }
@@ -2114,6 +2416,8 @@ fn accept_offline(
         | BackendCommand::Remove { .. } => queued.push_back(cmd),
         BackendCommand::RefreshHistory
         | BackendCommand::RefreshInspector { .. }
+        | BackendCommand::InspectLaunchFolder { .. }
+        | BackendCommand::LaunchIntoPane { .. }
         | BackendCommand::SendRawInput { .. }
         | BackendCommand::Resize { .. }
         | BackendCommand::Shutdown => {}
