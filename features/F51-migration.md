@@ -1,7 +1,7 @@
 # F51 — Herdr 遷移與替代驗收
 
 - **Status**: `pending`
-- **Dependencies**: F30, F36, F42, F44, F46, F49, F50
+- **Dependencies**: F30, F36, F42, F44, F46, F49, F50, F55, F57, F58, F59
 
 ## Definition of Done
 

@@ -221,7 +221,9 @@ open /Applications/Wells.app # Installed app
 open target/release/Wells.app
 ```
 
-Use **⌘N** to launch a session. Projects can have several teams in the same directory. Choose the existing team to add a teammate, or create a new team with its own lead. A session with no assigned team remains accessible.
+Use **⌘N** to launch a session. Projects can have several teams in the same directory. Choose the existing team to add a teammate, or create a new team with its own lead. To move a running standalone session into a team, select it, open **Inspector → Add to Team**, then choose a team in the same folder or create one. The running process, terminal and existing team leader are preserved. This requires a daemon with `session.adopt` support.
+
+Open **Agents** to see the oldest requests for input first, followed by the other agents grouped by team. Use Tab to switch between All Agents and Needs You, arrow keys to select and Enter to focus. Provider-native activity opens its owning terminal. The foreground indicator in a managed shell reflects recognized executable identity. It does not assign the session to a team or infer agent progress from terminal text.
 
 For Claude Code, inspect `wells hooks print claude` before opting in with `wells hooks install claude`. Install the updated preset again to add activity events to an older setup. The app can only show native collaborators reported by the provider. Their activity links back to the owning CLI. An independent Wells session has its own terminal. Installing the optional `wells` Skill is a separate step for agents that should orchestrate other CLIs.
 
@@ -257,7 +259,9 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `H` | Open History &amp; Revive modal (`Tab`: Sessions/Teams, `Enter`: Revive) |
 | | `n` / `K` / `d` / `R` / `?` / `q` | New session / Kill / Remove / Refresh / Help / Quit |
 | **`Wells.app` (GPUI)** | `⌘N` | Open session launcher |
-| | `⌘P` | Search all teams and sessions |
+| | `⌘P` | Go to waiting or recent work. Search by team, folder, tab or agent. Type Dashboard, Workflow or History to include those views. |
+| | `⌘⇧P` / `⌘/` / `>` in Go to | Find actions and their shortcuts |
+| | `⌘⇧A` / `⌘⇧U` | Toggle Agents / jump to the oldest Needs You request |
 | | `⌘D` / `⌘⇧D` | Split right / split down |
 | | `⌘T` / `⌘L` | New terminal tab / new Claude tab |
 | | `⌘1`–`⌘9` / `⌘⇧[` `⌘⇧]` / `Ctrl+Tab` `Ctrl+Shift+Tab` | Select / cycle tabs |
@@ -269,7 +273,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `⌥←` / `⌥→` / `⌥⌫` / `⌘←` / `⌘→` / `⌘⌫` | Move by word / delete word / line start / line end / clear line in terminal |
 | | `⌘R` / `⌘V` | Refresh sessions &amp; history / Paste to active input or terminal |
 
-The Herdr profile also defines space cycling (`⌘⌥[` / `⌘⌥]`), pane swaps (`⌘⌥⇧` plus an arrow), split zoom (`⌘⇧Enter`), layout cycling (`⌘⇧L`), space selection (`Ctrl+1`–`Ctrl+9`), tab rename (`F2`), space rename (`⇧F2`), help (`⌘/`), zoom controls (`⌘+`, `⌘-`, `⌘0`), and reopen closed tab (`⌘⌥T`). Wells.app does not currently expose those operations, so these chords remain unbound. Herdr's `⌘P`, `⌘⇧P`, `⌘⇧A`, and `⌘⇧U` are handled by their respective features.
+The Herdr profile also defines space cycling (`⌘⌥[` / `⌘⌥]`), pane swaps (`⌘⌥⇧` plus an arrow), split zoom (`⌘⇧Enter`), layout cycling (`⌘⇧L`), space selection (`Ctrl+1`–`Ctrl+9`), tab rename (`F2`), space rename (`⇧F2`), zoom controls (`⌘+`, `⌘-`, `⌘0`), and reopen closed tab (`⌘⌥T`). Wells.app does not currently expose those operations, so these chords remain unbound.
 
 ---
 

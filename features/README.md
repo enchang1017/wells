@@ -34,8 +34,8 @@
 | **F20** | `wells-app` (GPUI) Upgrade: Agent Icons, Team Tabs/Grid & History | Phase 4 (Agent-Native) | F16, F18 | `done` | [F20-gpui-agent-dashboard-and-history.md](./F20-gpui-agent-dashboard-and-history.md) |
 | **F21** | `wells-app` True Recursive Split Tree & Native Terminal Tabs | Phase 4 (Agent-Native) | F20 | `done` | [F21-recursive-split-tree-and-tabs.md](./F21-recursive-split-tree-and-tabs.md) |
 | **F22** | Native Team workspace | Phase 5 | F16, F17, F18, F21 | `done` | [F22-team-workspace.md](./F22-team-workspace.md) |
-| **F23** | Shell 內的前景 Agent 辨識 | Phase 6 | F22 | `in_progress` | [F23-foreground-agent.md](./F23-foreground-agent.md) |
-| **F24** | 既有 Session 建立或加入 Team | Phase 6 | F22 | `in_progress` | [F24-adopt-session.md](./F24-adopt-session.md) |
+| **F23** | Shell 內的前景 Agent 辨識 | Phase 6 | F22 | `done` | [F23-foreground-agent.md](./F23-foreground-agent.md) |
+| **F24** | 既有 Session 建立或加入 Team | Phase 6 | F22 | `done` | [F24-adopt-session.md](./F24-adopt-session.md) |
 | **F25** | V3 原生工作區視覺一致性 | Phase 6 | F22 | `in_progress` | [F25-v3-workspace.md](./F25-v3-workspace.md) |
 | **F26** | GUI 互動與視覺回歸測試 | Phase 6 | F22 | `in_progress` | [F26-gui-regression.md](./F26-gui-regression.md) |
 | **F27** | 專案空間與團隊分離 | Phase 7 | F23, F24, F25, F26 | `pending` | [F27-spaces.md](./F27-spaces.md) |
@@ -62,10 +62,15 @@
 | **F48** | 擴充面板與權限 | Phase 10 | F47 | `pending` | [F48-extensions.md](./F48-extensions.md) |
 | **F49** | 內建面板與通知收件匣 | Phase 10 | F48 | `pending` | [F49-panels.md](./F49-panels.md) |
 | **F50** | 安裝、更新及回退 | Phase 11 | F34, F39 | `pending` | [F50-distribution.md](./F50-distribution.md) |
-| **F51** | Herdr 遷移與替代驗收 | Phase 11 | F30, F36, F42, F44, F46, F49, F50 | `pending` | [F51-migration.md](./F51-migration.md) |
-| **F52** | 快速前往與指令面板 | Phase 6 | F22 | `in_progress` | [F52-quick-navigation.md](./F52-quick-navigation.md) |
-| **F53** | 跨 Team 的 Agents 與 Needs You 面板 | Phase 6 | F22 | `in_progress` | [F53-agents-panel.md](./F53-agents-panel.md) |
-| **F54** | Herdr macOS 基本快捷鍵與分頁生命週期 | Phase 6 | F22 | `in_progress` | [F54-mac-keymap.md](./F54-mac-keymap.md) |
+| **F51** | Herdr 遷移與替代驗收 | Phase 11 | F30, F36, F42, F44, F46, F49, F50, F55, F57, F58, F59 | `pending` | [F51-migration.md](./F51-migration.md) |
+| **F52** | 快速前往與指令面板 | Phase 6 | F22 | `done` | [F52-quick-navigation.md](./F52-quick-navigation.md) |
+| **F53** | 跨 Team 的 Agents 與 Needs You 面板 | Phase 6 | F22 | `done` | [F53-agents-panel.md](./F53-agents-panel.md) |
+| **F54** | Herdr macOS 基本快捷鍵與分頁生命週期 | Phase 6 | F22 | `done` | [F54-mac-keymap.md](./F54-mac-keymap.md) |
+| **F55** | 復原已關閉分頁與已停放工作 | Phase 11 | F28, F39, F54 | `pending` | [F55-restore-tabs.md](./F55-restore-tabs.md) |
+| **F56** | IDE 跳轉、變更檢視與審查流程 | Phase 11 | F41, F49 | `pending` | [F56-ide-git-review.md](./F56-ide-git-review.md) |
+| **F57** | 開發工具與本機環境面板 | Phase 11 | F48, F49 | `pending` | [F57-dev-tools.md](./F57-dev-tools.md) |
+| **F58** | 工作單與團隊開發流程 | Phase 11 | F36, F48, F56 | `pending` | [F58-issue-workflows.md](./F58-issue-workflows.md) |
+| **F59** | 供應商工作階段歷史與恢復 | Phase 11 | F39, F49 | `pending` | [F59-provider-history.md](./F59-provider-history.md) |
 
 ---
 
@@ -160,9 +165,25 @@ flowchart LR
     F46 --> F51
     F49 --> F51
     F50 --> F51
+    F55 --> F51
+    F57 --> F51
+    F58 --> F51
+    F59 --> F51
     F22 --> F52
     F22 --> F53
     F22 --> F54
+    F28 --> F55
+    F39 --> F55
+    F54 --> F55
+    F41 --> F56
+    F49 --> F56
+    F48 --> F57
+    F49 --> F57
+    F36 --> F58
+    F48 --> F58
+    F56 --> F58
+    F39 --> F59
+    F49 --> F59
 ```
 
 ## Herdr 替代範圍與順序
@@ -176,3 +197,5 @@ F52–F54 是依使用回饋追加的優先修復，與 F23–F26 並行。先�
 - F43–F46 擴充 F14，從遠端清單走到實際操作與檔案傳輸。
 - F47–F49 先確立版面和擴充權限，再交付可替換的面板。
 - F50–F51 驗證發行、遷移及回退。以 GUI、CLI、遠端與自動化工作流逐項比對，記錄不支援情況及重現步驟。
+
+F55–F59 補上本機 Herdr 設定使用的復原分頁、開發工具、工作單及歷史流程。這些是可選功能。F51 是最終驗收，功能編號不等於開工順序。
