@@ -45,6 +45,9 @@ jobs:
       - name: Rust static analysis (cargo clippy -D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run deterministic headless GPUI interaction regression
+        run: bash scripts/gui-visual.sh headless
+
       - name: Run unit tests (lib + bins)
         run: cargo test --workspace --lib --bins
 
