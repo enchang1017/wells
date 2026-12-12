@@ -30,10 +30,19 @@ enum PaletteMode {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum PaletteAction {
     NewSession,
+    NewTab,
+    NewClaudeTab,
     SplitRight,
     SplitDown,
     ToggleInspector,
     ToggleHistory,
+    ToggleAgents,
+    JumpToNeedsYou,
+    ToggleSidebar,
+    NextTab,
+    PreviousTab,
+    NextAgent,
+    PreviousAgent,
     Refresh,
 }
 
@@ -164,6 +173,15 @@ impl WellsAppView {
         self.recent_destinations.truncate(20);
     }
 
+    pub(super) fn jump_to_needs_you(&mut self) {
+        if let Some(item) = self.state.needs_you_queue().first() {
+            self.state.banner_selected_index = 0;
+            self.focus_session_in_workspace(item.session_id.clone());
+        } else {
+            self.state.status_banner = Some("No agents need your input".to_owned());
+        }
+    }
+
     pub(super) fn handle_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
@@ -251,6 +269,10 @@ impl WellsAppView {
                 self.palette.open = false;
                 match action {
                     PaletteAction::NewSession => self.open_launcher(None),
+                    PaletteAction::NewTab => self.open_new_tab(),
+                    PaletteAction::NewClaudeTab => {
+                        self.open_new_tab_command(vec!["claude".to_owned()])
+                    }
                     PaletteAction::SplitRight => {
                         self.show_terminal();
                         self.split_focused_pane(crate::layout::SplitAxis::Horizontal);
@@ -261,6 +283,17 @@ impl WellsAppView {
                     }
                     PaletteAction::ToggleInspector => self.toggle_inspector(),
                     PaletteAction::ToggleHistory => self.toggle_history_drawer(),
+                    PaletteAction::ToggleAgents => self.toggle_agents_panel(),
+                    PaletteAction::JumpToNeedsYou => {
+                        self.jump_to_needs_you();
+                    }
+                    PaletteAction::ToggleSidebar => {
+                        self.state.sidebar_visible = !self.state.sidebar_visible;
+                    }
+                    PaletteAction::NextTab => self.cycle_workspace_tab(1),
+                    PaletteAction::PreviousTab => self.cycle_workspace_tab(-1),
+                    PaletteAction::NextAgent => self.cycle_agent_focus(1),
+                    PaletteAction::PreviousAgent => self.cycle_agent_focus(-1),
                     PaletteAction::Refresh => {
                         self.backend.send(crate::backend::BackendCommand::Refresh);
                         self.backend
@@ -851,9 +884,9 @@ impl WellsAppView {
                 .child(
                     ellipsis(if self.palette.query.is_empty() {
                         if self.palette.mode == PaletteMode::Actions {
-                            "Search actions or type to filter".to_owned()
+                            "Search actions by name or shortcut".to_owned()
                         } else {
-                            "Search Team, folder, tab, or Agent".to_owned()
+                            "Search Team, folder, tab, or Agent · > Actions".to_owned()
                         }
                     } else {
                         format!("{}▏", self.palette.query)
@@ -884,9 +917,9 @@ impl WellsAppView {
                             .text_sm()
                             .text_color(rgb(COLOR_TEXT_SECONDARY))
                             .child(if self.palette.mode == PaletteMode::Actions {
-                                "No matching actions."
+                                "No actions match this search. Try a verb or shortcut."
                             } else {
-                                "No matching work. Try a Team, folder, tab, or Agent name."
+                                "No work matches this search. Try a Team, folder, tab, or Agent name."
                             }),
                     )
                 })
@@ -940,7 +973,7 @@ impl WellsAppView {
             div()
                 .text_xs()
                 .text_color(rgb(COLOR_TEXT_MUTED))
-                .child("↑ ↓ Navigate    ↵ Open    Esc Close    ⌘⇧P Actions    ⌘Y History"),
+                .child("↑ ↓ Navigate    ↵ Open    Esc Close    > / ⌘⇧P / ⌘/ Actions    ⌘Y History"),
         )
     }
 
@@ -1469,7 +1502,7 @@ fn view_is_explicit(destination: &Destination, dashboard: bool, workflow: bool) 
     }
 }
 
-fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String {
+pub(super) fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String {
     let base = if team.id == Some(team.name) {
         "Team"
     } else {
@@ -1510,6 +1543,18 @@ fn palette_actions(query: &str) -> Vec<PaletteResult> {
             "⌘N",
         ),
         (
+            PaletteAction::NewTab,
+            "New Tab",
+            "Open an empty terminal tab",
+            "⌘T",
+        ),
+        (
+            PaletteAction::NewClaudeTab,
+            "New Claude Tab",
+            "Open a terminal tab running Claude Code",
+            "⌘L",
+        ),
+        (
             PaletteAction::SplitRight,
             "Split Right",
             "Open a terminal beside the current pane",
@@ -1532,6 +1577,48 @@ fn palette_actions(query: &str) -> Vec<PaletteResult> {
             "Open History",
             "Search sessions and revive teams",
             "⌘Y",
+        ),
+        (
+            PaletteAction::ToggleAgents,
+            "Open Agents",
+            "Browse agents and Needs You",
+            "⌘⇧A",
+        ),
+        (
+            PaletteAction::JumpToNeedsYou,
+            "Jump to Oldest Needs You",
+            "Focus the agent waiting longest",
+            "⌘⇧U",
+        ),
+        (
+            PaletteAction::ToggleSidebar,
+            "Toggle Sidebar",
+            "Show or hide workspace navigation",
+            "⌘B",
+        ),
+        (
+            PaletteAction::NextTab,
+            "Next Tab",
+            "Focus the next workspace tab",
+            "⌘⇧]",
+        ),
+        (
+            PaletteAction::PreviousTab,
+            "Previous Tab",
+            "Focus the previous workspace tab",
+            "⌘⇧[",
+        ),
+        (
+            PaletteAction::NextAgent,
+            "Next Agent",
+            "Focus the next session",
+            "⌘]",
+        ),
+        (
+            PaletteAction::PreviousAgent,
+            "Previous Agent",
+            "Focus the previous session",
+            "⌘[",
         ),
         (
             PaletteAction::Refresh,
@@ -1867,6 +1954,20 @@ mod tests {
         let history = palette_actions("⌘Y");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].title, "Open History");
+        let all = palette_actions("");
+        for expected in [
+            "Open Agents",
+            "Jump to Oldest Needs You",
+            "New Tab",
+            "New Claude Tab",
+            "Toggle Sidebar",
+            "Next Tab",
+            "Previous Tab",
+            "Next Agent",
+            "Previous Agent",
+        ] {
+            assert!(all.iter().any(|action| action.title == expected));
+        }
     }
 
     #[test]

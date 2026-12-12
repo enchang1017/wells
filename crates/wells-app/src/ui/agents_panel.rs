@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use super::team_model::{self, Destination, Member, Surface, Team};
+use super::team_workspace::readable_team_label;
 use super::{
     COLOR_ACCENT_AMBER, COLOR_ACCENT_SKY, COLOR_BG_CARD_ACTIVE, COLOR_BG_CARD_HOVER,
     COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR, COLOR_BORDER, COLOR_BORDER_SUBTLE,
@@ -509,7 +510,7 @@ fn build_sections(
         }
         if !entries.is_empty() {
             sections.push(AgentSection {
-                title: team_display_name(team, teams),
+                title: readable_team_label(team, teams),
                 entries,
             });
         }
@@ -521,30 +522,9 @@ fn attention_team_title(item: &super::NeedsYouItem, teams: &[Team<'_>]) -> Strin
     item.team_id
         .as_deref()
         .and_then(|id| teams.iter().find(|team| team.id == Some(id)))
-        .map(|team| team_display_name(team, teams))
+        .map(|team| readable_team_label(team, teams))
         .or_else(|| item.team_name.clone())
         .unwrap_or_else(|| "Standalone".to_owned())
-}
-
-fn team_display_name(team: &Team<'_>, teams: &[Team<'_>]) -> String {
-    let same_name: Vec<_> = teams
-        .iter()
-        .filter(|candidate| candidate.name == team.name)
-        .collect();
-    if same_name.len() < 2 {
-        return team.name.to_owned();
-    }
-    let folder = team
-        .cwd
-        .and_then(|cwd| std::path::Path::new(cwd).file_name())
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("workspace");
-    let ordinal = same_name
-        .iter()
-        .position(|candidate| candidate.id == team.id)
-        .map_or(1, |index| index + 1);
-    format!("{} · {folder} · {ordinal}", team.name)
 }
 
 fn member_entry(
@@ -797,7 +777,7 @@ mod tests {
                 needs_attention: 0,
             },
         ];
-        assert_eq!(team_display_name(&teams[0], &teams), "Build · one · 1");
-        assert_eq!(team_display_name(&teams[1], &teams), "Build · two · 2");
+        assert_eq!(readable_team_label(&teams[0], &teams), "Build · one · 1");
+        assert_eq!(readable_team_label(&teams[1], &teams), "Build · two · 2");
     }
 }
