@@ -246,6 +246,127 @@ async fn auto_detect_agent_parent_inheritance_env_injection_and_ls_table() {
 }
 
 #[tokio::test]
+async fn foreground_agent_is_detected_in_managed_pty_and_clears_on_shell_return() {
+    let mut sandbox = TestSandbox::new().expect("sandbox");
+    sandbox.start_wells_daemon(wells_bin()).expect("daemon");
+    let fake_claude = sandbox.bin_dir().join("claude");
+    fs::copy(wells_bin(), &fake_claude).expect("copy wells CLI as a harmless long-running agent");
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).expect("chmod fake agent");
+    let spawned = sandbox
+        .command(wells_bin())
+        .args([
+            "run",
+            "--bg",
+            "--name",
+            "foreground-check",
+            "--json",
+            "--",
+            "/bin/zsh",
+            "-f",
+            "-i",
+        ])
+        .output()
+        .expect("spawn shell PTY");
+    assert!(
+        spawned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&spawned.stderr)
+    );
+    let json: Value = serde_json::from_slice(&spawned.stdout).expect("spawn JSON");
+    let pid = json["session"]["process"]["pid"].as_u64().expect("pid") as u32;
+    sandbox.track_pgid(pid);
+    let id = json["session"]["id"].as_str().unwrap().to_owned();
+
+    let prompt = wait_until(
+        Duration::from_secs(3),
+        Duration::from_millis(30),
+        "interactive zsh prompt",
+        || async {
+            let out = sandbox
+                .command(wells_bin())
+                .args(["read", &id, "--json"])
+                .output()
+                .ok()?;
+            let value: Value = serde_json::from_slice(&out.stdout).ok()?;
+            let content = value["content"].as_str()?;
+            content.contains('%').then_some(content.to_owned())
+        },
+    )
+    .await
+    .expect("zsh prompt emitted");
+    assert!(prompt.contains('%'));
+
+    let mut client = wells_core::DaemonClient::connect(sandbox.socket_path())
+        .await
+        .expect("RPC client");
+    client
+        .session_send(&wells_protocol::SessionSendParams {
+            target: id.clone(),
+            text: Some(format!("{} events", fake_claude.display())),
+            no_enter: true,
+            keys: vec!["enter".into()],
+        })
+        .await
+        .expect("launch foreground event stream in shell");
+    let running_result = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(30),
+        "foreground event-stream agent",
+        || async {
+            let out = sandbox
+                .command(wells_bin())
+                .args(["ls", "--json"])
+                .output()
+                .ok()?;
+            let value: Value = serde_json::from_slice(&out.stdout).ok()?;
+            let session = value["sessions"]
+                .as_array()?
+                .iter()
+                .find(|s| s["id"] == id)?;
+            (session["meta"]["foreground_agent"] == "claude").then_some(session.clone())
+        },
+    )
+    .await;
+    let running = running_result.expect("foreground group should resolve Claude");
+    assert_eq!(running["command"][0], "/bin/zsh");
+    assert_eq!(running["meta"]["agent_kind"], "shell");
+    client
+        .session_send(&wells_protocol::SessionSendParams {
+            target: id.clone(),
+            text: None,
+            no_enter: false,
+            keys: vec!["ctrl-c".into()],
+        })
+        .await
+        .expect("stop foreground event stream");
+    let returned = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(30),
+        "return to shell",
+        || async {
+            let out = sandbox
+                .command(wells_bin())
+                .args(["ls", "--json"])
+                .output()
+                .ok()?;
+            let value: Value = serde_json::from_slice(&out.stdout).ok()?;
+            let session = value["sessions"]
+                .as_array()?
+                .iter()
+                .find(|s| s["id"] == id)?;
+            session["meta"]
+                .get("foreground_agent")
+                .is_none()
+                .then_some(session.clone())
+        },
+    )
+    .await
+    .expect("foreground identity clears on shell return");
+    assert_eq!(returned["command"][0], "/bin/zsh");
+    assert_eq!(returned["meta"]["agent_kind"], "shell");
+}
+
+#[tokio::test]
 async fn report_bind_hash_osc_and_stdout_auto_capture_persist_across_daemon_stop() {
     let mut sandbox = TestSandbox::new().expect("create TestSandbox");
     sandbox

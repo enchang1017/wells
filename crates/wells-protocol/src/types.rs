@@ -482,6 +482,9 @@ pub struct SessionMeta {
     /// Optional git worktree path associated with an isolated worker session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// Transient identity observed from the managed PTY foreground process group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_agent: Option<AgentKind>,
 }
 
 /// Complete metadata snapshot of a managed session.
@@ -628,6 +631,7 @@ mod tests {
                 agent_session_hash: Some("sess_abc12345".into()),
                 task_summary: Some("Implement F15".into()),
                 worktree_path: Some("/tmp/project/.worktrees/f15".into()),
+                foreground_agent: Some(AgentKind::Claude),
             },
         };
 

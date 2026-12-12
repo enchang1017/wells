@@ -545,7 +545,8 @@ pub fn openrpc_schema() -> Value {
                         "parent_session_id": { "$ref": "#/components/schemas/SessionId" },
                         "agent_session_hash": { "type": "string" },
                         "task_summary": { "type": "string" },
-                        "worktree_path": { "type": "string" }
+                        "worktree_path": { "type": "string" },
+                        "foreground_agent": { "$ref": "#/components/schemas/AgentKind", "description": "Transient foreground identity; omitted when unknown and never persisted." }
                     }
                 },
                 "AgentState": {
