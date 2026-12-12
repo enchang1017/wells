@@ -208,6 +208,7 @@ impl WellsAppView {
                             .text_color(rgb(COLOR_TEXT_SECONDARY))
                             .child("Teams"),
                     )
+                    .child(self.render_agents_button(cx))
                     .child(
                         button("workspace-open-folder", "Open Folder").on_click(cx.listener(
                             |view, _, window, cx| {

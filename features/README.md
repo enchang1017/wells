@@ -63,6 +63,9 @@
 | **F49** | 內建面板與通知收件匣 | Phase 10 | F48 | `pending` | [F49-panels.md](./F49-panels.md) |
 | **F50** | 安裝、更新及回退 | Phase 11 | F34, F39 | `pending` | [F50-distribution.md](./F50-distribution.md) |
 | **F51** | Herdr 遷移與替代驗收 | Phase 11 | F30, F36, F42, F44, F46, F49, F50 | `pending` | [F51-migration.md](./F51-migration.md) |
+| **F52** | 快速前往與指令面板 | Phase 6 | F22 | `in_progress` | [F52-quick-navigation.md](./F52-quick-navigation.md) |
+| **F53** | 跨 Team 的 Agents 與 Needs You 面板 | Phase 6 | F22 | `in_progress` | [F53-agents-panel.md](./F53-agents-panel.md) |
+| **F54** | Herdr macOS 基本快捷鍵與分頁生命週期 | Phase 6 | F22 | `in_progress` | [F54-mac-keymap.md](./F54-mac-keymap.md) |
 
 ---
 
@@ -157,13 +160,16 @@ flowchart LR
     F46 --> F51
     F49 --> F51
     F50 --> F51
+    F22 --> F52
+    F22 --> F53
+    F22 --> F54
 ```
 
 ## Herdr 替代範圍與順序
 
 以 macOS 日常操作為範圍。比對本機 hc 0.1.23、herdr-app 0.1.21 的指令清單，以及 [Herdr Desktop](https://github.com/herdrdev/herdr-app/blob/master/README.md)、[Core](https://github.com/herdrdev/herdr-core/blob/master/README.md) 和 [桌面指令](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md)。這是規劃，不表示已達成相容。其他桌面作業系統、第三方手機客戶端及直接執行 Herdr 外掛不在這次 macOS 驗收範圍。
 
-先完成 F23–F26。後續按照依賴圖領取，優先順序如下。
+F52–F54 是依使用回饋追加的優先修復，與 F23–F26 並行。先完成這批修復。後續按照依賴圖領取，優先順序如下。
 
 - F27–F34 讓日常工作可以在 Wells 內完成。沿用 F21 的分割樹與 F22 的團隊，不用 Team 代替 Space。
 - F35–F42 在 F03–F07、F11、F15–F18 之上補足終端控制、恢復及 Agent 工作流。

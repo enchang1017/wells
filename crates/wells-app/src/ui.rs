@@ -35,11 +35,13 @@ use crate::terminal::{
     pixel_to_cell, select_terminal_fonts,
 };
 
+mod agents_panel;
 mod brand;
 mod launcher;
 mod team_model;
 mod team_workspace;
 
+use agents_panel::AgentsPanelState;
 use launcher::Launcher;
 use team_model::Surface;
 use team_workspace::{Palette, button};
@@ -137,6 +139,7 @@ pub struct WellsAppView {
     surface: Surface,
     folded_teams: HashSet<String>,
     palette: Palette,
+    agents_panel: AgentsPanelState,
     skill_open: bool,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
@@ -276,6 +279,7 @@ impl WellsAppView {
             surface: Surface::Terminal,
             folded_teams: HashSet::new(),
             palette: Palette::default(),
+            agents_panel: AgentsPanelState::default(),
             skill_open: false,
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
@@ -1271,6 +1275,27 @@ impl WellsAppView {
         let alt = ks.modifiers.alt;
 
         if self.handle_launcher_key(event, cx) {
+            return;
+        }
+        if self.agents_panel.open {
+            self.handle_agents_panel_key(event, cx);
+            return;
+        }
+        if cmd && shift && !ctrl && !alt && key.eq_ignore_ascii_case("a") {
+            self.toggle_agents_panel();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if cmd && shift && !ctrl && !alt && key.eq_ignore_ascii_case("u") {
+            if let Some(item) = self.state.needs_you_queue().first() {
+                self.state.banner_selected_index = 0;
+                self.focus_session_in_workspace(item.session_id.clone());
+            } else {
+                self.state.status_banner = Some("No agents need your input".to_owned());
+            }
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("p") {
@@ -3805,6 +3830,9 @@ impl Render for WellsAppView {
             })
             .when(self.skill_open, |root| {
                 root.child(workspace_overlay("skill-overlay").child(self.render_skill_guide(cx)))
+            })
+            .when(self.agents_panel.open, |root| {
+                root.child(self.render_agents_panel(&teams, cx))
             })
             .when(self.launcher.open, |root| {
                 root.child(self.render_launcher(cx))
