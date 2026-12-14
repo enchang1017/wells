@@ -1,0 +1,1191 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualContext, VisualTestContext, point, px, size,
+};
+use wells_core::{
+    DaemonClient, DaemonServer, MockNotifier, NotificationConfig, Notifier, RuntimePaths,
+    SessionRecord, ShutdownHandle, TEAM_RECORD_SCHEMA_VERSION, TeamRecord, pid_path_for_socket,
+};
+use wells_protocol::{
+    AgentKind, AgentState, AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, ProcessState,
+    SessionId, SessionInfo, SessionMeta, SessionSpawnParams, TeamRole,
+};
+use wells_test_harness::TestSandbox;
+
+use super::team_model::Surface;
+use super::{TITLEBAR_DOUBLE_CLICK_DISPATCHES, WellsAppView, terminal_input_target};
+use crate::WorkspaceLayout;
+use crate::state::HistoryTab;
+
+const LEAD_ID: &str = "s-alpha-lead";
+const WORKER_ID: &str = "s-alpha-worker";
+const BETA_ID: &str = "s-beta-worker";
+const SOLO_ID: &str = "s-solo-shell";
+const TEAM_ALPHA_ID: &str = "team-alpha";
+const TEAM_BETA_ID: &str = "team-beta";
+
+fn sandbox_paths(sandbox: &TestSandbox) -> RuntimePaths {
+    RuntimePaths {
+        socket_path: sandbox.socket_path().to_path_buf(),
+        pid_path: pid_path_for_socket(sandbox.socket_path()),
+        state_dir: sandbox.state_dir().to_path_buf(),
+        log_dir: sandbox.log_dir().to_path_buf(),
+    }
+}
+
+fn draw_frame(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+}
+
+fn query_bounds(selector: &str) -> Option<Bounds<Pixels>> {
+    super::HIT_TARGETS.with(|targets| targets.borrow().get(selector).copied())
+}
+
+fn require_bounds(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
+    draw_frame(cx);
+    let bounds = query_bounds(selector)
+        .unwrap_or_else(|| panic!("expected hit_target bounds for `{selector}`"));
+    assert!(
+        bounds.size.width.as_f32() > 0.0 && bounds.size.height.as_f32() > 0.0,
+        "bounds for `{selector}` must be non-zero, got {bounds:?}"
+    );
+    bounds
+}
+
+fn click_target(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
+    let bounds = require_bounds(cx, selector);
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    draw_frame(cx);
+    bounds
+}
+
+fn dispatch_mouse_click(cx: &mut VisualTestContext, x: f32, y: f32, click_count: usize) {
+    let position = point(px(x), px(y));
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count,
+    });
+    draw_frame(cx);
+}
+
+fn resize_window(cx: &mut VisualTestContext, width: f32, height: f32) {
+    let handle = cx.window_handle();
+    cx.simulate_window_resize(handle, size(px(width), px(height)));
+    draw_frame(cx);
+}
+
+struct SessionSpec<'a> {
+    id: &'a str,
+    name: &'a str,
+    agent: AgentKind,
+    team: Option<(&'a str, &'a str, TeamRole, Option<&'a str>)>,
+    state: AgentState,
+    attention: Option<AttentionInfo>,
+    cwd: &'a str,
+    created_at_ms: u64,
+}
+
+fn make_session(spec: SessionSpec<'_>) -> SessionInfo {
+    let (team_id, team_name, role, parent) = match spec.team {
+        Some((tid, tname, role, parent)) => (
+            Some(tid.to_owned()),
+            Some(tname.to_owned()),
+            role,
+            parent.map(SessionId::new),
+        ),
+        None => (None, None, TeamRole::Solo, None),
+    };
+    SessionInfo {
+        id: SessionId::new(spec.id),
+        name: Some(spec.name.to_owned()),
+        command: vec!["/bin/sh".to_owned()],
+        cwd: spec.cwd.to_owned(),
+        cols: DEFAULT_COLS,
+        rows: DEFAULT_ROWS,
+        created_at_ms: spec.created_at_ms,
+        process: ProcessState::Running { pid: 1000 },
+        status: AgentStatus {
+            state: spec.state,
+            app: Some(spec.agent.as_str().to_owned()),
+            message: spec.attention.as_ref().and_then(|a| a.reason.clone()),
+            updated_at_ms: spec.created_at_ms + 500,
+            attention: spec.attention,
+        },
+        meta: SessionMeta {
+            agent_kind: Some(spec.agent),
+            team_id,
+            team_name,
+            role,
+            parent_session_id: parent,
+            agent_session_hash: Some(format!("hash-{}", spec.id)),
+            task_summary: Some(format!("Task for {}", spec.name)),
+            worktree_path: None,
+            foreground_agent: None,
+        },
+    }
+}
+
+fn populated_sessions() -> Vec<SessionInfo> {
+    vec![
+        make_session(SessionSpec {
+            id: LEAD_ID,
+            name: "Alpha Lead",
+            agent: AgentKind::Claude,
+            team: Some((TEAM_ALPHA_ID, "Alpha Team", TeamRole::Lead, None)),
+            state: AgentState::Working,
+            attention: None,
+            cwd: "/tmp/proj-alpha",
+            created_at_ms: 1_000,
+        }),
+        make_session(SessionSpec {
+            id: WORKER_ID,
+            name: "Alpha Worker",
+            agent: AgentKind::Codex,
+            team: Some((TEAM_ALPHA_ID, "Alpha Team", TeamRole::Worker, Some(LEAD_ID))),
+            state: AgentState::Blocked,
+            attention: Some(AttentionInfo {
+                reason: Some("Approve database migration?".to_owned()),
+                choices: vec!["Approve".to_owned(), "Reject".to_owned()],
+                since_ms: 1_500,
+                inferred: false,
+            }),
+            cwd: "/tmp/proj-alpha",
+            created_at_ms: 1_200,
+        }),
+        make_session(SessionSpec {
+            id: BETA_ID,
+            name: "Beta Reviewer",
+            agent: AgentKind::Gemini,
+            team: Some((TEAM_BETA_ID, "Beta Team", TeamRole::Lead, None)),
+            state: AgentState::Idle,
+            attention: None,
+            cwd: "/tmp/proj-beta",
+            created_at_ms: 1_400,
+        }),
+        make_session(SessionSpec {
+            id: SOLO_ID,
+            name: "Solo Shell",
+            agent: AgentKind::Shell,
+            team: None,
+            state: AgentState::Idle,
+            attention: None,
+            cwd: "/tmp/proj-solo",
+            created_at_ms: 1_600,
+        }),
+    ]
+}
+
+fn seed_populated_view(view: &gpui::Entity<WellsAppView>, cx: &mut VisualTestContext) {
+    let sessions = populated_sessions();
+    let history_sessions: Vec<SessionRecord> = sessions
+        .iter()
+        .map(|s| SessionRecord::from_spawn(s, s.created_at_ms))
+        .collect();
+    let history_teams = vec![TeamRecord {
+        schema_version: TEAM_RECORD_SCHEMA_VERSION,
+        team_id: TEAM_ALPHA_ID.to_owned(),
+        name: "Alpha Team".to_owned(),
+        lead_session_id: Some(SessionId::new(LEAD_ID)),
+        member_session_ids: vec![SessionId::new(LEAD_ID), SessionId::new(WORKER_ID)],
+        cwd: "/tmp/proj-alpha".to_owned(),
+        created_at_ms: 1_000,
+        archived_at_ms: None,
+        notes: Some("Primary team".to_owned()),
+    }];
+
+    view.update(cx, |view, cx| {
+        view.state.daemon_connected = true;
+        view.state.apply_sessions(sessions);
+        view.state
+            .history
+            .apply_loaded(history_sessions, history_teams);
+        let pane_id = view.state.layout.focused_pane_id();
+        view.state
+            .layout
+            .assign_session_to_pane(pane_id, Some(LEAD_ID.to_owned()));
+        view.state.live_panes.insert(pane_id, LEAD_ID.to_owned());
+        let rt = view.pane_runtime_mut(pane_id);
+        rt.grid.reset();
+        rt.grid
+            .feed(b"Alpha Lead ready\r\nline two output\r\nline three output\r\n");
+        cx.notify();
+    });
+    draw_frame(cx);
+}
+
+fn open_test_view(
+    cx: &mut TestAppContext,
+    paths: RuntimePaths,
+    layout_path: Option<PathBuf>,
+) -> (gpui::Entity<WellsAppView>, &mut VisualTestContext) {
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WellsAppView::new_for_ui_test(paths, layout_path, window, cx)
+    });
+    resize_window(vcx, 1280.0, 820.0);
+    (view, vcx)
+}
+
+#[gpui::test]
+fn gui_regression_header_buttons_and_titlebar_double_click(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+
+    // Verify hit_target_bounds matches GPUI's native debug_bounds identically.
+    let settings_hit = require_bounds(cx, "workspace-settings");
+    assert_eq!(
+        Some(settings_hit),
+        cx.debug_bounds("workspace-settings"),
+        "hit_target_bounds must match GPUI debug_bounds pixel-for-pixel"
+    );
+
+    // 1. Search icon -> Go-To palette -> Esc closes -> Cmd+Shift+P Action palette -> Close button.
+    click_target(cx, "workspace-search");
+    assert!(view.read_with(cx, |v, _| v.palette.open));
+    require_bounds(cx, "workspace-palette-input");
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(!view.read_with(cx, |v, _| v.palette.open));
+
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.palette.open));
+    click_target(cx, "workspace-palette-close");
+    assert!(!view.read_with(cx, |v, _| v.palette.open));
+
+    // 2. Agents panel button -> filter clicks -> Close button.
+    click_target(cx, "workspace-agents-open");
+    assert!(view.read_with(cx, |v, _| v.agents_panel.open));
+    require_bounds(cx, "agents-panel-dialog");
+    click_target(cx, "agents-filter-needs-you");
+    click_target(cx, "agents-filter-all");
+    // Pressing Cmd+, while Agents panel is open must dismiss Agents and show Settings cleanly.
+    cx.simulate_keystrokes("cmd-,");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.settings_open && !v.agents_panel.open));
+    click_target(cx, "settings-close");
+    assert!(!view.read_with(cx, |v, _| v.settings_open));
+
+    // Re-open Agents and close via its Close button.
+    click_target(cx, "workspace-agents-open");
+    assert!(view.read_with(cx, |v, _| v.agents_panel.open));
+    click_target(cx, "agents-panel-close");
+    assert!(!view.read_with(cx, |v, _| v.agents_panel.open));
+
+    // 3. Settings gear button -> Esc closes.
+    click_target(cx, "workspace-settings");
+    assert!(view.read_with(cx, |v, _| v.settings_open));
+    require_bounds(cx, "settings-modal");
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(!view.read_with(cx, |v, _| v.settings_open));
+
+    // 4. Inspector header button -> opens -> Inspector close button -> closes.
+    assert!(!view.read_with(cx, |v, _| v.state.layout.inspector_open));
+    click_target(cx, "terminal-inspector");
+    assert!(view.read_with(cx, |v, _| v.state.layout.inspector_open));
+    require_bounds(cx, "inspector-panel");
+    click_target(cx, "inspector-close-btn");
+    assert!(!view.read_with(cx, |v, _| v.state.layout.inspector_open));
+
+    // 5. History button -> tabs -> Close button -> Cmd+Y toggle + Esc.
+    click_target(cx, "workspace-history");
+    assert!(view.read_with(cx, |v, _| v.state.history.open));
+    require_bounds(cx, "history-drawer-panel");
+    click_target(cx, "hist-tab-Teams");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.history.tab),
+        HistoryTab::Teams
+    );
+    click_target(cx, "hist-tab-Sessions");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.history.tab),
+        HistoryTab::Sessions
+    );
+    click_target(cx, "history-close-btn");
+    assert!(!view.read_with(cx, |v, _| v.state.history.open));
+
+    cx.simulate_keystrokes("cmd-y");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.state.history.open));
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(!view.read_with(cx, |v, _| v.state.history.open));
+
+    // 6. Open Folder / Launcher button + Cmd+N -> Cancel & Esc.
+    click_target(cx, "workspace-open-folder");
+    assert!(view.read_with(cx, |v, _| v.launcher.open));
+    require_bounds(cx, "folder-launcher");
+    click_target(cx, "launcher-cancel");
+    assert!(!view.read_with(cx, |v, _| v.launcher.open));
+
+    cx.simulate_keystrokes("cmd-n");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.launcher.open));
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(!view.read_with(cx, |v, _| v.launcher.open));
+
+    // 7. Wells Skill button -> modal Close button.
+    click_target(cx, "workspace-skill");
+    assert!(view.read_with(cx, |v, _| v.skill_open));
+    click_target(cx, "workspace-skill-modal-close");
+    assert!(!view.read_with(cx, |v, _| v.skill_open));
+
+    // 8. Titlebar blank double-click zooms; button double-clicks must NEVER zoom.
+    let tabs_bounds = require_bounds(cx, "terminal-tabs");
+    let sidebar_bar = require_bounds(cx, "workspace-titlebar");
+    TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(|c| c.set(0));
+    dispatch_mouse_click(
+        cx,
+        tabs_bounds.origin.x.as_f32() + tabs_bounds.size.width.as_f32() - 6.0,
+        tabs_bounds.origin.y.as_f32() + tabs_bounds.size.height.as_f32() / 2.0,
+        2,
+    );
+    dispatch_mouse_click(
+        cx,
+        sidebar_bar.origin.x.as_f32() + 45.0,
+        sidebar_bar.origin.y.as_f32() + sidebar_bar.size.height.as_f32() / 2.0,
+        2,
+    );
+    assert_eq!(
+        TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(std::cell::Cell::get),
+        2,
+        "blank titlebar double clicks should trigger zoom handler"
+    );
+
+    TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(|c| c.set(0));
+    for selector in [
+        "workspace-search",
+        "workspace-settings",
+        "ws-tab-new-btn",
+        "split-right",
+        "split-down",
+        "terminal-inspector",
+    ] {
+        // Ensure overlays are closed before measuring header button bounds.
+        view.update(cx, |v, cx| {
+            v.close_overlays();
+            cx.notify();
+        });
+        let b = require_bounds(cx, selector);
+        cx.simulate_event(MouseDownEvent {
+            position: b.center(),
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        draw_frame(cx);
+    }
+    assert_eq!(
+        TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(std::cell::Cell::get),
+        0,
+        "double-clicking interactive header buttons must never trigger titlebar zoom"
+    );
+}
+
+#[gpui::test]
+fn gui_regression_settings_toggles_and_persistence(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let layout_path = sandbox.root_dir().join("layout.json");
+    WorkspaceLayout::default()
+        .save_to_path(&layout_path)
+        .expect("seed layout.json");
+
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), Some(layout_path.clone()));
+    seed_populated_view(&view, cx);
+
+    // Open Settings via gear button click.
+    click_target(cx, "workspace-settings");
+    assert!(view.read_with(cx, |v, _| v.settings_open));
+
+    // Toggle all three preferences by actual laid-out bounds.
+    click_target(cx, "settings-sidebar");
+    click_target(cx, "settings-inspector");
+    click_target(cx, "settings-compact");
+
+    assert!(view.read_with(cx, |v, _| {
+        !v.state.layout.sidebar_visible
+            && v.state.layout.inspector_open
+            && v.state.layout.compact_mode
+    }));
+
+    // Verify atomic persistence on disk.
+    let disk = WorkspaceLayout::load_from_path(&layout_path);
+    assert!(disk.persist);
+    assert!(!disk.layout.sidebar_visible);
+    assert!(disk.layout.inspector_open);
+    assert!(disk.layout.compact_mode);
+
+    // Close Settings via button click.
+    click_target(cx, "settings-close");
+    assert!(!view.read_with(cx, |v, _| v.settings_open));
+
+    // With sidebar hidden, header "Teams" restore button must be visible and restore sidebar.
+    click_target(cx, "workspace-show-sidebar");
+    assert!(view.read_with(cx, |v, _| v.state.layout.sidebar_visible));
+    let disk_after_restore = WorkspaceLayout::load_from_path(&layout_path);
+    assert!(disk_after_restore.layout.sidebar_visible);
+
+    // Re-open via Cmd+, and toggle inspector & compact back off.
+    cx.simulate_keystrokes("cmd-,");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.settings_open));
+    click_target(cx, "settings-inspector");
+    click_target(cx, "settings-compact");
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| {
+        !v.settings_open && !v.state.layout.inspector_open && !v.state.layout.compact_mode
+    }));
+    let disk_final = WorkspaceLayout::load_from_path(&layout_path);
+    assert!(!disk_final.layout.inspector_open);
+    assert!(!disk_final.layout.compact_mode);
+}
+
+#[gpui::test]
+fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+
+    // Split Right (Cmd+D) and Split Down (Cmd+Shift+D).
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
+        2
+    );
+    cx.simulate_keystrokes("cmd-shift-d");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
+        3
+    );
+
+    // Navigate focus spatially with Cmd+Alt+Left / Right.
+    let before_nav = view.read_with(cx, |v, _| v.state.layout.focused_pane_id());
+    cx.simulate_keystrokes("cmd-alt-left");
+    draw_frame(cx);
+    let after_left = view.read_with(cx, |v, _| v.state.layout.focused_pane_id());
+    assert_ne!(
+        before_nav, after_left,
+        "Cmd+Alt+Left should move pane focus"
+    );
+    cx.simulate_keystrokes("cmd-alt-right");
+    draw_frame(cx);
+    let after_right = view.read_with(cx, |v, _| v.state.layout.focused_pane_id());
+    assert_ne!(
+        after_left, after_right,
+        "Cmd+Alt+Right should move pane focus back"
+    );
+
+    // Click direct pane close button on the focused pane.
+    let closing_pane = view.read_with(cx, |v, _| v.state.layout.focused_pane_id());
+    click_target(cx, &format!("pane-close-btn-{}", closing_pane.0));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
+        2
+    );
+
+    // Click Split Right & Split Down header buttons too.
+    click_target(cx, "split-right");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
+        3
+    );
+    click_target(cx, "split-down");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
+        4
+    );
+
+    // Close down to 1 pane with Cmd+W.
+    for expected in [3, 2, 1] {
+        cx.simulate_keystrokes("cmd-w");
+        draw_frame(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
+            expected
+        );
+    }
+
+    // New Tab via Cmd+T and via "+" header button.
+    cx.simulate_keystrokes("cmd-t");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs.len()), 2);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 1);
+
+    click_target(cx, "ws-tab-new-btn");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs.len()), 3);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 2);
+
+    // Assign Beta session to tab 2 so closing it exercises F60 sidebar dismissal & restore.
+    view.update(cx, |v, cx| {
+        let pane = v.state.layout.focused_pane_id();
+        v.spawning_panes.remove(&pane);
+        v.state
+            .layout
+            .assign_session_to_pane(pane, Some(BETA_ID.to_owned()));
+        v.state.live_panes.insert(pane, BETA_ID.to_owned());
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    // Switch tabs with Cmd+1, Cmd+2, and direct tab pill clicks.
+    cx.simulate_keystrokes("cmd-1");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 0);
+    cx.simulate_keystrokes("cmd-2");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 1);
+    click_target(cx, "ws-tab-idx-2");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 2);
+
+    // Cycle agents with Cmd+] / Cmd+[ (mapped in keymap.rs).
+    let active_before_cycle = view.read_with(cx, |v, _| {
+        v.state.layout.active_session_id().map(str::to_owned)
+    });
+    cx.simulate_keystrokes("cmd-]");
+    draw_frame(cx);
+    let active_after_next = view.read_with(cx, |v, _| {
+        v.state.layout.active_session_id().map(str::to_owned)
+    });
+    assert_ne!(active_before_cycle, active_after_next);
+    cx.simulate_keystrokes("cmd-[");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| {
+            v.state.layout.active_session_id().map(str::to_owned)
+        }),
+        active_before_cycle
+    );
+
+    // Close BETA tab via Cmd+W -> dismissed from sidebar (F60) -> restore via navigation.
+    let beta_tab_idx = view.read_with(cx, |v, _| {
+        v.state
+            .layout
+            .tabs
+            .iter()
+            .position(|t| t.root.find_pane_by_session(BETA_ID).is_some())
+            .expect("beta tab exists")
+    });
+    click_target(cx, &format!("ws-tab-idx-{beta_tab_idx}"));
+    cx.simulate_keystrokes("cmd-w");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| {
+        v.state.layout.is_sidebar_session_dismissed(BETA_ID)
+    }));
+    assert!(
+        query_bounds(&format!("sidebar-session-{BETA_ID}")).is_none(),
+        "dismissed session must be hidden from sidebar"
+    );
+
+    // Restore via navigation and confirm sidebar row comes back with valid bounds.
+    view.update(cx, |v, cx| {
+        v.focus_session_in_workspace(BETA_ID.to_owned());
+        cx.notify();
+    });
+    require_bounds(cx, &format!("sidebar-session-{BETA_ID}"));
+
+    // Direct click on tab close "×" button removes that tab cleanly.
+    let tabs_before_close = view.read_with(cx, |v, _| v.state.layout.tabs.len());
+    assert!(tabs_before_close >= 2);
+    click_target(cx, &format!("ws-tab-close-{}", tabs_before_close - 1));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.tabs.len()),
+        tabs_before_close - 1
+    );
+}
+
+#[gpui::test]
+fn gui_regression_sidebar_team_views_and_input_isolation(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+
+    // Enable mouse protocol on the active pane to detect any leaked scroll wheel events.
+    let initial_pane = view.update(cx, |v, cx| {
+        let pane = v.state.layout.focused_pane_id();
+        v.pane_runtime_mut(pane)
+            .grid
+            .feed(b"\x1b[?1000h\x1b[?1006h");
+        cx.notify();
+        pane
+    });
+    draw_frame(cx);
+
+    // 1. Click Team Dashboard -> verify surface + zero leaked terminal input.
+    click_target(cx, &format!("team-Dashboard-{TEAM_ALPHA_ID}"));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.surface.clone()),
+        Surface::Dashboard(TEAM_ALPHA_ID.to_owned())
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| terminal_input_target(&v.state, &v.surface)),
+        None,
+        "hidden PTY must not accept input while Team Dashboard is active"
+    );
+    cx.simulate_keystrokes("x y z");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.surface.clone()),
+        Surface::Dashboard(TEAM_ALPHA_ID.to_owned())
+    );
+
+    // 2. Click Team Workflow -> verify surface + zero leaked terminal input -> Back to Terminal.
+    click_target(cx, &format!("team-Workflow-{TEAM_ALPHA_ID}"));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.surface.clone()),
+        Surface::Workflow(TEAM_ALPHA_ID.to_owned())
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| terminal_input_target(&v.state, &v.surface)),
+        None
+    );
+    cx.simulate_keystrokes("a b c");
+    draw_frame(cx);
+    click_target(cx, "close-workspace-surface");
+    assert!(view.read_with(cx, |v, _| v.surface.is_terminal()));
+    assert_eq!(
+        view.read_with(cx, |v, _| terminal_input_target(&v.state, &v.surface)),
+        Some(initial_pane)
+    );
+
+    // 3. Click sidebar session rows (Worker, Standalone, Lead).
+    click_target(cx, &format!("sidebar-session-{WORKER_ID}"));
+    assert_eq!(
+        view.read_with(cx, |v, _| {
+            v.state.layout.active_session_id().map(str::to_owned)
+        }),
+        Some(WORKER_ID.to_owned())
+    );
+    click_target(cx, &format!("sidebar-session-{SOLO_ID}"));
+    assert_eq!(
+        view.read_with(cx, |v, _| {
+            v.state.layout.active_session_id().map(str::to_owned)
+        }),
+        Some(SOLO_ID.to_owned())
+    );
+    click_target(cx, &format!("sidebar-session-{LEAD_ID}"));
+    assert_eq!(
+        view.read_with(cx, |v, _| {
+            v.state.layout.active_session_id().map(str::to_owned)
+        }),
+        Some(LEAD_ID.to_owned())
+    );
+
+    // 4. Agents Panel -> click blocked worker entry -> jumps cleanly and closes panel.
+    click_target(cx, "workspace-agents-open");
+    assert!(view.read_with(cx, |v, _| v.agents_panel.open));
+    click_target(cx, &format!("agents-entry-{WORKER_ID}"));
+    assert!(view.read_with(cx, |v, _| {
+        !v.agents_panel.open && v.state.layout.active_session_id() == Some(WORKER_ID)
+    }));
+
+    // 5. Needs You Banner interactions: choice button, Focus button, inline reply input + Send.
+    click_target(cx, "ny-choice-0");
+    click_target(cx, "ny-focus-btn");
+    assert_eq!(
+        view.read_with(cx, |v, _| {
+            v.state.layout.active_session_id().map(str::to_owned)
+        }),
+        Some(WORKER_ID.to_owned())
+    );
+    click_target(cx, "ny-reply-input");
+    assert!(view.read_with(cx, |v, _| v.state.banner_reply_focused));
+    assert!(view.read_with(cx, |v, _| !v.terminal_edit_target_available()));
+    cx.simulate_keystrokes("o k");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.banner_reply_draft.clone()),
+        "ok"
+    );
+    click_target(cx, "ny-reply-send-btn");
+    assert!(view.read_with(cx, |v, _| {
+        v.state.banner_reply_draft.is_empty() && !v.state.banner_reply_focused
+    }));
+
+    // 6. Bottom Quick Reply bar: focus isolates keys, Esc restores terminal focus.
+    click_target(cx, "quick-reply-input");
+    assert!(view.read_with(cx, |v, _| v.state.quick_reply_focused));
+    assert!(view.read_with(cx, |v, _| !v.terminal_edit_target_available()));
+    cx.simulate_keystrokes("h i");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.quick_reply.clone()), "hi");
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| {
+        !v.state.quick_reply_focused && v.terminal_edit_target_available()
+    }));
+
+    // 7. Overlays (History, Settings, Agents, Palette) must occlude scroll events from hidden PTY.
+    view.update(cx, |v, cx| {
+        v.focus_session_in_workspace(LEAD_ID.to_owned());
+        let pane = v.state.layout.focused_pane_id();
+        v.state.live_panes.insert(pane, LEAD_ID.to_owned());
+        v.pane_runtime_mut(pane).wheel_accum_y = 0.0;
+        cx.notify();
+    });
+    draw_frame(cx);
+    let term_bounds = view.read_with(cx, |v, _| {
+        v.panes
+            .get(&initial_pane)
+            .expect("initial pane runtime")
+            .scroll_handle
+            .bounds()
+    });
+    assert!(
+        term_bounds.size.width.as_f32() > 0.0 && term_bounds.size.height.as_f32() > 0.0,
+        "terminal viewport bounds must be non-zero"
+    );
+
+    for open_shortcut in ["cmd-y", "cmd-,", "cmd-shift-a", "cmd-p"] {
+        cx.simulate_keystrokes(open_shortcut);
+        draw_frame(cx);
+        cx.simulate_event(ScrollEvent {
+            position: term_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-24.0))),
+            ..Default::default()
+        });
+        draw_frame(cx);
+        assert!(
+            view.read_with(cx, |v, _| {
+                v.panes.values().all(|pane| pane.wheel_accum_y == 0.0)
+            }),
+            "overlay `{open_shortcut}` leaked wheel event to hidden terminal"
+        );
+        cx.simulate_keystrokes("escape");
+        draw_frame(cx);
+    }
+}
+
+#[gpui::test]
+fn gui_regression_terminal_selection_scroll_and_responsive_stress(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+
+    // Fill focused pane with 80 deterministic lines to test scrollback, drag selection, Cmd+C, Cmd+A.
+    let pane_id = view.update(cx, |v, cx| {
+        let pane = v.state.layout.focused_pane_id();
+        let rt = v.pane_runtime_mut(pane);
+        rt.grid.reset();
+        let mut payload = String::new();
+        for idx in 1..=80 {
+            payload.push_str(&format!("LINE-{idx:02} WELLS_SELECTION_TOKEN\r\n"));
+        }
+        rt.grid.feed(payload.as_bytes());
+        rt.scroll_handle.scroll_to_bottom();
+        rt.follow_tail = true;
+        cx.notify();
+        pane
+    });
+    draw_frame(cx);
+
+    // 1. Mouse wheel scroll up on terminal scroll area (use tracked viewport bounds from ScrollHandle).
+    let scroll_bounds = view.read_with(cx, |v, _| {
+        v.panes
+            .get(&pane_id)
+            .expect("focused pane runtime")
+            .scroll_handle
+            .bounds()
+    });
+    assert!(
+        scroll_bounds.size.width.as_f32() > 0.0 && scroll_bounds.size.height.as_f32() > 0.0,
+        "terminal scroll viewport bounds must be non-zero, got {scroll_bounds:?}"
+    );
+    cx.simulate_event(ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(200.0))),
+        ..Default::default()
+    });
+    draw_frame(cx);
+
+    // Scrolling up disables follow_tail and reveals the "↓ Bottom" button in the pane header.
+    assert!(
+        !view.read_with(cx, |v, _| v
+            .panes
+            .get(&pane_id)
+            .is_none_or(|rt| rt.follow_tail)),
+        "scrolling up should pause follow_tail"
+    );
+    require_bounds(cx, &format!("pane-bottom-btn-{}", pane_id.0));
+
+    // Re-read viewport bounds after pane header appeared, then mouse-drag select + Cmd+C copy.
+    let scroll_bounds = view.read_with(cx, |v, _| {
+        v.panes
+            .get(&pane_id)
+            .expect("focused pane runtime")
+            .scroll_handle
+            .bounds()
+    });
+    let drag_start = point(
+        scroll_bounds.origin.x + px(14.0),
+        scroll_bounds.origin.y + px(18.0),
+    );
+    let drag_end = point(
+        scroll_bounds.origin.x + px(260.0),
+        scroll_bounds.origin.y + px(54.0),
+    );
+    cx.simulate_event(MouseDownEvent {
+        position: drag_start,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseMoveEvent {
+        position: drag_end,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    cx.simulate_event(MouseUpEvent {
+        position: drag_end,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    draw_frame(cx);
+
+    assert!(
+        view.read_with(cx, |v, _| v.has_non_empty_selection(pane_id)),
+        "mouse drag across terminal lines must create a non-empty selection"
+    );
+    // Selection chip appears in pane header with valid bounds; clicking "↓ Bottom" resumes tailing.
+    require_bounds(cx, &format!("pane-copy-btn-{}", pane_id.0));
+    click_target(cx, &format!("pane-bottom-btn-{}", pane_id.0));
+    assert!(
+        view.read_with(cx, |v, _| v
+            .panes
+            .get(&pane_id)
+            .is_some_and(|rt| rt.follow_tail)),
+        "clicking ↓ Bottom should resume follow_tail"
+    );
+
+    cx.simulate_keystrokes("cmd-c");
+    draw_frame(cx);
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        copied.contains("LINE-") || copied.contains("WELLS_SELECTION_TOKEN"),
+        "Cmd+C should copy dragged terminal text, got {copied:?}"
+    );
+
+    // 3. Cmd+A selects all rendered lines and Cmd+C copies line 1 and line 80.
+    cx.simulate_keystrokes("cmd-a");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.has_non_empty_selection(pane_id)));
+    cx.simulate_keystrokes("cmd-c");
+    draw_frame(cx);
+    let all_copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        all_copied.contains("LINE-01")
+            && all_copied.contains("LINE-75")
+            && all_copied.lines().count() >= 70,
+        "Cmd+A + Cmd+C must include full rendered buffer, got len={}, lines={}",
+        all_copied.len(),
+        all_copied.lines().count()
+    );
+
+    // 4. Responsive stress across wide (1440x900), standard (1280x820), narrow (720x520).
+    for (width, height) in [(1440.0, 900.0), (1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(cx, width, height);
+
+        // Quick-reply input must never overlap the Send button at any viewport width.
+        let qr_input = require_bounds(cx, "quick-reply-input");
+        let qr_send = require_bounds(cx, "quick-reply-send-btn");
+        assert!(
+            qr_input.right() <= qr_send.left(),
+            "quick-reply-input ({qr_input:?}) overlapped quick-reply-send-btn ({qr_send:?}) at {width}x{height}"
+        );
+
+        // Open & close Settings by clicking gear and close button.
+        click_target(cx, "workspace-settings");
+        require_bounds(cx, "settings-modal");
+        click_target(cx, "settings-close");
+
+        // Open & close Palette by clicking search icon and Escape.
+        click_target(cx, "workspace-search");
+        require_bounds(cx, "workspace-palette-input");
+        cx.simulate_keystrokes("escape");
+        draw_frame(cx);
+
+        // Open & close Inspector.
+        click_target(cx, "terminal-inspector");
+        require_bounds(cx, "inspector-panel");
+        click_target(cx, "inspector-close-btn");
+
+        // Open & close History.
+        click_target(cx, "workspace-history");
+        require_bounds(cx, "history-drawer-panel");
+        click_target(cx, "history-close-btn");
+
+        // Switch to Team Dashboard and Team Workflow, then back to Terminal.
+        click_target(cx, &format!("team-Dashboard-{TEAM_ALPHA_ID}"));
+        click_target(cx, &format!("team-Workflow-{TEAM_ALPHA_ID}"));
+        click_target(cx, "close-workspace-surface");
+        assert!(view.read_with(cx, |v, _| v.surface.is_terminal()));
+    }
+}
+
+struct IsolatedDaemonHandle {
+    paths: RuntimePaths,
+    shutdown_handle: ShutdownHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IsolatedDaemonHandle {
+    fn start(paths: RuntimePaths) -> Self {
+        let ready_paths = paths.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<ShutdownHandle, String>>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime for isolated daemon");
+            rt.block_on(async move {
+                let notifier: Arc<dyn Notifier> = Arc::new(MockNotifier::new());
+                let server = match DaemonServer::bind_with_notifier(
+                    ready_paths,
+                    NotificationConfig {
+                        enabled: false,
+                        ..NotificationConfig::default()
+                    },
+                    notifier,
+                )
+                .await
+                {
+                    Ok(server) => server,
+                    Err(err) => {
+                        let _ = tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+                let shutdown_handle = server.shutdown_handle();
+                let _ = tx.send(Ok(shutdown_handle));
+                let _ = server.run().await;
+            });
+        });
+        let shutdown_handle = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("daemon start signal")
+            .expect("daemon bind succeeded");
+        Self {
+            paths,
+            shutdown_handle,
+            thread: Some(thread),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let sock = self.paths.socket_path.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("shutdown runtime");
+        rt.block_on(async move {
+            if let Ok(mut client) = DaemonClient::connect(&sock).await {
+                let _ = client.shutdown(true).await;
+            }
+        });
+        self.shutdown_handle.trigger();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for IsolatedDaemonHandle {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.shutdown();
+        }
+    }
+}
+
+fn poll_view_until(
+    view: &gpui::Entity<WellsAppView>,
+    cx: &mut VisualTestContext,
+    timeout: Duration,
+    label: &str,
+    mut predicate: impl FnMut(&WellsAppView) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let matched = view.update(cx, |view, cx| {
+            if view.drain_backend_events() {
+                cx.notify();
+            }
+            predicate(view)
+        });
+        draw_frame(cx);
+        if matched {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for GUI state condition: {label}"
+        );
+        std::thread::park_timeout(Duration::from_millis(15));
+    }
+}
+
+#[gpui::test]
+fn gui_regression_live_daemon_click_and_shortcut_roundtrip(cx: &mut TestAppContext) {
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let paths = sandbox_paths(&sandbox);
+    let mut daemon = IsolatedDaemonHandle::start(paths.clone());
+
+    // Seed a real live echoing session inside the isolated daemon.
+    let seed_session_id = {
+        let sock = paths.socket_path.clone();
+        let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("seed runtime");
+        rt.block_on(async move {
+            let mut client = DaemonClient::connect(&sock)
+                .await
+                .expect("connect to isolated daemon");
+            let spawned = client
+                .session_spawn(&SessionSpawnParams {
+                    name: Some("live-echo".to_owned()),
+                    command: vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "printf 'WELLS_LIVE_READY\\n'; while IFS= read -r line; do printf 'ECHO:%s\\n' \"$line\"; done"
+                            .to_owned(),
+                    ],
+                    cwd: Some(cwd),
+                    cols: Some(80),
+                    rows: Some(24),
+                    env: std::collections::BTreeMap::new(),
+                    agent_kind: Some(AgentKind::Shell),
+                    team_id: Some("live-team".to_owned()),
+                    team_name: Some("Live Team".to_owned()),
+                    role: Some(TeamRole::Lead),
+                    parent_session_id: None,
+                    agent_session_hash: None,
+                    worktree_path: None,
+                    task_summary: Some("Live roundtrip echo".to_owned()),
+                })
+                .await
+                .expect("spawn live echo session");
+            spawned.session.id.as_str().to_owned()
+        })
+    };
+
+    let (view, cx) = open_test_view(cx, paths.clone(), None);
+
+    // Wait for daemon connection, session sync, attach, and live output rendering.
+    poll_view_until(
+        &view,
+        cx,
+        Duration::from_secs(6),
+        "live session connected and WELLS_LIVE_READY rendered",
+        |v| {
+            v.state.daemon_connected
+                && v.state.session_by_id(&seed_session_id).is_some()
+                && v.panes.values().any(|rt| {
+                    rt.grid
+                        .rendered_lines()
+                        .iter()
+                        .any(|line| crate::line_plain_text(line).contains("WELLS_LIVE_READY"))
+                })
+        },
+    );
+
+    // Exercise Quick Reply click + typing + Send against the REAL live PTY session.
+    click_target(cx, "quick-reply-input");
+    cx.simulate_keystrokes("p i n g - f 6 2");
+    draw_frame(cx);
+    click_target(cx, "quick-reply-send-btn");
+
+    poll_view_until(
+        &view,
+        cx,
+        Duration::from_secs(5),
+        "ECHO:ping-f62 rendered in live PTY grid",
+        |v| {
+            v.panes.values().any(|rt| {
+                rt.grid
+                    .rendered_lines()
+                    .iter()
+                    .any(|line| crate::line_plain_text(line).contains("ECHO:ping-f62"))
+            })
+        },
+    );
+
+    // Open Inspector via header button and verify live inspector view model.
+    click_target(cx, "terminal-inspector");
+    assert!(view.read_with(cx, |v, _| {
+        v.state.layout.inspector_open
+            && v.state
+                .inspector_view_model()
+                .is_some_and(|vm| vm.session_id == seed_session_id)
+    }));
+    click_target(cx, "inspector-close-btn");
+
+    // Split Right (Cmd+D) -> spawns a real second session on the live daemon.
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    poll_view_until(
+        &view,
+        cx,
+        Duration::from_secs(6),
+        "Cmd+D split spawned second live session",
+        |v| v.state.layout.active_tab().pane_count() == 2 && v.state.sessions.len() >= 2,
+    );
+
+    // Close the newly split pane with Cmd+W.
+    cx.simulate_keystrokes("cmd-w");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
+        1
+    );
+
+    // New Tab (Cmd+T) -> switch back with Cmd+1 -> close second tab via close button.
+    cx.simulate_keystrokes("cmd-t");
+    draw_frame(cx);
+    poll_view_until(
+        &view,
+        cx,
+        Duration::from_secs(6),
+        "Cmd+T spawned tab session",
+        |v| v.state.layout.tabs.len() == 2 && v.state.sessions.len() >= 3,
+    );
+    cx.simulate_keystrokes("cmd-1");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 0);
+    click_target(cx, "ws-tab-close-1");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs.len()), 1);
+
+    // Cleanly shut down isolated daemon (kills all managed PTYs) and verify zero leaks.
+    daemon.shutdown();
+    sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}

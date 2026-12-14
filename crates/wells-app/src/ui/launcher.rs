@@ -73,6 +73,10 @@ impl Default for Launcher {
 }
 
 impl Launcher {
+    pub(super) fn can_dismiss(&self) -> bool {
+        self.pending_pane.is_none() && !self.pending_adoption
+    }
+
     fn field_mut(&mut self) -> &mut String {
         match self.field {
             LauncherField::Folder => &mut self.folder,
@@ -210,8 +214,7 @@ impl WellsAppView {
         if self.launcher.pending_pane.is_some() || self.launcher.pending_adoption {
             return;
         }
-        self.state.clear_text_focus();
-        self.state.history.close();
+        self.close_overlays();
         self.launcher = Launcher {
             open: true,
             folder: cwd,
@@ -227,8 +230,7 @@ impl WellsAppView {
         if self.launcher.pending_pane.is_some() {
             return;
         }
-        self.state.clear_text_focus();
-        self.state.history.close();
+        self.close_overlays();
         let require_preferred_team = team_id.is_some();
         let preferred_team = team_id.or_else(|| self.selected_team_id().map(str::to_owned));
         let folder = preferred_team
@@ -602,9 +604,10 @@ impl WellsAppView {
                     cx.notify();
                 }
             }))
-            .child(
+            .child(with_hit_target(
                 div()
                     .id("folder-launcher")
+                    .debug_selector(|| "folder-launcher".to_owned())
                     .w(px(560.))
                     .max_w_full()
                     .max_h_full()
@@ -719,11 +722,12 @@ impl WellsAppView {
                             .child(
                                 launcher_button("launcher-cancel", false)
                                     .child("Cancel")
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         if view.launcher.pending_pane.is_none()
                                             && !view.launcher.pending_adoption
                                         {
                                             view.launcher.open = false;
+                                            view.focus_handle.focus(window, cx);
                                             cx.notify();
                                         }
                                     })),
@@ -737,7 +741,8 @@ impl WellsAppView {
                                     })),
                             ),
                     ),
-            )
+                "folder-launcher",
+            ))
     }
 
     fn launcher_input(
@@ -947,9 +952,19 @@ impl WellsAppView {
 }
 
 fn launcher_button(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
+    let id: ElementId = id.into();
+    let selector = match &id {
+        ElementId::Name(name) => Some(name.to_string()),
+        _ => None,
+    };
+    let el = div().id(id);
+    let el = if let Some(selector) = selector {
+        let target = selector.clone();
+        with_hit_target(el.debug_selector(move || selector.clone()), target)
+    } else {
+        el
+    };
+    el.flex()
         .items_center()
         .gap_1()
         .px_2()

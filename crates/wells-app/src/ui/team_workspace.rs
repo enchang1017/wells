@@ -168,9 +168,7 @@ impl WellsAppView {
             self.palette.open = false;
             return;
         }
-        self.state.history.close();
-        self.state.clear_text_focus();
-        self.skill_open = false;
+        self.close_overlays();
         self.palette = Palette {
             open: true,
             ..Palette::default()
@@ -555,7 +553,7 @@ impl WellsAppView {
             .bg(rgb(COLOR_BG_SIDEBAR))
             .border_r_1()
             .border_color(rgb(COLOR_BORDER))
-            .child(
+            .child(super::with_hit_target(
                 titlebar_drag_container()
                     .id("workspace-titlebar")
                     .debug_selector(|| "workspace-titlebar".to_owned())
@@ -602,13 +600,14 @@ impl WellsAppView {
                                 .on_click(cx.listener(
                                     |view, _, window, cx| {
                                         view.focus_handle.focus(window, cx);
-                                        view.settings_open = true;
+                                        view.open_settings();
                                         cx.notify();
                                     },
                                 )),
                             ),
                     ),
-            )
+                "workspace-titlebar",
+            ))
             .child(
                 div()
                     .h(px(43.0))
@@ -682,9 +681,7 @@ impl WellsAppView {
                         button("workspace-skill", "Wells Skill").on_click(cx.listener(
                             |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
-                                view.state.clear_text_focus();
-                                view.state.history.close();
-                                view.palette.open = false;
+                                view.close_overlays();
                                 view.skill_open = true;
                                 cx.notify();
                             },
@@ -731,6 +728,10 @@ impl WellsAppView {
                     .child(
                         div()
                             .id(format!("team-toggle-{id}"))
+                            .debug_selector({
+                                let team_toggle = format!("team-toggle-{id}");
+                                move || team_toggle.clone()
+                            })
                             .flex_1()
                             .min_w(px(0.0))
                             .flex()
@@ -836,64 +837,75 @@ impl WellsAppView {
             };
             let choice = member.destination.clone();
             let id = format!("sidebar-member-{choice:?}");
-            div()
-                .id(id)
-                .ml(px((branch.depth.min(5) as f32) * 10.0))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .min_w(px(0.0))
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_l_1()
-                .border_color(rgb(if selected {
-                    COLOR_ACCENT_SKY
-                } else if branch.parent.is_some() {
-                    COLOR_BORDER
-                } else {
-                    COLOR_BG_SIDEBAR
-                }))
-                .when(selected, |row| row.bg(rgb(COLOR_BG_CARD_ACTIVE)))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.focus_handle.focus(window, cx);
-                    view.select_destination(&choice);
-                    cx.notify();
-                }))
-                .child(brand::icon(&member.agent.kind, 18.0))
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(ellipsis(member.title.clone()).text_sm())
-                        .child(
-                            ellipsis(if member.is_native() {
-                                format!("{} · Native", member.role)
-                            } else {
-                                member.role.to_owned()
-                            })
-                            .text_xs()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(status_dot(member.color))
-                        .child(
-                            div()
+            let selector = match &choice {
+                Destination::Terminal(session_id) => format!("sidebar-session-{session_id}"),
+                Destination::Surface(_) => id.clone(),
+            };
+            super::with_hit_target(
+                div()
+                    .id(id)
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .ml(px((branch.depth.min(5) as f32) * 10.0))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_l_1()
+                    .border_color(rgb(if selected {
+                        COLOR_ACCENT_SKY
+                    } else if branch.parent.is_some() {
+                        COLOR_BORDER
+                    } else {
+                        COLOR_BG_SIDEBAR
+                    }))
+                    .when(selected, |row| row.bg(rgb(COLOR_BG_CARD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.select_destination(&choice);
+                        cx.notify();
+                    }))
+                    .child(brand::icon(&member.agent.kind, 18.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(ellipsis(member.title.clone()).text_sm())
+                            .child(
+                                ellipsis(if member.is_native() {
+                                    format!("{} · Native", member.role)
+                                } else {
+                                    member.role.to_owned()
+                                })
                                 .text_xs()
-                                .text_color(rgb(member.color))
-                                .child(member.state),
-                        ),
-                )
+                                .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(status_dot(member.color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(member.color))
+                                    .child(member.state),
+                            ),
+                    ),
+                selector,
+            )
         }))
     }
 
@@ -940,8 +952,9 @@ impl WellsAppView {
             cx,
             |view| view.palette.open = false,
         )
-        .child(
+        .child(super::with_hit_target(
             div()
+                .debug_selector(|| "workspace-palette-input".to_owned())
                 .flex()
                 .items_center()
                 .gap_2()
@@ -978,7 +991,8 @@ impl WellsAppView {
                         input.bg(rgb(COLOR_BG_CARD_ACTIVE))
                     }),
                 ),
-        )
+            "workspace-palette-input",
+        ))
         .child(
             div()
                 .id("workspace-palette-results")
@@ -1002,48 +1016,52 @@ impl WellsAppView {
                 })
                 .children(results.into_iter().enumerate().map(|(index, hit)| {
                     let target = hit.target;
-                    div()
-                        .id(format!("workspace-palette-result-{index}"))
-                        .min_h(px(44.0))
-                        .flex_none()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(selected == index, |item| item.bg(rgb(COLOR_BG_CARD_ACTIVE)))
-                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.execute_palette_target(&target);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    ellipsis(hit.title)
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    ellipsis(hit.detail)
-                                        .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_SKY))
-                                .child(hit.badge),
-                        )
+                    super::with_hit_target(
+                        div()
+                            .id(format!("workspace-palette-result-{index}"))
+                            .debug_selector(move || format!("workspace-palette-result-{index}"))
+                            .min_h(px(44.0))
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(selected == index, |item| item.bg(rgb(COLOR_BG_CARD_ACTIVE)))
+                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.focus_handle.focus(window, cx);
+                                view.execute_palette_target(&target);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        ellipsis(hit.title)
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(
+                                        ellipsis(hit.detail)
+                                            .text_xs()
+                                            .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                    .child(hit.badge),
+                            ),
+                        format!("workspace-palette-result-{index}"),
+                    )
                 })),
         )
         .child(
@@ -1929,22 +1947,29 @@ fn metric(label: &'static str, value: String, color: u32) -> Div {
 }
 
 pub(super) fn button(id: impl Into<SharedString>, label: impl IntoElement) -> gpui::Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex()
-        .items_center()
-        .flex_none()
-        .rounded_md()
-        .px_2()
-        .py_1()
-        .text_xs()
-        .text_color(rgb(COLOR_TEXT_SECONDARY))
-        .cursor_pointer()
-        .hover(|item| {
-            item.bg(rgb(COLOR_BG_CARD_HOVER))
-                .text_color(rgb(COLOR_TEXT_PRIMARY))
-        })
-        .child(label)
+    let id: SharedString = id.into();
+    let selector = id.clone();
+    let target = id.to_string();
+    super::with_hit_target(
+        div()
+            .id(id)
+            .debug_selector(move || selector.to_string())
+            .flex()
+            .items_center()
+            .flex_none()
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .text_color(rgb(COLOR_TEXT_SECONDARY))
+            .cursor_pointer()
+            .hover(|item| {
+                item.bg(rgb(COLOR_BG_CARD_HOVER))
+                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+            })
+            .child(label),
+        target,
+    )
 }
 
 pub(super) fn setting_row(
@@ -1991,14 +2016,16 @@ fn modal(
     close: fn(&mut WellsAppView),
 ) -> gpui::Stateful<Div> {
     let close_button =
-        button(format!("{id}-close"), "Close").on_click(cx.listener(move |view, _, _, cx| {
+        button(format!("{id}-close"), "Close").on_click(cx.listener(move |view, _, window, cx| {
             close(view);
+            view.focus_handle.focus(window, cx);
             cx.notify();
         }));
     // Callers append their content to this panel. The shared overlay builder in
     // ui.rs supplies the click barrier around every workspace modal.
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .w(px(540.0))
         .max_w_full()
         .m_4()
@@ -2013,6 +2040,7 @@ fn modal(
         .shadow_lg()
         .child(
             div()
+                .debug_selector(|| "workspace-palette-input".to_owned())
                 .flex()
                 .items_center()
                 .justify_between()

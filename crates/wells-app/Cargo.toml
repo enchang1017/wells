@@ -15,7 +15,7 @@ path = "src/bin/gui_visual.rs"
 required-features = ["gui-visual"]
 
 [features]
-gui-visual = ["dep:image", "gpui/test-support"]
+gui-visual = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 anyhow.workspace = true
