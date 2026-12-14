@@ -9,7 +9,7 @@ use crate::types::{
     AgentKind, AgentState, AgentStatus, SessionId, SessionInfo, TeamRole, WaitCondition,
 };
 
-/// RPC method name constants for all 18 request/response methods.
+/// RPC method name constants for all 19 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -36,6 +36,8 @@ pub mod method {
     pub const SESSION_QUICK_REPLY: &str = "session.quick_reply";
     /// Update a session's agent identity, team metadata, task summary, or native session hash.
     pub const SESSION_UPDATE_META: &str = "session.update_meta";
+    /// Set or remove arbitrary `key=value` labels on a session.
+    pub const SESSION_LABEL: &str = "session.label";
     /// Adopt an existing live standalone session into a team without respawning it.
     pub const SESSION_ADOPT: &str = "session.adopt";
     /// Block until a session reaches one of the requested states or exits.
@@ -57,8 +59,11 @@ pub const METHOD_SESSION_UPDATE_META: &str = method::SESSION_UPDATE_META;
 /// Top-level alias for [`method::SESSION_QUICK_REPLY`].
 pub const METHOD_SESSION_QUICK_REPLY: &str = method::SESSION_QUICK_REPLY;
 
-/// Complete list of all 18 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 18] = [
+/// Top-level alias for [`method::SESSION_LABEL`].
+pub const METHOD_SESSION_LABEL: &str = method::SESSION_LABEL;
+
+/// Complete list of all 19 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 19] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -71,6 +76,7 @@ pub const ALL_METHODS: [&str; 18] = [
     method::SESSION_REPORT,
     method::SESSION_QUICK_REPLY,
     method::SESSION_UPDATE_META,
+    method::SESSION_LABEL,
     method::SESSION_ADOPT,
     method::SESSION_WAIT,
     method::SESSION_KILL,
@@ -214,6 +220,9 @@ pub struct SessionSpawnParams {
     /// Optional git worktree path associated with this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// Optional initial `key=value` labels attached to the spawned session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// Result for `session.spawn`.
@@ -432,6 +441,32 @@ pub struct SessionUpdateMetaResult {
     pub session: SessionInfo,
 }
 
+/// Parameters for `session.label`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLabelParams {
+    /// Session short address (e.g., `"t1"`), name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Labels to insert or overwrite (`key -> value`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, String>,
+    /// Label keys to remove from the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+}
+
+/// Result for `session.label`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLabelResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Monotonic short terminal address (e.g., `"t1"`), if assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Resulting full label map stored on the session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
 /// Parameters for `session.adopt`. `session_id` and `team_id` are exact stable IDs; when
 /// `create_team` is true, `team` is instead the requested new team name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,9 +657,13 @@ mod tests {
     use crate::types::{DEFAULT_COLS, DEFAULT_ROWS, ProcessState};
 
     fn sample_session() -> SessionInfo {
+        let mut labels = BTreeMap::new();
+        labels.insert("env".into(), "dev".into());
         SessionInfo {
             id: SessionId::new("01sess01"),
+            address: Some("t1".into()),
             name: Some("worker-1".into()),
+            labels,
             command: vec!["claude".into(), "--continue".into()],
             cwd: "/tmp/repo".into(),
             cols: DEFAULT_COLS,
@@ -758,6 +797,7 @@ mod tests {
                 agent_session_hash: Some("sess_01234567".into()),
                 task_summary: Some("Run suite".into()),
                 worktree_path: Some("/tmp/repo/.worktrees/w1".into()),
+                labels: BTreeMap::from([("env".into(), "dev".into())]),
             },
             SessionSpawnResult {
                 session: session.clone(),
@@ -908,6 +948,22 @@ mod tests {
             },
             SessionUpdateMetaResult {
                 session: session.clone(),
+            },
+        );
+
+        // 10c. session.label
+        assert_rpc_round_trip(
+            18,
+            METHOD_SESSION_LABEL,
+            SessionLabelParams {
+                target: "t1".into(),
+                set: BTreeMap::from([("stage".into(), "qa".into())]),
+                remove: vec!["env".into()],
+            },
+            SessionLabelResult {
+                session_id: session.id.clone(),
+                address: Some("t1".into()),
+                labels: BTreeMap::from([("stage".into(), "qa".into())]),
             },
         );
 

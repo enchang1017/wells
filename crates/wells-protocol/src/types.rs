@@ -1,5 +1,6 @@
 //! Core domain DTOs shared across daemon, CLI, UI clients, and tests.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -492,9 +493,15 @@ pub struct SessionMeta {
 pub struct SessionInfo {
     /// Unique session identifier.
     pub id: SessionId,
+    /// Monotonic short terminal address (e.g., `"t1"`, `"t2"`), never reused after exit or removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// Optional human-readable unique session name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Arbitrary `key=value` labels attached to this session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     /// Command and arguments executed inside the PTY.
     pub command: Vec<String>,
     /// Working directory where the session was started.
@@ -606,9 +613,14 @@ mod tests {
 
     #[test]
     fn process_state_and_session_info_round_trip() {
+        let mut labels = BTreeMap::new();
+        labels.insert("env".into(), "prod".into());
+        labels.insert("role".into(), "worker".into());
         let info = SessionInfo {
             id: SessionId::new("01abc123"),
+            address: Some("t1".into()),
             name: Some("worker-1".into()),
+            labels,
             command: vec!["claude".into(), "--print".into()],
             cwd: "/tmp/project".into(),
             cols: DEFAULT_COLS,
@@ -726,9 +738,14 @@ mod tests {
         });
         let legacy: SessionInfo =
             serde_json::from_value(legacy_json).expect("legacy SessionInfo must deserialize");
+        assert_eq!(legacy.address, None);
+        assert!(legacy.labels.is_empty());
         assert_eq!(legacy.meta, SessionMeta::default());
         assert_eq!(legacy.meta.role, TeamRole::Solo);
         assert_eq!(legacy.status.attention, None);
+        let legacy_encoded = serde_json::to_string(&legacy).expect("serialize legacy SessionInfo");
+        assert!(!legacy_encoded.contains("\"address\""));
+        assert!(!legacy_encoded.contains("\"labels\""));
     }
 
     #[test]

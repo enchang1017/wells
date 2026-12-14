@@ -56,6 +56,18 @@ pub(crate) fn format_record_human(record: &SessionRecord) -> String {
         None => record.id.to_string(),
     };
     let mut lines = vec![format!("Session:  {label}")];
+    if let Some(ref addr) = record.address {
+        lines.push(format!("Address:  {addr}"));
+    }
+    if !record.labels.is_empty() {
+        let formatted = record
+            .labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("Labels:   {formatted}"));
+    }
     if let Some(ref kind) = record.meta.agent_kind {
         let registry = AgentRegistry::load_default();
         let agent_line = match registry.get(kind) {
@@ -304,7 +316,9 @@ mod tests {
         SessionRecord {
             schema_version: 1,
             id: SessionId::new("abcd1234"),
+            address: None,
             name: Some("worker".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["/bin/sh".into(), "-c".into(), "exit 3".into()],
             cwd: "/tmp/w".into(),
             daemon_pid: None,
@@ -454,5 +468,18 @@ Events:
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn human_output_displays_address_and_labels_when_present() {
+        let mut r = record();
+        r.address = Some("t7".into());
+        r.labels = std::collections::BTreeMap::from([
+            ("env".into(), "prod".into()),
+            ("role".into(), "worker".into()),
+        ]);
+        let out = format_record_human(&r);
+        assert!(out.contains("Address:  t7\n"), "{out}");
+        assert!(out.contains("Labels:   env=prod, role=worker\n"), "{out}");
     }
 }

@@ -94,8 +94,11 @@ pub use pid::{
 pub use server::{DaemonServer, DaemonState, DispatchOutcome, ShutdownHandle};
 pub use session::{
     ATTACH_OUTPUT_CAPACITY, AttachSession, DEFAULT_KILL_GRACE_MS, DEFAULT_WAIT_CONDITIONS,
-    EVENT_BUS_CAPACITY, SessionManager, event_matches_filter, is_process_group_alive,
-    match_wait_conditions, resolve_target_in,
+    EVENT_BUS_CAPACITY, LabelFilter, MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, SessionManager,
+    TargetCandidate, TargetLookupPolicy, event_matches_filter, format_short_address,
+    is_process_group_alive, labels_match_filters, match_wait_conditions, parse_label_filter,
+    parse_label_kv, parse_short_address, resolve_target_candidates, resolve_target_in,
+    validate_label_key, validate_label_value, validate_labels,
 };
 pub use statefile::{is_temp_state_file, read_json, write_json_atomic};
 pub use stuck::{

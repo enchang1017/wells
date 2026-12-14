@@ -49,7 +49,7 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 18 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 19 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     json!({
@@ -150,7 +150,8 @@ pub fn openrpc_schema() -> Value {
                     param("parent_session_id", false, "Optional parent session ID.", json!({ "$ref": "#/components/schemas/SessionId" })),
                     param("agent_session_hash", false, "Optional vendor-native session/conversation ID.", json!({ "type": "string" })),
                     param("task_summary", false, "Optional short summary of the session's current task.", json!({ "type": "string" })),
-                    param("worktree_path", false, "Optional git worktree path associated with this session.", json!({ "type": "string" }))
+                    param("worktree_path", false, "Optional git worktree path associated with this session.", json!({ "type": "string" })),
+                    param("labels", false, "Optional key=value labels attached to the session.", json!({ "type": "object", "additionalProperties": { "type": "string" } }))
                 ]),
                 result_name: "spawnResult",
                 result_desc: "Metadata of the newly spawned session.",
@@ -372,6 +373,32 @@ pub fn openrpc_schema() -> Value {
                     "required": ["session"],
                     "properties": {
                         "session": { "$ref": "#/components/schemas/SessionInfo" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_LABEL,
+                summary: "Set or remove session labels",
+                description: "Atomically sets and/or removes key=value labels on a session, persists the updated record, and emits session_meta_updated.",
+                params: json!([
+                    param("target", true, "Session short address (e.g., t1), name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("set", false, "Map of label keys to values to set or overwrite.", json!({ "type": "object", "additionalProperties": { "type": "string" } })),
+                    param("remove", false, "List of label keys to remove.", json!({ "type": "array", "items": { "type": "string" } }))
+                ]),
+                result_name: "labelResult",
+                result_desc: "Session ID, short address, and resulting label map.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "address": { "type": "string" },
+                        "labels": { "type": "object", "additionalProperties": { "type": "string" } }
                     }
                 }),
                 errors: json!([
@@ -633,7 +660,9 @@ pub fn openrpc_schema() -> Value {
                     "required": ["id", "command", "cwd", "cols", "rows", "created_at_ms", "process", "status"],
                     "properties": {
                         "id": { "$ref": "#/components/schemas/SessionId" },
+                        "address": { "type": "string", "description": "Monotonic short terminal address (e.g., t1, t2); never reused." },
                         "name": { "type": "string" },
+                        "labels": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Arbitrary key=value labels attached to the session." },
                         "command": { "type": "array", "items": { "type": "string" } },
                         "cwd": { "type": "string" },
                         "cols": { "type": "integer", "minimum": 1 },
@@ -675,6 +704,7 @@ pub fn openrpc_schema() -> Value {
                                 "session_id": { "$ref": "#/components/schemas/SessionId" },
                                 "name": { "type": "string" },
                                 "meta": { "$ref": "#/components/schemas/SessionMeta" },
+                                "labels": { "type": "object", "additionalProperties": { "type": "string" } },
                                 "timestamp_ms": { "type": "integer", "minimum": 0 }
                             }
                         },
@@ -807,5 +837,28 @@ mod tests {
             .collect();
         let expected_notifs: BTreeSet<&str> = ALL_NOTIFICATIONS.into_iter().collect();
         assert_eq!(notif_names, expected_notifs);
+    }
+
+    #[test]
+    fn openrpc_schema_includes_session_label_and_address_labels_fields() {
+        let doc = openrpc_schema();
+        let methods = doc["methods"].as_array().expect("methods array");
+        let label_method = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_LABEL))
+            .expect("session.label must exist in OpenRPC schema");
+        let param_names: BTreeSet<&str> = label_method["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(param_names.contains("target"));
+        assert!(param_names.contains("set"));
+        assert!(param_names.contains("remove"));
+
+        let session_props = &doc["components"]["schemas"]["SessionInfo"]["properties"];
+        assert_eq!(session_props["address"]["type"].as_str(), Some("string"));
+        assert_eq!(session_props["labels"]["type"].as_str(), Some("object"));
     }
 }

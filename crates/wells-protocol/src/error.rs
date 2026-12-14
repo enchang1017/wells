@@ -126,9 +126,18 @@ impl JsonRpcError {
 
     /// `-32006` Ambiguous target.
     pub fn ambiguous_target(target: impl AsRef<str>, matches: Vec<String>) -> Self {
+        let message = if matches.is_empty() {
+            format!("ambiguous session target: {}", target.as_ref())
+        } else {
+            format!(
+                "ambiguous session target: {} (matches: {})",
+                target.as_ref(),
+                matches.join(", ")
+            )
+        };
         Self::with_data(
             error_code::AMBIGUOUS_TARGET,
-            format!("ambiguous session target: {}", target.as_ref()),
+            message,
             serde_json::json!({ "matches": matches }),
         )
     }

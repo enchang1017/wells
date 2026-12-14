@@ -4802,7 +4802,9 @@ mod tests {
             cx.add_window_view(|window, cx| WellsAppView::new_for_ui_test(paths, None, window, cx));
         let target = SessionInfo {
             id: SessionId("s-close-target".into()),
+            address: None,
             name: Some("Close target".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["sh".into()],
             cwd: "/tmp".into(),
             cols: 80,
@@ -4814,7 +4816,9 @@ mod tests {
         };
         let other = SessionInfo {
             id: SessionId("s-other-tab".into()),
+            address: None,
             name: Some("Other tab".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["sh".into()],
             cwd: "/tmp".into(),
             cols: 80,

@@ -1,6 +1,6 @@
 //! Durable per-session metadata snapshots and chronological audit trails under the state dir.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -16,7 +16,9 @@ use wells_protocol::{
 use crate::adapters::AgentRegistry;
 use crate::error::CoreError;
 use crate::pid::is_process_alive;
-use crate::session::resolve_target_in;
+use crate::session::{
+    TargetCandidate, TargetLookupPolicy, parse_short_address, resolve_target_candidates,
+};
 use crate::statefile::{is_temp_state_file, read_json, write_json_atomic};
 
 /// Current on-disk [`SessionRecord`] schema version (readers remain compatible with v1).
@@ -108,9 +110,15 @@ pub struct SessionRecord {
     pub schema_version: u32,
     /// Session identifier.
     pub id: SessionId,
+    /// Monotonic short terminal address (e.g., `"t1"`, `"t2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// Optional human-readable session name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Arbitrary `key=value` labels attached to this session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     /// Command and arguments.
     pub command: Vec<String>,
     /// Working directory.
@@ -156,7 +164,9 @@ impl SessionRecord {
         Self {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             id: session.id.clone(),
+            address: session.address.clone(),
             name: session.name.clone(),
+            labels: session.labels.clone(),
             command: session.command.clone(),
             cwd: session.cwd.clone(),
             daemon_pid,
@@ -202,11 +212,16 @@ impl SessionRecord {
                 },
             }),
             DaemonEvent::SessionMetaUpdated {
-                meta, timestamp_ms, ..
+                meta,
+                labels,
+                timestamp_ms,
+                ..
             } => {
                 let last_resume_command = compute_last_resume_command(meta, &self.command);
+                let next_labels = labels.clone().unwrap_or_else(|| self.labels.clone());
                 Self {
                     meta: meta.clone(),
+                    labels: next_labels,
                     last_resume_command,
                     ..self.clone()
                 }
@@ -368,7 +383,8 @@ pub fn scan_records(state_dir: &Path) -> Result<RecordScan, CoreError> {
     Ok(scan)
 }
 
-/// Resolves `target` (exact name, exact ID, or unique ID prefix) among persisted records.
+/// Resolves `target` (short address, exact name, exact ID, or unique ID prefix, with optional
+/// `local:` prefix) among persisted records.
 ///
 /// When several records share a name (a name reused after removal), the newest wins.
 pub fn resolve_record<'a>(
@@ -377,9 +393,15 @@ pub fn resolve_record<'a>(
 ) -> Result<&'a SessionRecord, JsonRpcError> {
     let mut newest_first: Vec<&SessionRecord> = records.iter().collect();
     newest_first.sort_by(|a, b| (b.created_at_ms, &b.id).cmp(&(a.created_at_ms, &a.id)));
-    let id = resolve_target_in(
-        newest_first.iter().map(|r| (&r.id, r.name.as_deref())),
+    let id = resolve_target_candidates(
+        newest_first.iter().map(|r| TargetCandidate {
+            id: &r.id,
+            address: r.address.as_deref(),
+            name: r.name.as_deref(),
+            is_exited: r.process.is_exited(),
+        }),
         target,
+        TargetLookupPolicy::HistoryNewest,
     )?;
     newest_first
         .into_iter()
@@ -391,6 +413,7 @@ pub fn resolve_record<'a>(
 pub struct SessionStore {
     state_dir: PathBuf,
     daemon_pid: u32,
+    max_short_address: u64,
     live: Mutex<HashMap<SessionId, SessionRecord>>,
 }
 
@@ -419,6 +442,7 @@ impl SessionStore {
 
         let entries = fs::read_dir(&dir)?;
         let mut reconciled = 0;
+        let mut max_short_address = 0u64;
 
         for entry in entries {
             let path = match entry {
@@ -440,6 +464,9 @@ impl SessionStore {
                     continue;
                 }
             };
+            if let Some(n) = record.address.as_deref().and_then(parse_short_address) {
+                max_short_address = max_short_address.max(n);
+            }
             if record.is_finished() {
                 continue;
             }
@@ -477,6 +504,7 @@ impl SessionStore {
         let store = Self {
             state_dir: state_dir.to_path_buf(),
             daemon_pid,
+            max_short_address,
             live: Mutex::new(HashMap::new()),
         };
         Ok((store, reconciled))
@@ -485,6 +513,12 @@ impl SessionStore {
     /// Returns the state directory backing this store.
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Returns the highest numeric short terminal address observed in persisted records at open
+    /// time (e.g., `3` if `"t3"` existed on disk), or `0` when none were present.
+    pub fn max_short_address(&self) -> u64 {
+        self.max_short_address
     }
 
     /// Applies `event` to the matching live record and atomically persists the result.

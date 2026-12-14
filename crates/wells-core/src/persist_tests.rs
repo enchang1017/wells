@@ -8,7 +8,9 @@ use crate::statefile::test_support::TempDir;
 fn info(id: &str, name: Option<&str>, created_at_ms: u64) -> SessionInfo {
     SessionInfo {
         id: SessionId::new(id),
+        address: None,
         name: name.map(str::to_owned),
+        labels: BTreeMap::new(),
         command: vec!["/bin/sh".into(), "-c".into(), "exit 3".into()],
         cwd: "/tmp/work".into(),
         cols: DEFAULT_COLS,
@@ -575,6 +577,7 @@ fn v1_session_record_deserializes_cleanly_and_v2_persists_meta_and_resume_comman
         session_id: SessionId::new("v2000001"),
         name: Some("lead".into()),
         meta: updated_meta.clone(),
+        labels: None,
         timestamp_ms: 150,
     });
     assert_eq!(updated.meta, updated_meta);
@@ -587,4 +590,51 @@ fn v1_session_record_deserializes_cleanly_and_v2_persists_meta_and_resume_comman
         ])
     );
     assert_eq!(kinds(&updated), vec!["spawned", "meta_updated"]);
+}
+
+#[test]
+fn session_record_persists_address_and_labels_and_resolves_short_addresses() {
+    let mut s1 = info("aaaa1111", Some("alpha"), 100);
+    s1.address = Some("t1".into());
+    s1.labels = BTreeMap::from([("env".into(), "dev".into())]);
+    let rec1 = SessionRecord::from_spawn(&s1, 100);
+    assert_eq!(rec1.address.as_deref(), Some("t1"));
+    assert_eq!(rec1.labels.get("env").map(String::as_str), Some("dev"));
+
+    let updated = rec1.apply(&DaemonEvent::SessionMetaUpdated {
+        session_id: SessionId::new("aaaa1111"),
+        name: Some("alpha".into()),
+        meta: rec1.meta.clone(),
+        labels: Some(BTreeMap::from([("stage".into(), "qa".into())])),
+        timestamp_ms: 150,
+    });
+    assert!(!updated.labels.contains_key("env"));
+    assert_eq!(updated.labels.get("stage").map(String::as_str), Some("qa"));
+
+    let mut s2 = info("bbbb2222", Some("beta"), 200);
+    s2.address = Some("t2".into());
+    let rec2 = SessionRecord::from_spawn(&s2, 200);
+
+    let records = vec![updated, rec2];
+    assert_eq!(
+        resolve_record(&records, "t1")
+            .expect("resolve t1")
+            .id
+            .as_str(),
+        "aaaa1111"
+    );
+    assert_eq!(
+        resolve_record(&records, "T2")
+            .expect("resolve T2")
+            .id
+            .as_str(),
+        "bbbb2222"
+    );
+    assert_eq!(
+        resolve_record(&records, "local:t1")
+            .expect("resolve local:t1")
+            .id
+            .as_str(),
+        "aaaa1111"
+    );
 }

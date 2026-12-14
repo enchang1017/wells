@@ -715,10 +715,14 @@ impl DashboardState {
                 session_id,
                 name,
                 meta,
+                labels,
                 ..
             } => {
                 if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
                     existing.meta = meta.clone();
+                    if let Some(updated_labels) = labels {
+                        existing.labels = updated_labels.clone();
+                    }
                     if let Some(updated_name) = name {
                         existing.name = Some(updated_name.clone());
                     }
@@ -1749,7 +1753,9 @@ mod tests {
     ) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
+            address: None,
             name: name.map(str::to_owned),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["/bin/sh".into()],
             cwd: "/tmp".into(),
             cols: DEFAULT_COLS,
@@ -2376,7 +2382,9 @@ mod tests {
         let rec_claude = SessionRecord {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             id: SessionId::new("s-hist-claude"),
+            address: None,
             name: Some("auth-refactor".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["claude".into()],
             cwd: "/repo/auth".into(),
             daemon_pid: None,
@@ -2404,7 +2412,9 @@ mod tests {
         let rec_codex = SessionRecord {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             id: SessionId::new("s-hist-codex"),
+            address: None,
             name: Some("test-runner".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["codex".into()],
             cwd: "/repo/tests".into(),
             daemon_pid: None,

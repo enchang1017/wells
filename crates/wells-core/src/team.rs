@@ -1153,6 +1153,7 @@ pub fn build_revive_spawn_params(
         agent_session_hash: record.meta.agent_session_hash.clone(),
         task_summary: record.meta.task_summary.clone(),
         worktree_path: record.meta.worktree_path.clone(),
+        labels: record.labels.clone(),
     };
 
     ReviveSpec {
@@ -1384,7 +1385,9 @@ mod tests {
     ) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
+            address: None,
             name: name.map(ToOwned::to_owned),
+            labels: BTreeMap::new(),
             command: vec![kind.as_str().to_owned()],
             cwd: "/tmp/repo".to_owned(),
             cols: DEFAULT_COLS,

@@ -1,5 +1,7 @@
 //! Daemon event types published over `events.subscribe` / `events.notification`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::types::{AgentStatus, SessionId, SessionInfo, SessionMeta};
@@ -7,6 +9,7 @@ use crate::types::{AgentStatus, SessionId, SessionInfo, SessionMeta};
 /// Real-time lifecycle and semantic status events emitted by `wells-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonEvent {
     /// A new PTY session was spawned.
     SessionSpawned {
@@ -29,7 +32,7 @@ pub enum DaemonEvent {
         /// UNIX epoch timestamp in milliseconds when the event was emitted.
         timestamp_ms: u64,
     },
-    /// A session's agent identity, team metadata, task summary, or native session hash changed.
+    /// A session's agent identity, team metadata, task summary, labels, or native session hash changed.
     SessionMetaUpdated {
         /// Target session identifier.
         session_id: SessionId,
@@ -38,6 +41,9 @@ pub enum DaemonEvent {
         name: Option<String>,
         /// Updated session metadata snapshot.
         meta: SessionMeta,
+        /// Updated full label map when labels changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<BTreeMap<String, String>>,
         /// UNIX epoch timestamp in milliseconds when the event was emitted.
         timestamp_ms: u64,
     },
@@ -112,7 +118,9 @@ mod tests {
     fn sample_session() -> SessionInfo {
         SessionInfo {
             id: SessionId::new("s-01"),
+            address: Some("t1".into()),
             name: Some("agent-1".into()),
+            labels: BTreeMap::new(),
             command: vec!["zsh".into()],
             cwd: "/tmp".into(),
             cols: DEFAULT_COLS,
@@ -164,6 +172,7 @@ mod tests {
                     agent_session_hash: Some("sess_987654".into()),
                     ..SessionMeta::default()
                 },
+                labels: Some(BTreeMap::from([("env".into(), "dev".into())])),
                 timestamp_ms: 250,
             },
             DaemonEvent::SessionExited {
