@@ -27,3 +27,4 @@
 | [ADR-0013](./ADR-0013-recursive-split-tree-and-native-tabs.md) | `wells-app` 遞迴二元分割樹（Recursive Split Tree）與原生分頁（Tabs） | Accepted | 2026-12-12 |
 | [ADR-0014](./ADR-0014-team-workspace.md) | Team-first workspace, native activity and terminal navigation | Accepted | 2026-12-12 |
 | [ADR-0015](./ADR-0015-workspace-corrections.md) | Foreground identity, team adoption and native UI verification | Accepted | 2026-12-13 |
+| [ADR-0016](./ADR-0016-e2e-gui-click-shortcut-regression.md) | 端對端 GUI 實機點擊、快捷鍵與 Metal 畫面回歸測試（F62） | Accepted | 2026-12-14 |
