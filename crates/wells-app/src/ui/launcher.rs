@@ -513,7 +513,7 @@ impl WellsAppView {
             if let Some(index) = self
                 .state
                 .layout
-                .tabs
+                .tabs()
                 .iter()
                 .position(|tab| tab.id == previous_tab)
             {

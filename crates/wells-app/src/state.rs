@@ -8,7 +8,7 @@ use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, ProcessState, SessionId, SessionInfo, TeamRole,
 };
 
-use crate::layout::{PaneId, SessionFilter, WorkspaceLayout};
+use crate::layout::{PaneId, SessionFilter, SpaceId, WorkspaceLayout};
 
 /// Default fallback brand accent RGB when a custom adapter specifies no/invalid hex color.
 pub const DEFAULT_AGENT_ACCENT_RGB: u32 = 0x64748B;
@@ -129,6 +129,32 @@ impl AttentionCounts {
     pub const fn needs_attention(&self) -> usize {
         self.blocked + self.error
     }
+}
+
+/// Per-Space status rollup derived from live sessions bound inside each Space's tabs/panes.
+///
+/// Spaces are orthogonal to Teams: this rollup aggregates sessions attached inside each Space
+/// without conflating Team membership with Space membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceSummary {
+    /// Stable Space identifier.
+    pub id: SpaceId,
+    /// Human-readable Space name.
+    pub name: String,
+    /// Optional remote machine alias (`None` = local).
+    pub machine: Option<String>,
+    /// Optional default working directory for this Space.
+    pub default_cwd: Option<String>,
+    /// Number of workspace tabs inside this Space.
+    pub tab_count: usize,
+    /// Total number of panes across all tabs in this Space.
+    pub pane_count: usize,
+    /// Count of distinct running `Blocked` (`Needs You`) sessions bound in this Space.
+    pub needs_you_count: usize,
+    /// Count of distinct running `Working` sessions bound in this Space.
+    pub working_count: usize,
+    /// `true` when this Space is currently active.
+    pub active: bool,
 }
 
 /// Top Team Tab descriptor derived from live sessions.
@@ -725,22 +751,64 @@ impl AppState {
     }
 
     /// Returns the working directory of the currently focused pane's session (preferring
-    /// `worktree_path` when set), used to inherit `cwd` on `⌘D`, `⌘⇧D`, and `⌘T`.
+    /// `worktree_path` when set), falling back to the active Space's `default_cwd`, used to
+    /// inherit `cwd` on `⌘D`, `⌘⇧D`, and `⌘T`.
     pub fn focused_session_cwd(&self) -> Option<String> {
-        let active_id = self.layout.active_session_id()?;
-        let session = self.session_by_id(active_id)?;
-        let cwd = session
-            .meta
-            .worktree_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| session.cwd.trim());
-        if cwd.is_empty() {
-            None
-        } else {
-            Some(cwd.to_owned())
+        if let Some(active_id) = self.layout.active_session_id()
+            && let Some(session) = self.session_by_id(active_id)
+        {
+            let cwd = session
+                .meta
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| session.cwd.trim());
+            if !cwd.is_empty() {
+                return Some(cwd.to_owned());
+            }
         }
+        self.layout.active_space().default_cwd.clone()
+    }
+
+    /// Computes per-Space status rollups (`Needs You` and `Working` counts) across all tabs
+    /// and split panes in each Space, keeping Spaces strictly orthogonal to Team membership.
+    pub fn space_summaries(&self) -> Vec<SpaceSummary> {
+        self.layout
+            .spaces
+            .iter()
+            .enumerate()
+            .map(|(idx, space)| {
+                let mut seen_sessions: HashSet<String> = HashSet::new();
+                let mut needs_you_count = 0usize;
+                let mut working_count = 0usize;
+                for sid in space.session_ids() {
+                    if !seen_sessions.insert(sid.clone()) {
+                        continue;
+                    }
+                    if let Some(session) = self.session_by_id(&sid)
+                        && !session.process.is_exited()
+                    {
+                        match session.status.state {
+                            AgentState::Blocked => needs_you_count += 1,
+                            AgentState::Working => working_count += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                SpaceSummary {
+                    id: space.id.clone(),
+                    name: space.name.clone(),
+                    machine: space.machine.clone(),
+                    default_cwd: space.default_cwd.clone(),
+                    tab_count: space.tabs.len(),
+                    pane_count: space.pane_count(),
+                    needs_you_count,
+                    working_count,
+                    active: idx == self.layout.active_space,
+                }
+            })
+            .collect()
     }
 
     /// Inserts or updates `session` in [`Self::sessions`] and re-sorts by urgency.
@@ -2101,5 +2169,108 @@ mod tests {
         assert!(!note_live_pane(&mut attached, &layout, p2, "s-1"));
         assert!(note_live_pane(&mut attached, &layout, p3, "s-3"));
         assert_eq!(attached.get(&p3).map(String::as_str), Some("s-3"));
+    }
+
+    #[test]
+    fn space_summaries_roll_up_status_without_conflating_teams() {
+        use crate::layout::SplitAxis;
+
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
+        state.apply_sessions(vec![
+            mk_team_session(
+                "s-lead",
+                "Lead",
+                AgentKind::Claude,
+                "t-core",
+                "Core Team",
+                TeamRole::Lead,
+                None,
+                AgentState::Working,
+                100,
+            ),
+            mk_team_session(
+                "s-worker-blocked",
+                "Worker Blocked",
+                AgentKind::Codex,
+                "t-core",
+                "Core Team",
+                TeamRole::Worker,
+                Some("s-lead"),
+                AgentState::Blocked,
+                200,
+            ),
+            mk_session("s-solo-blocked", AgentState::Blocked, false, 300, 300),
+            mk_session("s-exited", AgentState::Blocked, true, 400, 400),
+        ]);
+
+        // Space 1 (Default): 2 tabs, 3 panes (split with duplicate s-worker-blocked to test dedup + exited).
+        let p1 = state.layout.focused_pane_id();
+        state
+            .layout
+            .assign_session_to_pane(p1, Some("s-lead".into()));
+        let p2 = state.layout.split_focused(SplitAxis::Horizontal);
+        state
+            .layout
+            .assign_session_to_pane(p2, Some("s-worker-blocked".into()));
+        let (_, p3) = state.layout.new_tab(Some("Dup & Exited".into()));
+        state
+            .layout
+            .assign_session_to_pane(p3, Some("s-worker-blocked".into()));
+        let p4 = state.layout.split_focused(SplitAxis::Vertical);
+        state
+            .layout
+            .assign_session_to_pane(p4, Some("s-exited".into()));
+
+        // Space 2: same cwd as Space 1's sessions, holding a Standalone session.
+        let (_, p_space2) = state
+            .layout
+            .create_space("Debug Same Dir", None, Some("/tmp".into()));
+        state
+            .layout
+            .assign_session_to_pane(p_space2, Some("s-solo-blocked".into()));
+
+        // Space 3: remote machine, empty pane -> focused_session_cwd falls back to default_cwd.
+        let _ = state.layout.create_space(
+            "Remote GPU",
+            Some("gpu-01".into()),
+            Some("/srv/repo".into()),
+        );
+        assert_eq!(state.focused_session_cwd().as_deref(), Some("/srv/repo"));
+
+        let summaries = state.space_summaries();
+        assert_eq!(summaries.len(), 3);
+
+        // Space 1 rollup: 2 tabs, 4 panes, 1 Needs You (deduped, exited excluded), 1 Working.
+        assert_eq!(summaries[0].name, "Default");
+        assert_eq!(summaries[0].tab_count, 2);
+        assert_eq!(summaries[0].pane_count, 4);
+        assert_eq!(summaries[0].needs_you_count, 1);
+        assert_eq!(summaries[0].working_count, 1);
+        assert!(!summaries[0].active);
+
+        // Space 2 rollup: 1 tab, 1 pane, 1 Needs You, 0 Working.
+        assert_eq!(summaries[1].name, "Debug Same Dir");
+        assert_eq!(summaries[1].tab_count, 1);
+        assert_eq!(summaries[1].pane_count, 1);
+        assert_eq!(summaries[1].needs_you_count, 1);
+        assert_eq!(summaries[1].working_count, 0);
+        assert!(!summaries[1].active);
+
+        // Space 3 rollup: active, remote machine badge, 0 Needs You, 0 Working.
+        assert_eq!(summaries[2].name, "Remote GPU");
+        assert_eq!(summaries[2].machine.as_deref(), Some("gpu-01"));
+        assert_eq!(summaries[2].needs_you_count, 0);
+        assert_eq!(summaries[2].working_count, 0);
+        assert!(summaries[2].active);
+
+        // Switching Spaces NEVER hides or merges Teams or Standalone sidebar sections!
+        for space_idx in 0..3 {
+            assert!(state.layout.select_space(space_idx));
+            let sections = state.sidebar_sections();
+            assert_eq!(sections.len(), 2, "Core Team + Solo must remain visible");
+            assert_eq!(sections[0].team_id.as_deref(), Some("t-core"));
+            assert_eq!(sections[1].team_id, None);
+        }
     }
 }

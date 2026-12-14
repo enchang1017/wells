@@ -1728,3 +1728,286 @@ async fn app_folder_launch_attaches_lead_and_joins_the_selected_same_folder_team
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero process leaks");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spaces_same_folder_coexist_with_team_and_standalone_sessions_and_detach_safely() {
+    use wells_app::CloseSpaceOutcome;
+
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+
+    let shared_dir = sandbox.root_dir().join("shared-repo");
+    fs::create_dir(&shared_dir).expect("create shared repo folder");
+    let shared_cwd = shared_dir.to_string_lossy().into_owned();
+
+    let echo_script = sandbox
+        .mock_agents()
+        .write_interactive_echo("spaces-echo")
+        .expect("write interactive_echo mock agent");
+
+    // Spawn 1 Team Lead, 1 Team Worker, and 1 Standalone session all inside the exact same folder.
+    let (lead_id, worker_id, solo_id) = {
+        let mut rpc = DaemonClient::connect(&paths.socket_path)
+            .await
+            .expect("connect DaemonClient");
+        let lead = rpc
+            .session_spawn(&SessionSpawnParams {
+                name: Some("spaces-team-lead".into()),
+                command: vec![echo_script.to_string_lossy().into_owned()],
+                cwd: Some(shared_cwd.clone()),
+                cols: Some(80),
+                rows: Some(24),
+                env: std::collections::BTreeMap::new(),
+                agent_kind: Some(AgentKind::Claude),
+                team_id: Some("team-spaces".into()),
+                team_name: Some("Spaces Team".into()),
+                role: Some(TeamRole::Lead),
+                parent_session_id: None,
+                agent_session_hash: None,
+                worktree_path: None,
+                task_summary: Some("Coordinate repo".into()),
+            })
+            .await
+            .expect("spawn team lead");
+        let worker = rpc
+            .session_spawn(&SessionSpawnParams {
+                name: Some("spaces-team-worker".into()),
+                command: vec!["/bin/sleep".into(), "30".into()],
+                cwd: Some(shared_cwd.clone()),
+                cols: Some(80),
+                rows: Some(24),
+                env: std::collections::BTreeMap::new(),
+                agent_kind: Some(AgentKind::Codex),
+                team_id: Some("team-spaces".into()),
+                team_name: Some("Spaces Team".into()),
+                role: Some(TeamRole::Worker),
+                parent_session_id: Some(lead.session.id.clone()),
+                agent_session_hash: None,
+                worktree_path: None,
+                task_summary: Some("Worker task".into()),
+            })
+            .await
+            .expect("spawn team worker");
+        let solo = rpc
+            .session_spawn(&SessionSpawnParams {
+                name: Some("spaces-solo".into()),
+                command: vec![echo_script.to_string_lossy().into_owned()],
+                cwd: Some(shared_cwd.clone()),
+                cols: Some(80),
+                rows: Some(24),
+                env: std::collections::BTreeMap::new(),
+                agent_kind: Some(AgentKind::Shell),
+                team_id: None,
+                team_name: None,
+                role: Some(TeamRole::Solo),
+                parent_session_id: None,
+                agent_session_hash: None,
+                worktree_path: None,
+                task_summary: None,
+            })
+            .await
+            .expect("spawn standalone session");
+        (
+            lead.session.id.as_str().to_owned(),
+            worker.session.id.as_str().to_owned(),
+            solo.session.id.as_str().to_owned(),
+        )
+    };
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
+    let mut snapshots: HashMap<PaneId, bool> = HashMap::new();
+
+    // Wait for all 3 sessions to sync and the two echo sessions to reach Blocked state.
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "all 3 sessions synced with blocked echo agents",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::Connected(c) => state.daemon_connected = c,
+                    BackendEvent::SessionsReplaced(s) => {
+                        state.apply_sessions(s);
+                    }
+                    BackendEvent::DaemonEvent(ev) => {
+                        state.apply_event(&ev);
+                    }
+                    _ => {}
+                }
+            }
+            let ready = state.daemon_connected
+                && state
+                    .session_by_id(&lead_id)
+                    .is_some_and(|s| s.status.state == AgentState::Blocked)
+                && state.session_by_id(&worker_id).is_some()
+                && state
+                    .session_by_id(&solo_id)
+                    .is_some_and(|s| s.status.state == AgentState::Blocked);
+            async move { ready.then_some(()) }
+        },
+    )
+    .await
+    .expect("daemon sessions synced");
+
+    // Configure two distinct Spaces sharing the exact same `shared_cwd`:
+    // - Space 1 ("Default"): split with Team Lead + Team Worker.
+    // - Space 2 ("Debug Same Dir"): Standalone echo session.
+    state.layout.spaces[0].default_cwd = Some(shared_cwd.clone());
+    let lead_pane = state.layout.focused_pane_id();
+    state
+        .layout
+        .assign_session_to_pane(lead_pane, Some(lead_id.clone()));
+    let worker_pane = state.layout.split_focused(SplitAxis::Horizontal);
+    state
+        .layout
+        .assign_session_to_pane(worker_pane, Some(worker_id.clone()));
+
+    let (space2_id, solo_pane) = {
+        let (sp, pane) =
+            state
+                .layout
+                .create_space("Debug Same Dir", None, Some(shared_cwd.clone()));
+        (sp.id.clone(), pane)
+    };
+    assert_ne!(state.layout.spaces[0].id, space2_id);
+    state
+        .layout
+        .assign_session_to_pane(solo_pane, Some(solo_id.clone()));
+
+    // Attach both echo panes to live daemon PTYs.
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id: lead_pane,
+        target: lead_id.clone(),
+    }));
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id: solo_pane,
+        target: solo_id.clone(),
+    }));
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "both Space panes attached and READY",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::PaneSnapshot {
+                        pane_id,
+                        bytes,
+                        scrollback_lines,
+                        ..
+                    } => {
+                        snapshots.insert(pane_id, true);
+                        let g = grids.entry(pane_id).or_default();
+                        g.reset();
+                        g.feed(&bytes);
+                        g.seed_scrollback_prefix(&scrollback_lines);
+                    }
+                    BackendEvent::PaneOutput { pane_id, bytes, .. } => {
+                        grids.entry(pane_id).or_default().feed(&bytes);
+                    }
+                    _ => {}
+                }
+            }
+            let ready = snapshots.get(&lead_pane).copied().unwrap_or(false)
+                && snapshots.get(&solo_pane).copied().unwrap_or(false)
+                && grids
+                    .get(&lead_pane)
+                    .is_some_and(|g| g.plain_text().contains("READY"))
+                && grids
+                    .get(&solo_pane)
+                    .is_some_and(|g| g.plain_text().contains("READY"));
+            async move { ready.then_some(()) }
+        },
+    )
+    .await
+    .expect("both space PTYs ready");
+
+    // Send input exclusively to Space 2's active pane -> verify zero leakage to Space 1's hidden PTY.
+    let active_pane = state.layout.focused_pane_id();
+    assert_eq!(active_pane, solo_pane);
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id: active_pane,
+        bytes: b"space2-only\r".to_vec(),
+    }));
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "ECHO:space2-only in Space 2 pane",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput { pane_id, bytes, .. } = ev {
+                    grids.entry(pane_id).or_default().feed(&bytes);
+                }
+            }
+            let echoed = grids
+                .get(&solo_pane)
+                .is_some_and(|g| g.plain_text().contains("ECHO:space2-only"));
+            async move { echoed.then_some(()) }
+        },
+    )
+    .await
+    .expect("space 2 echoed input");
+    assert!(
+        !grids
+            .get(&lead_pane)
+            .expect("lead grid")
+            .plain_text()
+            .contains("space2-only"),
+        "input sent to active Space 2 must never leak into Space 1's hidden PTY"
+    );
+
+    // Space summaries aggregate status per Space while Teams + Solo stay orthogonal.
+    let summaries = state.space_summaries();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].pane_count, 2);
+    assert_eq!(summaries[0].needs_you_count, 1);
+    assert_eq!(summaries[1].pane_count, 1);
+    assert_eq!(summaries[1].needs_you_count, 1);
+    assert!(summaries[1].active);
+    let sections = state.sidebar_sections();
+    assert_eq!(sections.len(), 2);
+    assert_eq!(sections[0].team_id.as_deref(), Some("team-spaces"));
+    assert_eq!(sections[1].team_id, None);
+
+    // Delete Space 2 -> detach its pane, verify ALL 3 daemon sessions remain running!
+    let detached = match state.layout.delete_space(&space2_id) {
+        CloseSpaceOutcome::ClosedSpace { detached, .. } => detached,
+        other => panic!("expected ClosedSpace, got {other:?}"),
+    };
+    assert_eq!(detached, vec![solo_pane]);
+    for pane_id in detached {
+        assert!(backend.send(BackendCommand::DetachPane { pane_id }));
+    }
+
+    let mut verify_rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect verify client");
+    let listed = verify_rpc
+        .session_list(&SessionListParams {
+            include_exited: false,
+        })
+        .await
+        .expect("session.list");
+    let running_ids: Vec<&str> = listed.sessions.iter().map(|s| s.id.as_str()).collect();
+    assert!(running_ids.contains(&lead_id.as_str()));
+    assert!(running_ids.contains(&worker_id.as_str()));
+    assert!(
+        running_ids.contains(&solo_id.as_str()),
+        "deleting a Space must detach panes without killing underlying daemon sessions"
+    );
+
+    drop(verify_rpc);
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
