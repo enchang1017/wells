@@ -20,3 +20,9 @@
 參考 [VS Code 預設鍵位](https://code.visualstudio.com/docs/reference/default-keybindings) 與 [Herdr 指令](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md)。本機 Herdr 使用自訂 picker-plus，不假設所有使用者安裝該套件。
 
 原生視覺驗收待確認。程式碼已對照 V3 結構，窄視窗、長名稱、分割和空狀態仍需檢視實際畫面。
+
+## 標題列雙擊回歸驗收
+
+- 展開及隱藏側欄，分別在一般與窄視窗雙擊分頁列空白處，應依 macOS 標題列偏好執行一次動作。使用預設縮放時，再次雙擊應還原視窗。
+- 單擊空白處不縮放。操作分頁、關閉符號、新增、分割、Inspector 與 Go to 時，視窗大小應維持不變。
+- GPUI 無頭測試驗證事件分派。實際視窗大小及還原位置須在 macOS 視窗環境驗收。

@@ -46,6 +46,24 @@ use launcher::Launcher;
 use team_model::{Destination, Surface};
 use team_workspace::{Palette, TextTooltip, button};
 
+/// Marks non-interactive titlebar space as draggable and preserves macOS double-click zoom.
+pub(super) fn titlebar_drag_container() -> Div {
+    div()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                #[cfg(test)]
+                TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(|count| count.set(count.get() + 1));
+                window.titlebar_double_click();
+            }
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TITLEBAR_DOUBLE_CLICK_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Cold slate team workspace palette.
 const COLOR_BG_BASE: u32 = DEFAULT_BG_RGB; // #0D1117
 const COLOR_BG_SIDEBAR: u32 = 0x0C1520;
@@ -1670,7 +1688,7 @@ impl WellsAppView {
         }
     }
 
-    fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab_idx = self.state.layout.active_tab;
         let tab_count = self.state.layout.tabs.len();
         let workspace_tabs: Vec<gpui::Stateful<Div>> = self
@@ -1709,6 +1727,7 @@ impl WellsAppView {
                     .id(ElementId::Name(SharedString::from(format!(
                         "ws-tab-{tab_id}"
                     ))))
+                    .debug_selector(|| "ws-tab-pill".to_owned())
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1743,6 +1762,7 @@ impl WellsAppView {
                     })
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
                         view.select_workspace_tab(idx);
@@ -1801,6 +1821,7 @@ impl WellsAppView {
                                     s.bg(rgb(COLOR_BG_INPUT))
                                         .text_color(rgb(COLOR_TEXT_PRIMARY))
                                 })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     cx.stop_propagation();
                                     view.focus_handle.focus(window, cx);
@@ -1813,7 +1834,9 @@ impl WellsAppView {
             })
             .collect();
 
-        div()
+        titlebar_drag_container()
+            .id("terminal-tabs-titlebar")
+            .debug_selector(|| "terminal-tabs-titlebar".to_owned())
             .flex()
             .items_center()
             .gap_1()
@@ -1830,18 +1853,19 @@ impl WellsAppView {
             .border_color(rgb(COLOR_BORDER))
             .when(!self.state.sidebar_visible, |bar| {
                 bar.child(
-                    button("workspace-show-sidebar", "Teams").on_click(cx.listener(
-                        |view, _, window, cx| {
+                    button("workspace-show-sidebar", "Teams")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
                             view.state.sidebar_visible = true;
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
             })
             .child(
                 div()
                     .id("terminal-tabs")
+                    .debug_selector(|| "terminal-tabs".to_owned())
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1851,23 +1875,14 @@ impl WellsAppView {
                     .children(workspace_tabs),
             )
             .child(
-                button("ws-tab-new-btn", "+").on_click(cx.listener(|view, _, window, cx| {
-                    view.focus_handle.focus(window, cx);
-                    view.open_new_tab();
-                    cx.notify();
-                })),
-            )
-            .child(
-                div()
-                    .id("terminal-titlebar-drag")
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |event, window, _| {
-                        if event.click_count == 2 {
-                            window.titlebar_double_click();
-                        }
-                    })
-                    .size(px(if compact { 8.0 } else { 24.0 }))
-                    .flex_none(),
+                button("ws-tab-new-btn", "+")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .debug_selector(|| "ws-tab-new-btn".to_owned())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.open_new_tab();
+                        cx.notify();
+                    })),
             )
             .when(self.surface.is_terminal(), |row| {
                 row.child(
@@ -1875,6 +1890,7 @@ impl WellsAppView {
                         "split-right",
                         if compact { "Split →" } else { "Split Right" },
                     )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
                         view.split_focused_pane(SplitAxis::Horizontal);
@@ -1882,19 +1898,20 @@ impl WellsAppView {
                     })),
                 )
                 .child(
-                    button("split-down", if compact { "Split ↓" } else { "Split Down" }).on_click(
-                        cx.listener(|view, _, window, cx| {
+                    button("split-down", if compact { "Split ↓" } else { "Split Down" })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
                             view.split_focused_pane(SplitAxis::Vertical);
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 )
                 .child(
                     button(
                         "terminal-inspector",
                         if compact { "Info" } else { "Inspector" },
                     )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
                         view.toggle_inspector();
@@ -4156,8 +4173,8 @@ pub(crate) fn is_scrolled_to_bottom(offset_y: f32, max_y: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, Surface, WellsAppView, is_scrolled_to_bottom, terminal_input_target,
-        workspace_tab_label,
+        AppState, Surface, TITLEBAR_DOUBLE_CLICK_DISPATCHES, WellsAppView, is_scrolled_to_bottom,
+        terminal_input_target, workspace_tab_label,
     };
 
     #[test]
@@ -4170,7 +4187,10 @@ mod tests {
         );
         assert_eq!(workspace_tab_label(None, Some("Claude"), 2), "Claude");
     }
-    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, point, px};
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+        TestAppContext, point, px,
+    };
     use wells_core::RuntimePaths;
     use wells_test_harness::TestSandbox;
 
@@ -4178,6 +4198,118 @@ mod tests {
         let vars = sandbox.env_vars();
         RuntimePaths::resolve_with_env(Some(sandbox.socket_path()), 0, |key| vars.get(key).cloned())
             .expect("isolated runtime paths")
+    }
+
+    fn dispatch_mouse_click(cx: &mut gpui::VisualTestContext, x: f32, y: f32, click_count: usize) {
+        let position = point(px(x), px(y));
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+
+    fn dispatch_mouse_down(cx: &mut gpui::VisualTestContext, x: f32, y: f32, click_count: usize) {
+        cx.simulate_event(MouseDownEvent {
+            position: point(px(x), px(y)),
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+    }
+
+    #[gpui::test]
+    fn titlebar_double_click_dispatches_on_blank_workspace_rows_and_single_click_does_not(
+        cx: &mut TestAppContext,
+    ) {
+        let sandbox = TestSandbox::new().expect("test sandbox");
+        let paths = sandbox_paths(&sandbox);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WellsAppView::new_for_ui_test(paths, None, window, cx));
+
+        // Use rendered bounds to target blank space after the terminal tab pill, so the test
+        // stays valid as the tab bar layout changes. The test platform cannot perform native
+        // zoom, but the handler counter proves actual GPUI event dispatch reached the callback.
+        let tabs_bounds = cx
+            .debug_bounds("terminal-tabs")
+            .expect("terminal tabs bounds");
+        let sidebar_bounds = cx
+            .debug_bounds("workspace-titlebar")
+            .expect("sidebar titlebar bounds");
+        TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(|count| count.set(0));
+        let initial_tabs = view.read_with(cx, |view, _| view.state.layout.tabs.len());
+        dispatch_mouse_click(
+            cx,
+            tabs_bounds.origin.x.as_f32() + tabs_bounds.size.width.as_f32() - 4.0,
+            tabs_bounds.origin.y.as_f32() + tabs_bounds.size.height.as_f32() / 2.0,
+            1,
+        );
+        assert_eq!(
+            TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(std::cell::Cell::get),
+            0,
+            "single click must not invoke the titlebar zoom handler"
+        );
+        dispatch_mouse_click(
+            cx,
+            tabs_bounds.origin.x.as_f32() + tabs_bounds.size.width.as_f32() - 4.0,
+            tabs_bounds.origin.y.as_f32() + tabs_bounds.size.height.as_f32() / 2.0,
+            2,
+        );
+        dispatch_mouse_click(
+            cx,
+            sidebar_bounds.origin.x.as_f32() + 50.0,
+            sidebar_bounds.origin.y.as_f32() + sidebar_bounds.size.height.as_f32() / 2.0,
+            2,
+        );
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.layout.tabs.len()),
+            initial_tabs,
+            "blank titlebar clicks must not activate workspace actions"
+        );
+        assert!(!view.read_with(cx, |view, _| view.palette.open));
+        assert!(view.read_with(cx, |view, _| view.state.sidebar_visible));
+        assert_eq!(
+            TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(std::cell::Cell::get),
+            2,
+            "blank double clicks on terminal tabs and sidebar titlebar should reach the handler"
+        );
+
+        view.update(cx, |view, cx| {
+            view.state.layout.new_tab(None);
+            cx.notify();
+        });
+        let tab_bounds = cx.debug_bounds("ws-tab-pill").expect("tab pill bounds");
+        let plus_bounds = cx
+            .debug_bounds("ws-tab-new-btn")
+            .expect("new tab button bounds");
+        TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(|count| count.set(0));
+        dispatch_mouse_down(
+            cx,
+            tab_bounds.origin.x.as_f32() + tab_bounds.size.width.as_f32() / 2.0,
+            tab_bounds.origin.y.as_f32() + tab_bounds.size.height.as_f32() / 2.0,
+            2,
+        );
+        dispatch_mouse_down(
+            cx,
+            plus_bounds.origin.x.as_f32() + plus_bounds.size.width.as_f32() / 2.0,
+            plus_bounds.origin.y.as_f32() + plus_bounds.size.height.as_f32() / 2.0,
+            2,
+        );
+        assert_eq!(
+            TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(std::cell::Cell::get),
+            0,
+            "tab pills and toolbar buttons must stop double-click propagation"
+        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window,
-    WindowControlArea, div, point, prelude::*, px, rgb,
+    Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window, div,
+    point, prelude::*, px, rgb,
 };
 
 use super::team_model::{self, Destination, Surface, Team};
@@ -10,7 +10,7 @@ use super::{
     COLOR_ACCENT_AMBER, COLOR_ACCENT_EMERALD, COLOR_ACCENT_SKY, COLOR_BG_BASE,
     COLOR_BG_CARD_ACTIVE, COLOR_BG_CARD_HOVER, COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR,
     COLOR_BORDER, COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
-    WellsAppView, brand, format_wait_duration, now_epoch_ms,
+    WellsAppView, brand, format_wait_duration, now_epoch_ms, titlebar_drag_container,
 };
 
 const SIDEBAR_WIDTH: f32 = 252.0;
@@ -534,14 +534,9 @@ impl WellsAppView {
             .border_r_1()
             .border_color(rgb(COLOR_BORDER))
             .child(
-                div()
+                titlebar_drag_container()
                     .id("workspace-titlebar")
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |event, window, _| {
-                        if event.click_count == 2 {
-                            window.titlebar_double_click();
-                        }
-                    })
+                    .debug_selector(|| "workspace-titlebar".to_owned())
                     .h(px(43.0))
                     .flex_none()
                     .pl(px(if compact { 58.0 } else { 80.0 }))
