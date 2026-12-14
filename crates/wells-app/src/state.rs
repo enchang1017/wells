@@ -1379,10 +1379,14 @@ impl AppState {
                 session_id,
                 name,
                 meta,
+                labels,
                 ..
             } => {
                 if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
                     existing.meta = meta.clone();
+                    if let Some(updated_labels) = labels {
+                        existing.labels = updated_labels.clone();
+                    }
                     if let Some(updated_name) = name {
                         existing.name = Some(updated_name.clone());
                     }
@@ -1471,7 +1475,9 @@ mod tests {
     ) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
+            address: None,
             name: Some(format!("name-{id}")),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["zsh".into()],
             cwd: "/tmp".into(),
             cols: DEFAULT_COLS,
@@ -1909,7 +1915,9 @@ mod tests {
         let rec1 = SessionRecord {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             id: SessionId::new("s-old"),
+            address: None,
             name: Some("api-worker".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["claude".into()],
             cwd: "/workspace/api".into(),
             daemon_pid: None,
@@ -1940,7 +1948,9 @@ mod tests {
         let rec2 = SessionRecord {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             id: SessionId::new("s-new"),
+            address: None,
             name: Some("ui-lead".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["codex".into()],
             cwd: "/workspace/web".into(),
             daemon_pid: None,
@@ -2272,5 +2282,30 @@ mod tests {
             assert_eq!(sections[0].team_id.as_deref(), Some("t-core"));
             assert_eq!(sections[1].team_id, None);
         }
+    }
+
+    #[test]
+    fn session_meta_updated_event_syncs_labels_in_gui_state() {
+        let mut state = AppState::default();
+        let mut s = mk_session("s-1", AgentState::Idle, false, 100, 100);
+        s.address = Some("t1".into());
+        s.labels = std::collections::BTreeMap::from([("env".into(), "dev".into())]);
+        state.apply_sessions(vec![s]);
+
+        state.apply_event(&DaemonEvent::SessionMetaUpdated {
+            session_id: SessionId::new("s-1"),
+            name: None,
+            meta: SessionMeta::default(),
+            labels: Some(std::collections::BTreeMap::from([(
+                "stage".into(),
+                "qa".into(),
+            )])),
+            timestamp_ms: 200,
+        });
+
+        let synced = state.session_by_id("s-1").expect("session present");
+        assert_eq!(synced.address.as_deref(), Some("t1"));
+        assert!(!synced.labels.contains_key("env"));
+        assert_eq!(synced.labels.get("stage").map(String::as_str), Some("qa"));
     }
 }

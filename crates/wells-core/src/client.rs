@@ -19,13 +19,13 @@ use wells_protocol::{
     ServerShutdownParams, ServerShutdownResult, ServerStatusParams, ServerStatusResult,
     SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
     SessionGetParams, SessionGetResult, SessionId, SessionInputNotification, SessionKillParams,
-    SessionKillResult, SessionListParams, SessionListResult, SessionOutputNotification,
-    SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
-    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
-    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, decode_ndjson_line,
-    encode_ndjson_line, method, notification,
+    SessionKillResult, SessionLabelParams, SessionLabelResult, SessionListParams,
+    SessionListResult, SessionOutputNotification, SessionQuickReplyParams, SessionQuickReplyResult,
+    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
+    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
+    SessionSendParams, SessionSendResult, SessionSnapshotNotification, SessionSpawnParams,
+    SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
+    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::error::CoreError;
@@ -262,6 +262,14 @@ impl DaemonClient {
         params: &SessionUpdateMetaParams,
     ) -> Result<SessionUpdateMetaResult, CoreError> {
         self.call(method::SESSION_UPDATE_META, params).await
+    }
+
+    /// Invokes `session.label`.
+    pub async fn session_label(
+        &mut self,
+        params: &SessionLabelParams,
+    ) -> Result<SessionLabelResult, CoreError> {
+        self.call(method::SESSION_LABEL, params).await
     }
 
     /// Invokes `session.adopt` to register an already-running session as a team member.

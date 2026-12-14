@@ -527,7 +527,9 @@ mod tests {
         let spawned = DaemonEvent::SessionSpawned {
             session: SessionInfo {
                 id: SessionId::new("s-1"),
+                address: Some("t1".into()),
                 name: Some("worker-1".into()),
+                labels: std::collections::BTreeMap::new(),
                 command: vec!["zsh".into()],
                 cwd: "/tmp".into(),
                 cols: DEFAULT_COLS,

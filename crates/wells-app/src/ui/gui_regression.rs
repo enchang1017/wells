@@ -112,7 +112,9 @@ fn make_session(spec: SessionSpec<'_>) -> SessionInfo {
     };
     SessionInfo {
         id: SessionId::new(spec.id),
+        address: None,
         name: Some(spec.name.to_owned()),
+        labels: std::collections::BTreeMap::new(),
         command: vec!["/bin/sh".to_owned()],
         cwd: spec.cwd.to_owned(),
         cols: DEFAULT_COLS,
@@ -1107,6 +1109,7 @@ fn gui_regression_live_daemon_click_and_shortcut_roundtrip(cx: &mut TestAppConte
                     agent_session_hash: None,
                     worktree_path: None,
                     task_summary: Some("Live roundtrip echo".to_owned()),
+                    labels: std::collections::BTreeMap::new(),
                 })
                 .await
                 .expect("spawn live echo session");

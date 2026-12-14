@@ -1472,7 +1472,9 @@ mod tests {
     ) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
+            address: None,
             name: Some(name.to_owned()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["claude".into(), "--print".into()],
             cwd: "/tmp/work".into(),
             cols: DEFAULT_COLS,
@@ -1687,7 +1689,9 @@ mod tests {
             vec![SessionRecord {
                 schema_version: SESSION_RECORD_SCHEMA_VERSION,
                 id: SessionId::new("s-old-1"),
+                address: None,
                 name: Some("past-claude".into()),
+                labels: std::collections::BTreeMap::new(),
                 command: vec!["claude".into()],
                 cwd: "/repo/old".into(),
                 daemon_pid: None,

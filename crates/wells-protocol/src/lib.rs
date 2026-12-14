@@ -18,17 +18,18 @@ pub use jsonrpc::{
 };
 pub use methods::{
     ALL_METHODS, ALL_NOTIFICATIONS, EventsNotification, EventsSubscribeParams,
-    EventsSubscribeResult, METHOD_SESSION_QUICK_REPLY, METHOD_SESSION_UPDATE_META,
-    ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
-    ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAdoptResult,
-    SessionAttachParams, SessionAttachResult, SessionGetParams, SessionGetResult,
-    SessionInputNotification, SessionKillParams, SessionKillResult, SessionListParams,
-    SessionListResult, SessionOutputNotification, SessionQuickReplyParams, SessionQuickReplyResult,
-    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
-    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
-    SessionSendParams, SessionSendResult, SessionSnapshotNotification, SessionSpawnParams,
-    SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
-    SessionWaitResult, method, notification,
+    EventsSubscribeResult, METHOD_SESSION_LABEL, METHOD_SESSION_QUICK_REPLY,
+    METHOD_SESSION_UPDATE_META, ServerPingParams, ServerPingResult, ServerShutdownParams,
+    ServerShutdownResult, ServerStatusParams, ServerStatusResult, SessionAdoptParams,
+    SessionAdoptResult, SessionAttachParams, SessionAttachResult, SessionGetParams,
+    SessionGetResult, SessionInputNotification, SessionKillParams, SessionKillResult,
+    SessionLabelParams, SessionLabelResult, SessionListParams, SessionListResult,
+    SessionOutputNotification, SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams,
+    SessionReadResult, SessionRemoveParams, SessionRemoveResult, SessionReportParams,
+    SessionReportResult, SessionResizeParams, SessionResizeResult, SessionSendParams,
+    SessionSendResult, SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
+    SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, method,
+    notification,
 };
 pub use schema::{OPENRPC_VERSION, openrpc_schema};
 pub use types::{

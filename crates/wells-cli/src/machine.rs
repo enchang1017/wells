@@ -13,11 +13,11 @@ use wells_core::{
     AgentRegistry, DEFAULT_TUNNEL_ENSURE_TIMEOUT, FederatedSession, MachineConfig, MachineHealth,
     MachineRegistry, MachineStatus, MachineTunnelHandle, PidStatus, ResolvedMachineTarget,
     RuntimePaths, SshForwardSpec, default_local_socket_for_alias, ensure_machine_tunnel,
-    ensure_running, inspect_pid_file, list_federated_sessions, machines_registry_path,
-    probe_machine_status, remove_pid_file_if_matches, resolve_socket_for_target,
-    stop_machine_tunnel, tunnel_backoff_from_env, tunnel_connect_timeout_from_env,
-    tunnel_health_interval_from_env, tunnel_pid_path, validate_local_socket_not_reserved,
-    write_pid_file,
+    ensure_running, inspect_pid_file, labels_match_filters, list_federated_sessions,
+    machines_registry_path, parse_label_filter, probe_machine_status, remove_pid_file_if_matches,
+    resolve_socket_for_target, stop_machine_tunnel, tunnel_backoff_from_env,
+    tunnel_connect_timeout_from_env, tunnel_health_interval_from_env, tunnel_pid_path,
+    validate_local_socket_not_reserved, write_pid_file,
 };
 use wells_protocol::{ProcessState, SessionMeta, TeamRole};
 
@@ -490,15 +490,32 @@ where
 pub async fn handle_federated_ls(
     paths: RuntimePaths,
     running_only: bool,
+    label_filters: Vec<String>,
     as_json: bool,
 ) -> ExitCode {
-    let list = match list_federated_sessions(&paths, !running_only).await {
+    let mut parsed_filters = Vec::with_capacity(label_filters.len());
+    for raw in &label_filters {
+        match parse_label_filter(raw) {
+            Ok(filter) => parsed_filters.push(filter),
+            Err(err) => {
+                eprintln!("error: invalid --label filter {raw:?}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut list = match list_federated_sessions(&paths, !running_only).await {
         Ok(res) => res,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
+
+    if !parsed_filters.is_empty() {
+        list.sessions
+            .retain(|item| labels_match_filters(&item.session.labels, &parsed_filters));
+    }
 
     if as_json {
         println!(
@@ -572,19 +589,21 @@ fn pad_cell(text: &str, width: usize) -> String {
     }
 }
 
-/// Formats federated sessions with `MACHINE`, `AGENT`, and `ROLE` columns.
+/// Formats federated sessions with `MACHINE`, `ADDR`, `AGENT`, and `ROLE` columns.
 pub fn format_federated_sessions_table(sessions: &[FederatedSession]) -> String {
     let registry = AgentRegistry::load_default();
     let headers = [
-        "MACHINE", "ID", "AGENT", "NAME", "ROLE", "STATE", "APP", "PID", "PROCESS", "COMMAND",
+        "MACHINE", "ADDR", "ID", "AGENT", "NAME", "ROLE", "STATE", "APP", "PID", "PROCESS",
+        "COMMAND",
     ];
-    let mut rows: Vec<[String; 10]> = Vec::with_capacity(sessions.len());
+    let mut rows: Vec<[String; 11]> = Vec::with_capacity(sessions.len());
     let mut widths = headers.map(|h| h.chars().count());
 
     for item in sessions {
         let s = &item.session;
         let row = [
             item.machine.clone(),
+            s.address.clone().unwrap_or_else(|| "-".to_owned()),
             s.id.to_string(),
             format_agent_column(&s.meta, &registry),
             s.name.clone().unwrap_or_else(|| "-".to_owned()),
@@ -608,9 +627,9 @@ pub fn format_federated_sessions_table(sessions: &[FederatedSession]) -> String 
     }
 
     let mut out = String::new();
-    let format_row = |cols: &[&str; 10]| -> String {
+    let format_row = |cols: &[&str; 11]| -> String {
         format!(
-            "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}\n",
+            "{}  {}  {}  {}  {}  {}  {}  {}  {}  {}  {}\n",
             pad_cell(cols[0], widths[0]),
             pad_cell(cols[1], widths[1]),
             pad_cell(cols[2], widths[2]),
@@ -620,7 +639,8 @@ pub fn format_federated_sessions_table(sessions: &[FederatedSession]) -> String 
             pad_cell(cols[6], widths[6]),
             pad_cell(cols[7], widths[7]),
             pad_cell(cols[8], widths[8]),
-            cols[9],
+            pad_cell(cols[9], widths[9]),
+            cols[10],
         )
     };
     out.push_str(&format_row(&headers));
@@ -636,6 +656,7 @@ pub fn format_federated_sessions_table(sessions: &[FederatedSession]) -> String 
             row[7].as_str(),
             row[8].as_str(),
             row[9].as_str(),
+            row[10].as_str(),
         ];
         out.push_str(&format_row(&refs));
     }
@@ -728,7 +749,9 @@ mod tests {
                 machine: "local".to_owned(),
                 session: SessionInfo {
                     id: SessionId::new("a1b2c3d4"),
+                    address: Some("t1".to_owned()),
                     name: Some("dev".to_owned()),
+                    labels: std::collections::BTreeMap::new(),
                     command: vec!["zsh".to_owned()],
                     cwd: "/tmp".to_owned(),
                     cols: DEFAULT_COLS,
@@ -754,7 +777,9 @@ mod tests {
                 machine: "gpu-01".to_owned(),
                 session: SessionInfo {
                     id: SessionId::new("deadbeef"),
+                    address: Some("t2".to_owned()),
                     name: Some("trainer".to_owned()),
+                    labels: std::collections::BTreeMap::new(),
                     command: vec!["python3".to_owned(), "train.py".to_owned()],
                     cwd: "/srv".to_owned(),
                     cols: DEFAULT_COLS,
@@ -782,15 +807,18 @@ mod tests {
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("MACHINE"));
+        assert!(lines[0].contains("ADDR"));
         assert!(lines[0].contains("ID"));
         assert!(lines[0].contains("AGENT"));
         assert!(lines[0].contains("ROLE"));
         assert!(lines[0].contains("COMMAND"));
         assert!(lines[1].starts_with("local"));
+        assert!(lines[1].contains("t1"));
         assert!(lines[1].contains("a1b2c3d4"));
         assert!(lines[1].contains("✦ claude"));
         assert!(lines[1].contains("LEAD:core"));
         assert!(lines[2].starts_with("gpu-01"));
+        assert!(lines[2].contains("t2"));
         assert!(lines[2].contains("trainer"));
         assert!(lines[2].contains("⌘ codex"));
         assert!(lines[2].contains("WORKER:core"));

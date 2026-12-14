@@ -19,14 +19,15 @@ use tokio::signal::unix::{SignalKind, signal};
 use wells_core::{
     AgentAdapter, AgentRegistry, CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT,
     DEFAULT_STOP_TIMEOUT, DEFAULT_WAIT_CONDITIONS, DaemonClient, DaemonServer, RuntimePaths,
-    check_daemon_version, ensure_running, format_version_warning, probe_daemon, stop_daemon,
+    check_daemon_version, ensure_running, format_version_warning, parse_label_kv, probe_daemon,
+    stop_daemon, validate_label_key,
 };
 use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, EventsNotification, EventsSubscribeParams,
     PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionId, SessionKillParams,
-    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionSendParams,
-    SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams, TeamRole, WaitCondition,
-    error_code,
+    SessionLabelParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
+    SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams, TeamRole,
+    WaitCondition, error_code,
 };
 
 /// Standard POSIX exit code returned by `wells wait` when `--timeout` elapses.
@@ -131,6 +132,10 @@ enum Commands {
         #[arg(long, value_name = "HASH")]
         session_hash: Option<String>,
 
+        /// Attach `KEY=VALUE` labels to the session (repeatable).
+        #[arg(long = "label", short = 'l', value_name = "K=V")]
+        labels: Vec<String>,
+
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -146,9 +151,35 @@ enum Commands {
         #[arg(long)]
         running: bool,
 
+        /// Filter sessions by label (`KEY=VALUE` for exact match, or `KEY` for key existence; repeatable).
+        #[arg(long = "label", short = 'l', value_name = "K[=V]")]
+        labels: Vec<String>,
+
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Set or remove key=value labels on a session.
+    Label {
+        /// Session short address (e.g., t1), name, exact ID, or unique ID prefix (optionally `<machine>:<target>`).
+        target: String,
+
+        /// Set a label in KEY=VALUE format (repeatable).
+        #[arg(long = "set", value_name = "K=V")]
+        set: Vec<String>,
+
+        /// Remove a label key (repeatable).
+        #[arg(long = "rm", value_name = "KEY")]
+        rm: Vec<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+
+        /// Optional positional action (`set K=V...` or `rm KEY...`) as an alternative to `--set`/`--rm`.
+        #[arg(value_name = "ACTION_ARGS")]
+        extra: Vec<String>,
     },
 
     /// Read rendered VT100 output (or raw ring-buffer bytes) from a session.
@@ -638,6 +669,7 @@ fn main() -> ExitCode {
             no_parent,
             task,
             session_hash,
+            labels,
             json,
             command,
         }) => {
@@ -661,6 +693,7 @@ fn main() -> ExitCode {
                         parent_session_id,
                         agent_session_hash: session_hash,
                         task_summary: task,
+                        label_args: labels,
                         as_json: json,
                         command,
                     },
@@ -668,10 +701,35 @@ fn main() -> ExitCode {
                 .await
             })
         }
-        Some(Commands::Ls { running, json }) => {
-            run_client_command(cli.socket, autostart, move |paths| async move {
-                machine::handle_federated_ls(paths, running, json).await
-            })
+        Some(Commands::Ls {
+            running,
+            labels,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            machine::handle_federated_ls(paths, running, labels, json).await
+        }),
+        Some(Commands::Label {
+            target,
+            set,
+            rm,
+            json,
+            extra,
+        }) => {
+            let (set_map, rm_keys) = match parse_label_command_args(&set, &rm, &extra) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            machine::run_routed_client_command(
+                cli.socket,
+                autostart,
+                target,
+                move |resolved| async move {
+                    handle_label(resolved.paths, resolved.session, set_map, rm_keys, json).await
+                },
+            )
         }
         Some(Commands::Read {
             target,
@@ -1060,6 +1118,7 @@ struct RunOptions {
     parent_session_id: Option<SessionId>,
     agent_session_hash: Option<String>,
     task_summary: Option<String>,
+    label_args: Vec<String>,
     as_json: bool,
     command: Vec<String>,
 }
@@ -1078,6 +1137,7 @@ async fn handle_run(paths: RuntimePaths, bg: bool, opts: RunOptions) -> ExitCode
         parent_session_id,
         agent_session_hash,
         task_summary,
+        label_args,
         as_json,
         command,
     } = opts;
@@ -1086,6 +1146,19 @@ async fn handle_run(paths: RuntimePaths, bg: bool, opts: RunOptions) -> ExitCode
         match parse_env_arg(raw) {
             Ok((k, v)) => {
                 env.insert(k, v);
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let mut labels = BTreeMap::new();
+    for raw in &label_args {
+        match parse_label_kv(raw) {
+            Ok((k, v)) => {
+                labels.insert(k, v);
             }
             Err(err) => {
                 eprintln!("error: {err}");
@@ -1128,6 +1201,7 @@ async fn handle_run(paths: RuntimePaths, bg: bool, opts: RunOptions) -> ExitCode
         agent_session_hash,
         task_summary,
         worktree_path: None,
+        labels,
     };
 
     let spawned = match client.session_spawn(&params).await {
@@ -1407,6 +1481,130 @@ async fn handle_bind_hash(
         let label =
             format_session_label(result.session.id.as_str(), result.session.name.as_deref());
         println!("bound session hash {trimmed} to {label}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn parse_label_command_args(
+    set_flags: &[String],
+    rm_flags: &[String],
+    extra: &[String],
+) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    let mut set_map = BTreeMap::new();
+    let mut rm_keys: Vec<String> = Vec::new();
+
+    for raw in set_flags {
+        let (k, v) = parse_label_kv(raw)?;
+        set_map.insert(k, v);
+    }
+    for raw in rm_flags {
+        validate_label_key(raw)?;
+        if !rm_keys.iter().any(|existing| existing == raw) {
+            rm_keys.push(raw.clone());
+        }
+    }
+
+    if !extra.is_empty() {
+        match extra[0].as_str() {
+            "set" => {
+                if extra.len() < 2 {
+                    return Err(
+                        "`wells label <target> set` requires at least one KEY=VALUE".to_owned()
+                    );
+                }
+                for raw in &extra[1..] {
+                    let (k, v) = parse_label_kv(raw)?;
+                    set_map.insert(k, v);
+                }
+            }
+            "rm" => {
+                if extra.len() < 2 {
+                    return Err("`wells label <target> rm` requires at least one KEY".to_owned());
+                }
+                for raw in &extra[1..] {
+                    validate_label_key(raw)?;
+                    if !rm_keys.iter().any(|existing| existing == raw) {
+                        rm_keys.push(raw.clone());
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?}; use `--set K=V`, `--rm KEY`, or positional `set K=V...` / `rm KEY...`"
+                ));
+            }
+        }
+    }
+
+    if set_map.is_empty() && rm_keys.is_empty() {
+        return Err(
+            "`wells label` requires at least one `--set K=V` or `--rm KEY` (or positional `set K=V...` / `rm KEY...`)"
+                .to_owned(),
+        );
+    }
+
+    for key in &rm_keys {
+        if set_map.contains_key(key) {
+            return Err(format!(
+                "label key {key:?} cannot be both set and removed in the same command"
+            ));
+        }
+    }
+
+    Ok((set_map, rm_keys))
+}
+
+async fn handle_label(
+    paths: RuntimePaths,
+    target: String,
+    set: BTreeMap<String, String>,
+    remove: Vec<String>,
+    as_json: bool,
+) -> ExitCode {
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client
+        .session_label(&SessionLabelParams {
+            target,
+            set,
+            remove,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("label result JSON serialization")
+        );
+    } else {
+        let target_label = match &result.address {
+            Some(addr) => format!("{} ({addr})", result.session_id),
+            None => result.session_id.to_string(),
+        };
+        if result.labels.is_empty() {
+            println!("updated labels for session {target_label}: (none)");
+        } else {
+            let formatted = result
+                .labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("updated labels for session {target_label}: {formatted}");
+        }
     }
     ExitCode::SUCCESS
 }
@@ -2034,6 +2232,7 @@ fn format_event_human(notif: &EventsNotification) -> String {
             session_id,
             name,
             meta,
+            labels,
             timestamp_ms,
         } => {
             let label = format_session_label(session_id.as_str(), name.as_deref());
@@ -2049,6 +2248,14 @@ fn format_event_human(notif: &EventsNotification) -> String {
             }
             if let Some(task) = &meta.task_summary {
                 s.push_str(&format!(" task={task:?}"));
+            }
+            if let Some(label_map) = labels {
+                let pairs = label_map
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                s.push_str(&format!(" labels=[{pairs}]"));
             }
             s
         }
@@ -2414,8 +2621,9 @@ mod tests {
             ls.command,
             Some(Commands::Ls {
                 running: true,
+                ref labels,
                 json: true
-            })
+            }) if labels.is_empty()
         ));
 
         let kill = Cli::try_parse_from([
@@ -2609,7 +2817,9 @@ mod tests {
     fn formats_aligned_sessions_table() {
         let sessions = vec![SessionInfo {
             id: SessionId::new("ab12cd34"),
+            address: Some("t1".to_owned()),
             name: Some("worker".to_owned()),
+            labels: BTreeMap::new(),
             command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 10".to_owned()],
             cwd: "/tmp".to_owned(),
             cols: DEFAULT_COLS,
@@ -3261,6 +3471,109 @@ mod tests {
         assert_eq!(
             wells_core::MACOS_SUN_PATH_LIMIT,
             wells_test_harness::MACOS_SUN_PATH_LIMIT
+        );
+    }
+
+    #[test]
+    fn parses_run_ls_and_label_flags_and_validates_label_args() {
+        let run = Cli::try_parse_from([
+            "wells",
+            "run",
+            "--bg",
+            "--label",
+            "role=worker",
+            "-l",
+            "env=dev",
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep 1",
+        ])
+        .expect("parse run with labels");
+        assert!(matches!(
+            run.command,
+            Some(Commands::Run {
+                bg: true,
+                ref labels,
+                ..
+            }) if labels == &vec!["role=worker".to_owned(), "env=dev".to_owned()]
+        ));
+
+        let ls = Cli::try_parse_from(["wells", "ls", "--label", "env=dev", "-l", "role", "--json"])
+            .expect("parse ls with labels");
+        assert!(matches!(
+            ls.command,
+            Some(Commands::Ls {
+                running: false,
+                ref labels,
+                json: true,
+            }) if labels == &vec!["env=dev".to_owned(), "role".to_owned()]
+        ));
+
+        let lbl_flags = Cli::try_parse_from([
+            "wells",
+            "label",
+            "t1",
+            "--set",
+            "stage=qa",
+            "--set",
+            "team=core",
+            "--rm",
+            "env",
+            "--json",
+        ])
+        .expect("parse label flags");
+        match lbl_flags.command {
+            Some(Commands::Label {
+                target,
+                set,
+                rm,
+                json,
+                extra,
+            }) => {
+                assert_eq!(target, "t1");
+                assert!(json);
+                let (set_map, rm_keys) =
+                    parse_label_command_args(&set, &rm, &extra).expect("valid label flags");
+                assert_eq!(set_map.get("stage").map(String::as_str), Some("qa"));
+                assert_eq!(set_map.get("team").map(String::as_str), Some("core"));
+                assert_eq!(rm_keys, vec!["env".to_owned()]);
+            }
+            other => panic!("expected Label, got {other:?}"),
+        }
+
+        let lbl_pos = Cli::try_parse_from(["wells", "label", "local:t2", "set", "env=prod"])
+            .expect("parse label positional set");
+        match lbl_pos.command {
+            Some(Commands::Label {
+                target,
+                set,
+                rm,
+                extra,
+                ..
+            }) => {
+                assert_eq!(target, "local:t2");
+                let (set_map, rm_keys) =
+                    parse_label_command_args(&set, &rm, &extra).expect("valid positional set");
+                assert_eq!(set_map.get("env").map(String::as_str), Some("prod"));
+                assert!(rm_keys.is_empty());
+            }
+            other => panic!("expected Label, got {other:?}"),
+        }
+
+        // Validation failure branches.
+        assert!(parse_label_command_args(&[], &[], &[]).is_err());
+        assert!(
+            parse_label_command_args(&["env=dev".into()], &["env".into()], &[]).is_err(),
+            "conflicting set+rm must error"
+        );
+        assert!(
+            parse_label_command_args(&["no_equals".into()], &[], &[]).is_err(),
+            "missing '=' must error"
+        );
+        assert!(
+            parse_label_command_args(&[], &[], &["bogus".into(), "a=b".into()]).is_err(),
+            "unknown positional action must error"
         );
     }
 }

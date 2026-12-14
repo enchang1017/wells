@@ -864,6 +864,7 @@ async fn handle_team_spawn(
         agent_session_hash: None,
         task_summary: task,
         worktree_path,
+        labels: BTreeMap::new(),
     };
 
     let spawned = match client.session_spawn(&spawn_params).await {
@@ -1819,6 +1820,7 @@ async fn spawn_recipe_member(
             agent_session_hash: None,
             task_summary: member.task.clone(),
             worktree_path,
+            labels: BTreeMap::new(),
         })
         .await
         .map_err(|err| err.to_string())?
@@ -2157,7 +2159,9 @@ mod tests {
 
         let lead = SessionInfo {
             id: SessionId::new("lead0001"),
+            address: Some("t1".to_owned()),
             name: Some("agy-lead".to_owned()),
+            labels: BTreeMap::new(),
             command: vec!["agy".to_owned()],
             cwd: "/tmp/repo".to_owned(),
             cols: DEFAULT_COLS,
@@ -2185,7 +2189,9 @@ mod tests {
         };
         let worker_info = SessionInfo {
             id: SessionId::new("work0001"),
+            address: Some("t2".to_owned()),
             name: Some("claude-api".to_owned()),
+            labels: BTreeMap::new(),
             command: vec!["claude".to_owned()],
             cwd: "/tmp/repo/.worktrees/wells-squad-claude-api".to_owned(),
             cols: DEFAULT_COLS,

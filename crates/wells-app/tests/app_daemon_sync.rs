@@ -1767,6 +1767,7 @@ async fn spaces_same_folder_coexist_with_team_and_standalone_sessions_and_detach
                 agent_session_hash: None,
                 worktree_path: None,
                 task_summary: Some("Coordinate repo".into()),
+                labels: std::collections::BTreeMap::new(),
             })
             .await
             .expect("spawn team lead");
@@ -1786,6 +1787,7 @@ async fn spaces_same_folder_coexist_with_team_and_standalone_sessions_and_detach
                 agent_session_hash: None,
                 worktree_path: None,
                 task_summary: Some("Worker task".into()),
+                labels: std::collections::BTreeMap::new(),
             })
             .await
             .expect("spawn team worker");
@@ -1805,6 +1807,7 @@ async fn spaces_same_folder_coexist_with_team_and_standalone_sessions_and_detach
                 agent_session_hash: None,
                 worktree_path: None,
                 task_summary: None,
+                labels: std::collections::BTreeMap::new(),
             })
             .await
             .expect("spawn standalone session");

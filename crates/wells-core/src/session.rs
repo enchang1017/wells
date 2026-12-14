@@ -1,6 +1,6 @@
 //! macOS PTY session lifecycle manager, target resolution, and process-group cleanup.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -13,12 +13,12 @@ use wells_protocol::{
     AgentKind, AgentState, AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent,
     JsonRpcError, ProcessState, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
     SessionGetResult, SessionId, SessionInfo, SessionKillParams, SessionKillResult,
-    SessionListParams, SessionListResult, SessionMeta, SessionQuickReplyParams,
-    SessionQuickReplyResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
-    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
-    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
-    SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult,
-    SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
+    SessionLabelParams, SessionLabelResult, SessionListParams, SessionListResult, SessionMeta,
+    SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
+    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
 };
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
@@ -303,6 +303,7 @@ struct SessionMutableState {
     process: ProcessState,
     status: AgentStatus,
     meta: SessionMeta,
+    labels: BTreeMap<String, String>,
     last_output_at: Instant,
 }
 
@@ -350,6 +351,7 @@ impl AttachSession {
 
 struct SessionEntry {
     id: SessionId,
+    address: Option<String>,
     name: Option<String>,
     command: Vec<String>,
     cwd: String,
@@ -382,7 +384,9 @@ impl SessionEntry {
         meta.foreground_agent = observed;
         SessionInfo {
             id: self.id.clone(),
+            address: self.address.clone(),
             name: self.name.clone(),
+            labels: guard.labels.clone(),
             command: self.command.clone(),
             cwd: self.cwd.clone(),
             cols: guard.cols,
@@ -456,6 +460,23 @@ impl SessionEntry {
         } else {
             None
         }
+    }
+
+    fn apply_label_patch(
+        &self,
+        set: &BTreeMap<String, String>,
+        remove: &[String],
+    ) -> (SessionMeta, BTreeMap<String, String>, bool) {
+        let mut guard = self.state.lock().expect("session state mutex poisoned");
+        let before = guard.labels.clone();
+        for key in remove {
+            guard.labels.remove(key);
+        }
+        for (k, v) in set {
+            guard.labels.insert(k.clone(), v.clone());
+        }
+        let changed = guard.labels != before;
+        (guard.meta.clone(), guard.labels.clone(), changed)
     }
 
     fn is_exited(&self) -> bool {
@@ -620,6 +641,7 @@ impl EventSink {
 pub struct SessionManager {
     socket_path: PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<SessionEntry>>>,
+    next_address: AtomicU64,
     adoption_lock: Mutex<()>,
     sink: EventSink,
 }
@@ -631,14 +653,29 @@ impl SessionManager {
     }
 
     /// Creates an empty [`SessionManager`] that persists every lifecycle event to `store`.
+    ///
+    /// Seeds the monotonic short address counter (`t1`, `t2`, ...) strictly above any persisted
+    /// short address found in `store`, ensuring exited/removed addresses are never reused across
+    /// daemon restarts.
     pub fn with_store(socket_path: PathBuf, store: Option<Arc<SessionStore>>) -> Self {
         let (tx, _) = broadcast::channel(EVENT_BUS_CAPACITY);
+        let initial_next_address = store
+            .as_ref()
+            .map(|s| s.max_short_address().saturating_add(1))
+            .unwrap_or(1)
+            .max(1);
         Self {
             socket_path,
             sessions: Mutex::new(HashMap::new()),
+            next_address: AtomicU64::new(initial_next_address),
             adoption_lock: Mutex::new(()),
             sink: EventSink { tx, store },
         }
+    }
+
+    fn allocate_short_address(&self) -> String {
+        let n = self.next_address.fetch_add(1, Ordering::Relaxed);
+        format_short_address(n)
     }
 
     /// Subscribes a new receiver to the daemon real-time [`DaemonEvent`] broadcast bus.
@@ -663,14 +700,32 @@ impl SessionManager {
         (total, running)
     }
 
-    /// Resolves `target` by exact name, exact ID, or unique ID prefix.
+    /// Resolves `target` by short address, exact name, exact ID, or unique ID prefix
+    /// (with optional `local:` prefix), preferring live sessions over exited ones on name match.
     pub fn resolve_target(&self, target: &str) -> Result<SessionId, JsonRpcError> {
         let guard = self.sessions.lock().expect("sessions mutex poisoned");
-        resolve_target_in(
-            guard
-                .values()
-                .map(|entry| (&entry.id, entry.name.as_deref())),
+        let items: Vec<(SessionId, Option<String>, Option<String>, bool)> = guard
+            .values()
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    entry.address.clone(),
+                    entry.name.clone(),
+                    entry.is_exited(),
+                )
+            })
+            .collect();
+        resolve_target_candidates(
+            items
+                .iter()
+                .map(|(id, address, name, is_exited)| TargetCandidate {
+                    id,
+                    address: address.as_deref(),
+                    name: name.as_deref(),
+                    is_exited: *is_exited,
+                }),
             target,
+            TargetLookupPolicy::PreferLive,
         )
     }
 
@@ -699,6 +754,8 @@ impl SessionManager {
             }
             None => None,
         };
+
+        validate_labels(&params.labels)?;
 
         let command = resolve_command(params.command)?;
         let cwd = resolve_cwd(params.cwd.as_deref())?;
@@ -740,6 +797,8 @@ impl SessionManager {
             generate_unique_session_id(&guard)
         };
 
+        let address = self.allocate_short_address();
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -758,6 +817,7 @@ impl SessionManager {
 
         // Inject wells runtime variables and standard terminal capabilities.
         cmd.env("WELLS_SESSION_ID", id.as_str());
+        cmd.env("WELLS_SESSION_ADDRESS", &address);
         if let Some(ref session_name) = name {
             cmd.env("WELLS_SESSION_NAME", session_name);
         } else {
@@ -816,6 +876,7 @@ impl SessionManager {
 
         let entry = Arc::new(SessionEntry {
             id: id.clone(),
+            address: Some(address),
             name: name.clone(),
             command,
             cwd,
@@ -834,6 +895,7 @@ impl SessionManager {
                     attention: None,
                 },
                 meta,
+                labels: params.labels,
                 last_output_at: Instant::now(),
             }),
             pty: Mutex::new(Some(PtyHandles {
@@ -900,6 +962,7 @@ impl SessionManager {
                                         session_id: reader_entry.id.clone(),
                                         name: reader_entry.name.clone(),
                                         meta: updated_meta,
+                                        labels: None,
                                         timestamp_ms: current_unix_ms(),
                                     });
                                 }
@@ -955,6 +1018,7 @@ impl SessionManager {
                                                 session_id: reader_entry.id.clone(),
                                                 name: reader_entry.name.clone(),
                                                 meta: updated_meta,
+                                                labels: None,
                                                 timestamp_ms,
                                             });
                                         }
@@ -982,6 +1046,7 @@ impl SessionManager {
                                                     session_id: reader_entry.id.clone(),
                                                     name: reader_entry.name.clone(),
                                                     meta: updated_meta,
+                                                    labels: None,
                                                     timestamp_ms: current_unix_ms(),
                                                 });
                                             }
@@ -1138,7 +1203,7 @@ impl SessionManager {
         let payload = encode_send_payload(params.text.as_deref(), &params.keys, !params.no_enter)
             .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?;
 
-        let entry = self.lookup_entry(&params.target)?;
+        let entry = self.lookup_entry_live(&params.target)?;
         if entry.is_exited() {
             return Err(JsonRpcError::session_already_exited(&params.target));
         }
@@ -1178,7 +1243,7 @@ impl SessionManager {
             )));
         }
 
-        let entry = self.lookup_entry(&params.target)?;
+        let entry = self.lookup_entry_live(&params.target)?;
         if entry.is_exited() {
             return Err(JsonRpcError::session_already_exited(&params.target));
         }
@@ -1412,6 +1477,7 @@ impl SessionManager {
                 session_id: entry.id.clone(),
                 name: entry.name.clone(),
                 meta: updated_meta,
+                labels: None,
                 timestamp_ms,
             });
         }
@@ -1435,7 +1501,7 @@ impl SessionManager {
             ));
         }
 
-        let entry = self.lookup_entry(&params.target)?;
+        let entry = self.lookup_entry_live(&params.target)?;
         if entry.is_exited() {
             return Err(JsonRpcError::session_already_exited(&params.target));
         }
@@ -1616,12 +1682,55 @@ impl SessionManager {
                 session_id: entry.id.clone(),
                 name: entry.name.clone(),
                 meta: updated_meta,
+                labels: None,
                 timestamp_ms: current_unix_ms(),
             });
         }
 
         Ok(SessionUpdateMetaResult {
             session: entry.snapshot_info(),
+        })
+    }
+
+    /// Atomically sets and/or removes `key=value` labels on a session, persists the updated
+    /// record, and emits [`DaemonEvent::SessionMetaUpdated`].
+    pub fn update_labels(
+        &self,
+        params: SessionLabelParams,
+    ) -> Result<SessionLabelResult, JsonRpcError> {
+        if params.set.is_empty() && params.remove.is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "session.label requires at least one key in `set` or `remove`",
+            ));
+        }
+        validate_labels(&params.set)?;
+        for key in &params.remove {
+            if let Err(reason) = validate_label_key(key) {
+                return Err(JsonRpcError::invalid_params(reason));
+            }
+            if params.set.contains_key(key) {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "label key {key:?} cannot be both set and removed in the same request"
+                )));
+            }
+        }
+
+        let entry = self.lookup_entry(&params.target)?;
+        let (meta, updated_labels, changed) = entry.apply_label_patch(&params.set, &params.remove);
+        if changed {
+            self.emit_event(DaemonEvent::SessionMetaUpdated {
+                session_id: entry.id.clone(),
+                name: entry.name.clone(),
+                meta,
+                labels: Some(updated_labels.clone()),
+                timestamp_ms: current_unix_ms(),
+            });
+        }
+
+        Ok(SessionLabelResult {
+            session_id: entry.id.clone(),
+            address: entry.address.clone(),
+            labels: updated_labels,
         })
     }
 
@@ -1702,6 +1811,7 @@ impl SessionManager {
             session_id: entry.id.clone(),
             name: entry.name.clone(),
             meta: state.meta.clone(),
+            labels: None,
             timestamp_ms: current_unix_ms(),
         };
         if let Err(err) = self.sink.persist_only(&event) {
@@ -1850,7 +1960,7 @@ impl SessionManager {
     /// Returns [`wells_protocol::error_code::SESSION_ALREADY_EXITED`] (`-32003`) if the session
     /// has already exited.
     pub async fn kill(&self, params: SessionKillParams) -> Result<SessionKillResult, JsonRpcError> {
-        let entry = self.lookup_entry(&params.target)?;
+        let entry = self.lookup_entry_live(&params.target)?;
         if entry.is_exited() && !is_process_group_alive(entry.pgid) {
             return Err(JsonRpcError::session_already_exited(&params.target));
         }
@@ -1971,12 +2081,41 @@ impl SessionManager {
     }
 
     fn lookup_entry(&self, target: &str) -> Result<Arc<SessionEntry>, JsonRpcError> {
+        self.lookup_entry_with_policy(target, TargetLookupPolicy::PreferLive)
+    }
+
+    fn lookup_entry_live(&self, target: &str) -> Result<Arc<SessionEntry>, JsonRpcError> {
+        self.lookup_entry_with_policy(target, TargetLookupPolicy::LiveOnly)
+    }
+
+    fn lookup_entry_with_policy(
+        &self,
+        target: &str,
+        policy: TargetLookupPolicy,
+    ) -> Result<Arc<SessionEntry>, JsonRpcError> {
         let guard = self.sessions.lock().expect("sessions mutex poisoned");
-        let id = resolve_target_in(
-            guard
-                .values()
-                .map(|entry| (&entry.id, entry.name.as_deref())),
+        let items: Vec<(SessionId, Option<String>, Option<String>, bool)> = guard
+            .values()
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    entry.address.clone(),
+                    entry.name.clone(),
+                    entry.is_exited(),
+                )
+            })
+            .collect();
+        let id = resolve_target_candidates(
+            items
+                .iter()
+                .map(|(id, address, name, is_exited)| TargetCandidate {
+                    id,
+                    address: address.as_deref(),
+                    name: name.as_deref(),
+                    is_exited: *is_exited,
+                }),
             target,
+            policy,
         )?;
         guard
             .get(&id)
@@ -1993,10 +2132,12 @@ impl SessionManager {
         state: AgentState,
     ) -> SessionId {
         let sid = SessionId::new(id);
+        let address = self.allocate_short_address();
         let now_ms = current_unix_ms();
         let already_exited = process.is_exited();
         let entry = Arc::new(SessionEntry {
             id: sid.clone(),
+            address: Some(address),
             name: name.map(str::to_owned),
             command: vec!["/bin/true".to_owned()],
             cwd: "/tmp".to_owned(),
@@ -2015,6 +2156,7 @@ impl SessionManager {
                     attention: None,
                 },
                 meta: SessionMeta::default(),
+                labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
@@ -2104,6 +2246,297 @@ fn format_wait_conditions(conditions: &[WaitCondition]) -> String {
         .join(",")
 }
 
+/// Maximum allowed length (in ASCII bytes) for a session label key.
+pub const MAX_LABEL_KEY_LEN: usize = 64;
+
+/// Maximum allowed length (in Unicode scalar values) for a session label value.
+pub const MAX_LABEL_VALUE_LEN: usize = 256;
+
+/// Parses a monotonic short terminal address (`t1`, `t2`, ..., case-insensitive `T1`).
+///
+/// Rejects `t0`, leading zeros (`t01`), non-numeric suffixes, and empty strings.
+pub fn parse_short_address(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix('t')
+        .or_else(|| trimmed.strip_prefix('T'))?;
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = rest.parse::<u64>().ok()?;
+    (num >= 1).then_some(num)
+}
+
+/// Formats a positive sequence number into its canonical short terminal address (`"t1"`, `"t2"`, ...).
+pub fn format_short_address(n: u64) -> String {
+    format!("t{n}")
+}
+
+/// Validates a session label key: non-empty, ASCII `[A-Za-z0-9._/-]`, at most 64 characters.
+pub fn validate_label_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("label key must not be empty".to_owned());
+    }
+    if key.len() > MAX_LABEL_KEY_LEN {
+        return Err(format!(
+            "label key {key:?} exceeds maximum length of {MAX_LABEL_KEY_LEN} characters"
+        ));
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(format!(
+            "label key {key:?} may only contain ASCII letters, digits, '.', '_', '/', and '-'"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a session label value: at most 256 characters and no control characters.
+pub fn validate_label_value(value: &str) -> Result<(), String> {
+    if value.chars().count() > MAX_LABEL_VALUE_LEN {
+        return Err(format!(
+            "label value exceeds maximum length of {MAX_LABEL_VALUE_LEN} characters"
+        ));
+    }
+    if value.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("label value must not contain control characters".to_owned());
+    }
+    Ok(())
+}
+
+/// Validates all key/value entries in a label map, returning `INVALID_PARAMS` on failure.
+pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), JsonRpcError> {
+    for (k, v) in labels {
+        if let Err(reason) = validate_label_key(k) {
+            return Err(JsonRpcError::invalid_params(reason));
+        }
+        if let Err(reason) = validate_label_value(v) {
+            return Err(JsonRpcError::invalid_params(format!(
+                "invalid value for label {k:?}: {reason}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `KEY=VALUE` label argument and validates both key and value.
+pub fn parse_label_kv(raw: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(format!("invalid label {raw:?}; expected KEY=VALUE"));
+    };
+    validate_label_key(key)?;
+    validate_label_value(value)?;
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+/// Filter predicate parsed from `--label KEY=VALUE` or `--label KEY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelFilter {
+    /// Matches any session that has `key` present regardless of its value.
+    Exists(String),
+    /// Matches any session whose label `key` equals `value`.
+    Equals(String, String),
+}
+
+/// Parses a label filter (`KEY=VALUE` for exact match, or `KEY` for existence check).
+pub fn parse_label_filter(raw: &str) -> Result<LabelFilter, String> {
+    if let Some((key, value)) = raw.split_once('=') {
+        validate_label_key(key)?;
+        validate_label_value(value)?;
+        Ok(LabelFilter::Equals(key.to_owned(), value.to_owned()))
+    } else {
+        validate_label_key(raw)?;
+        Ok(LabelFilter::Exists(raw.to_owned()))
+    }
+}
+
+/// Returns `true` when `labels` satisfies every filter in `filters` (logical AND).
+pub fn labels_match_filters(labels: &BTreeMap<String, String>, filters: &[LabelFilter]) -> bool {
+    filters.iter().all(|filter| match filter {
+        LabelFilter::Exists(key) => labels.contains_key(key),
+        LabelFilter::Equals(key, expected) => labels.get(key).is_some_and(|v| v == expected),
+    })
+}
+
+/// Policy controlling how exited sessions are handled during target resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetLookupPolicy {
+    /// Match any session in the registry; if a name collides across live and exited, prefer live.
+    Any,
+    /// Prefer live sessions when a name matches both live and exited, falling back to exited when
+    /// only an exited session matches (used for read/get/wait/remove/attach/label).
+    PreferLive,
+    /// Strictly require a live session (`send`, `quick_reply`, `resize`, `kill`): prefer live when
+    /// both live and exited share a name, and return `SESSION_ALREADY_EXITED` (`-32003`) if only
+    /// an exited session matches.
+    LiveOnly,
+    /// Offline persisted history lookup (`wells logs`, `wells resume`): caller orders records
+    /// newest-first so reused historical names resolve to the newest record.
+    HistoryNewest,
+}
+
+/// Candidate session descriptor supplied to [`resolve_target_candidates`].
+#[derive(Debug, Clone, Copy)]
+pub struct TargetCandidate<'a> {
+    /// Unique session identifier.
+    pub id: &'a SessionId,
+    /// Monotonic short terminal address (e.g., `"t1"`).
+    pub address: Option<&'a str>,
+    /// Optional human-readable session name.
+    pub name: Option<&'a str>,
+    /// Whether this session has already exited.
+    pub is_exited: bool,
+}
+
+fn sorted_candidate_ids(candidates: &[TargetCandidate<'_>]) -> Vec<String> {
+    let mut ids: Vec<String> = candidates.iter().map(|c| c.id.0.clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// Strict target resolver shared across live daemon RPCs, CLI, GUI, and persisted history:
+/// 1. Optional `local:` prefix is stripped (rejecting empty remainder with `INVALID_PARAMS`).
+/// 2. Exact short address match (`t1` / case-insensitive `T1`).
+/// 3. Exact `name` match (live preferred over exited for live/prefer-live policies; newest wins
+///    for `HistoryNewest`).
+/// 4. Exact `id` match.
+/// 5. Unique `id` prefix match across all candidates (`AMBIGUOUS_TARGET` on >1 match; never
+///    guesses or auto-selects).
+///
+/// Under [`TargetLookupPolicy::LiveOnly`], matching an exited session returns
+/// [`wells_protocol::error_code::SESSION_ALREADY_EXITED`] (`-32003`).
+pub fn resolve_target_candidates<'a>(
+    candidates: impl IntoIterator<Item = TargetCandidate<'a>>,
+    raw_target: &str,
+    policy: TargetLookupPolicy,
+) -> Result<SessionId, JsonRpcError> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return Err(JsonRpcError::session_not_found(raw_target));
+    }
+
+    let target = if let Some((prefix, rest)) = trimmed.split_once(':')
+        && prefix.trim().eq_ignore_ascii_case("local")
+    {
+        let rest_trimmed = rest.trim();
+        if rest_trimmed.is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "session target after 'local:' must not be empty",
+            ));
+        }
+        rest_trimmed
+    } else {
+        trimmed
+    };
+
+    let items: Vec<TargetCandidate<'a>> = candidates.into_iter().collect();
+
+    // 1. Exact short address match (case-insensitive, e.g. `t1` or `T1`)
+    let addr_matches: Vec<TargetCandidate<'a>> = items
+        .iter()
+        .copied()
+        .filter(|c| {
+            c.address
+                .is_some_and(|addr| addr.eq_ignore_ascii_case(target))
+        })
+        .collect();
+    if !addr_matches.is_empty() {
+        if addr_matches.len() > 1 {
+            return Err(JsonRpcError::ambiguous_target(
+                raw_target,
+                sorted_candidate_ids(&addr_matches),
+            ));
+        }
+        let matched = addr_matches[0];
+        if policy == TargetLookupPolicy::LiveOnly && matched.is_exited {
+            return Err(JsonRpcError::session_already_exited(raw_target));
+        }
+        return Ok(matched.id.clone());
+    }
+
+    // 2. Exact name match
+    let name_matches: Vec<TargetCandidate<'a>> = items
+        .iter()
+        .copied()
+        .filter(|c| c.name == Some(target))
+        .collect();
+    if !name_matches.is_empty() {
+        if policy == TargetLookupPolicy::HistoryNewest {
+            return Ok(name_matches[0].id.clone());
+        }
+        let live_matches: Vec<TargetCandidate<'a>> = name_matches
+            .iter()
+            .copied()
+            .filter(|c| !c.is_exited)
+            .collect();
+        match live_matches.len() {
+            1 => return Ok(live_matches[0].id.clone()),
+            n if n > 1 => {
+                return Err(JsonRpcError::ambiguous_target(
+                    raw_target,
+                    sorted_candidate_ids(&live_matches),
+                ));
+            }
+            _ => {
+                if policy == TargetLookupPolicy::LiveOnly {
+                    return Err(JsonRpcError::session_already_exited(raw_target));
+                }
+                if name_matches.len() == 1 {
+                    return Ok(name_matches[0].id.clone());
+                }
+                return Err(JsonRpcError::ambiguous_target(
+                    raw_target,
+                    sorted_candidate_ids(&name_matches),
+                ));
+            }
+        }
+    }
+
+    // 3. Exact ID match
+    let id_matches: Vec<TargetCandidate<'a>> = items
+        .iter()
+        .copied()
+        .filter(|c| c.id.as_str() == target)
+        .collect();
+    if !id_matches.is_empty() {
+        if id_matches.len() > 1 {
+            return Err(JsonRpcError::ambiguous_target(
+                raw_target,
+                sorted_candidate_ids(&id_matches),
+            ));
+        }
+        let matched = id_matches[0];
+        if policy == TargetLookupPolicy::LiveOnly && matched.is_exited {
+            return Err(JsonRpcError::session_already_exited(raw_target));
+        }
+        return Ok(matched.id.clone());
+    }
+
+    // 4. Unique ID prefix match (never guesses when multiple candidates share a prefix)
+    let prefix_matches: Vec<TargetCandidate<'a>> = items
+        .iter()
+        .copied()
+        .filter(|c| c.id.as_str().starts_with(target))
+        .collect();
+    match prefix_matches.len() {
+        0 => Err(JsonRpcError::session_not_found(raw_target)),
+        1 => {
+            let matched = prefix_matches[0];
+            if policy == TargetLookupPolicy::LiveOnly && matched.is_exited {
+                Err(JsonRpcError::session_already_exited(raw_target))
+            } else {
+                Ok(matched.id.clone())
+            }
+        }
+        _ => Err(JsonRpcError::ambiguous_target(
+            raw_target,
+            sorted_candidate_ids(&prefix_matches),
+        )),
+    }
+}
+
 /// Pure target resolver implementing the `wells` lookup priority:
 /// 1. Exact `name` match
 /// 2. Exact `id` match
@@ -2112,38 +2545,16 @@ pub fn resolve_target_in<'a>(
     sessions: impl IntoIterator<Item = (&'a SessionId, Option<&'a str>)>,
     target: &str,
 ) -> Result<SessionId, JsonRpcError> {
-    if target.is_empty() {
-        return Err(JsonRpcError::session_not_found(target));
-    }
-
-    let items: Vec<(&'a SessionId, Option<&'a str>)> = sessions.into_iter().collect();
-
-    // 1. Exact name match
-    if let Some((id, _)) = items.iter().find(|(_, name)| *name == Some(target)) {
-        return Ok((*id).clone());
-    }
-
-    // 2. Exact ID match
-    if let Some((id, _)) = items.iter().find(|(id, _)| id.as_str() == target) {
-        return Ok((*id).clone());
-    }
-
-    // 3. Unique ID prefix match
-    let mut prefix_matches: Vec<SessionId> = items
-        .iter()
-        .filter(|(id, _)| id.as_str().starts_with(target))
-        .map(|(id, _)| (*id).clone())
-        .collect();
-    prefix_matches.sort();
-
-    match prefix_matches.len() {
-        0 => Err(JsonRpcError::session_not_found(target)),
-        1 => Ok(prefix_matches.remove(0)),
-        _ => Err(JsonRpcError::ambiguous_target(
-            target,
-            prefix_matches.into_iter().map(|id| id.0).collect(),
-        )),
-    }
+    resolve_target_candidates(
+        sessions.into_iter().map(|(id, name)| TargetCandidate {
+            id,
+            address: None,
+            name,
+            is_exited: false,
+        }),
+        target,
+        TargetLookupPolicy::HistoryNewest,
+    )
 }
 
 fn normalize_opt_string(value: Option<String>) -> Option<String> {
@@ -2464,6 +2875,7 @@ mod tests {
         let now_ms = current_unix_ms();
         let entry = Arc::new(SessionEntry {
             id: existing_id.clone(),
+            address: Some("t1".to_owned()),
             name: Some("worker".to_owned()),
             command: vec!["/bin/true".to_owned()],
             cwd: "/tmp".to_owned(),
@@ -2480,6 +2892,7 @@ mod tests {
                 },
                 status: AgentStatus::default(),
                 meta: SessionMeta::default(),
+                labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
@@ -2541,6 +2954,7 @@ mod tests {
         let now_ms = current_unix_ms();
         let entry = Arc::new(SessionEntry {
             id: existing_id.clone(),
+            address: Some("t1".to_owned()),
             name: Some("done-worker".to_owned()),
             command: vec!["/bin/true".to_owned()],
             cwd: "/tmp".to_owned(),
@@ -2557,6 +2971,7 @@ mod tests {
                 },
                 status: AgentStatus::default(),
                 meta: SessionMeta::default(),
+                labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
@@ -2656,6 +3071,7 @@ mod tests {
         ] {
             let entry = Arc::new(SessionEntry {
                 id: id.clone(),
+                address: Some(format!("t{seq}")),
                 name,
                 command: vec!["/bin/true".to_owned()],
                 cwd: "/tmp".to_owned(),
@@ -2676,6 +3092,7 @@ mod tests {
                         attention: None,
                     },
                     meta: SessionMeta::default(),
+                    labels: BTreeMap::new(),
                     last_output_at: Instant::now(),
                 }),
                 pty: Mutex::new(None),
@@ -2791,6 +3208,7 @@ mod tests {
         let already_exited = process.is_exited();
         let entry = Arc::new(SessionEntry {
             id: sid.clone(),
+            address: Some(mgr.allocate_short_address()),
             name: name.map(str::to_owned),
             command: vec!["/bin/true".to_owned()],
             cwd: "/tmp".to_owned(),
@@ -2809,6 +3227,7 @@ mod tests {
                     attention: None,
                 },
                 meta: SessionMeta::default(),
+                labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
             }),
             pty: Mutex::new(None),
@@ -3292,7 +3711,9 @@ mod tests {
             .record_event(&DaemonEvent::SessionSpawned {
                 session: SessionInfo {
                     id: id.clone(),
+                    address: Some("t1".to_owned()),
                     name: Some("persist-fail".to_owned()),
+                    labels: BTreeMap::new(),
                     command: vec!["/bin/true".to_owned()],
                     cwd: "/tmp".to_owned(),
                     cols: DEFAULT_COLS,
@@ -3536,5 +3957,353 @@ mod tests {
         assert_eq!(cleared.0.state, AgentState::Blocked);
         assert_eq!(cleared.1.state, AgentState::Working);
         assert!(cleared.1.attention.is_none());
+    }
+
+    #[test]
+    fn short_address_parsing_formatting_and_monotonic_persistence_never_reuse() {
+        assert_eq!(parse_short_address("t1"), Some(1));
+        assert_eq!(parse_short_address("T42"), Some(42));
+        assert_eq!(parse_short_address("  t100  "), Some(100));
+        for bad in ["", "t", "t0", "t01", "T00", "x1", "t-1", "t1a", "1"] {
+            assert_eq!(parse_short_address(bad), None, "expected None for {bad:?}");
+        }
+        assert_eq!(format_short_address(7), "t7");
+
+        // Monotonic assignment seeded from persisted SessionStore never reuses exited/removed
+        // short addresses even across daemon restarts.
+        let tmp = crate::statefile::test_support::TempDir::new("mono-addr");
+        let (store1, _) = SessionStore::open(tmp.path(), 100).expect("open store 1");
+        let store1 = Arc::new(store1);
+        let mgr1 = SessionManager::with_store(tmp.path().join("d.sock"), Some(Arc::clone(&store1)));
+
+        let s1 = mgr1.insert_test_session(
+            "aa000001",
+            Some("first"),
+            ProcessState::Running { pid: 10 },
+            AgentState::Idle,
+        );
+        let info1 = mgr1.get(s1.as_str()).expect("get s1").session;
+        assert_eq!(info1.address.as_deref(), Some("t1"));
+        store1
+            .record_event(&DaemonEvent::SessionSpawned {
+                session: info1,
+                timestamp_ms: 101,
+            })
+            .expect("persist s1");
+
+        let s2 = mgr1.insert_test_session(
+            "aa000002",
+            Some("second"),
+            ProcessState::Running { pid: 11 },
+            AgentState::Idle,
+        );
+        let info2 = mgr1.get(s2.as_str()).expect("get s2").session;
+        assert_eq!(info2.address.as_deref(), Some("t2"));
+        store1
+            .record_event(&DaemonEvent::SessionSpawned {
+                session: info2,
+                timestamp_ms: 102,
+            })
+            .expect("persist s2");
+
+        // Exit and remove both t1 and t2, then reopen store (simulating daemon restart).
+        store1
+            .record_event(&DaemonEvent::SessionExited {
+                session_id: s1.clone(),
+                name: Some("first".into()),
+                exit_code: Some(0),
+                signal: None,
+                timestamp_ms: 110,
+            })
+            .expect("persist exit s1");
+        store1
+            .record_event(&DaemonEvent::SessionRemoved {
+                session_id: s1,
+                name: Some("first".into()),
+                timestamp_ms: 111,
+            })
+            .expect("persist remove s1");
+        store1
+            .record_event(&DaemonEvent::SessionExited {
+                session_id: s2.clone(),
+                name: Some("second".into()),
+                exit_code: Some(0),
+                signal: None,
+                timestamp_ms: 112,
+            })
+            .expect("persist exit s2");
+        store1
+            .record_event(&DaemonEvent::SessionRemoved {
+                session_id: s2,
+                name: Some("second".into()),
+                timestamp_ms: 113,
+            })
+            .expect("persist remove s2");
+
+        drop(mgr1);
+        drop(store1);
+
+        let (store2, _) = SessionStore::open(tmp.path(), 200).expect("reopen store 2");
+        assert_eq!(store2.max_short_address(), 2);
+        let mgr2 = SessionManager::with_store(tmp.path().join("d.sock"), Some(Arc::new(store2)));
+        let s3 = mgr2.insert_test_session(
+            "aa000003",
+            Some("third"),
+            ProcessState::Running { pid: 12 },
+            AgentState::Idle,
+        );
+        assert_eq!(
+            mgr2.get(s3.as_str())
+                .expect("get s3")
+                .session
+                .address
+                .as_deref(),
+            Some("t3"),
+            "short address counter must resume strictly above persisted max (t2 -> t3)"
+        );
+    }
+
+    #[test]
+    fn target_resolution_short_address_local_prefix_exited_rejection_and_ambiguity() {
+        let id_live = SessionId::new("ab120001");
+        let id_exited_same_name = SessionId::new("ab129999");
+        let id_only_exited = SessionId::new("cd340001");
+
+        let candidates = [
+            TargetCandidate {
+                id: &id_exited_same_name,
+                address: Some("t1"),
+                name: Some("worker"),
+                is_exited: true,
+            },
+            TargetCandidate {
+                id: &id_live,
+                address: Some("t2"),
+                name: Some("worker"),
+                is_exited: false,
+            },
+            TargetCandidate {
+                id: &id_only_exited,
+                address: Some("t3"),
+                name: Some("retired"),
+                is_exited: true,
+            },
+        ];
+
+        // Exact short address (case-insensitive) and `local:` prefix.
+        assert_eq!(
+            resolve_target_candidates(candidates, "t2", TargetLookupPolicy::LiveOnly)
+                .expect("t2 live"),
+            id_live
+        );
+        assert_eq!(
+            resolve_target_candidates(candidates, "T2", TargetLookupPolicy::LiveOnly)
+                .expect("T2 case-insensitive"),
+            id_live
+        );
+        assert_eq!(
+            resolve_target_candidates(candidates, "local:t2", TargetLookupPolicy::LiveOnly)
+                .expect("local:t2"),
+            id_live
+        );
+        assert_eq!(
+            resolve_target_candidates(candidates, "LOCAL:T2", TargetLookupPolicy::LiveOnly)
+                .expect("LOCAL:T2"),
+            id_live
+        );
+
+        // Empty `local:` target fails with INVALID_PARAMS.
+        let empty_local =
+            resolve_target_candidates(candidates, "local:", TargetLookupPolicy::LiveOnly)
+                .expect_err("empty local: must fail");
+        assert_eq!(empty_local.code, error_code::INVALID_PARAMS);
+
+        // Name matching BOTH a live and an older exited session prefers live cleanly.
+        assert_eq!(
+            resolve_target_candidates(candidates, "worker", TargetLookupPolicy::LiveOnly)
+                .expect("prefer live worker"),
+            id_live
+        );
+        assert_eq!(
+            resolve_target_candidates(candidates, "worker", TargetLookupPolicy::PreferLive)
+                .expect("prefer live worker on PreferLive"),
+            id_live
+        );
+
+        // Live-only operations NEVER reuse exited targets: return SESSION_ALREADY_EXITED.
+        for exited_target in ["t1", "T1", "local:t1", "t3", "retired", "cd340001", "cd34"] {
+            let err =
+                resolve_target_candidates(candidates, exited_target, TargetLookupPolicy::LiveOnly)
+                    .expect_err("exited target must be rejected on LiveOnly");
+            assert_eq!(
+                err.code,
+                error_code::SESSION_ALREADY_EXITED,
+                "target={exited_target:?}, err={err:?}"
+            );
+        }
+
+        // Read/get (`PreferLive`) can still inspect exited sessions cleanly by short address.
+        assert_eq!(
+            resolve_target_candidates(candidates, "t3", TargetLookupPolicy::PreferLive)
+                .expect("read exited t3"),
+            id_only_exited
+        );
+
+        // Ambiguous prefix NEVER auto-selects (even when one match is live and one is exited!).
+        let ambig = resolve_target_candidates(candidates, "ab12", TargetLookupPolicy::LiveOnly)
+            .expect_err("ambiguous prefix must error");
+        assert_eq!(ambig.code, error_code::AMBIGUOUS_TARGET);
+        assert!(
+            ambig.message.contains("ab120001") && ambig.message.contains("ab129999"),
+            "ambiguous error message must list candidates: {}",
+            ambig.message
+        );
+    }
+
+    #[test]
+    fn label_validation_parsing_filtering_and_session_label_rpc_work_end_to_end() {
+        // Valid keys & values.
+        for ok_key in ["env", "app.kubernetes.io/name", "team_1-a", &"k".repeat(64)] {
+            assert!(validate_label_key(ok_key).is_ok(), "key={ok_key:?}");
+        }
+        for bad_key in [
+            "",
+            "has space",
+            "bad=key",
+            "bad:key",
+            "unicode-鍵",
+            &"k".repeat(65),
+        ] {
+            assert!(validate_label_key(bad_key).is_err(), "key={bad_key:?}");
+        }
+
+        for ok_val in ["", "prod", "hello world 🚀", &"v".repeat(256)] {
+            assert!(validate_label_value(ok_val).is_ok(), "val={ok_val:?}");
+        }
+        for bad_val in ["line1\nline2", "tab\tval", "nul\0byte", &"v".repeat(257)] {
+            assert!(validate_label_value(bad_val).is_err(), "val={bad_val:?}");
+        }
+
+        assert_eq!(
+            parse_label_kv("env=prod").expect("kv"),
+            ("env".to_owned(), "prod".to_owned())
+        );
+        assert_eq!(
+            parse_label_kv("expr=a=b=c").expect("kv with = in value"),
+            ("expr".to_owned(), "a=b=c".to_owned())
+        );
+        assert!(parse_label_kv("no_equals").is_err());
+
+        let f_eq = parse_label_filter("env=prod").expect("eq filter");
+        let f_exists = parse_label_filter("role").expect("exists filter");
+        assert_eq!(f_eq, LabelFilter::Equals("env".into(), "prod".into()));
+        assert_eq!(f_exists, LabelFilter::Exists("role".into()));
+
+        let labels = BTreeMap::from([
+            ("env".to_owned(), "prod".to_owned()),
+            ("role".to_owned(), "worker".to_owned()),
+        ]);
+        assert!(labels_match_filters(
+            &labels,
+            &[f_eq.clone(), f_exists.clone()]
+        ));
+        assert!(!labels_match_filters(
+            &labels,
+            &[LabelFilter::Equals("env".into(), "dev".into())]
+        ));
+        assert!(!labels_match_filters(
+            &labels,
+            &[LabelFilter::Exists("missing".into())]
+        ));
+
+        // End-to-end SessionManager::update_labels + persistence + event broadcast.
+        let tmp = crate::statefile::test_support::TempDir::new("labels-rpc");
+        let (store, _) = SessionStore::open(tmp.path(), 100).expect("open store");
+        let store = Arc::new(store);
+        let mgr = SessionManager::with_store(tmp.path().join("d.sock"), Some(Arc::clone(&store)));
+        let mut rx = mgr.subscribe_events();
+
+        let sid = mgr.insert_test_session(
+            "ff112233",
+            Some("labeled"),
+            ProcessState::Running { pid: 500 },
+            AgentState::Idle,
+        );
+        let initial = mgr.get("t1").expect("get by t1").session;
+        store
+            .record_event(&DaemonEvent::SessionSpawned {
+                session: initial,
+                timestamp_ms: 101,
+            })
+            .expect("persist spawn");
+
+        // Rejects empty set + remove.
+        let empty_err = mgr
+            .update_labels(SessionLabelParams {
+                target: "t1".into(),
+                set: BTreeMap::new(),
+                remove: Vec::new(),
+            })
+            .expect_err("empty label op must error");
+        assert_eq!(empty_err.code, error_code::INVALID_PARAMS);
+
+        // Rejects conflicting set + remove on same key.
+        let conflict_err = mgr
+            .update_labels(SessionLabelParams {
+                target: "t1".into(),
+                set: BTreeMap::from([("env".into(), "dev".into())]),
+                remove: vec!["env".into()],
+            })
+            .expect_err("conflicting set+remove must error");
+        assert_eq!(conflict_err.code, error_code::INVALID_PARAMS);
+
+        // Set labels by short address `t1`.
+        let set_res = mgr
+            .update_labels(SessionLabelParams {
+                target: "t1".into(),
+                set: BTreeMap::from([
+                    ("env".into(), "dev".into()),
+                    ("role".into(), "worker".into()),
+                ]),
+                remove: Vec::new(),
+            })
+            .expect("set labels");
+        assert_eq!(set_res.session_id, sid);
+        assert_eq!(set_res.address.as_deref(), Some("t1"));
+        assert_eq!(set_res.labels.get("env").map(String::as_str), Some("dev"));
+        assert_eq!(
+            set_res.labels.get("role").map(String::as_str),
+            Some("worker")
+        );
+
+        let ev = rx.try_recv().expect("SessionMetaUpdated event");
+        assert!(matches!(
+            ev,
+            DaemonEvent::SessionMetaUpdated {
+                ref session_id,
+                labels: Some(ref lbls),
+                ..
+            } if session_id == &sid && lbls.get("env").map(String::as_str) == Some("dev")
+        ));
+
+        // Update + remove via `local:t1`, then verify persisted record on disk.
+        let mod_res = mgr
+            .update_labels(SessionLabelParams {
+                target: "local:t1".into(),
+                set: BTreeMap::from([("stage".into(), "qa".into())]),
+                remove: vec!["env".into()],
+            })
+            .expect("modify labels");
+        assert!(!mod_res.labels.contains_key("env"));
+        assert_eq!(mod_res.labels.get("stage").map(String::as_str), Some("qa"));
+        assert_eq!(
+            mod_res.labels.get("role").map(String::as_str),
+            Some("worker")
+        );
+
+        let scan = crate::persist::scan_records(tmp.path()).expect("scan records");
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.records[0].address.as_deref(), Some("t1"));
+        assert_eq!(scan.records[0].labels, mod_res.labels);
     }
 }

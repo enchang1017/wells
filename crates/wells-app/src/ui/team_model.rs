@@ -428,7 +428,9 @@ mod tests {
     fn session(id: &str, team: Option<&str>, role: TeamRole, parent: Option<&str>) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
+            address: None,
             name: Some(id.to_owned()),
+            labels: std::collections::BTreeMap::new(),
             command: vec!["claude".to_owned()],
             cwd: "/shared".to_owned(),
             cols: DEFAULT_COLS,

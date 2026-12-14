@@ -645,7 +645,9 @@ mod tests {
     fn session(id: &str, status: AgentState, since: u64) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
+            address: None,
             name: None,
+            labels: std::collections::BTreeMap::new(),
             command: vec!["/bin/zsh".to_owned()],
             cwd: "/work/demo".to_owned(),
             cols: DEFAULT_COLS,
@@ -666,7 +668,9 @@ mod tests {
         let mut state = super::super::AppState::default();
         let session = wells_protocol::SessionInfo {
             id: wells_protocol::SessionId::new("0123456789abcdef"),
+            address: None,
             name: None,
+            labels: std::collections::BTreeMap::new(),
             command: vec!["/bin/zsh".to_owned()],
             cwd: "/".to_owned(),
             cols: wells_protocol::DEFAULT_COLS,

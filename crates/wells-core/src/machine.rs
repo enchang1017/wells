@@ -2230,4 +2230,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn machine_qualified_targets_support_local_and_remote_short_addresses() {
+        let mut reg = MachineRegistry::new();
+        reg.add(
+            MachineConfig::new(
+                "dev@gpu-box.internal",
+                Some("gpu-box"),
+                None,
+                Some("/tmp/wells/daemon.sock"),
+                PathBuf::from("/tmp/w-addr/m-gpu-box.sock"),
+            )
+            .expect("gpu-box config"),
+        )
+        .expect("add gpu-box");
+
+        assert_eq!(
+            MachineTarget::parse("local:t1").expect("parse local:t1"),
+            MachineTarget {
+                machine: None,
+                session: "t1".to_owned(),
+            }
+        );
+        assert_eq!(
+            MachineTarget::parse("gpu-box:t1").expect("parse gpu-box:t1"),
+            MachineTarget {
+                machine: Some("gpu-box".to_owned()),
+                session: "t1".to_owned(),
+            }
+        );
+        assert_eq!(
+            MachineTarget::resolve_with_registry("LOCAL:T2", &reg).expect("resolve LOCAL:T2"),
+            MachineTarget {
+                machine: None,
+                session: "T2".to_owned(),
+            }
+        );
+        assert_eq!(
+            MachineTarget::resolve_with_registry("gpu-box:t1", &reg).expect("resolve gpu-box:t1"),
+            MachineTarget {
+                machine: Some("gpu-box".to_owned()),
+                session: "t1".to_owned(),
+            }
+        );
+        assert!(MachineTarget::resolve_with_registry("local:", &reg).is_err());
+        assert!(MachineTarget::resolve_with_registry("gpu-box:", &reg).is_err());
+        // Unregistered prefix with `:` falls back verbatim as local session name.
+        assert_eq!(
+            MachineTarget::resolve_with_registry("unregistered:t1", &reg)
+                .expect("fallback local name"),
+            MachineTarget {
+                machine: None,
+                session: "unregistered:t1".to_owned(),
+            }
+        );
+    }
 }

@@ -953,7 +953,9 @@ mod tests {
         let reg = AgentRegistry::builtin();
         let info = SessionInfo {
             id: SessionId::new("a1b2c3d4"),
+            address: Some("t1".into()),
             name: Some("dev".into()),
+            labels: std::collections::BTreeMap::new(),
             command: vec_s(&["claude", "--print"]),
             cwd: "/tmp".into(),
             cols: DEFAULT_COLS,

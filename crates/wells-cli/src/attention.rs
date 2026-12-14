@@ -297,7 +297,9 @@ mod tests {
     ) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
+            address: None,
             name: name.map(str::to_owned),
+            labels: std::collections::BTreeMap::new(),
             command: vec![kind.as_str().to_owned()],
             cwd: "/tmp/repo".to_owned(),
             cols: DEFAULT_COLS,

@@ -20,10 +20,10 @@ use wells_protocol::{
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
     ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAttachParams,
     SessionAttachResult, SessionGetParams, SessionId, SessionInputNotification, SessionKillParams,
-    SessionListParams, SessionOutputNotification, SessionQuickReplyParams, SessionReadParams,
-    SessionRemoveParams, SessionReportParams, SessionResizeParams, SessionSendParams,
-    SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line,
-    encode_ndjson_line, method, notification,
+    SessionLabelParams, SessionListParams, SessionOutputNotification, SessionQuickReplyParams,
+    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionResizeParams,
+    SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams,
+    decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -313,6 +313,13 @@ impl DaemonState {
             },
             method::SESSION_UPDATE_META => match req.parse_params::<SessionUpdateMetaParams>() {
                 Ok(params) => match self.sessions.update_meta(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_LABEL => match req.parse_params::<SessionLabelParams>() {
+                Ok(params) => match self.sessions.update_labels(params) {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
                     Err(err) => error_outcome(req.id, err),
                 },
