@@ -160,6 +160,7 @@ pub struct WellsAppView {
     agents_panel: AgentsPanelState,
     recent_destinations: Vec<Destination>,
     skill_open: bool,
+    settings_open: bool,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
     _poll_task: Task<()>,
@@ -325,6 +326,7 @@ impl WellsAppView {
             agents_panel: AgentsPanelState::default(),
             recent_destinations: Vec::new(),
             skill_open: false,
+            settings_open: false,
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
             _poll_task: poll_task,
@@ -950,6 +952,76 @@ impl WellsAppView {
         }
     }
 
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let sidebar = self.state.layout.sidebar_visible;
+        let inspector = self.state.layout.inspector_open;
+        let compact = self.state.layout.compact_mode;
+        div()
+            .id("settings-modal")
+            .w(px(480.0))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .rounded_lg()
+            .bg(rgb(COLOR_BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        button("settings-close", "Close · Esc").on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.settings_open = false;
+                                view.focus_handle.focus(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .child("Workspace"),
+            )
+            .child(team_workspace::setting_row(
+                "settings-sidebar",
+                "Show team sidebar",
+                sidebar,
+                cx,
+                |view| {
+                    view.state.layout.sidebar_visible = !view.state.layout.sidebar_visible;
+                },
+            ))
+            .child(team_workspace::setting_row(
+                "settings-inspector",
+                "Show agent inspector",
+                inspector,
+                cx,
+                |view| view.toggle_inspector(),
+            ))
+            .child(team_workspace::setting_row(
+                "settings-compact",
+                "Compact controls",
+                compact,
+                cx,
+                |view| {
+                    view.state.layout.compact_mode = !view.state.layout.compact_mode;
+                },
+            ))
+    }
+
     fn toggle_history_drawer(&mut self) {
         if self.state.history.open {
             self.state.history.close();
@@ -1391,6 +1463,21 @@ impl WellsAppView {
         let ctrl = ks.modifiers.control;
         let alt = ks.modifiers.alt;
 
+        if self.settings_open {
+            if key == "escape" || (cmd && key == "w") {
+                self.settings_open = false;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if cmd && !ctrl && !alt && !shift && (key == "," || key_char == Some(",")) {
+            self.settings_open = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.handle_launcher_key(event, cx) {
             return;
         }
@@ -1475,7 +1562,10 @@ impl WellsAppView {
                 Action::PreviousTab => self.cycle_workspace_tab(-1),
                 Action::NextAgent => self.cycle_agent_focus(1),
                 Action::PreviousAgent => self.cycle_agent_focus(-1),
-                Action::ToggleSidebar => self.state.sidebar_visible = !self.state.sidebar_visible,
+                Action::ToggleSidebar => {
+                    self.state.layout.sidebar_visible = !self.state.layout.sidebar_visible;
+                    self.save_layout();
+                }
                 Action::History => self.toggle_history_drawer(),
                 Action::SelectTab(index) => self.select_workspace_tab(index - 1),
                 Action::GoLeft => self.navigate_pane_focus(NavDirection::Left),
@@ -1856,7 +1946,7 @@ impl WellsAppView {
             .gap_1()
             .h(px(43.0))
             .flex_none()
-            .pl(px(if self.state.sidebar_visible {
+            .pl(px(if self.state.layout.sidebar_visible {
                 8.0
             } else {
                 72.0
@@ -1865,13 +1955,14 @@ impl WellsAppView {
             .bg(rgb(COLOR_BG_SIDEBAR))
             .border_b_1()
             .border_color(rgb(COLOR_BORDER))
-            .when(!self.state.sidebar_visible, |bar| {
+            .when(!self.state.layout.sidebar_visible, |bar| {
                 bar.child(
                     button("workspace-show-sidebar", "Teams")
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
-                            view.state.sidebar_visible = true;
+                            view.state.layout.sidebar_visible = true;
+                            view.save_layout();
                             cx.notify();
                         })),
                 )
@@ -2221,6 +2312,7 @@ impl WellsAppView {
             && !self.state.banner_reply_focused
             && !self.launcher.open
             && !self.palette.open
+            && !self.settings_open
             && !self.skill_open
             && !self.state.history.open;
         let bound_id = self.state.layout.session_for_pane(pane_id);
@@ -4024,7 +4116,8 @@ impl Render for WellsAppView {
         self.ensure_pane_runtimes();
         self.split_bounds.borrow_mut().clear();
 
-        let compact = window.bounds().size.width.as_f32() < 720.0;
+        let compact = self.state.layout.compact_mode || window.bounds().size.width.as_f32() < 720.0;
+        let settings_modal = self.settings_open.then(|| self.render_settings(cx));
         let teams = team_model::teams(&self.state, &self.native_activity);
         let terminal_visible = self.surface.is_terminal();
         let terminal_or_team = if terminal_visible {
@@ -4076,7 +4169,7 @@ impl Render for WellsAppView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
-            .when(self.state.sidebar_visible, |root| {
+            .when(self.state.layout.sidebar_visible, |root| {
                 root.child(self.render_team_sidebar(&teams, compact, cx))
             })
             .child(
@@ -4102,6 +4195,9 @@ impl Render for WellsAppView {
             })
             .when(self.skill_open, |root| {
                 root.child(workspace_overlay("skill-overlay").child(self.render_skill_guide(cx)))
+            })
+            .when_some(settings_modal, |root, settings| {
+                root.child(workspace_overlay("settings-overlay").child(settings))
             })
             .when(self.agents_panel.open, |root| {
                 root.child(self.render_agents_panel(&teams, cx))
@@ -4190,6 +4286,7 @@ mod tests {
         AppState, Surface, TITLEBAR_DOUBLE_CLICK_DISPATCHES, WellsAppView, is_scrolled_to_bottom,
         terminal_input_target, workspace_tab_label,
     };
+    use crate::WorkspaceLayout;
 
     #[test]
     fn workspace_tabs_use_human_fallback_labels() {
@@ -4292,7 +4389,7 @@ mod tests {
             "blank titlebar clicks must not activate workspace actions"
         );
         assert!(!view.read_with(cx, |view, _| view.palette.open));
-        assert!(view.read_with(cx, |view, _| view.state.sidebar_visible));
+        assert!(view.read_with(cx, |view, _| view.state.layout.sidebar_visible));
         assert_eq!(
             TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(std::cell::Cell::get),
             2,
@@ -4416,6 +4513,57 @@ mod tests {
         assert!(view.read_with(cx, |view, _| !view.state.quick_reply_focused
             && !view.state.banner_reply_focused
             && !view.state.history.search_focused));
+    }
+
+    #[gpui::test]
+    fn settings_shortcut_isolated_and_escape_restores_terminal_input(cx: &mut TestAppContext) {
+        let sandbox = TestSandbox::new().expect("test sandbox");
+        let paths = sandbox_paths(&sandbox);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WellsAppView::new_for_ui_test(paths, None, window, cx));
+
+        cx.simulate_keystrokes("cmd-,");
+        assert!(view.read_with(cx, |view, _| view.settings_open));
+        let pane_count = view.read_with(cx, |view, _| view.state.layout.all_pane_ids().len());
+        cx.simulate_keystrokes("cmd-d");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.layout.all_pane_ids().len()),
+            pane_count
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(!view.read_with(cx, |view, _| view.settings_open));
+        cx.simulate_keystrokes("cmd-d");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.state.layout.all_pane_ids().len()),
+            pane_count + 1
+        );
+    }
+
+    #[gpui::test]
+    fn settings_gear_and_preference_clicks_persist_layout(cx: &mut TestAppContext) {
+        let sandbox = TestSandbox::new().expect("test sandbox");
+        let paths = sandbox_paths(&sandbox);
+        let layout_path = sandbox.root_dir().join("layout.json");
+        WorkspaceLayout::default()
+            .save_to_path(&layout_path)
+            .expect("initialize preferences");
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            WellsAppView::new_for_ui_test(paths, Some(layout_path), window, cx)
+        });
+
+        let gear = cx
+            .debug_bounds("workspace-settings")
+            .expect("settings gear bounds");
+        cx.simulate_click(gear.center(), Modifiers::none());
+        assert!(view.read_with(cx, |view, _| view.settings_open));
+        let sidebar = cx
+            .debug_bounds("settings-sidebar")
+            .expect("sidebar setting bounds");
+        cx.simulate_click(sidebar.center(), Modifiers::none());
+        assert!(!view.read_with(cx, |view, _| view.state.layout.sidebar_visible));
+        let restored = WorkspaceLayout::load_from_path(&sandbox.root_dir().join("layout.json"));
+        assert!(restored.persist);
+        assert!(!restored.layout.sidebar_visible);
     }
 
     #[gpui::test]

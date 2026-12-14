@@ -261,6 +261,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `H` | Open History &amp; Revive modal (`Tab`: Sessions/Teams, `Enter`: Revive) |
 | | `n` / `K` / `d` / `R` / `?` / `q` | New session / Kill / Remove / Refresh / Help / Quit |
 | **`Wells.app` (GPUI)** | `⌘N` | Open session launcher |
+| | `⌘,` | Open Settings to show or hide the team sidebar and Inspector, or use compact controls. Changes are saved with the workspace. |
 | | `⌘P` | Go to waiting or recent work. Search by team, folder, tab or agent. Type Dashboard, Workflow or History to include those views. |
 | | `⌘⇧P` / `⌘/` / `>` in Go to | Find actions and their shortcuts |
 | | `⌘⇧A` / `⌘⇧U` | Toggle Agents / jump to the oldest Needs You request |

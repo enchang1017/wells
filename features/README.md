@@ -72,6 +72,7 @@
 | **F58** | 工作單與團隊開發流程 | Phase 11 | F36, F48, F56 | `pending` | [F58-issue-workflows.md](./F58-issue-workflows.md) |
 | **F59** | 供應商工作階段歷史與恢復 | Phase 11 | F39, F49 | `pending` | [F59-provider-history.md](./F59-provider-history.md) |
 | **F60** | 關閉窗格同步側欄 | Phase 6 | F54 | `done` | [F60-sidebar-close.md](./F60-sidebar-close.md) |
+| **F61** | 原生設定面板 | Phase 6 | F54 | `done` | [F61-settings.md](./F61-settings.md) |
 
 ---
 
@@ -174,6 +175,7 @@ flowchart LR
     F22 --> F53
     F22 --> F54
     F54 --> F60
+    F54 --> F61
     F28 --> F55
     F39 --> F55
     F54 --> F55

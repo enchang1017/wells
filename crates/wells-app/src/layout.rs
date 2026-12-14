@@ -177,6 +177,11 @@ pub struct WorkspaceLayout {
     /// Session IDs explicitly dismissed from the sidebar by closing their last workspace pane.
     #[serde(default)]
     pub dismissed_sidebar_sessions: HashSet<String>,
+    /// Whether the team sidebar is visible.
+    pub sidebar_visible: bool,
+    /// Whether workspace controls use the compact presentation.
+    #[serde(default)]
+    pub compact_mode: bool,
     /// Fields this version does not interpret. They round-trip through `layout.json`.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -206,6 +211,8 @@ impl Default for WorkspaceLayout {
             active_team_tab: None,
             inspector_open: false,
             dismissed_sidebar_sessions: HashSet::new(),
+            sidebar_visible: true,
+            compact_mode: false,
             extra: BTreeMap::new(),
         }
     }
@@ -239,6 +246,8 @@ struct RawWorkspaceLayout {
     inspector_open: bool,
     #[serde(default)]
     dismissed_sidebar_sessions: HashSet<String>,
+    sidebar_visible: bool,
+    compact_mode: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -260,6 +269,8 @@ impl Default for RawWorkspaceLayout {
             active_team_tab: None,
             inspector_open: false,
             dismissed_sidebar_sessions: HashSet::new(),
+            sidebar_visible: true,
+            compact_mode: false,
             extra: BTreeMap::new(),
         }
     }
@@ -298,6 +309,8 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             active_team_tab: raw.active_team_tab,
             inspector_open: raw.inspector_open,
             dismissed_sidebar_sessions: raw.dismissed_sidebar_sessions,
+            sidebar_visible: raw.sidebar_visible,
+            compact_mode: raw.compact_mode,
             extra: raw.extra,
         };
         layout.normalize();
@@ -903,6 +916,8 @@ impl WorkspaceLayout {
             "active_team_tab",
             "inspector_open",
             "dismissed_sidebar_sessions",
+            "sidebar_visible",
+            "compact_mode",
         ] {
             self.extra.remove(key);
         }
@@ -1748,6 +1763,28 @@ mod tests {
         assert_eq!(fs::read(&corrupt).expect("reread"), raw);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_preferences_round_trip_and_legacy_defaults() {
+        let legacy: WorkspaceLayout =
+            serde_json::from_str(r#"{"sidebar_width":280,"filter":"all","inspector_open":false}"#)
+                .expect("legacy layout defaults");
+        assert!(legacy.sidebar_visible);
+        assert!(!legacy.compact_mode);
+
+        let layout = WorkspaceLayout {
+            sidebar_visible: false,
+            inspector_open: true,
+            compact_mode: true,
+            ..WorkspaceLayout::default()
+        };
+        let encoded = serde_json::to_string(&layout).expect("serialize preferences");
+        let restored: WorkspaceLayout =
+            serde_json::from_str(&encoded).expect("restore preferences");
+        assert!(!restored.sidebar_visible);
+        assert!(restored.inspector_open);
+        assert!(restored.compact_mode);
     }
 
     #[test]

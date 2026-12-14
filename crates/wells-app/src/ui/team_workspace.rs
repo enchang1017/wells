@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 
+use std::sync::{Arc, LazyLock};
+
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window, div,
-    point, prelude::*, px, rgb,
+    Context, Div, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle,
+    SharedString, Window, div, img, point, prelude::*, px, rgb,
 };
 
 use super::team_model::{self, Destination, Surface, Team};
@@ -19,6 +21,25 @@ const CARD_HEIGHT: f32 = 108.0;
 const GRAPH_COLUMN: f32 = 280.0;
 const GRAPH_ROW: f32 = 128.0;
 const DASHBOARD_TIMING_WIDTH: f32 = 88.0;
+
+static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../../../assets/AppIcon.png").to_vec(),
+    ))
+});
+static SEARCH_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../../../assets/ui/search.svg").to_vec(),
+    ))
+});
+static SETTINGS_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../../../assets/ui/settings.svg").to_vec(),
+    ))
+});
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PaletteMode {
@@ -288,7 +309,8 @@ impl WellsAppView {
                         self.jump_to_needs_you();
                     }
                     PaletteAction::ToggleSidebar => {
-                        self.state.sidebar_visible = !self.state.sidebar_visible;
+                        self.state.layout.sidebar_visible = !self.state.layout.sidebar_visible;
+                        self.save_layout();
                     }
                     PaletteAction::NextTab => self.cycle_workspace_tab(1),
                     PaletteAction::PreviousTab => self.cycle_workspace_tab(-1),
@@ -539,22 +561,52 @@ impl WellsAppView {
                     .debug_selector(|| "workspace-titlebar".to_owned())
                     .h(px(43.0))
                     .flex_none()
-                    .pl(px(if compact { 58.0 } else { 80.0 }))
+                    .pl(px(80.0))
                     .pr_3()
                     .flex()
                     .items_center()
                     .justify_between()
                     .border_b_1()
                     .border_color(rgb(COLOR_BORDER))
-                    .child(div().text_sm().font_weight(FontWeight::BOLD).child("Wells"))
+                    .child(img(APP_ICON.clone()).size(px(20.0)))
                     .child(
-                        button("workspace-search", if compact { "⌘P" } else { "Go to  ⌘P" })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                view.toggle_palette();
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                button("workspace-search", img(SEARCH_ICON.clone()).size(px(16.0)))
+                                    .size(px(28.0))
+                                    .justify_center()
+                                    .debug_selector(|| "workspace-search".into())
+                                    .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Go to · ⌘P")).into())
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.focus_handle.focus(window, cx);
+                                        view.toggle_palette();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button(
+                                    "workspace-settings",
+                                    img(SETTINGS_ICON.clone()).size(px(16.0)),
+                                )
+                                .size(px(28.0))
+                                .justify_center()
+                                .debug_selector(|| "workspace-settings".into())
+                                .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Settings · ⌘,")).into())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.focus_handle.focus(window, cx);
+                                        view.settings_open = true;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             )
             .child(
@@ -1876,10 +1928,7 @@ fn metric(label: &'static str, value: String, color: u32) -> Div {
         )
 }
 
-pub(super) fn button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-) -> gpui::Stateful<Div> {
+pub(super) fn button(id: impl Into<SharedString>, label: impl IntoElement) -> gpui::Stateful<Div> {
     div()
         .id(id.into())
         .flex()
@@ -1895,7 +1944,27 @@ pub(super) fn button(
             item.bg(rgb(COLOR_BG_CARD_HOVER))
                 .text_color(rgb(COLOR_TEXT_PRIMARY))
         })
-        .child(label.into())
+        .child(label)
+}
+
+pub(super) fn setting_row(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    cx: &mut Context<WellsAppView>,
+    update: fn(&mut WellsAppView),
+) -> gpui::Stateful<Div> {
+    button(
+        id,
+        format!("{}  {}", if checked { "✓" } else { "○" }, label),
+    )
+    .debug_selector(move || id.into())
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(cx.listener(move |view, _, _, cx| {
+        update(view);
+        view.save_layout();
+        cx.notify();
+    }))
 }
 
 fn status_dot(color: u32) -> Div {
