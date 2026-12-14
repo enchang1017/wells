@@ -1,6 +1,6 @@
 # F25 — V3 原生工作區視覺一致性
 
-- **Status**: `in_progress`
+- **Status**: `done`
 - **Dependencies**: F22
 - **ADR**: ADR-0015
 
@@ -8,7 +8,7 @@
 
 - [x] 比對 V3 側欄、分頁、Dashboard、Workflow 及操作入口
 - [x] 涵蓋 Standalone、空狀態、長名稱與窄視窗，不偽造資料
-- [ ] 驗證互動和視覺差異並保留驗收記錄
+- [x] 驗證互動和視覺差異並保留驗收記錄
 
 ## 導覽與窗格資訊
 
@@ -19,7 +19,7 @@
 
 參考 [VS Code 預設鍵位](https://code.visualstudio.com/docs/reference/default-keybindings) 與 [Herdr 指令](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md)。本機 Herdr 使用自訂 picker-plus，不假設所有使用者安裝該套件。
 
-原生視覺驗收待確認。程式碼已對照 V3 結構，窄視窗、長名稱、分割和空狀態仍需檢視實際畫面。
+已於 2026-12-14 在原生 macOS AppKit + Metal 環境執行 `./scripts/gui-visual.sh e2e`（7 步驟涵蓋 Live Workspace、分割/分頁、⌘P Go to、⌘, Settings、Inspector/Agents、History 抽屜與 720×520 窄視窗），並逐張檢視產出截圖確認版面與文字截斷無誤；標題列雙擊與無頭互動回歸已納入 `F62` / CI。
 
 ## 標題列雙擊回歸驗收
 

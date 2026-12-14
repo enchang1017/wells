@@ -28,3 +28,6 @@
 | [ADR-0014](./ADR-0014-team-workspace.md) | Team-first workspace, native activity and terminal navigation | Accepted | 2026-12-12 |
 | [ADR-0015](./ADR-0015-workspace-corrections.md) | Foreground identity, team adoption and native UI verification | Accepted | 2026-12-13 |
 | [ADR-0016](./ADR-0016-e2e-gui-click-shortcut-regression.md) | 端對端 GUI 實機點擊、快捷鍵與 Metal 畫面回歸測試（F62） | Accepted | 2026-12-14 |
+| [ADR-0017](./ADR-0017-spaces-and-team-separation.md) | 專案空間（Spaces）與團隊（Teams）分離模型（F27、F28） | Accepted | 2026-12-14 |
+| [ADR-0018](./ADR-0018-terminal-search-ime-and-text-precision.md) | 終端搜尋、中文 IME 組字、全形字格精度與媒體貼上（F31、F32） | Accepted | 2026-12-14 |
+| [ADR-0019](./ADR-0019-terminal-addresses-labels-and-action-keymap.md) | 終端短位址、標籤系統與統一動作／自訂快捷鍵註冊表（F33、F35） | Accepted | 2026-12-14 |
