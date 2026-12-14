@@ -41,12 +41,14 @@ mod brand;
 mod gui_regression;
 mod launcher;
 mod spaces;
+mod tabs;
 mod team_model;
 mod team_workspace;
 
 use agents_panel::AgentsPanelState;
 use launcher::Launcher;
 use spaces::SpaceModalState;
+use tabs::TabRenameModalState;
 use team_model::{Destination, Surface};
 use team_workspace::{Palette, TextTooltip, button};
 
@@ -189,6 +191,8 @@ pub struct WellsAppView {
     selecting_pane: Option<PaneId>,
     dragging_split: Option<ActiveSplitDrag>,
     split_bounds: Rc<RefCell<HashMap<Vec<bool>, Bounds<Pixels>>>>,
+    dragging_tab: Option<usize>,
+    tab_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     terminal_font_family: SharedString,
     terminal_font_fallbacks: FontFallbacks,
     terminal_char_width: f32,
@@ -202,6 +206,7 @@ pub struct WellsAppView {
     skill_open: bool,
     settings_open: bool,
     space_modal: SpaceModalState,
+    tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
     _poll_task: Task<()>,
@@ -356,6 +361,8 @@ impl WellsAppView {
             selecting_pane: None,
             dragging_split: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
+            dragging_tab: None,
+            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             terminal_font_family,
             terminal_font_fallbacks,
             terminal_char_width,
@@ -369,6 +376,7 @@ impl WellsAppView {
             skill_open: false,
             settings_open: false,
             space_modal: SpaceModalState::default(),
+            tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
             _poll_task: poll_task,
@@ -708,6 +716,9 @@ impl WellsAppView {
                 self.save_layout();
                 self.request_inspector_refresh(false);
             }
+            ClosePaneOutcome::PinnedTabProtected => {
+                self.state.status_banner = Some("Tab is pinned — unpin before closing".to_owned());
+            }
             ClosePaneOutcome::CloseWindow => {
                 window.remove_window();
             }
@@ -727,6 +738,9 @@ impl WellsAppView {
                 self.cleanup_detached_panes(detached);
                 self.save_layout();
                 self.request_inspector_refresh(false);
+            }
+            ClosePaneOutcome::PinnedTabProtected => {
+                self.state.status_banner = Some("Tab is pinned — unpin before closing".to_owned());
             }
             ClosePaneOutcome::CloseWindow => {
                 window.remove_window();
@@ -813,6 +827,7 @@ impl WellsAppView {
         self.surface.is_terminal()
             && !self.state.history.open
             && !self.space_modal.open
+            && !self.tab_rename_modal.open
             && !self.state.quick_reply_focused
             && !self.state.banner_reply_focused
     }
@@ -1045,6 +1060,7 @@ impl WellsAppView {
         self.skill_open = false;
         self.settings_open = false;
         self.space_modal.close();
+        self.tab_rename_modal.close();
         if self.launcher.can_dismiss() {
             self.launcher.open = false;
         }
@@ -1387,6 +1403,32 @@ impl WellsAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(from_idx) = self.dragging_tab {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.dragging_tab = None;
+                self.save_layout();
+                cx.notify();
+                return;
+            }
+            let target_idx = {
+                let map = self.tab_bounds.borrow();
+                map.iter()
+                    .find(|(_, bounds)| {
+                        event.position.x >= bounds.origin.x
+                            && event.position.x <= bounds.origin.x + bounds.size.width
+                    })
+                    .map(|(&idx, _)| idx)
+            };
+            if let Some(to_idx) = target_idx
+                && to_idx != from_idx
+                && self.state.layout.reorder_tab(from_idx, to_idx)
+            {
+                self.dragging_tab = Some(to_idx);
+                cx.notify();
+            }
+            return;
+        }
+
         if let Some(drag) = self.dragging_split.clone() {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.dragging_split = None;
@@ -1457,6 +1499,11 @@ impl WellsAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dragging_tab.take().is_some() {
+            self.save_layout();
+            cx.notify();
+            return;
+        }
         if self.dragging_split.take().is_some() {
             self.save_layout();
             cx.notify();
@@ -1592,6 +1639,9 @@ impl WellsAppView {
         if self.handle_space_modal_key(event, cx) {
             return;
         }
+        if self.handle_tab_rename_modal_key(event, cx) {
+            return;
+        }
         if cmd && !ctrl && !alt && !shift && (key == "," || key_char == Some(",")) {
             self.open_settings();
             cx.stop_propagation();
@@ -1636,7 +1686,7 @@ impl WellsAppView {
             return;
         }
         if self.palette.open {
-            self.handle_palette_key(event, cx);
+            self.handle_palette_key(event, window, cx);
             return;
         }
         if self.skill_open {
@@ -1672,6 +1722,7 @@ impl WellsAppView {
                 Action::CloseTab => {
                     self.close_tab_by_index(self.state.layout.active_tab_index(), window)
                 }
+                Action::KillPane => self.kill_focused_pane(window),
                 Action::NewTab => self.open_new_tab(),
                 Action::NewClaudeTab => self.open_new_tab_command(vec!["claude".to_owned()]),
                 Action::SplitRight if self.surface.is_terminal() => {
@@ -1679,6 +1730,30 @@ impl WellsAppView {
                 }
                 Action::SplitDown if self.surface.is_terminal() => {
                     self.split_focused_pane(SplitAxis::Vertical)
+                }
+                Action::ToggleZoomPane if self.surface.is_terminal() => {
+                    self.toggle_zoom_focused_pane()
+                }
+                Action::EqualizeSplits if self.surface.is_terminal() => {
+                    self.equalize_active_splits()
+                }
+                Action::GrowSplit if self.surface.is_terminal() => {
+                    self.adjust_focused_split_ratio(true)
+                }
+                Action::ShrinkSplit if self.surface.is_terminal() => {
+                    self.adjust_focused_split_ratio(false)
+                }
+                Action::SwapLeft if self.surface.is_terminal() => {
+                    self.swap_focused_pane(NavDirection::Left)
+                }
+                Action::SwapRight if self.surface.is_terminal() => {
+                    self.swap_focused_pane(NavDirection::Right)
+                }
+                Action::SwapUp if self.surface.is_terminal() => {
+                    self.swap_focused_pane(NavDirection::Up)
+                }
+                Action::SwapDown if self.surface.is_terminal() => {
+                    self.swap_focused_pane(NavDirection::Down)
                 }
                 Action::NextTab => self.cycle_workspace_tab(1),
                 Action::PreviousTab => self.cycle_workspace_tab(-1),
@@ -1917,6 +1992,7 @@ impl WellsAppView {
     fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab_idx = self.state.layout.active_tab_index();
         let tab_count = self.state.layout.tabs().len();
+        let parked_count = self.state.layout.parked_tabs.len();
         let workspace_tabs: Vec<gpui::Stateful<Div>> = self
             .state
             .layout
@@ -1927,6 +2003,8 @@ impl WellsAppView {
                 let selected = idx == active_tab_idx && self.surface.is_terminal();
                 let pane_ids = tab.pane_ids();
                 let pane_count = pane_ids.len();
+                let is_pinned = tab.pinned;
+                let is_zoomed = tab.zoomed_pane.is_some() && pane_count > 1;
 
                 let tab_needs_you = pane_ids.iter().any(|&pid| {
                     tab.root
@@ -1949,11 +2027,13 @@ impl WellsAppView {
                 );
 
                 let tab_id = tab.id;
+                let tab_bounds_map = self.tab_bounds.clone();
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
                         "ws-tab-{tab_id}"
                     ))))
                     .debug_selector(|| "ws-tab-pill".to_owned())
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1988,12 +2068,46 @@ impl WellsAppView {
                     })
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            view.focus_handle.focus(window, cx);
+                            if event.click_count == 2 {
+                                view.dragging_tab = None;
+                                view.select_workspace_tab(idx);
+                                view.open_rename_tab_modal(tab_id);
+                                cx.notify();
+                            } else {
+                                view.dragging_tab = Some(idx);
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
                         view.select_workspace_tab(idx);
                         cx.notify();
                     }))
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _window, _cx| {
+                                tab_bounds_map.borrow_mut().insert(idx, bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .when(is_pinned, |pill| {
+                        pill.child(
+                            div()
+                                .debug_selector(move || format!("ws-tab-pin-{idx}"))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(COLOR_ACCENT_SKY))
+                                .child("★"),
+                        )
+                    })
                     .when(tab_needs_you, |pill| {
                         pill.child(
                             div()
@@ -2028,11 +2142,19 @@ impl WellsAppView {
                             div()
                                 .flex_none()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
-                                .child(format!("· {pane_count}")),
+                                .text_color(rgb(if is_zoomed {
+                                    COLOR_ACCENT_SKY
+                                } else {
+                                    COLOR_TEXT_MUTED
+                                }))
+                                .child(if is_zoomed {
+                                    format!("· {pane_count}Z")
+                                } else {
+                                    format!("· {pane_count}")
+                                }),
                         )
                     })
-                    .when(tab_count > 1, |pill| {
+                    .when(tab_count > 1 && !is_pinned, |pill| {
                         pill.child(with_hit_target(
                             div()
                                 .id(ElementId::Name(SharedString::from(format!(
@@ -2116,6 +2238,18 @@ impl WellsAppView {
                         cx.notify();
                     })),
             )
+            .when(parked_count > 0, |bar| {
+                bar.child(
+                    button("ws-parked-tabs-btn", format!("Parked ({parked_count})"))
+                        .text_color(rgb(COLOR_ACCENT_SKY))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.focus_handle.focus(window, cx);
+                            view.open_parked_tabs_palette();
+                            cx.notify();
+                        })),
+                )
+            })
             .when(self.surface.is_terminal(), |row| {
                 row.child(
                     button(
@@ -2443,6 +2577,7 @@ impl WellsAppView {
         pane_id: PaneId,
         pane_number: usize,
         can_close_pane: bool,
+        is_zoomed: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let is_focused = self.state.layout.focused_pane_id() == pane_id
@@ -2451,6 +2586,8 @@ impl WellsAppView {
             && !self.launcher.open
             && !self.palette.open
             && !self.settings_open
+            && !self.space_modal.open
+            && !self.tab_rename_modal.open
             && !self.agents_panel.open
             && !self.skill_open
             && !self.state.history.open;
@@ -2468,11 +2605,115 @@ impl WellsAppView {
             ) || session.process.is_exited()
         });
         let show_header = !single_pane
+            || is_zoomed
             || exceptional
             || can_close_pane
             || self.has_non_empty_selection(pane_id)
             || !follow_tail
             || is_spawning;
+
+        let zoom_badge = is_zoomed.then(|| {
+            with_hit_target(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "pane-zoom-badge-{}",
+                        pane_id.0
+                    ))))
+                    .debug_selector(|| "pane-zoom-badge".to_owned())
+                    .flex_none()
+                    .px_2()
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(rgba(0x66D6FF26))
+                    .border_1()
+                    .border_color(rgb(COLOR_ACCENT_SKY))
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(COLOR_ACCENT_SKY))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0x66D6FF3D)))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| TextTooltip("Click or press ⌘⇧↩ to restore split panes".into()))
+                            .into()
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.focus_handle.focus(window, cx);
+                        view.toggle_zoom_focused_pane();
+                        cx.notify();
+                    }))
+                    .child("ZOOMED"),
+                "pane-zoom-badge",
+            )
+        });
+
+        let zoom_btn = (!single_pane && !is_zoomed).then(|| {
+            with_hit_target(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "pane-zoom-btn-{}",
+                        pane_id.0
+                    ))))
+                    .debug_selector(move || format!("pane-zoom-btn-{}", pane_id.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(COLOR_BG_CARD_HOVER))
+                            .text_color(rgb(COLOR_ACCENT_SKY))
+                    })
+                    .tooltip(|_, cx| cx.new(|_| TextTooltip("Zoom pane (⌘⇧↩)".into())).into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.focus_handle.focus(window, cx);
+                        view.state.layout.focus_pane(pane_id);
+                        view.toggle_zoom_focused_pane();
+                        cx.notify();
+                    }))
+                    .child("⤢"),
+                format!("pane-zoom-btn-{}", pane_id.0),
+            )
+        });
+
+        let kill_btn = (session.is_some_and(|s| !s.process.is_exited())
+            && (!single_pane || is_zoomed))
+            .then(|| {
+                with_hit_target(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "pane-kill-btn-{}",
+                            pane_id.0
+                        ))))
+                        .debug_selector(move || format!("pane-kill-btn-{}", pane_id.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgb(COLOR_ACCENT_RED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xF8717126)))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                TextTooltip("Kill session — terminate PTY process (⌘⌥W)".into())
+                            })
+                            .into()
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.focus_handle.focus(window, cx);
+                            view.kill_pane_by_id(pane_id, window);
+                            cx.notify();
+                        }))
+                        .child("Kill"),
+                    format!("pane-kill-btn-{}", pane_id.0),
+                )
+            });
 
         let close_btn = can_close_pane.then(|| {
             with_hit_target(
@@ -2491,6 +2732,14 @@ impl WellsAppView {
                     .hover(|s| {
                         s.bg(rgb(COLOR_BG_CARD_HOVER))
                             .text_color(rgb(COLOR_TEXT_PRIMARY))
+                    })
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            TextTooltip(
+                                "Close pane — detach only, keep session running (⌘W)".into(),
+                            )
+                        })
+                        .into()
                     })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
@@ -2645,6 +2894,9 @@ impl WellsAppView {
                                         .child(if is_attached { "● LIVE" } else { "○ IDLE" }),
                                 )
                             })
+                            .when_some(zoom_badge, |row, badge| row.child(badge))
+                            .when_some(zoom_btn, |row, btn| row.child(btn))
+                            .when_some(kill_btn, |row, btn| row.child(btn))
                             .when_some(close_btn, |row, btn| row.child(btn)),
                     )
             }
@@ -2669,7 +2921,16 @@ impl WellsAppView {
                             format!("Pane {pane_number} — Unassigned")
                         }),
                 )
-                .when_some(close_btn, |row, btn| row.child(btn)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .when_some(zoom_badge, |row, badge| row.child(badge))
+                        .when_some(zoom_btn, |row, btn| row.child(btn))
+                        .when_some(close_btn, |row, btn| row.child(btn)),
+                ),
         };
 
         let body =
@@ -2861,7 +3122,7 @@ impl WellsAppView {
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .flex()
-                    .child(self.render_terminal_pane(*pane_id, num, can_close_pane, cx))
+                    .child(self.render_terminal_pane(*pane_id, num, can_close_pane, false, cx))
             }
             SplitNode::Split {
                 axis,
@@ -3021,7 +3282,21 @@ impl WellsAppView {
             .enumerate()
             .map(|(idx, pid)| (pid, idx + 1))
             .collect();
+        let zoomed_pane = self.state.layout.zoomed_pane_id();
         let root = active_tab.root.clone();
+
+        let content = if let Some(zoomed_id) = zoomed_pane {
+            let num = pane_numbers.get(&zoomed_id).copied().unwrap_or(1);
+            div()
+                .flex_1()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .flex()
+                .child(self.render_terminal_pane(zoomed_id, num, can_close_pane, true, cx))
+        } else {
+            self.render_split_node(&root, Vec::new(), &pane_numbers, can_close_pane, cx)
+        };
 
         div()
             .flex_1()
@@ -3030,7 +3305,7 @@ impl WellsAppView {
             .p_2()
             .flex()
             .flex_row()
-            .child(self.render_split_node(&root, Vec::new(), &pane_numbers, can_close_pane, cx))
+            .child(content)
     }
 
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> Div {
@@ -4310,6 +4585,7 @@ impl Render for WellsAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_pane_runtimes();
         self.split_bounds.borrow_mut().clear();
+        self.tab_bounds.borrow_mut().clear();
         clear_hit_targets();
 
         let compact = self.state.layout.compact_mode || window.bounds().size.width.as_f32() < 720.0;
@@ -4397,6 +4673,11 @@ impl Render for WellsAppView {
             })
             .when(self.space_modal.open, |root| {
                 root.child(workspace_overlay("space-overlay").child(self.render_space_modal(cx)))
+            })
+            .when(self.tab_rename_modal.open, |root| {
+                root.child(
+                    workspace_overlay("tab-rename-overlay").child(self.render_tab_rename_modal(cx)),
+                )
             })
             .when(self.agents_panel.open, |root| {
                 root.child(self.render_agents_panel(&teams, cx))

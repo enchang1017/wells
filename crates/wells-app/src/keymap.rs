@@ -6,10 +6,19 @@ pub(crate) enum Action {
     HideOthers,
     ClosePane,
     CloseTab,
+    KillPane,
     NewTab,
     NewClaudeTab,
     SplitRight,
     SplitDown,
+    ToggleZoomPane,
+    EqualizeSplits,
+    GrowSplit,
+    ShrinkSplit,
+    SwapLeft,
+    SwapRight,
+    SwapUp,
+    SwapDown,
     NextTab,
     PreviousTab,
     NextAgent,
@@ -45,6 +54,15 @@ pub(crate) fn resolve(
             Action::NextTab
         });
     }
+    if !platform && control && alt && !shift {
+        return match key.as_str() {
+            "left" => Some(Action::SwapLeft),
+            "right" => Some(Action::SwapRight),
+            "up" => Some(Action::SwapUp),
+            "down" => Some(Action::SwapDown),
+            _ => None,
+        };
+    }
     if platform && !control {
         if alt && !shift {
             return match key.as_str() {
@@ -53,6 +71,10 @@ pub(crate) fn resolve(
                 "up" => Some(Action::GoUp),
                 "down" => Some(Action::GoDown),
                 "h" => Some(Action::HideOthers),
+                "=" => Some(Action::EqualizeSplits),
+                "]" => Some(Action::GrowSplit),
+                "[" => Some(Action::ShrinkSplit),
+                "w" => Some(Action::KillPane),
                 _ => None,
             };
         }
@@ -63,6 +85,7 @@ pub(crate) fn resolve(
             "h" if !shift => Some(Action::Hide),
             "w" if shift => Some(Action::CloseTab),
             "w" => Some(Action::ClosePane),
+            "enter" | "return" if shift => Some(Action::ToggleZoomPane),
             "t" if !shift => Some(Action::NewTab),
             "l" if !shift => Some(Action::NewClaudeTab),
             "d" if shift => Some(Action::SplitDown),
@@ -154,5 +177,41 @@ mod tests {
             Some(Action::TerminalClearLine)
         );
         assert_eq!(resolve(true, false, true, false, "w"), None);
+        assert_eq!(
+            resolve(true, true, false, false, "enter"),
+            Some(Action::ToggleZoomPane)
+        );
+        assert_eq!(
+            resolve(true, false, false, true, "="),
+            Some(Action::EqualizeSplits)
+        );
+        assert_eq!(
+            resolve(true, false, false, true, "]"),
+            Some(Action::GrowSplit)
+        );
+        assert_eq!(
+            resolve(true, false, false, true, "["),
+            Some(Action::ShrinkSplit)
+        );
+        assert_eq!(
+            resolve(true, false, false, true, "w"),
+            Some(Action::KillPane)
+        );
+        assert_eq!(
+            resolve(false, false, true, true, "left"),
+            Some(Action::SwapLeft)
+        );
+        assert_eq!(
+            resolve(false, false, true, true, "right"),
+            Some(Action::SwapRight)
+        );
+        assert_eq!(
+            resolve(false, false, true, true, "up"),
+            Some(Action::SwapUp)
+        );
+        assert_eq!(
+            resolve(false, false, true, true, "down"),
+            Some(Action::SwapDown)
+        );
     }
 }

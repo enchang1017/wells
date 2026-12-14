@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wells_app::{
-    AppBackend, AppBackendConfig, AppState, BackendCommand, BackendEvent, ClosePaneOutcome, PaneId,
-    SplitAxis, TerminalGrid,
+    AppBackend, AppBackendConfig, AppState, BackendCommand, BackendEvent, ClosePaneOutcome,
+    MoveTabOutcome, PaneId, ParkTabOutcome, SplitAxis, TerminalGrid,
 };
 use wells_core::{
     DaemonClient, DaemonServer, MockNotifier, NotificationConfig, Notifier, RuntimePaths,
@@ -2007,6 +2007,322 @@ async fn spaces_same_folder_coexist_with_team_and_standalone_sessions_and_detach
     );
 
     drop(verify_rpc);
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn park_and_move_tab_keeps_daemon_sessions_alive_while_kill_terminates_pty() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+
+    let echo_script = sandbox
+        .mock_agents()
+        .write_interactive_echo("f28-tab-echo")
+        .expect("write interactive_echo mock agent");
+
+    let (sess_a_id, sess_b_id) = {
+        let mut rpc = DaemonClient::connect(&paths.socket_path)
+            .await
+            .expect("connect DaemonClient");
+        let a = rpc
+            .session_spawn(&SessionSpawnParams {
+                name: Some("tab-a-session".into()),
+                command: vec![echo_script.to_string_lossy().into_owned()],
+                cwd: Some(cwd.clone()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            })
+            .await
+            .expect("spawn tab-a session");
+        let b = rpc
+            .session_spawn(&SessionSpawnParams {
+                name: Some("tab-b-session".into()),
+                command: vec![echo_script.to_string_lossy().into_owned()],
+                cwd: Some(cwd.clone()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            })
+            .await
+            .expect("spawn tab-b session");
+        (
+            a.session.id.as_str().to_owned(),
+            b.session.id.as_str().to_owned(),
+        )
+    };
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let mut grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
+    let mut snapshots: HashMap<PaneId, bool> = HashMap::new();
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "both sessions synced",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::Connected(c) => state.daemon_connected = c,
+                    BackendEvent::SessionsReplaced(s) => {
+                        state.apply_sessions(s);
+                    }
+                    BackendEvent::DaemonEvent(ev) => {
+                        state.apply_event(&ev);
+                    }
+                    _ => {}
+                }
+            }
+            let ok = state.daemon_connected
+                && state.session_by_id(&sess_a_id).is_some()
+                && state.session_by_id(&sess_b_id).is_some();
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("sessions synced");
+
+    // Put sess_a in Tab 1 and sess_b in Tab 2, and attach both panes.
+    let pane_a = state.layout.focused_pane_id();
+    state
+        .layout
+        .assign_session_to_pane(pane_a, Some(sess_a_id.clone()));
+    let (tab_b_id, pane_b) = state.layout.new_tab(Some("Worker Tab".into()));
+    state
+        .layout
+        .assign_session_to_pane(pane_b, Some(sess_b_id.clone()));
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id: pane_a,
+        target: sess_a_id.clone(),
+    }));
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id: pane_b,
+        target: sess_b_id.clone(),
+    }));
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "pane_a and pane_b ready",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::PaneSnapshot {
+                        pane_id,
+                        bytes,
+                        scrollback_lines,
+                        ..
+                    } => {
+                        snapshots.insert(pane_id, true);
+                        let g = grids.entry(pane_id).or_default();
+                        g.reset();
+                        g.feed(&bytes);
+                        g.seed_scrollback_prefix(&scrollback_lines);
+                    }
+                    BackendEvent::PaneOutput { pane_id, bytes, .. } => {
+                        grids.entry(pane_id).or_default().feed(&bytes);
+                    }
+                    _ => {}
+                }
+            }
+            let ready = snapshots.get(&pane_a).copied().unwrap_or(false)
+                && snapshots.get(&pane_b).copied().unwrap_or(false)
+                && grids
+                    .get(&pane_b)
+                    .is_some_and(|g| g.plain_text().contains("READY"));
+            async move { ready.then_some(()) }
+        },
+    )
+    .await
+    .expect("panes attached");
+
+    // 1. Park Tab B -> detach its pane -> daemon session MUST stay alive!
+    let detached = match state.layout.park_tab(tab_b_id) {
+        ParkTabOutcome::Parked { detached, .. } => detached,
+        other => panic!("expected Parked, got {other:?}"),
+    };
+    assert_eq!(detached, vec![pane_b]);
+    for pid in detached {
+        assert!(backend.send(BackendCommand::DetachPane { pane_id: pid }));
+    }
+
+    {
+        let mut rpc = DaemonClient::connect(&paths.socket_path)
+            .await
+            .expect("connect rpc after park");
+        let listed = rpc
+            .session_list(&SessionListParams {
+                include_exited: false,
+            })
+            .await
+            .expect("session.list after park");
+        assert!(
+            listed.sessions.iter().any(|s| s.id.as_str() == sess_b_id),
+            "parking a tab must keep its daemon session running"
+        );
+    }
+
+    // 2. Unpark Tab B and reattach -> verify live PTY still responds!
+    let (restored_tab_id, restored_pane_b) = state.layout.unpark_tab(0).expect("unpark tab B");
+    assert_eq!(restored_tab_id, tab_b_id);
+    assert_eq!(restored_pane_b, pane_b);
+    snapshots.remove(&pane_b);
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id: pane_b,
+        target: sess_b_id.clone(),
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "reattached pane_b snapshot",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneSnapshot {
+                    pane_id,
+                    bytes,
+                    scrollback_lines,
+                    ..
+                } = ev
+                {
+                    snapshots.insert(pane_id, true);
+                    let g = grids.entry(pane_id).or_default();
+                    g.reset();
+                    g.feed(&bytes);
+                    g.seed_scrollback_prefix(&scrollback_lines);
+                }
+            }
+            let ok = snapshots.get(&pane_b).copied().unwrap_or(false);
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("pane_b reattached");
+
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id: pane_b,
+        bytes: b"after-unpark\r".to_vec(),
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "ECHO:after-unpark",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput { pane_id, bytes, .. } = ev {
+                    grids.entry(pane_id).or_default().feed(&bytes);
+                }
+            }
+            let ok = grids
+                .get(&pane_b)
+                .is_some_and(|g| g.plain_text().contains("ECHO:after-unpark"));
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("pane_b echoed after unpark");
+
+    // 3. Move Tab B to a newly created Space 2 -> session stays live & interactive!
+    let space2_id = state
+        .layout
+        .create_space("Target Space", None, Some(cwd.clone()))
+        .0
+        .id
+        .clone();
+    assert!(matches!(
+        state.layout.move_tab_to_space(tab_b_id, &space2_id),
+        MoveTabOutcome::Moved {
+            tab_id,
+            replacement_pane: None,
+            ..
+        } if tab_id == tab_b_id
+    ));
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id: pane_b,
+        bytes: b"after-space-move\r".to_vec(),
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "ECHO:after-space-move",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput { pane_id, bytes, .. } = ev {
+                    grids.entry(pane_id).or_default().feed(&bytes);
+                }
+            }
+            let ok = grids
+                .get(&pane_b)
+                .is_some_and(|g| g.plain_text().contains("ECHO:after-space-move"));
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("pane_b echoed after cross-space move");
+
+    // 4. Close (detach only) keeps sess_b running; explicit Kill terminates sess_b PTY!
+    assert!(matches!(
+        state.layout.close_pane(pane_b),
+        ClosePaneOutcome::ClosedTab { .. }
+    ));
+    assert!(backend.send(BackendCommand::DetachPane { pane_id: pane_b }));
+    {
+        let mut rpc = DaemonClient::connect(&paths.socket_path)
+            .await
+            .expect("connect rpc after close");
+        let listed = rpc
+            .session_list(&SessionListParams {
+                include_exited: false,
+            })
+            .await
+            .expect("session.list after close");
+        assert!(
+            listed.sessions.iter().any(|s| s.id.as_str() == sess_b_id),
+            "closing a pane/tab (detach) must NOT kill the daemon session"
+        );
+    }
+
+    assert!(backend.send(BackendCommand::Kill {
+        target: sess_b_id.clone(),
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "sess_b terminated by Kill while sess_a remains alive",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::SessionsReplaced(s) => {
+                        state.apply_sessions(s);
+                    }
+                    BackendEvent::DaemonEvent(ev) => {
+                        state.apply_event(&ev);
+                    }
+                    _ => {}
+                }
+            }
+            let b_exited = state
+                .session_by_id(&sess_b_id)
+                .is_some_and(|s| s.process.is_exited());
+            let a_alive = state
+                .session_by_id(&sess_a_id)
+                .is_some_and(|s| s.process.is_running());
+            async move { (b_exited && a_alive).then_some(()) }
+        },
+    )
+    .await
+    .expect("Kill terminated sess_b while preserving sess_a");
+
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero process leaks");
