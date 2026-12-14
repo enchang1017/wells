@@ -15,14 +15,15 @@ pub use backend::{
     AppBackend, AppBackendConfig, BackendCommand, BackendEvent, resolve_wells_cli_binary,
 };
 pub use layout::{
-    ClosePaneOutcome, DEFAULT_SPLIT_RATIO, LayoutConfig, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
-    NavDirection, PaneId, SessionFilter, SplitAxis, SplitNode, WorkspaceLayout, WorkspaceTab,
+    ClosePaneOutcome, CloseSpaceOutcome, DEFAULT_SPLIT_RATIO, LayoutConfig, MAX_SPLIT_RATIO,
+    MIN_SPLIT_RATIO, NavDirection, PaneId, SessionFilter, SpaceId, SplitAxis, SplitNode,
+    WorkspaceLayout, WorkspaceSpace, WorkspaceTab,
 };
 pub use state::{
     AgentVisual, AppState, AttentionCounts, GitSummary, HistoryDrawerState, HistoryTab,
     InspectorData, InspectorViewModel, NeedsYouItem, NewSessionDraft, SidebarMemberRow,
-    SidebarSection, TeamTabItem, TimelineEntry, format_command_for_copy, format_wait_duration,
-    parse_hex_rgb, resolve_agent_visual,
+    SidebarSection, SpaceSummary, TeamTabItem, TimelineEntry, format_command_for_copy,
+    format_wait_duration, parse_hex_rgb, resolve_agent_visual,
 };
 pub use terminal::{
     RenderedLine, SELECTION_BG_RGB, SelectionMode, StyledRun, TermCellPos, TermSelection,

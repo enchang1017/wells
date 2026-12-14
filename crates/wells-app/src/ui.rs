@@ -40,11 +40,13 @@ mod brand;
 #[cfg(test)]
 mod gui_regression;
 mod launcher;
+mod spaces;
 mod team_model;
 mod team_workspace;
 
 use agents_panel::AgentsPanelState;
 use launcher::Launcher;
+use spaces::SpaceModalState;
 use team_model::{Destination, Surface};
 use team_workspace::{Palette, TextTooltip, button};
 
@@ -199,6 +201,7 @@ pub struct WellsAppView {
     recent_destinations: Vec<Destination>,
     skill_open: bool,
     settings_open: bool,
+    space_modal: SpaceModalState,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
     _poll_task: Task<()>,
@@ -365,6 +368,7 @@ impl WellsAppView {
             recent_destinations: Vec::new(),
             skill_open: false,
             settings_open: false,
+            space_modal: SpaceModalState::default(),
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
             _poll_task: poll_task,
@@ -405,7 +409,7 @@ impl WellsAppView {
     #[cfg(any(test, feature = "gui-visual"))]
     pub fn e2e_snapshot(&self) -> (usize, usize, bool, bool, bool, bool, bool) {
         (
-            self.state.layout.tabs.len(),
+            self.state.layout.tabs().len(),
             self.state.layout.active_tab().pane_count(),
             self.palette.open,
             self.settings_open,
@@ -536,9 +540,12 @@ impl WellsAppView {
     }
 
     fn sync_pane_attachments(&mut self) {
-        // Auto-select the highest-priority session into an empty single-pane active tab.
+        // Auto-select the highest-priority session into an empty single-pane initial workspace.
         let active_panes = self.state.layout.pane_ids();
-        if active_panes.len() == 1 {
+        if self.state.layout.spaces.len() == 1
+            && self.state.layout.tabs().len() == 1
+            && active_panes.len() == 1
+        {
             let sole = active_panes[0];
             if self.state.layout.session_for_pane(sole).is_none()
                 && !self.spawning_panes.contains(&sole)
@@ -728,7 +735,7 @@ impl WellsAppView {
     }
 
     fn select_workspace_tab(&mut self, index: usize) {
-        if index < self.state.layout.tabs.len() {
+        if index < self.state.layout.tabs().len() {
             self.show_terminal();
         }
         if self.state.layout.select_tab(index) {
@@ -767,12 +774,12 @@ impl WellsAppView {
     }
 
     fn cycle_workspace_tab(&mut self, delta: isize) {
-        let count = self.state.layout.tabs.len();
+        let count = self.state.layout.tabs().len();
         if count < 2 {
             return;
         }
-        let next =
-            (self.state.layout.active_tab as isize + delta).rem_euclid(count as isize) as usize;
+        let next = (self.state.layout.active_tab_index() as isize + delta)
+            .rem_euclid(count as isize) as usize;
         self.select_workspace_tab(next);
     }
 
@@ -805,6 +812,7 @@ impl WellsAppView {
     fn terminal_edit_target_available(&self) -> bool {
         self.surface.is_terminal()
             && !self.state.history.open
+            && !self.space_modal.open
             && !self.state.quick_reply_focused
             && !self.state.banner_reply_focused
     }
@@ -1036,6 +1044,7 @@ impl WellsAppView {
         self.agents_panel.open = false;
         self.skill_open = false;
         self.settings_open = false;
+        self.space_modal.close();
         if self.launcher.can_dismiss() {
             self.launcher.open = false;
         }
@@ -1580,6 +1589,9 @@ impl WellsAppView {
             cx.stop_propagation();
             return;
         }
+        if self.handle_space_modal_key(event, cx) {
+            return;
+        }
         if cmd && !ctrl && !alt && !shift && (key == "," || key_char == Some(",")) {
             self.open_settings();
             cx.stop_propagation();
@@ -1657,7 +1669,9 @@ impl WellsAppView {
                 Action::HideOthers => cx.hide_other_apps(),
                 Action::ClosePane if self.state.history.open => self.state.history.close(),
                 Action::ClosePane => self.close_focused_pane(window),
-                Action::CloseTab => self.close_tab_by_index(self.state.layout.active_tab, window),
+                Action::CloseTab => {
+                    self.close_tab_by_index(self.state.layout.active_tab_index(), window)
+                }
                 Action::NewTab => self.open_new_tab(),
                 Action::NewClaudeTab => self.open_new_tab_command(vec!["claude".to_owned()]),
                 Action::SplitRight if self.surface.is_terminal() => {
@@ -1901,12 +1915,12 @@ impl WellsAppView {
     }
 
     fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_tab_idx = self.state.layout.active_tab;
-        let tab_count = self.state.layout.tabs.len();
+        let active_tab_idx = self.state.layout.active_tab_index();
+        let tab_count = self.state.layout.tabs().len();
         let workspace_tabs: Vec<gpui::Stateful<Div>> = self
             .state
             .layout
-            .tabs
+            .tabs()
             .iter()
             .enumerate()
             .map(|(idx, tab)| {
@@ -4381,6 +4395,9 @@ impl Render for WellsAppView {
             .when_some(settings_modal, |root, settings| {
                 root.child(workspace_overlay("settings-overlay").child(settings))
             })
+            .when(self.space_modal.open, |root| {
+                root.child(workspace_overlay("space-overlay").child(self.render_space_modal(cx)))
+            })
             .when(self.agents_panel.open, |root| {
                 root.child(self.render_agents_panel(&teams, cx))
             })
@@ -4540,7 +4557,7 @@ mod tests {
             .debug_bounds("workspace-titlebar")
             .expect("sidebar titlebar bounds");
         TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(|count| count.set(0));
-        let initial_tabs = view.read_with(cx, |view, _| view.state.layout.tabs.len());
+        let initial_tabs = view.read_with(cx, |view, _| view.state.layout.tabs().len());
         dispatch_mouse_click(
             cx,
             tabs_bounds.origin.x.as_f32() + tabs_bounds.size.width.as_f32() - 4.0,
@@ -4566,7 +4583,7 @@ mod tests {
         );
 
         assert_eq!(
-            view.read_with(cx, |view, _| view.state.layout.tabs.len()),
+            view.read_with(cx, |view, _| view.state.layout.tabs().len()),
             initial_tabs,
             "blank titlebar clicks must not activate workspace actions"
         );
@@ -4771,17 +4788,17 @@ mod tests {
         let removed_tab = view.update(cx, |view, _| {
             view.state.layout.new_tab(None);
             let (tab_id, _) = view.state.layout.new_tab(None);
-            assert_eq!(view.state.layout.active_tab, 2);
+            assert_eq!(view.state.layout.active_tab_index(), 2);
             tab_id
         });
         cx.simulate_keystrokes("cmd-shift-w");
         assert!(view.read_with(cx, |view, _| {
-            view.state.layout.tabs.len() == 2
-                && view.state.layout.active_tab == 1
+            view.state.layout.tabs().len() == 2
+                && view.state.layout.active_tab_index() == 1
                 && view
                     .state
                     .layout
-                    .tabs
+                    .tabs()
                     .iter()
                     .all(|tab| tab.id != removed_tab)
         }));
@@ -4835,14 +4852,14 @@ mod tests {
                 .layout
                 .assign_session_to_pane(other_pane, Some("s-other-tab".into()));
             assert!(view.state.layout.select_tab(1));
-            assert_eq!(view.state.layout.tabs[2].id, other_tab_id);
+            assert_eq!(view.state.layout.tabs()[2].id, other_tab_id);
         });
 
         // Shift-Cmd-W closes the active tab while preserving the other session tab.
         cx.simulate_keystrokes("cmd-shift-w");
         assert!(view.read_with(cx, |view, _| {
-            view.state.layout.tabs.len() == 2
-                && view.state.layout.tabs[1]
+            view.state.layout.tabs().len() == 2
+                && view.state.layout.tabs()[1]
                     .root
                     .find_pane_by_session("s-other-tab")
                     .is_some()
@@ -4866,7 +4883,7 @@ mod tests {
                 .state
                 .layout
                 .is_sidebar_session_dismissed("s-close-target")
-                && view.state.layout.tabs.len() == 3
+                && view.state.layout.tabs().len() == 3
                 && view
                     .state
                     .sidebar_sections()
@@ -4876,7 +4893,7 @@ mod tests {
                 && view
                     .state
                     .layout
-                    .tabs
+                    .tabs()
                     .iter()
                     .any(|tab| tab.root.find_pane_by_session("s-other-tab").is_some())
         }));
@@ -4887,11 +4904,11 @@ mod tests {
             view.state
                 .layout
                 .is_sidebar_session_dismissed("s-close-target")
-                && view.state.layout.tabs.len() == 2
+                && view.state.layout.tabs().len() == 2
                 && view
                     .state
                     .layout
-                    .tabs
+                    .tabs()
                     .iter()
                     .any(|tab| tab.root.find_pane_by_session("s-other-tab").is_some())
                 && view

@@ -1,5 +1,5 @@
-//! Serializable recursive split-tree & workspace tab layout (`~/.config/wells/layout.json`)
-//! for `wells-app` (ADR-0013).
+//! Serializable recursive split-tree, workspace tabs, and project spaces layout
+//! (`~/.config/wells/layout.json`) for `wells-app` (ADR-0013, ADR-0017).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -32,6 +32,47 @@ pub struct PaneId(pub u64);
 impl fmt::Display for PaneId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "pane-{}", self.0)
+    }
+}
+
+/// Stable identifier for a [`WorkspaceSpace`] (never keyed by working directory).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SpaceId(pub String);
+
+impl SpaceId {
+    /// Creates a new [`SpaceId`].
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the underlying identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SpaceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SpaceId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SpaceId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SpaceId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
     }
 }
 
@@ -105,6 +146,25 @@ pub enum ClosePaneOutcome {
     CloseWindow,
 }
 
+/// Result of deleting a [`WorkspaceSpace`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseSpaceOutcome {
+    /// Removed the space and returned all its pane IDs so the caller detaches without killing
+    /// underlying daemon sessions.
+    ClosedSpace {
+        /// Pane IDs from every tab in the deleted space that must be detached from `AppBackend`.
+        detached: Vec<PaneId>,
+        /// Active space index after removal.
+        new_active_space: usize,
+        /// Newly focused pane ID in the surviving active space.
+        new_focus: PaneId,
+    },
+    /// Attempted to delete the last remaining space (invariant: always `>= 1` space).
+    CannotDeleteLast,
+    /// No space matched the requested [`SpaceId`].
+    NotFound,
+}
+
 /// Native workspace tab holding an independent recursive [`SplitNode`] tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceTab {
@@ -117,6 +177,29 @@ pub struct WorkspaceTab {
     pub root: SplitNode,
     /// Currently focused leaf pane within this tab.
     pub focused_pane: PaneId,
+}
+
+/// Top-level project workspace container orthogonal to Teams (ADR-0017).
+///
+/// Multiple Spaces may share the exact same `default_cwd` or target different machines;
+/// identity is always [`SpaceId`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceSpace {
+    /// Stable Space identifier.
+    pub id: SpaceId,
+    /// Human-readable Space name.
+    pub name: String,
+    /// Optional remote machine alias (`None` = local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Optional default working directory for new tabs/splits in this Space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<String>,
+    /// Ordered workspace tabs inside this Space (invariant: always `>= 1` tab).
+    pub tabs: Vec<WorkspaceTab>,
+    /// Index of the currently active tab in this Space (`0..tabs.len()`).
+    #[serde(default)]
+    pub active_tab: usize,
 }
 
 /// Sidebar session list filter tab.
@@ -151,18 +234,20 @@ impl SessionFilter {
 
 /// Persistent workspace layout stored as JSON (`~/.config/wells/layout.json`).
 ///
-/// Supports arbitrary recursive split trees and native workspace tabs, with seamless
-/// backwards-compatible migration from legacy F13/F20 `layout.json` files (`pane_mode`,
-/// `pane_sessions`, `split`, `split_enabled`).
+/// Supports top-level Project Spaces (`spaces`), arbitrary recursive split trees, and native
+/// workspace tabs, with seamless backwards-compatible migration from legacy F13/F20 (v1/v2)
+/// and F21 (v3) `layout.json` files.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorkspaceLayout {
-    /// Ordered workspace tabs (invariant: always `>= 1` tab).
-    pub tabs: Vec<WorkspaceTab>,
-    /// Index of the currently active tab (`0..tabs.len()`).
-    pub active_tab: usize,
-    /// Next tab ID to allocate.
+    /// Ordered project spaces (invariant: always `>= 1` space).
+    pub spaces: Vec<WorkspaceSpace>,
+    /// Index of the currently active space (`0..spaces.len()`).
+    pub active_space: usize,
+    /// Next space ID counter to allocate (`space-<n>`).
+    pub next_space_id: u64,
+    /// Next tab ID to allocate (globally unique across all spaces).
     pub next_tab_id: u64,
-    /// Next pane ID to allocate.
+    /// Next pane ID to allocate (globally unique across all spaces).
     pub next_pane_id: u64,
     /// Attention sidebar width in logical pixels.
     pub sidebar_width: f32,
@@ -194,16 +279,24 @@ impl Default for WorkspaceLayout {
     fn default() -> Self {
         let initial_pane = PaneId(1);
         Self {
-            tabs: vec![WorkspaceTab {
-                id: 1,
-                title: None,
-                root: SplitNode::Leaf {
-                    pane_id: initial_pane,
-                    session_id: None,
-                },
-                focused_pane: initial_pane,
+            spaces: vec![WorkspaceSpace {
+                id: SpaceId::new("space-1"),
+                name: "Default".to_owned(),
+                machine: None,
+                default_cwd: None,
+                tabs: vec![WorkspaceTab {
+                    id: 1,
+                    title: None,
+                    root: SplitNode::Leaf {
+                        pane_id: initial_pane,
+                        session_id: None,
+                    },
+                    focused_pane: initial_pane,
+                }],
+                active_tab: 0,
             }],
-            active_tab: 0,
+            active_space: 0,
+            next_space_id: 2,
             next_tab_id: 2,
             next_pane_id: 2,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -229,11 +322,16 @@ enum LegacyPaneMode {
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawWorkspaceLayout {
+    // v4 Spaces fields:
+    spaces: Option<Vec<WorkspaceSpace>>,
+    active_space: usize,
+    next_space_id: Option<u64>,
+    // v3 top-level tab fields for seamless migration:
     tabs: Option<Vec<WorkspaceTab>>,
     active_tab: usize,
     next_tab_id: Option<u64>,
     next_pane_id: Option<u64>,
-    // Legacy F13/F20 fields for automatic migration:
+    // Legacy F13/F20 (v1/v2) fields for automatic migration:
     split: Option<bool>,
     split_enabled: Option<bool>,
     pane_mode: Option<LegacyPaneMode>,
@@ -255,6 +353,9 @@ struct RawWorkspaceLayout {
 impl Default for RawWorkspaceLayout {
     fn default() -> Self {
         Self {
+            spaces: None,
+            active_space: 0,
+            next_space_id: None,
             tabs: None,
             active_tab: 0,
             next_tab_id: None,
@@ -283,25 +384,46 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
     {
         let raw = RawWorkspaceLayout::deserialize(deserializer)?;
 
-        let (tabs, active_tab, next_tab_id, next_pane_id) = match raw.tabs {
-            Some(tabs) if !tabs.is_empty() => (
-                tabs,
-                raw.active_tab,
+        let (spaces, active_space, next_space_id, next_tab_id, next_pane_id) = match raw.spaces {
+            Some(spaces) if !spaces.is_empty() => (
+                spaces,
+                raw.active_space,
+                raw.next_space_id.unwrap_or(1),
                 raw.next_tab_id.unwrap_or(1),
                 raw.next_pane_id.unwrap_or(1),
             ),
-            _ => migrate_legacy_layout(
-                raw.pane_mode,
-                raw.split,
-                raw.split_enabled,
-                raw.focused_pane.unwrap_or(0),
-                raw.pane_sessions.unwrap_or_default(),
-            ),
+            _ => {
+                let (tabs, active_tab, next_tab_id, next_pane_id) = match raw.tabs {
+                    Some(tabs) if !tabs.is_empty() => (
+                        tabs,
+                        raw.active_tab,
+                        raw.next_tab_id.unwrap_or(1),
+                        raw.next_pane_id.unwrap_or(1),
+                    ),
+                    _ => migrate_legacy_layout(
+                        raw.pane_mode,
+                        raw.split,
+                        raw.split_enabled,
+                        raw.focused_pane.unwrap_or(0),
+                        raw.pane_sessions.unwrap_or_default(),
+                    ),
+                };
+                let default_space = WorkspaceSpace {
+                    id: SpaceId::new("space-1"),
+                    name: "Default".to_owned(),
+                    machine: None,
+                    default_cwd: None,
+                    tabs,
+                    active_tab,
+                };
+                (vec![default_space], 0, 2, next_tab_id, next_pane_id)
+            }
         };
 
         let mut layout = Self {
-            tabs,
-            active_tab,
+            spaces,
+            active_space,
+            next_space_id,
             next_tab_id,
             next_pane_id,
             sidebar_width: raw.sidebar_width,
@@ -770,11 +892,64 @@ impl WorkspaceTab {
     }
 }
 
+impl WorkspaceSpace {
+    /// Returns a reference to this Space's currently active [`WorkspaceTab`].
+    pub fn active_tab(&self) -> &WorkspaceTab {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &self.tabs[idx]
+    }
+
+    /// Returns a mutable reference to this Space's currently active [`WorkspaceTab`].
+    pub fn active_tab_mut(&mut self) -> &mut WorkspaceTab {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        self.active_tab = idx;
+        &mut self.tabs[idx]
+    }
+
+    /// Returns all [`PaneId`]s across every tab in this Space.
+    pub fn pane_ids(&self) -> Vec<PaneId> {
+        let mut ids = Vec::new();
+        for tab in &self.tabs {
+            tab.root.collect_pane_ids(&mut ids);
+        }
+        ids
+    }
+
+    /// Returns the total number of panes across every tab in this Space.
+    pub fn pane_count(&self) -> usize {
+        self.tabs.iter().map(WorkspaceTab::pane_count).sum()
+    }
+
+    /// Collects all session IDs bound across every tab and split pane in this Space.
+    pub fn session_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for tab in &self.tabs {
+            tab.root.collect_session_ids(&mut ids);
+        }
+        ids
+    }
+
+    /// Returns `true` if `pane_id` lives in any tab of this Space.
+    pub fn contains_pane(&self, pane_id: PaneId) -> bool {
+        self.tabs.iter().any(|tab| tab.root.contains_pane(pane_id))
+    }
+
+    /// Finds the first [`PaneId`] bound to `session_id` inside this Space, preferring its active tab.
+    pub fn find_pane_by_session(&self, session_id: &str) -> Option<PaneId> {
+        if let Some(pid) = self.active_tab().root.find_pane_by_session(session_id) {
+            return Some(pid);
+        }
+        self.tabs
+            .iter()
+            .find_map(|tab| tab.root.find_pane_by_session(session_id))
+    }
+}
+
 impl WorkspaceLayout {
-    /// Collects session IDs bound in one tab.
+    /// Collects session IDs bound in one tab of the active Space.
     pub fn session_ids_in_tab(&self, index: usize) -> Vec<String> {
         let mut ids = Vec::new();
-        if let Some(tab) = self.tabs.get(index) {
+        if let Some(tab) = self.active_space().tabs.get(index) {
             tab.root.collect_session_ids(&mut ids);
         }
         ids
@@ -837,57 +1012,140 @@ impl WorkspaceLayout {
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         }
 
-        if self.tabs.is_empty() {
+        if self.spaces.is_empty() {
+            let space_id = SpaceId::new(format!("space-{}", self.next_space_id.max(1)));
+            self.next_space_id = self.next_space_id.max(1).saturating_add(1);
             let pane_id = PaneId(self.next_pane_id.max(1));
             self.next_pane_id = pane_id.0.saturating_add(1);
             let tab_id = self.next_tab_id.max(1);
             self.next_tab_id = tab_id.saturating_add(1);
-            self.tabs.push(WorkspaceTab {
-                id: tab_id,
-                title: None,
-                root: SplitNode::Leaf {
-                    pane_id,
-                    session_id: None,
-                },
-                focused_pane: pane_id,
+            self.spaces.push(WorkspaceSpace {
+                id: space_id,
+                name: "Default".to_owned(),
+                machine: None,
+                default_cwd: None,
+                tabs: vec![WorkspaceTab {
+                    id: tab_id,
+                    title: None,
+                    root: SplitNode::Leaf {
+                        pane_id,
+                        session_id: None,
+                    },
+                    focused_pane: pane_id,
+                }],
+                active_tab: 0,
             });
         }
 
+        let mut seen_spaces = HashSet::new();
         let mut seen_tabs = HashSet::new();
         let mut seen_panes = HashSet::new();
+        let mut max_space_id = self.next_space_id.max(1);
         let mut max_tab_id = self.next_tab_id.max(1);
         let mut max_pane_id = self.next_pane_id.max(1);
 
-        // First scan max existing IDs so newly allocated fallback IDs never collide.
-        for tab in &self.tabs {
-            max_tab_id = max_tab_id.max(tab.id.saturating_add(1));
-            for pid in tab.root.pane_ids() {
-                max_pane_id = max_pane_id.max(pid.0.saturating_add(1));
+        // First scan max existing IDs across ALL spaces so newly allocated fallback IDs never collide.
+        for space in &self.spaces {
+            if let Some(num) = space
+                .id
+                .as_str()
+                .trim()
+                .strip_prefix("space-")
+                .and_then(|rest| rest.parse::<u64>().ok())
+            {
+                max_space_id = max_space_id.max(num.saturating_add(1));
+            }
+            for tab in &space.tabs {
+                max_tab_id = max_tab_id.max(tab.id.saturating_add(1));
+                for pid in tab.root.pane_ids() {
+                    max_pane_id = max_pane_id.max(pid.0.saturating_add(1));
+                }
             }
         }
+        self.next_space_id = max_space_id;
         self.next_tab_id = max_tab_id;
         self.next_pane_id = max_pane_id;
 
-        for tab in &mut self.tabs {
-            if tab.id == 0 || !seen_tabs.insert(tab.id) {
-                tab.id = self.next_tab_id.max(1);
-                self.next_tab_id = tab.id.saturating_add(1);
-                seen_tabs.insert(tab.id);
+        for (space_idx, space) in self.spaces.iter_mut().enumerate() {
+            let trimmed_id = space.id.as_str().trim().to_owned();
+            if trimmed_id.is_empty() || !seen_spaces.insert(trimmed_id.clone()) {
+                let mut candidate;
+                loop {
+                    let next = self.next_space_id.max(1);
+                    self.next_space_id = next.saturating_add(1);
+                    candidate = format!("space-{next}");
+                    if seen_spaces.insert(candidate.clone()) {
+                        break;
+                    }
+                }
+                space.id = SpaceId::new(candidate);
+            } else {
+                space.id = SpaceId::new(trimmed_id);
             }
-            tab.title = tab
-                .title
+
+            let trimmed_name = space.name.trim();
+            if trimmed_name.is_empty() {
+                space.name = if space_idx == 0 {
+                    "Default".to_owned()
+                } else {
+                    format!("Space {}", space_idx + 1)
+                };
+            } else if trimmed_name.len() != space.name.len() {
+                space.name = trimmed_name.to_owned();
+            }
+
+            space.machine = space
+                .machine
                 .take()
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty());
-            tab.root
-                .normalize_ids(&mut seen_panes, &mut self.next_pane_id);
-            if !tab.root.contains_pane(tab.focused_pane) {
-                tab.focused_pane = tab.root.first_pane();
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty());
+            space.default_cwd = space
+                .default_cwd
+                .take()
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty());
+
+            if space.tabs.is_empty() {
+                let pane_id = PaneId(self.next_pane_id.max(1));
+                self.next_pane_id = pane_id.0.saturating_add(1);
+                let tab_id = self.next_tab_id.max(1);
+                self.next_tab_id = tab_id.saturating_add(1);
+                space.tabs.push(WorkspaceTab {
+                    id: tab_id,
+                    title: None,
+                    root: SplitNode::Leaf {
+                        pane_id,
+                        session_id: None,
+                    },
+                    focused_pane: pane_id,
+                });
+            }
+
+            for tab in &mut space.tabs {
+                if tab.id == 0 || !seen_tabs.insert(tab.id) {
+                    tab.id = self.next_tab_id.max(1);
+                    self.next_tab_id = tab.id.saturating_add(1);
+                    seen_tabs.insert(tab.id);
+                }
+                tab.title = tab
+                    .title
+                    .take()
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty());
+                tab.root
+                    .normalize_ids(&mut seen_panes, &mut self.next_pane_id);
+                if !tab.root.contains_pane(tab.focused_pane) {
+                    tab.focused_pane = tab.root.first_pane();
+                }
+            }
+
+            if space.active_tab >= space.tabs.len() {
+                space.active_tab = space.tabs.len() - 1;
             }
         }
 
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        if self.active_space >= self.spaces.len() {
+            self.active_space = self.spaces.len() - 1;
         }
 
         self.active_team_tab = self
@@ -902,6 +1160,9 @@ impl WorkspaceLayout {
             .collect();
 
         for key in [
+            "spaces",
+            "active_space",
+            "next_space_id",
             "tabs",
             "active_tab",
             "next_tab_id",
@@ -923,6 +1184,17 @@ impl WorkspaceLayout {
         }
     }
 
+    fn alloc_space_id(&mut self) -> SpaceId {
+        loop {
+            let next = self.next_space_id.max(1);
+            self.next_space_id = next.saturating_add(1);
+            let candidate = SpaceId::new(format!("space-{next}"));
+            if !self.spaces.iter().any(|s| s.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
     fn alloc_pane_id(&mut self) -> PaneId {
         let id = PaneId(self.next_pane_id.max(1));
         self.next_pane_id = id.0.saturating_add(1);
@@ -935,91 +1207,289 @@ impl WorkspaceLayout {
         id
     }
 
-    /// Returns a reference to the currently active [`WorkspaceTab`].
-    pub fn active_tab(&self) -> &WorkspaceTab {
-        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
-        &self.tabs[idx]
+    /// Returns a reference to the currently active [`WorkspaceSpace`].
+    pub fn active_space(&self) -> &WorkspaceSpace {
+        let idx = self.active_space.min(self.spaces.len().saturating_sub(1));
+        &self.spaces[idx]
     }
 
-    /// Returns a mutable reference to the currently active [`WorkspaceTab`].
-    pub fn active_tab_mut(&mut self) -> &mut WorkspaceTab {
-        if self.tabs.is_empty() {
+    /// Returns a mutable reference to the currently active [`WorkspaceSpace`].
+    pub fn active_space_mut(&mut self) -> &mut WorkspaceSpace {
+        if self.spaces.is_empty() {
             self.normalize();
         }
-        let idx = self.active_tab.min(self.tabs.len() - 1);
-        self.active_tab = idx;
-        &mut self.tabs[idx]
+        let idx = self.active_space.min(self.spaces.len() - 1);
+        self.active_space = idx;
+        &mut self.spaces[idx]
     }
 
-    /// Returns the [`PaneId`] currently focused in the active tab.
+    /// Returns the stable [`SpaceId`] of the currently active Space.
+    pub fn active_space_id(&self) -> &SpaceId {
+        &self.active_space().id
+    }
+
+    /// Returns all workspace tabs belonging to the currently active Space.
+    pub fn tabs(&self) -> &[WorkspaceTab] {
+        &self.active_space().tabs
+    }
+
+    /// Returns the active tab index (`0..tabs().len()`) within the currently active Space.
+    pub fn active_tab_index(&self) -> usize {
+        let space = self.active_space();
+        space.active_tab.min(space.tabs.len().saturating_sub(1))
+    }
+
+    /// Creates a new [`WorkspaceSpace`] with one fresh tab & empty leaf pane, switches
+    /// `active_space` to it, and returns `(&WorkspaceSpace, initial_pane_id)`.
+    ///
+    /// Multiple distinct Spaces may share the exact same `default_cwd` — identity is always
+    /// the generated [`SpaceId`], never `cwd`.
+    pub fn create_space(
+        &mut self,
+        name: impl Into<String>,
+        machine: Option<String>,
+        default_cwd: Option<String>,
+    ) -> (&WorkspaceSpace, PaneId) {
+        let space_id = self.alloc_space_id();
+        let tab_id = self.alloc_tab_id();
+        let pane_id = self.alloc_pane_id();
+        let raw_name = name.into();
+        let clean_name = {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                format!("Space {}", self.spaces.len() + 1)
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let clean_machine = machine
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+        let clean_cwd = default_cwd
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+
+        self.spaces.push(WorkspaceSpace {
+            id: space_id,
+            name: clean_name,
+            machine: clean_machine,
+            default_cwd: clean_cwd,
+            tabs: vec![WorkspaceTab {
+                id: tab_id,
+                title: None,
+                root: SplitNode::Leaf {
+                    pane_id,
+                    session_id: None,
+                },
+                focused_pane: pane_id,
+            }],
+            active_tab: 0,
+        });
+        let idx = self.spaces.len() - 1;
+        self.active_space = idx;
+        (&self.spaces[idx], pane_id)
+    }
+
+    /// Switches to the Space at `index` (`0..spaces.len()`), returning `true` if valid.
+    pub fn select_space(&mut self, index: usize) -> bool {
+        if index >= self.spaces.len() {
+            return false;
+        }
+        self.active_space = index;
+        true
+    }
+
+    /// Switches to the Space with matching `id`, returning `true` if found.
+    pub fn select_space_by_id(&mut self, id: &SpaceId) -> bool {
+        let Some(idx) = self.spaces.iter().position(|space| &space.id == id) else {
+            return false;
+        };
+        self.active_space = idx;
+        true
+    }
+
+    /// Renames the Space with `id`. Rejects empty or whitespace-only names (`false`).
+    pub fn rename_space(&mut self, id: &SpaceId, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(space) = self.spaces.iter_mut().find(|space| &space.id == id) else {
+            return false;
+        };
+        space.name = trimmed.to_owned();
+        true
+    }
+
+    /// Moves the Space at `from_index` to `to_index`, keeping `active_space` pointing at
+    /// the exact same [`SpaceId`] that was active before the reorder.
+    pub fn reorder_space(&mut self, from_index: usize, to_index: usize) -> bool {
+        if from_index >= self.spaces.len() || to_index >= self.spaces.len() {
+            return false;
+        }
+        if from_index == to_index {
+            return true;
+        }
+        let active_id = self.active_space().id.clone();
+        let moved = self.spaces.remove(from_index);
+        self.spaces.insert(to_index, moved);
+        if let Some(new_active) = self.spaces.iter().position(|s| s.id == active_id) {
+            self.active_space = new_active;
+        }
+        true
+    }
+
+    /// Deletes the Space with `id`, returning all of its detached [`PaneId`]s so the caller
+    /// detaches panes without killing underlying daemon sessions.
+    ///
+    /// Returns [`CloseSpaceOutcome::CannotDeleteLast`] if it is the sole remaining Space.
+    pub fn delete_space(&mut self, id: &SpaceId) -> CloseSpaceOutcome {
+        let Some(idx) = self.spaces.iter().position(|space| &space.id == id) else {
+            return CloseSpaceOutcome::NotFound;
+        };
+        if self.spaces.len() <= 1 {
+            return CloseSpaceOutcome::CannotDeleteLast;
+        }
+        let removed = self.spaces.remove(idx);
+        let detached = removed.pane_ids();
+        if self.active_space >= self.spaces.len() {
+            self.active_space = self.spaces.len() - 1;
+        } else if idx < self.active_space {
+            self.active_space = self.active_space.saturating_sub(1);
+        }
+        let new_focus = self.focused_pane_id();
+        CloseSpaceOutcome::ClosedSpace {
+            detached,
+            new_active_space: self.active_space,
+            new_focus,
+        }
+    }
+
+    /// Returns the Space index owning `pane_id`, if any.
+    pub fn space_for_pane(&self, pane_id: PaneId) -> Option<usize> {
+        self.spaces
+            .iter()
+            .position(|space| space.contains_pane(pane_id))
+    }
+
+    /// Returns the Space index containing `session_id`, preferring the active Space first.
+    pub fn space_for_session(&self, session_id: &str) -> Option<usize> {
+        if self
+            .active_space()
+            .find_pane_by_session(session_id)
+            .is_some()
+        {
+            return Some(self.active_space);
+        }
+        self.spaces
+            .iter()
+            .position(|space| space.find_pane_by_session(session_id).is_some())
+    }
+
+    /// Returns `(space_index, tab_index)` for `tab_id` across all Spaces.
+    pub fn find_tab_by_id(&self, tab_id: u64) -> Option<(usize, usize)> {
+        for (space_idx, space) in self.spaces.iter().enumerate() {
+            if let Some(tab_idx) = space.tabs.iter().position(|tab| tab.id == tab_id) {
+                return Some((space_idx, tab_idx));
+            }
+        }
+        None
+    }
+
+    /// Returns a reference to the currently active [`WorkspaceTab`] in the active Space.
+    pub fn active_tab(&self) -> &WorkspaceTab {
+        self.active_space().active_tab()
+    }
+
+    /// Returns a mutable reference to the currently active [`WorkspaceTab`] in the active Space.
+    pub fn active_tab_mut(&mut self) -> &mut WorkspaceTab {
+        if self.spaces.is_empty() || self.active_space().tabs.is_empty() {
+            self.normalize();
+        }
+        self.active_space_mut().active_tab_mut()
+    }
+
+    /// Returns the [`PaneId`] currently focused in the active Space's active tab.
     pub fn focused_pane_id(&self) -> PaneId {
         self.active_tab().focused_pane
     }
 
-    /// Returns the session ID bound to the focused pane of the active tab, if any.
+    /// Returns the session ID bound to the focused pane of the active Space's active tab, if any.
     pub fn active_session_id(&self) -> Option<&str> {
         self.active_tab().active_session_id()
     }
 
-    /// Returns all [`PaneId`]s in the active tab in left-to-right / top-to-bottom leaf order.
+    /// Returns all [`PaneId`]s in the active Space's active tab in leaf order.
     pub fn pane_ids(&self) -> Vec<PaneId> {
         self.active_tab().pane_ids()
     }
 
-    /// Returns all [`PaneId`]s across every workspace tab.
+    /// Returns all [`PaneId`]s across every Space and workspace tab.
     pub fn all_pane_ids(&self) -> Vec<PaneId> {
         let mut ids = Vec::new();
-        for tab in &self.tabs {
-            tab.root.collect_pane_ids(&mut ids);
+        for space in &self.spaces {
+            for tab in &space.tabs {
+                tab.root.collect_pane_ids(&mut ids);
+            }
         }
         ids
     }
 
-    /// Returns `true` if `pane_id` exists in any workspace tab.
+    /// Returns `true` if `pane_id` exists in any Space or workspace tab.
     pub fn contains_pane(&self, pane_id: PaneId) -> bool {
-        self.tabs.iter().any(|tab| tab.root.contains_pane(pane_id))
+        self.spaces.iter().any(|space| space.contains_pane(pane_id))
     }
 
-    /// Looks up the session ID currently bound to `pane_id` across all tabs.
+    /// Looks up the session ID currently bound to `pane_id` across all Spaces and tabs.
     pub fn session_for_pane(&self, pane_id: PaneId) -> Option<&str> {
-        self.tabs
-            .iter()
-            .find_map(|tab| tab.root.session_for_pane(pane_id))
+        self.spaces.iter().find_map(|space| {
+            space
+                .tabs
+                .iter()
+                .find_map(|tab| tab.root.session_for_pane(pane_id))
+        })
     }
 
-    /// Finds the first [`PaneId`] bound to `session_id`, preferring the active tab first.
+    /// Finds the first [`PaneId`] bound to `session_id`, preferring the active Space/tab first,
+    /// then scanning all other Spaces.
     pub fn find_pane_by_session(&self, session_id: &str) -> Option<PaneId> {
-        if let Some(pid) = self.active_tab().root.find_pane_by_session(session_id) {
+        if let Some(pid) = self.active_space().find_pane_by_session(session_id) {
             return Some(pid);
         }
-        self.tabs
+        self.spaces
             .iter()
-            .find_map(|tab| tab.root.find_pane_by_session(session_id))
+            .find_map(|space| space.find_pane_by_session(session_id))
     }
 
-    /// Assigns `session_id` to the focused pane of the active tab.
+    /// Assigns `session_id` to the focused pane of the active Space's active tab.
     pub fn assign_session_to_focused(&mut self, session_id: Option<String>) {
         let focused = self.focused_pane_id();
         self.assign_session_to_pane(focused, session_id);
     }
 
-    /// Assigns `session_id` to a specific `pane_id` in whichever tab owns it.
+    /// Assigns `session_id` to a specific `pane_id` in whichever Space & tab owns it.
     pub fn assign_session_to_pane(&mut self, pane_id: PaneId, session_id: Option<String>) -> bool {
-        for tab in &mut self.tabs {
-            if tab.root.set_session_for_pane(pane_id, session_id.clone()) {
-                return true;
+        for space in &mut self.spaces {
+            for tab in &mut space.tabs {
+                if tab.root.set_session_for_pane(pane_id, session_id.clone()) {
+                    return true;
+                }
             }
         }
         false
     }
 
-    /// Focuses `pane_id`, switching `active_tab` automatically if `pane_id` lives in another tab.
+    /// Focuses `pane_id`, automatically switching `active_space` and `active_tab` if `pane_id`
+    /// lives in another Space or tab.
     pub fn focus_pane(&mut self, pane_id: PaneId) -> bool {
-        for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            if tab.root.contains_pane(pane_id) {
-                tab.focused_pane = pane_id;
-                self.active_tab = idx;
-                return true;
+        for (space_idx, space) in self.spaces.iter_mut().enumerate() {
+            for (tab_idx, tab) in space.tabs.iter_mut().enumerate() {
+                if tab.root.contains_pane(pane_id) {
+                    tab.focused_pane = pane_id;
+                    space.active_tab = tab_idx;
+                    self.active_space = space_idx;
+                    return true;
+                }
             }
         }
         false
@@ -1044,22 +1514,27 @@ impl WorkspaceLayout {
 
     /// Closes `pane_id`:
     /// - If its tab has > 1 pane: removes the leaf, promotes its sibling, and returns `ClosedPane`.
-    /// - Else if `tabs.len() > 1`: removes that tab, clamps `active_tab`, and returns `ClosedTab`.
-    /// - Else: returns `CloseWindow` without violating the `>= 1` tab invariant.
+    /// - Else if its Space has > 1 tab: removes that tab, clamps `active_tab`, and returns `ClosedTab`.
+    /// - Else: returns `CloseWindow` without violating the `>= 1` tab per Space invariant.
     pub fn close_pane(&mut self, pane_id: PaneId) -> ClosePaneOutcome {
-        let Some(tab_idx) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.root.contains_pane(pane_id))
-        else {
+        let mut location = None;
+        'outer: for (space_idx, space) in self.spaces.iter().enumerate() {
+            for (tab_idx, tab) in space.tabs.iter().enumerate() {
+                if tab.root.contains_pane(pane_id) {
+                    location = Some((space_idx, tab_idx));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((space_idx, tab_idx)) = location else {
             return ClosePaneOutcome::ClosedPane {
                 detached: Vec::new(),
                 new_focus: self.focused_pane_id(),
             };
         };
 
-        if self.tabs[tab_idx].pane_count() > 1 {
-            let tab = &mut self.tabs[tab_idx];
+        if self.spaces[space_idx].tabs[tab_idx].pane_count() > 1 {
+            let tab = &mut self.spaces[space_idx].tabs[tab_idx];
             match tab.root.remove_leaf_inner(pane_id) {
                 RemoveLeafResult::Removed { new_focus } => {
                     if tab.focused_pane == pane_id || !tab.root.contains_pane(tab.focused_pane) {
@@ -1079,16 +1554,17 @@ impl WorkspaceLayout {
                 }
             }
         } else {
-            self.close_tab(tab_idx)
+            self.close_tab_in_space(space_idx, tab_idx)
         }
     }
 
-    /// Creates a new workspace tab with one leaf pane and switches `active_tab` to it.
+    /// Creates a new workspace tab inside the active Space and switches its `active_tab` to it.
     pub fn new_tab(&mut self, title: Option<String>) -> (u64, PaneId) {
         let tab_id = self.alloc_tab_id();
         let pane_id = self.alloc_pane_id();
         let clean_title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
-        self.tabs.push(WorkspaceTab {
+        let space = self.active_space_mut();
+        space.tabs.push(WorkspaceTab {
             id: tab_id,
             title: clean_title,
             root: SplitNode::Leaf {
@@ -1097,28 +1573,32 @@ impl WorkspaceLayout {
             },
             focused_pane: pane_id,
         });
-        self.active_tab = self.tabs.len() - 1;
+        space.active_tab = space.tabs.len() - 1;
         (tab_id, pane_id)
     }
 
-    /// Closes the workspace tab at `index`, returning all detached pane IDs or `CloseWindow`
-    /// if it is the last remaining tab.
-    pub fn close_tab(&mut self, index: usize) -> ClosePaneOutcome {
-        if index >= self.tabs.len() {
+    fn close_tab_in_space(&mut self, space_idx: usize, index: usize) -> ClosePaneOutcome {
+        let Some(space) = self.spaces.get_mut(space_idx) else {
+            return ClosePaneOutcome::ClosedPane {
+                detached: Vec::new(),
+                new_focus: self.focused_pane_id(),
+            };
+        };
+        if index >= space.tabs.len() {
             return ClosePaneOutcome::ClosedPane {
                 detached: Vec::new(),
                 new_focus: self.focused_pane_id(),
             };
         }
-        if self.tabs.len() <= 1 {
+        if space.tabs.len() <= 1 {
             return ClosePaneOutcome::CloseWindow;
         }
-        let removed = self.tabs.remove(index);
+        let removed = space.tabs.remove(index);
         let detached = removed.pane_ids();
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        } else if index < self.active_tab {
-            self.active_tab = self.active_tab.saturating_sub(1);
+        if space.active_tab >= space.tabs.len() {
+            space.active_tab = space.tabs.len() - 1;
+        } else if index < space.active_tab {
+            space.active_tab = space.active_tab.saturating_sub(1);
         }
         let new_focus = self.focused_pane_id();
         ClosePaneOutcome::ClosedTab {
@@ -1127,12 +1607,20 @@ impl WorkspaceLayout {
         }
     }
 
-    /// Switches to workspace tab `index` (`0..tabs.len()`), returning `true` if changed or valid.
+    /// Closes the workspace tab at `index` inside the active Space, returning all detached pane
+    /// IDs or `CloseWindow` if it is the last remaining tab in that Space.
+    pub fn close_tab(&mut self, index: usize) -> ClosePaneOutcome {
+        let space_idx = self.active_space.min(self.spaces.len().saturating_sub(1));
+        self.close_tab_in_space(space_idx, index)
+    }
+
+    /// Switches to workspace tab `index` (`0..tabs().len()`) within the active Space.
     pub fn select_tab(&mut self, index: usize) -> bool {
-        if index >= self.tabs.len() {
+        let space = self.active_space_mut();
+        if index >= space.tabs.len() {
             return false;
         }
-        self.active_tab = index;
+        space.active_tab = index;
         true
     }
 
@@ -1263,12 +1751,14 @@ impl WorkspaceLayout {
         self.retain_sessions(|bound| bound != session_id)
     }
 
-    /// Clears any pane binding across ALL tabs where `keep(session_id)` returns `false`,
+    /// Clears any pane binding across ALL Spaces and tabs where `keep(session_id)` returns `false`,
     /// returning the list of cleared [`PaneId`]s.
     pub fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) -> Vec<PaneId> {
         let mut cleared = Vec::new();
-        for tab in &mut self.tabs {
-            tab.root.retain_sessions(&keep, &mut cleared);
+        for space in &mut self.spaces {
+            for tab in &mut space.tabs {
+                tab.root.retain_sessions(&keep, &mut cleared);
+            }
         }
         cleared
     }
@@ -1436,7 +1926,7 @@ mod tests {
 
         // Closing the last pane of the last tab returns CloseWindow and preserves invariant.
         assert_eq!(layout.close_pane(p3), ClosePaneOutcome::CloseWindow);
-        assert_eq!(layout.tabs.len(), 1);
+        assert_eq!(layout.tabs().len(), 1);
         assert_eq!(layout.pane_ids(), vec![p3]);
     }
 
@@ -1484,7 +1974,7 @@ mod tests {
             ClosePaneOutcome::ClosedPane { .. }
         ));
         assert!(layout.is_sidebar_session_dismissed("s-active"));
-        assert_eq!(layout.tabs.len(), 2);
+        assert_eq!(layout.tabs().len(), 2);
         assert_eq!(layout.session_for_pane(base), Some("s-base"));
         assert_eq!(layout.session_for_pane(other_tab_pane), Some("s-other-tab"));
     }
@@ -1515,7 +2005,7 @@ mod tests {
 
         let (t2_id, p2) = layout.new_tab(Some("Backend".into()));
         assert_eq!(t2_id, 2);
-        assert_eq!(layout.active_tab, 1);
+        assert_eq!(layout.active_tab_index(), 1);
         assert_eq!(layout.focused_pane_id(), p2);
         assert_eq!(layout.active_tab().title.as_deref(), Some("Backend"));
         layout.assign_session_to_focused(Some("s-tab2".into()));
@@ -1526,13 +2016,13 @@ mod tests {
 
         // Focusing a pane in Tab 1 automatically switches active_tab to 0.
         assert!(layout.focus_pane(p1));
-        assert_eq!(layout.active_tab, 0);
+        assert_eq!(layout.active_tab_index(), 0);
         assert_eq!(layout.active_session_id(), Some("s-tab1"));
 
         // Selecting out-of-range tab returns false.
         assert!(!layout.select_tab(5));
         assert!(layout.select_tab(1));
-        assert_eq!(layout.active_tab, 1);
+        assert_eq!(layout.active_tab_index(), 1);
 
         // Closing Tab 2 detaches both P2 and P3 and returns focus to Tab 1's P1.
         assert_eq!(
@@ -1542,8 +2032,8 @@ mod tests {
                 new_focus: p1,
             }
         );
-        assert_eq!(layout.tabs.len(), 1);
-        assert_eq!(layout.active_tab, 0);
+        assert_eq!(layout.tabs().len(), 1);
+        assert_eq!(layout.active_tab_index(), 0);
         assert_eq!(layout.focused_pane_id(), p1);
 
         // Creating a second tab and closing its sole pane closes the tab.
@@ -1555,7 +2045,7 @@ mod tests {
                 new_focus: p1,
             }
         );
-        assert_eq!(layout.tabs.len(), 1);
+        assert_eq!(layout.tabs().len(), 1);
         assert_eq!(layout.close_tab(0), ClosePaneOutcome::CloseWindow);
     }
 
@@ -1657,8 +2147,8 @@ mod tests {
         assert_eq!(layout.session_for_pane(p2), Some("s-keep"));
         assert_eq!(layout.session_for_pane(p3), None);
         // Splits and tabs stay intact.
-        assert_eq!(layout.tabs.len(), 2);
-        assert_eq!(layout.tabs[0].pane_count(), 2);
+        assert_eq!(layout.tabs().len(), 2);
+        assert_eq!(layout.tabs()[0].pane_count(), 2);
     }
 
     #[test]
@@ -1679,7 +2169,10 @@ mod tests {
         fs::write(&path, f13_raw).expect("write f13");
         let loaded = WorkspaceLayout::load_from_path(&path);
         assert!(loaded.persist);
-        assert_eq!(loaded.layout.tabs.len(), 1);
+        assert_eq!(loaded.layout.spaces.len(), 1);
+        assert_eq!(loaded.layout.active_space().id, SpaceId::new("space-1"));
+        assert_eq!(loaded.layout.active_space().name, "Default");
+        assert_eq!(loaded.layout.tabs().len(), 1);
         assert_eq!(loaded.layout.pane_ids(), vec![PaneId(1), PaneId(2)]);
         assert_eq!(loaded.layout.focused_pane_id(), PaneId(2));
         assert_eq!(loaded.layout.session_for_pane(PaneId(1)), Some("s-left"));
@@ -1791,5 +2284,257 @@ mod tests {
     fn session_filter_labels_cover_all_variants() {
         let labels: Vec<&str> = SessionFilter::ALL.iter().map(|f| f.label()).collect();
         assert_eq!(labels, vec!["All", "Attention", "Running", "Exited"]);
+    }
+
+    #[test]
+    fn spaces_same_cwd_and_remote_machine_use_stable_ids() {
+        let mut layout = WorkspaceLayout::default();
+        assert_eq!(layout.spaces.len(), 1);
+        assert_eq!(layout.active_space().id, SpaceId::new("space-1"));
+        assert_eq!(layout.active_space().name, "Default");
+        assert_eq!(layout.active_space().machine, None);
+
+        let shared_cwd = "/work/wells".to_owned();
+        let (s2_id, p2) = {
+            let (space, pane) = layout.create_space("Feature Dev", None, Some(shared_cwd.clone()));
+            (space.id.clone(), pane)
+        };
+        let (s3_id, p3) = {
+            let (space, pane) = layout.create_space("Debug Shell", None, Some(shared_cwd.clone()));
+            (space.id.clone(), pane)
+        };
+        let (s4_id, p4) = {
+            let (space, pane) = layout.create_space(
+                "GPU Box",
+                Some("prod-gpu".to_owned()),
+                Some("/srv/wells".to_owned()),
+            );
+            (space.id.clone(), pane)
+        };
+
+        // Stable distinct SpaceIds even when default_cwd is identical.
+        assert_ne!(s2_id, s3_id);
+        assert_ne!(s3_id, s4_id);
+        assert_eq!(layout.spaces.len(), 4);
+        assert_eq!(layout.active_space, 3);
+        assert_eq!(
+            layout.spaces[1].default_cwd.as_deref(),
+            Some(shared_cwd.as_str())
+        );
+        assert_eq!(
+            layout.spaces[2].default_cwd.as_deref(),
+            Some(shared_cwd.as_str())
+        );
+        assert_eq!(layout.spaces[3].machine.as_deref(), Some("prod-gpu"));
+        assert_eq!(layout.space_for_pane(p2), Some(1));
+        assert_eq!(layout.space_for_pane(p3), Some(2));
+        assert_eq!(layout.space_for_pane(p4), Some(3));
+
+        // Bind independent sessions to each space and verify cross-space lookup & focus.
+        assert!(layout.assign_session_to_pane(p2, Some("sess-feat".into())));
+        assert!(layout.assign_session_to_pane(p3, Some("sess-debug".into())));
+        assert!(layout.assign_session_to_pane(p4, Some("sess-remote".into())));
+        assert_eq!(layout.space_for_session("sess-feat"), Some(1));
+        assert_eq!(layout.space_for_session("sess-debug"), Some(2));
+        assert_eq!(layout.space_for_session("sess-remote"), Some(3));
+
+        // Focusing a pane in another space switches active_space automatically.
+        assert!(layout.focus_pane(p2));
+        assert_eq!(layout.active_space, 1);
+        assert_eq!(layout.active_session_id(), Some("sess-feat"));
+
+        // Removing a session clears it across non-active spaces too.
+        assert!(layout.remove_session("sess-remote"));
+        assert_eq!(layout.session_for_pane(p4), None);
+        assert_eq!(layout.session_for_pane(p2), Some("sess-feat"));
+    }
+
+    #[test]
+    fn space_rename_reorder_select_and_delete_invariants() {
+        let mut layout = WorkspaceLayout::default();
+        let s1 = layout.active_space().id.clone();
+        let p1 = layout.focused_pane_id();
+        layout.assign_session_to_pane(p1, Some("s-1".into()));
+
+        let (s2, p2) = {
+            let (sp, p) = layout.create_space("Alpha", None, Some("/tmp/a".into()));
+            (sp.id.clone(), p)
+        };
+        let p2_split = layout.split_focused(SplitAxis::Horizontal);
+        let (_, p2_tab2) = layout.new_tab(Some("Logs".into()));
+        layout.assign_session_to_pane(p2, Some("s-a1".into()));
+        layout.assign_session_to_pane(p2_tab2, Some("s-a2".into()));
+
+        let (s3, _p3) = {
+            let (sp, p) = layout.create_space("Beta", Some("ssh-dev".into()), None);
+            (sp.id.clone(), p)
+        };
+
+        // Rename rejects empty / whitespace-only names and unknown SpaceId.
+        assert!(!layout.rename_space(&s2, ""));
+        assert!(!layout.rename_space(&s2, "   \t "));
+        assert!(!layout.rename_space(&SpaceId::new("missing"), "Valid"));
+        assert!(layout.rename_space(&s2, "  Alpha Renamed  "));
+        assert_eq!(layout.spaces[1].name, "Alpha Renamed");
+
+        // Select by index and by ID.
+        assert!(!layout.select_space(99));
+        assert!(!layout.select_space_by_id(&SpaceId::new("nope")));
+        assert!(layout.select_space_by_id(&s2));
+        assert_eq!(layout.active_space, 1);
+        assert_eq!(layout.active_space_id(), &s2);
+
+        // Reorder preserves active_space tracking the currently selected Space!
+        assert!(!layout.reorder_space(0, 10));
+        assert!(layout.reorder_space(1, 1)); // no-op
+        assert!(layout.reorder_space(1, 2)); // move active s2 from 1 -> 2
+        assert_eq!(
+            layout
+                .spaces
+                .iter()
+                .map(|s| s.id.clone())
+                .collect::<Vec<_>>(),
+            vec![s1.clone(), s3.clone(), s2.clone()]
+        );
+        assert_eq!(layout.active_space, 2);
+        assert_eq!(layout.active_space_id(), &s2);
+
+        // Move non-active s1 past active s2 -> active_space shifts cleanly.
+        assert!(layout.reorder_space(0, 2));
+        assert_eq!(
+            layout
+                .spaces
+                .iter()
+                .map(|s| s.id.clone())
+                .collect::<Vec<_>>(),
+            vec![s3.clone(), s2.clone(), s1.clone()]
+        );
+        assert_eq!(layout.active_space, 1);
+        assert_eq!(layout.active_space_id(), &s2);
+
+        // Delete unknown space returns NotFound.
+        assert_eq!(
+            layout.delete_space(&SpaceId::new("unknown")),
+            CloseSpaceOutcome::NotFound
+        );
+
+        // Delete s2 detaches all its panes across all its tabs & splits.
+        assert_eq!(
+            layout.delete_space(&s2),
+            CloseSpaceOutcome::ClosedSpace {
+                detached: vec![p2, p2_split, p2_tab2],
+                new_active_space: 1,
+                new_focus: p1,
+            }
+        );
+        assert_eq!(layout.spaces.len(), 2);
+        assert_eq!(layout.active_space_id(), &s1);
+
+        // Delete s3 -> leaves only s1.
+        assert!(matches!(
+            layout.delete_space(&s3),
+            CloseSpaceOutcome::ClosedSpace {
+                new_active_space: 0,
+                ..
+            }
+        ));
+        assert_eq!(layout.spaces.len(), 1);
+        assert_eq!(layout.active_space_id(), &s1);
+
+        // Cannot delete the last remaining space!
+        assert_eq!(
+            layout.delete_space(&s1),
+            CloseSpaceOutcome::CannotDeleteLast
+        );
+        assert_eq!(layout.spaces.len(), 1);
+    }
+
+    #[test]
+    fn v3_layout_json_migrates_seamlessly_into_v4_default_space() {
+        let dir = unique_temp_dir("migrate-v3-to-v4");
+        let path = dir.join("layout.json");
+
+        let v3_raw = r#"{
+            "tabs": [
+                {
+                    "id": 1,
+                    "title": "Main",
+                    "root": {
+                        "kind": "split",
+                        "axis": "horizontal",
+                        "ratio": 0.4,
+                        "first": { "kind": "leaf", "pane_id": 1, "session_id": "s-main-1" },
+                        "second": { "kind": "leaf", "pane_id": 2, "session_id": "s-main-2" }
+                    },
+                    "focused_pane": 2
+                },
+                {
+                    "id": 2,
+                    "title": "Agents",
+                    "root": { "kind": "leaf", "pane_id": 3, "session_id": "s-agent-3" },
+                    "focused_pane": 3
+                }
+            ],
+            "active_tab": 1,
+            "next_tab_id": 3,
+            "next_pane_id": 4,
+            "sidebar_width": 295.0,
+            "filter": "attention",
+            "active_team_tab": "team-x",
+            "inspector_open": true,
+            "dismissed_sidebar_sessions": ["s-old"],
+            "sidebar_visible": false,
+            "compact_mode": true,
+            "future_v5_setting": { "enabled": true }
+        }"#;
+        fs::write(&path, v3_raw).expect("write v3 layout");
+        let loaded = WorkspaceLayout::load_from_path(&path);
+        assert!(loaded.persist);
+
+        let layout = loaded.layout;
+        assert_eq!(layout.spaces.len(), 1);
+        assert_eq!(layout.active_space, 0);
+        assert_eq!(layout.active_space().id, SpaceId::new("space-1"));
+        assert_eq!(layout.active_space().name, "Default");
+        assert_eq!(layout.active_space().machine, None);
+        assert_eq!(layout.tabs().len(), 2);
+        assert_eq!(layout.active_tab_index(), 1);
+        assert_eq!(layout.active_tab().title.as_deref(), Some("Agents"));
+        assert_eq!(layout.active_session_id(), Some("s-agent-3"));
+        assert_eq!(layout.session_for_pane(PaneId(1)), Some("s-main-1"));
+        assert_eq!(layout.session_for_pane(PaneId(2)), Some("s-main-2"));
+        assert_eq!(layout.next_space_id, 2);
+        assert_eq!(layout.next_tab_id, 3);
+        assert_eq!(layout.next_pane_id, 4);
+        assert!(layout.inspector_open);
+        assert!(!layout.sidebar_visible);
+        assert!(layout.compact_mode);
+        assert!(layout.is_sidebar_session_dismissed("s-old"));
+        assert_eq!(layout.active_team_tab.as_deref(), Some("team-x"));
+        assert_eq!(
+            layout
+                .extra
+                .get("future_v5_setting")
+                .and_then(|v| v.get("enabled"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(!layout.extra.contains_key("tabs"));
+        assert!(!layout.extra.contains_key("active_tab"));
+
+        // Saving upgraded v4 layout round-trips identically with multi-space additions.
+        let mut upgraded = layout;
+        upgraded.create_space("Remote", Some("build-box".into()), Some("/srv/app".into()));
+        upgraded.save_to_path(&path).expect("save v4 layout");
+        let reloaded = WorkspaceLayout::load_from_path(&path);
+        assert!(reloaded.persist);
+        assert_eq!(reloaded.layout, upgraded);
+        assert_eq!(reloaded.layout.spaces.len(), 2);
+        assert_eq!(
+            reloaded.layout.spaces[1].machine.as_deref(),
+            Some("build-box")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

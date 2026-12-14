@@ -14,6 +14,7 @@ use super::{
     COLOR_BORDER, COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
     WellsAppView, brand, format_wait_duration, now_epoch_ms, titlebar_drag_container,
 };
+use crate::layout::SpaceId;
 
 const SIDEBAR_WIDTH: f32 = 252.0;
 const CARD_WIDTH: f32 = 226.0;
@@ -50,6 +51,7 @@ enum PaletteMode {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum PaletteAction {
+    NewSpace,
     NewSession,
     NewTab,
     NewClaudeTab,
@@ -69,6 +71,7 @@ enum PaletteAction {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum PaletteTarget {
+    Space(SpaceId),
     Destination(Destination),
     WorkspaceTab(u64),
     History,
@@ -273,10 +276,17 @@ impl WellsAppView {
 
     fn execute_palette_target(&mut self, target: &PaletteTarget) {
         match target {
+            PaletteTarget::Space(space_id) => {
+                self.palette.open = false;
+                self.select_workspace_space_by_id(space_id);
+            }
             PaletteTarget::Destination(destination) => self.select_destination(destination),
             PaletteTarget::WorkspaceTab(id) => {
-                if let Some(index) = self.state.layout.tabs.iter().position(|tab| tab.id == *id) {
-                    self.select_workspace_tab(index);
+                if let Some((space_idx, tab_idx)) = self.state.layout.find_tab_by_id(*id) {
+                    if space_idx != self.state.layout.active_space {
+                        self.state.layout.select_space(space_idx);
+                    }
+                    self.select_workspace_tab(tab_idx);
                     self.palette.open = false;
                 }
             }
@@ -287,6 +297,7 @@ impl WellsAppView {
             PaletteTarget::Action(action) => {
                 self.palette.open = false;
                 match action {
+                    PaletteAction::NewSpace => self.open_create_space_modal(),
                     PaletteAction::NewSession => self.open_launcher(None),
                     PaletteAction::NewTab => self.open_new_tab(),
                     PaletteAction::NewClaudeTab => {
@@ -397,41 +408,77 @@ impl WellsAppView {
             insert_unique_result(&mut results, &mut seen, result);
         }
 
-        for (index, tab) in self.state.layout.tabs.iter().enumerate() {
-            let label = tab
-                .title
-                .clone()
-                .or_else(|| {
-                    tab.active_session_id()
-                        .and_then(|id| self.state.session_by_id(id))
-                        .and_then(|session| session.name.clone())
-                })
-                .unwrap_or_else(|| format!("Tab {}", index + 1));
-            let detail = tab
-                .active_session_id()
-                .and_then(|id| self.state.session_by_id(id))
-                .map(|session| {
-                    let agent = self.state.agent_visual_for(session).display_name;
-                    format!("{} · {}", agent, session.cwd)
-                })
-                .unwrap_or_else(|| "Empty workspace tab".to_owned());
-            if query_matches(&terms, &label, &detail) {
-                let target = tab
-                    .active_session_id()
-                    .map(|session_id| {
-                        PaletteTarget::Destination(Destination::Terminal(session_id.to_owned()))
-                    })
-                    .unwrap_or(PaletteTarget::WorkspaceTab(tab.id));
+        for summary in self.state.space_summaries() {
+            let machine_label = summary.machine.as_deref().unwrap_or("local");
+            let cwd_part = summary
+                .default_cwd
+                .as_deref()
+                .map(|cwd| format!(" · {cwd}"))
+                .unwrap_or_default();
+            let detail = format!(
+                "Space · {machine_label}{cwd_part} · {} tab{}",
+                summary.tab_count,
+                if summary.tab_count == 1 { "" } else { "s" }
+            );
+            if query_matches(&terms, &summary.name, &detail) {
                 insert_unique_result(
                     &mut results,
                     &mut seen,
                     PaletteResult {
-                        title: label,
+                        title: summary.name,
                         detail,
-                        badge: "Tab",
-                        target,
+                        badge: if summary.active {
+                            "Active Space"
+                        } else {
+                            "Space"
+                        },
+                        target: PaletteTarget::Space(summary.id),
                     },
                 );
+            }
+        }
+
+        let multi_space = self.state.layout.spaces.len() > 1;
+        for space in &self.state.layout.spaces {
+            for (index, tab) in space.tabs.iter().enumerate() {
+                let label = tab
+                    .title
+                    .clone()
+                    .or_else(|| {
+                        tab.active_session_id()
+                            .and_then(|id| self.state.session_by_id(id))
+                            .and_then(|session| session.name.clone())
+                    })
+                    .unwrap_or_else(|| format!("Tab {}", index + 1));
+                let mut detail = tab
+                    .active_session_id()
+                    .and_then(|id| self.state.session_by_id(id))
+                    .map(|session| {
+                        let agent = self.state.agent_visual_for(session).display_name;
+                        format!("{} · {}", agent, session.cwd)
+                    })
+                    .unwrap_or_else(|| "Empty workspace tab".to_owned());
+                if multi_space {
+                    detail = format!("{} · {detail}", space.name);
+                }
+                if query_matches(&terms, &label, &detail) {
+                    let target = tab
+                        .active_session_id()
+                        .map(|session_id| {
+                            PaletteTarget::Destination(Destination::Terminal(session_id.to_owned()))
+                        })
+                        .unwrap_or(PaletteTarget::WorkspaceTab(tab.id));
+                    insert_unique_result(
+                        &mut results,
+                        &mut seen,
+                        PaletteResult {
+                            title: label,
+                            detail,
+                            badge: "Tab",
+                            target,
+                        },
+                    );
+                }
             }
         }
         if lower_query.contains("history") {
@@ -608,6 +655,7 @@ impl WellsAppView {
                     ),
                 "workspace-titlebar",
             ))
+            .child(self.render_spaces_section(compact, cx))
             .child(
                 div()
                     .h(px(43.0))
@@ -976,7 +1024,7 @@ impl WellsAppView {
                         if self.palette.mode == PaletteMode::Actions {
                             "Search actions by name or shortcut".to_owned()
                         } else {
-                            "Search Team, folder, tab, or Agent · > Actions".to_owned()
+                            "Search Space, Team, folder, tab, or Agent · > Actions".to_owned()
                         }
                     } else {
                         format!("{}▏", self.palette.query)
@@ -1702,6 +1750,12 @@ pub(super) fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String
 
 fn palette_actions(query: &str) -> Vec<PaletteResult> {
     let actions = [
+        (
+            PaletteAction::NewSpace,
+            "New Space",
+            "Create a project space",
+            "Space",
+        ),
         (
             PaletteAction::NewSession,
             "New Session",

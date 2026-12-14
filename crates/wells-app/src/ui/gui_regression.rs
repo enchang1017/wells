@@ -529,12 +529,18 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
     // New Tab via Cmd+T and via "+" header button.
     cx.simulate_keystrokes("cmd-t");
     draw_frame(cx);
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs.len()), 2);
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 1);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 2);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab_index()),
+        1
+    );
 
     click_target(cx, "ws-tab-new-btn");
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs.len()), 3);
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 2);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 3);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab_index()),
+        2
+    );
 
     // Assign Beta session to tab 2 so closing it exercises F60 sidebar dismissal & restore.
     view.update(cx, |v, cx| {
@@ -551,12 +557,21 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
     // Switch tabs with Cmd+1, Cmd+2, and direct tab pill clicks.
     cx.simulate_keystrokes("cmd-1");
     draw_frame(cx);
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 0);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab_index()),
+        0
+    );
     cx.simulate_keystrokes("cmd-2");
     draw_frame(cx);
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab_index()),
+        1
+    );
     click_target(cx, "ws-tab-idx-2");
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 2);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab_index()),
+        2
+    );
 
     // Cycle agents with Cmd+] / Cmd+[ (mapped in keymap.rs).
     let active_before_cycle = view.read_with(cx, |v, _| {
@@ -581,7 +596,7 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
     let beta_tab_idx = view.read_with(cx, |v, _| {
         v.state
             .layout
-            .tabs
+            .tabs()
             .iter()
             .position(|t| t.root.find_pane_by_session(BETA_ID).is_some())
             .expect("beta tab exists")
@@ -605,11 +620,11 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
     require_bounds(cx, &format!("sidebar-session-{BETA_ID}"));
 
     // Direct click on tab close "×" button removes that tab cleanly.
-    let tabs_before_close = view.read_with(cx, |v, _| v.state.layout.tabs.len());
+    let tabs_before_close = view.read_with(cx, |v, _| v.state.layout.tabs().len());
     assert!(tabs_before_close >= 2);
     click_target(cx, &format!("ws-tab-close-{}", tabs_before_close - 1));
     assert_eq!(
-        view.read_with(cx, |v, _| v.state.layout.tabs.len()),
+        view.read_with(cx, |v, _| v.state.layout.tabs().len()),
         tabs_before_close - 1
     );
 }
@@ -1177,15 +1192,201 @@ fn gui_regression_live_daemon_click_and_shortcut_roundtrip(cx: &mut TestAppConte
         cx,
         Duration::from_secs(6),
         "Cmd+T spawned tab session",
-        |v| v.state.layout.tabs.len() == 2 && v.state.sessions.len() >= 3,
+        |v| v.state.layout.tabs().len() == 2 && v.state.sessions.len() >= 3,
     );
     cx.simulate_keystrokes("cmd-1");
     draw_frame(cx);
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_tab), 0);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab_index()),
+        0
+    );
     click_target(cx, "ws-tab-close-1");
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs.len()), 1);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 1);
 
     // Cleanly shut down isolated daemon (kills all managed PTYs) and verify zero leaks.
     daemon.shutdown();
     sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}
+
+#[gpui::test]
+fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let layout_path = sandbox.root_dir().join("layout.json");
+    WorkspaceLayout::default()
+        .save_to_path(&layout_path)
+        .expect("seed layout.json");
+
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), Some(layout_path.clone()));
+    seed_populated_view(&view, cx);
+
+    // Set Space 1's default_cwd to `/tmp/proj-alpha` so we verify two Spaces sharing the same folder.
+    let space1_pane = view.update(cx, |v, cx| {
+        v.state.layout.spaces[0].default_cwd = Some("/tmp/proj-alpha".to_owned());
+        let p = v.state.layout.focused_pane_id();
+        cx.notify();
+        p
+    });
+    draw_frame(cx);
+
+    // Deleting the last remaining Space must be rejected cleanly.
+    click_target(cx, "space-delete-btn");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 1);
+
+    // 1. Click "+ Space" -> opens modal -> rejects empty name -> creates Space 2 on same folder.
+    click_target(cx, "space-new-btn");
+    assert!(view.read_with(cx, |v, _| v.space_modal.open));
+    require_bounds(cx, "space-modal");
+    require_bounds(cx, "space-form-name");
+    require_bounds(cx, "space-form-cwd");
+    require_bounds(cx, "space-form-machine");
+
+    // Empty name is rejected and modal stays open; shortcuts must NOT leak to hidden PTY!
+    click_target(cx, "space-form-submit");
+    assert!(view.read_with(cx, |v, _| v.space_modal.open
+        && v.space_modal.error.is_some()));
+    assert!(view.read_with(cx, |v, _| !v.terminal_edit_target_available()));
+
+    // Type Space name and submit (default_cwd inherited `/tmp/proj-alpha`).
+    cx.simulate_input("Debug Space");
+    draw_frame(cx);
+    click_target(cx, "space-form-submit");
+
+    assert!(view.read_with(cx, |v, _| !v.space_modal.open));
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 2);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[1].name.clone()),
+        "Debug Space"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[1].default_cwd.clone()),
+        Some("/tmp/proj-alpha".to_owned())
+    );
+    assert_ne!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[0].id.clone()),
+        view.read_with(cx, |v, _| v.state.layout.spaces[1].id.clone()),
+        "two Spaces on the same folder must have distinct SpaceIds"
+    );
+
+    // Hidden Space 1's PTY must receive ZERO input while Space 2 is active!
+    let space2_pane = view.read_with(cx, |v, _| v.state.layout.focused_pane_id());
+    assert_ne!(space2_pane, space1_pane);
+    assert_eq!(
+        view.read_with(cx, |v, _| terminal_input_target(&v.state, &v.surface)),
+        None,
+        "empty new Space must not leak input to Space 1's hidden PTY"
+    );
+    cx.simulate_keystrokes("x y z");
+    draw_frame(cx);
+
+    // Attach SOLO_ID to Space 2 -> input targets ONLY Space 2's pane, never Space 1's hidden pane.
+    view.update(cx, |v, cx| {
+        v.spawning_panes.remove(&space2_pane);
+        v.state
+            .layout
+            .assign_session_to_pane(space2_pane, Some(SOLO_ID.to_owned()));
+        v.state.live_panes.insert(space2_pane, SOLO_ID.to_owned());
+        cx.notify();
+    });
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| terminal_input_target(&v.state, &v.surface)),
+        Some(space2_pane)
+    );
+
+    // Teams and Standalone sidebar rows remain completely intact across Space switches.
+    require_bounds(cx, &format!("sidebar-session-{LEAD_ID}"));
+    require_bounds(cx, &format!("sidebar-session-{SOLO_ID}"));
+
+    // 2. Rename Space 2 via click on Rename button -> reject empty -> save new name.
+    click_target(cx, "space-rename-btn");
+    assert!(view.read_with(cx, |v, _| v.space_modal.open));
+    cx.simulate_keystrokes("backspace");
+    draw_frame(cx);
+    click_target(cx, "space-form-submit");
+    assert!(view.read_with(cx, |v, _| v.space_modal.open
+        && v.space_modal.error.is_some()));
+
+    cx.simulate_input("Debug Renamed");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| !v.space_modal.open));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_space().name.clone()),
+        "Debug Renamed"
+    );
+
+    // 3. Reorder Space 2 up -> moves to index 0 while staying active -> move back down to index 1.
+    click_target(cx, "space-move-up-btn");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 0);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[0].name.clone()),
+        "Debug Renamed"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[1].name.clone()),
+        "Default"
+    );
+
+    click_target(cx, "space-move-down-btn");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[0].name.clone()),
+        "Default"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[1].name.clone()),
+        "Debug Renamed"
+    );
+
+    // 4. Switch to Space 0 by clicking space-item-0 -> swaps tabs/panes cleanly back to LEAD_ID.
+    click_target(cx, "space-item-0");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 0);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.focused_pane_id()),
+        space1_pane
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| terminal_input_target(&v.state, &v.surface)),
+        Some(space1_pane)
+    );
+
+    // 5. Quick Go-To (Cmd+P) searches Spaces by name and jumps straight to "Debug Renamed".
+    cx.simulate_keystrokes("cmd-p");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.palette.open));
+    cx.simulate_input("Debug Renamed");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| !v.palette.open));
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| {
+            v.state.layout.active_session_id().map(str::to_owned)
+        }),
+        Some(SOLO_ID.to_owned())
+    );
+
+    // Verify persisted v4 layout on disk before deleting Space 2.
+    let disk_two = WorkspaceLayout::load_from_path(&layout_path);
+    assert!(disk_two.persist);
+    assert_eq!(disk_two.layout.spaces.len(), 2);
+    assert_eq!(disk_two.layout.spaces[1].name, "Debug Renamed");
+
+    // 6. Delete Space 2 -> detaches its pane without killing SOLO_ID daemon session!
+    click_target(cx, "space-delete-btn");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 1);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 0);
+    assert!(view.read_with(cx, |v, _| !v.state.live_panes.contains_key(&space2_pane)));
+    assert!(
+        view.read_with(cx, |v, _| v.state.session_by_id(SOLO_ID).is_some()),
+        "deleting a Space must never kill underlying daemon sessions"
+    );
+    require_bounds(cx, &format!("sidebar-session-{SOLO_ID}"));
+
+    let disk_after_delete = WorkspaceLayout::load_from_path(&layout_path);
+    assert!(disk_after_delete.persist);
+    assert_eq!(disk_after_delete.layout.spaces.len(), 1);
 }

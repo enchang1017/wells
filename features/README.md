@@ -38,7 +38,7 @@
 | **F24** | 既有 Session 建立或加入 Team | Phase 6 | F22 | `done` | [F24-adopt-session.md](./F24-adopt-session.md) |
 | **F25** | V3 原生工作區視覺一致性 | Phase 6 | F22 | `done` | [F25-v3-workspace.md](./F25-v3-workspace.md) |
 | **F26** | GUI 互動與視覺回歸測試 | Phase 6 | F22 | `done` | [F26-gui-regression.md](./F26-gui-regression.md) |
-| **F27** | 專案空間與團隊分離 | Phase 7 | F23, F24, F25, F26 | `pending` | [F27-spaces.md](./F27-spaces.md) |
+| **F27** | 專案空間與團隊分離 | Phase 7 | F23, F24, F25, F26 | `done` | [F27-spaces.md](./F27-spaces.md) |
 | **F28** | 分頁與窗格管理 | Phase 7 | F27 | `pending` | [F28-tabs.md](./F28-tabs.md) |
 | **F29** | 背景工作預覽與收納 | Phase 7 | F27 | `pending` | [F29-peek.md](./F29-peek.md) |
 | **F30** | 全域 Agent 導航與未讀狀態 | Phase 7 | F29 | `pending` | [F30-attention.md](./F30-attention.md) |
