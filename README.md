@@ -221,6 +221,8 @@ open /Applications/Wells.app # Installed app
 open target/release/Wells.app
 ```
 
+Closing a pane or tab hides its session from the sidebar once its last open view closes. The process continues in the background. Use **⌘P** or **Agents** to reopen the session and restore its sidebar entry.
+
 Use **⌘N** to launch a session. Projects can have several teams in the same directory. Choose the existing team to add a teammate, or create a new team with its own lead. To move a running standalone session into a team, select it, open **Inspector → Add to Team**, then choose a team in the same folder or create one. The running process, terminal and existing team leader are preserved. This requires a daemon with `session.adopt` support.
 
 Open **Agents** to see the oldest requests for input first, followed by the other agents grouped by team. Use Tab to switch between All Agents and Needs You, arrow keys to select and Enter to focus. Provider-native activity opens its owning terminal. The foreground indicator in a managed shell reflects recognized executable identity. It does not assign the session to a team or infer agent progress from terminal text.
@@ -266,7 +268,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `⌘T` / `⌘L` | New terminal tab / new Claude tab |
 | | `⌘1`–`⌘9` / `⌘⇧[` `⌘⇧]` / `Ctrl+Tab` `Ctrl+Shift+Tab` | Select / cycle tabs |
 | | `⌘[` / `⌘]` | Focus the previous / next managed agent session, across tabs |
-| | `⌘W` / `⌘⇧W` | Close focused pane / close active tab; neither sends a kill (closing the last pane or tab closes the window) |
+| | `⌘W` / `⌘⇧W` | Close focused pane / close active tab; closing the last pane or tab closes the window |
 | | `⌘H` / `⌘⌥H` / `⌘B` | Hide Wells / hide other apps / toggle sidebar |
 | | `⌘I` / `⌘Y` | Toggle Agent Inspector Panel / History &amp; Team Revive Drawer |
 | | `⌘⌥←/→/↑/↓` | Navigate focused pane in the split tree |

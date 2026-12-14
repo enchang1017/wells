@@ -264,14 +264,26 @@ pub(super) struct Branch {
 }
 
 pub(super) fn branches(members: &[Member<'_>]) -> Vec<Branch> {
+    branches_matching(members, |_| true)
+}
+
+pub(super) fn branches_matching(
+    members: &[Member<'_>],
+    include: impl Fn(&Member<'_>) -> bool,
+) -> Vec<Branch> {
+    let included: Vec<bool> = members.iter().map(include).collect();
     let keys: HashMap<_, _> = members
         .iter()
         .enumerate()
+        .filter(|(index, _)| included[*index])
         .map(|(index, member)| (&member.destination, index))
         .collect();
     let mut children = vec![Vec::new(); members.len()];
     let mut roots = Vec::new();
     for (index, member) in members.iter().enumerate() {
+        if !included[index] {
+            continue;
+        }
         let parent = member.parent.as_ref().and_then(|parent| keys.get(parent));
         match parent {
             Some(&parent) if parent != index => children[parent].push(index),
@@ -280,8 +292,12 @@ pub(super) fn branches(members: &[Member<'_>]) -> Vec<Branch> {
     }
     roots.sort_by_key(|index| !members[*index].is_lead);
     let mut seen = vec![false; members.len()];
-    let mut ordered = Vec::with_capacity(members.len());
-    for root in roots.into_iter().chain(0..members.len()) {
+    let mut ordered = Vec::with_capacity(keys.len());
+    for root in roots
+        .into_iter()
+        .chain(0..members.len())
+        .filter(|i| included[*i])
+    {
         if seen[root] {
             continue;
         }

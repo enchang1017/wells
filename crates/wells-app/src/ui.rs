@@ -406,6 +406,7 @@ impl WellsAppView {
             .get(&pane_id)
             .is_some_and(|id| id == &session_id)
             && self.state.layout.session_for_pane(pane_id) == Some(session_id.as_str());
+        self.state.layout.restore_sidebar_session(&session_id);
         self.spawning_panes.remove(&pane_id);
         self.state
             .layout
@@ -424,6 +425,7 @@ impl WellsAppView {
     }
 
     fn focus_session_in_workspace(&mut self, session_id: String) {
+        self.state.layout.restore_sidebar_session(&session_id);
         self.record_recent_destination(Destination::Terminal(session_id.clone()));
         self.show_terminal();
         if let Some(existing_pane) = self.state.layout.find_pane_by_session(&session_id) {
@@ -451,7 +453,12 @@ impl WellsAppView {
             let sole = active_panes[0];
             if self.state.layout.session_for_pane(sole).is_none()
                 && !self.spawning_panes.contains(&sole)
-                && let Some(first) = self.state.sessions.first()
+                && let Some(first) = self.state.sessions.iter().find(|session| {
+                    !self
+                        .state
+                        .layout
+                        .is_sidebar_session_dismissed(session.id.as_str())
+                })
             {
                 self.state
                     .layout
@@ -598,7 +605,7 @@ impl WellsAppView {
 
     fn close_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window) {
         self.dragging_split = None;
-        match self.state.layout.close_pane(pane_id) {
+        match self.state.layout.close_pane_dismissing_sidebar(pane_id) {
             ClosePaneOutcome::ClosedPane { detached, .. }
             | ClosePaneOutcome::ClosedTab { detached, .. } => {
                 self.cleanup_detached_panes(detached);
@@ -618,7 +625,7 @@ impl WellsAppView {
 
     fn close_tab_by_index(&mut self, index: usize, window: &mut Window) {
         self.dragging_split = None;
-        match self.state.layout.close_tab(index) {
+        match self.state.layout.close_tab_dismissing_sidebar(index) {
             ClosePaneOutcome::ClosedTab { detached, .. }
             | ClosePaneOutcome::ClosedPane { detached, .. } => {
                 self.cleanup_detached_panes(detached);
@@ -734,7 +741,14 @@ impl WellsAppView {
                     }
                 }
                 BackendEvent::SessionsReplaced(sessions) => {
+                    let previous_dismissal_count =
+                        self.state.layout.dismissed_sidebar_sessions.len();
                     let cleared = self.state.apply_sessions(sessions);
+                    if self.state.layout.dismissed_sidebar_sessions.len()
+                        != previous_dismissal_count
+                    {
+                        self.save_layout();
+                    }
                     for pane_id in cleared {
                         if let Some(rt) = self.panes.get_mut(&pane_id) {
                             rt.grid.reset();
@@ -4192,6 +4206,7 @@ mod tests {
         TestAppContext, point, px,
     };
     use wells_core::RuntimePaths;
+    use wells_protocol::{SessionId, SessionInfo};
     use wells_test_harness::TestSandbox;
 
     fn sandbox_paths(sandbox: &TestSandbox) -> RuntimePaths {
@@ -4445,5 +4460,116 @@ mod tests {
         assert!(view.read_with(cx, |view, _| view.agents_panel.open));
         cx.simulate_keystrokes("escape");
         assert!(!view.read_with(cx, |view, _| view.agents_panel.open));
+    }
+
+    #[gpui::test]
+    fn closing_a_session_tab_hides_sidebar_row_and_focusing_it_restores_the_row(
+        cx: &mut TestAppContext,
+    ) {
+        let sandbox = TestSandbox::new().expect("test sandbox");
+        let paths = sandbox_paths(&sandbox);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WellsAppView::new_for_ui_test(paths, None, window, cx));
+        let target = SessionInfo {
+            id: SessionId("s-close-target".into()),
+            name: Some("Close target".into()),
+            command: vec!["sh".into()],
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            created_at_ms: 10,
+            process: wells_protocol::ProcessState::Running { pid: 1 },
+            status: wells_protocol::AgentStatus::default(),
+            meta: wells_protocol::SessionMeta::default(),
+        };
+        let other = SessionInfo {
+            id: SessionId("s-other-tab".into()),
+            name: Some("Other tab".into()),
+            command: vec!["sh".into()],
+            cwd: "/tmp".into(),
+            cols: 80,
+            rows: 24,
+            created_at_ms: 20,
+            process: wells_protocol::ProcessState::Running { pid: 2 },
+            status: wells_protocol::AgentStatus::default(),
+            meta: wells_protocol::SessionMeta::default(),
+        };
+        view.update(cx, |view, _| {
+            view.state.apply_sessions(vec![target, other]);
+            let (_, target_pane) = view.state.layout.new_tab(None);
+            view.state
+                .layout
+                .assign_session_to_pane(target_pane, Some("s-close-target".into()));
+            let (other_tab_id, other_pane) = view.state.layout.new_tab(None);
+            view.state
+                .layout
+                .assign_session_to_pane(other_pane, Some("s-other-tab".into()));
+            assert!(view.state.layout.select_tab(1));
+            assert_eq!(view.state.layout.tabs[2].id, other_tab_id);
+        });
+
+        // Shift-Cmd-W closes the active tab while preserving the other session tab.
+        cx.simulate_keystrokes("cmd-shift-w");
+        assert!(view.read_with(cx, |view, _| {
+            view.state.layout.tabs.len() == 2
+                && view.state.layout.tabs[1]
+                    .root
+                    .find_pane_by_session("s-other-tab")
+                    .is_some()
+                && view
+                    .state
+                    .layout
+                    .is_sidebar_session_dismissed("s-close-target")
+                && view
+                    .state
+                    .sidebar_sections()
+                    .iter()
+                    .flat_map(|section| section.rows.iter())
+                    .all(|row| row.session_id != "s-close-target")
+        }));
+
+        view.update(cx, |view, _| {
+            view.focus_session_in_workspace("s-close-target".into())
+        });
+        assert!(view.read_with(cx, |view, _| {
+            !view
+                .state
+                .layout
+                .is_sidebar_session_dismissed("s-close-target")
+                && view.state.layout.tabs.len() == 3
+                && view
+                    .state
+                    .sidebar_sections()
+                    .iter()
+                    .flat_map(|section| section.rows.iter())
+                    .any(|row| row.session_id == "s-close-target")
+                && view
+                    .state
+                    .layout
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.root.find_pane_by_session("s-other-tab").is_some())
+        }));
+
+        // Cmd-W closes the focused target pane's tab after it has been reopened.
+        cx.simulate_keystrokes("cmd-w");
+        assert!(view.read_with(cx, |view, _| {
+            view.state
+                .layout
+                .is_sidebar_session_dismissed("s-close-target")
+                && view.state.layout.tabs.len() == 2
+                && view
+                    .state
+                    .layout
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.root.find_pane_by_session("s-other-tab").is_some())
+                && view
+                    .state
+                    .sidebar_sections()
+                    .iter()
+                    .flat_map(|section| section.rows.iter())
+                    .all(|row| row.session_id != "s-close-target")
+        }));
     }
 }

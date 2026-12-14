@@ -652,6 +652,11 @@ impl WellsAppView {
 
     fn render_team_group(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
         let team_title = team.name.to_owned();
+        let sidebar_branches =
+            team_model::branches_matching(&team.members, |member| match &member.destination {
+                Destination::Terminal(id) => !self.state.layout.is_sidebar_session_dismissed(id),
+                Destination::Surface(_) => true,
+            });
         let mut group = div()
             .flex()
             .flex_col()
@@ -769,80 +774,75 @@ impl WellsAppView {
             );
         }
 
-        group.children(
-            team_model::branches(&team.members)
-                .into_iter()
-                .map(|branch| {
-                    let member = &team.members[branch.member];
-                    let selected = match &member.destination {
-                        Destination::Terminal(id) => {
-                            self.surface.is_terminal()
-                                && self.state.layout.active_session_id() == Some(id)
-                        }
-                        Destination::Surface(surface) => &self.surface == surface,
-                    };
-                    let choice = member.destination.clone();
-                    let id = format!("sidebar-member-{choice:?}");
+        group.children(sidebar_branches.into_iter().map(|branch| {
+            let member = &team.members[branch.member];
+            let selected = match &member.destination {
+                Destination::Terminal(id) => {
+                    self.surface.is_terminal() && self.state.layout.active_session_id() == Some(id)
+                }
+                Destination::Surface(surface) => &self.surface == surface,
+            };
+            let choice = member.destination.clone();
+            let id = format!("sidebar-member-{choice:?}");
+            div()
+                .id(id)
+                .ml(px((branch.depth.min(5) as f32) * 10.0))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_l_1()
+                .border_color(rgb(if selected {
+                    COLOR_ACCENT_SKY
+                } else if branch.parent.is_some() {
+                    COLOR_BORDER
+                } else {
+                    COLOR_BG_SIDEBAR
+                }))
+                .when(selected, |row| row.bg(rgb(COLOR_BG_CARD_ACTIVE)))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.focus_handle.focus(window, cx);
+                    view.select_destination(&choice);
+                    cx.notify();
+                }))
+                .child(brand::icon(&member.agent.kind, 18.0))
+                .child(
                     div()
-                        .id(id)
-                        .ml(px((branch.depth.min(5) as f32) * 10.0))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
                         .min_w(px(0.0))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(ellipsis(member.title.clone()).text_sm())
+                        .child(
+                            ellipsis(if member.is_native() {
+                                format!("{} · Native", member.role)
+                            } else {
+                                member.role.to_owned()
+                            })
+                            .text_xs()
+                            .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .border_l_1()
-                        .border_color(rgb(if selected {
-                            COLOR_ACCENT_SKY
-                        } else if branch.parent.is_some() {
-                            COLOR_BORDER
-                        } else {
-                            COLOR_BG_SIDEBAR
-                        }))
-                        .when(selected, |row| row.bg(rgb(COLOR_BG_CARD_ACTIVE)))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.select_destination(&choice);
-                            cx.notify();
-                        }))
-                        .child(brand::icon(&member.agent.kind, 18.0))
+                        .gap_1()
+                        .child(status_dot(member.color))
                         .child(
                             div()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .child(ellipsis(member.title.clone()).text_sm())
-                                .child(
-                                    ellipsis(if member.is_native() {
-                                        format!("{} · Native", member.role)
-                                    } else {
-                                        member.role.to_owned()
-                                    })
-                                    .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(status_dot(member.color))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(member.color))
-                                        .child(member.state),
-                                ),
-                        )
-                }),
-        )
+                                .text_xs()
+                                .text_color(rgb(member.color))
+                                .child(member.state),
+                        ),
+                )
+        }))
     }
 
     fn render_pin(

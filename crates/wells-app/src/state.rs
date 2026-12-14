@@ -908,6 +908,12 @@ impl AppState {
         let mut solo_sessions: Vec<&SessionInfo> = Vec::new();
 
         for session in visible {
+            if self
+                .layout
+                .is_sidebar_session_dismissed(session.id.as_str())
+            {
+                continue;
+            }
             if let Some(ref tid) = session.meta.team_id {
                 team_groups.entry(tid.clone()).or_default().push(session);
             } else {
@@ -1266,6 +1272,8 @@ impl AppState {
             .iter()
             .map(|s| s.id.as_str().to_owned())
             .collect();
+        self.layout
+            .retain_dismissed_sessions(|id| existing_ids.contains(id));
         let cleared = self.layout.retain_sessions(|id| existing_ids.contains(id));
         for pane_id in &cleared {
             self.live_panes.remove(pane_id);
@@ -1680,6 +1688,32 @@ mod tests {
         assert_eq!(sections[2].title, "Solo");
         assert_eq!(sections[2].rows[0].session_id, "s-solo-1");
         assert_eq!(sections[2].rows[0].depth, 0);
+    }
+
+    #[test]
+    fn sidebar_dismissal_filters_rows_only_and_restores_on_explicit_focus() {
+        let mut state =
+            AppState::with_registry(WorkspaceLayout::default(), AgentRegistry::builtin());
+        state.apply_sessions(vec![
+            mk_session("s-dismissed", AgentState::Blocked, false, 10, 10),
+            mk_session("s-visible", AgentState::Working, false, 20, 20),
+        ]);
+        state.layout.dismiss_sidebar_session("s-dismissed");
+
+        let rows: Vec<_> = state
+            .sidebar_sections()
+            .into_iter()
+            .flat_map(|section| section.rows)
+            .map(|row| row.session_id)
+            .collect();
+        assert_eq!(rows, vec!["s-visible"]);
+        assert!(state.session_by_id("s-dismissed").is_some());
+
+        // Explicit navigation restores the row and its attention contribution.
+        state.layout.restore_sidebar_session("s-dismissed");
+        let sections = state.sidebar_sections();
+        assert_eq!(sections[0].needs_you_count, 1);
+        assert_eq!(sections[0].rows.len(), 2);
     }
 
     #[test]

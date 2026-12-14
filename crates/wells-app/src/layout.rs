@@ -174,6 +174,9 @@ pub struct WorkspaceLayout {
     /// Whether the right-side dockable Agent Inspector panel is open.
     #[serde(default)]
     pub inspector_open: bool,
+    /// Session IDs explicitly dismissed from the sidebar by closing their last workspace pane.
+    #[serde(default)]
+    pub dismissed_sidebar_sessions: HashSet<String>,
     /// Fields this version does not interpret. They round-trip through `layout.json`.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -202,6 +205,7 @@ impl Default for WorkspaceLayout {
             filter: SessionFilter::All,
             active_team_tab: None,
             inspector_open: false,
+            dismissed_sidebar_sessions: HashSet::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -233,6 +237,8 @@ struct RawWorkspaceLayout {
     filter: SessionFilter,
     active_team_tab: Option<String>,
     inspector_open: bool,
+    #[serde(default)]
+    dismissed_sidebar_sessions: HashSet<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -253,6 +259,7 @@ impl Default for RawWorkspaceLayout {
             filter: SessionFilter::All,
             active_team_tab: None,
             inspector_open: false,
+            dismissed_sidebar_sessions: HashSet::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -290,6 +297,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             filter: raw.filter,
             active_team_tab: raw.active_team_tab,
             inspector_open: raw.inspector_open,
+            dismissed_sidebar_sessions: raw.dismissed_sidebar_sessions,
             extra: raw.extra,
         };
         layout.normalize();
@@ -427,6 +435,20 @@ fn clamp_ratio(ratio: f32) -> f32 {
 }
 
 impl SplitNode {
+    fn collect_session_ids(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Leaf {
+                session_id: Some(session_id),
+                ..
+            } => out.push(session_id.clone()),
+            Self::Leaf { .. } => {}
+            Self::Split { first, second, .. } => {
+                first.collect_session_ids(out);
+                second.collect_session_ids(out);
+            }
+        }
+    }
+
     /// Appends all leaf [`PaneId`]s in left-to-right / top-to-bottom traversal order.
     pub fn collect_pane_ids(&self, out: &mut Vec<PaneId>) {
         match self {
@@ -736,6 +758,62 @@ impl WorkspaceTab {
 }
 
 impl WorkspaceLayout {
+    /// Collects session IDs bound in one tab.
+    pub fn session_ids_in_tab(&self, index: usize) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Some(tab) = self.tabs.get(index) {
+            tab.root.collect_session_ids(&mut ids);
+        }
+        ids
+    }
+
+    /// Hides a session from the sidebar until explicitly reopened or focused.
+    pub fn dismiss_sidebar_session(&mut self, session_id: impl Into<String>) {
+        self.dismissed_sidebar_sessions.insert(session_id.into());
+    }
+
+    /// Makes an explicitly focused or newly attached session visible in the sidebar again.
+    pub fn restore_sidebar_session(&mut self, session_id: &str) -> bool {
+        self.dismissed_sidebar_sessions.remove(session_id)
+    }
+
+    /// Removes dismissals for IDs absent from an authoritative session list.
+    pub fn retain_dismissed_sessions(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        let before = self.dismissed_sidebar_sessions.len();
+        self.dismissed_sidebar_sessions.retain(|id| keep(id));
+        before != self.dismissed_sidebar_sessions.len()
+    }
+
+    /// Returns whether a session row is explicitly dismissed from the sidebar.
+    pub fn is_sidebar_session_dismissed(&self, session_id: &str) -> bool {
+        self.dismissed_sidebar_sessions.contains(session_id)
+    }
+
+    /// Dismisses IDs that no longer have an open pane reference.
+    pub fn dismiss_unreferenced_sessions(&mut self, session_ids: impl IntoIterator<Item = String>) {
+        for session_id in session_ids {
+            if self.find_pane_by_session(&session_id).is_none() {
+                self.dismiss_sidebar_session(session_id);
+            }
+        }
+    }
+
+    /// Closes a pane and dismisses its session from the sidebar only if no pane still uses it.
+    pub fn close_pane_dismissing_sidebar(&mut self, pane_id: PaneId) -> ClosePaneOutcome {
+        let session_id = self.session_for_pane(pane_id).map(str::to_owned);
+        let outcome = self.close_pane(pane_id);
+        self.dismiss_unreferenced_sessions(session_id);
+        outcome
+    }
+
+    /// Closes a tab and dismisses its sessions only when no other tab references them.
+    pub fn close_tab_dismissing_sidebar(&mut self, index: usize) -> ClosePaneOutcome {
+        let session_ids = self.session_ids_in_tab(index);
+        let outcome = self.close_tab(index);
+        self.dismiss_unreferenced_sessions(session_ids);
+        outcome
+    }
+
     /// Clamps and enforces all structural invariants after deserialization or mutation.
     pub fn normalize(&mut self) {
         if !self.sidebar_width.is_finite() {
@@ -804,6 +882,11 @@ impl WorkspaceLayout {
             .take()
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty());
+        self.dismissed_sidebar_sessions = std::mem::take(&mut self.dismissed_sidebar_sessions)
+            .into_iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
 
         for key in [
             "tabs",
@@ -819,6 +902,7 @@ impl WorkspaceLayout {
             "filter",
             "active_team_tab",
             "inspector_open",
+            "dismissed_sidebar_sessions",
         ] {
             self.extra.remove(key);
         }
@@ -1339,6 +1423,73 @@ mod tests {
         assert_eq!(layout.close_pane(p3), ClosePaneOutcome::CloseWindow);
         assert_eq!(layout.tabs.len(), 1);
         assert_eq!(layout.pane_ids(), vec![p3]);
+    }
+
+    #[test]
+    fn closing_active_pane_dismisses_only_last_workspace_reference_and_restores_explicitly() {
+        let mut layout = WorkspaceLayout::default();
+        let active = layout.focused_pane_id();
+        layout.assign_session_to_focused(Some("s-original".into()));
+        let other = layout.split_focused(SplitAxis::Horizontal);
+        layout.assign_session_to_pane(other, Some("s-other".into()));
+        let (_, other_tab_pane) = layout.new_tab(None);
+        layout.assign_session_to_pane(other_tab_pane, Some("s-active".into()));
+
+        // Cmd-W closes just the active pane; another tab still references the session.
+        assert!(matches!(
+            layout.close_pane_dismissing_sidebar(other),
+            ClosePaneOutcome::ClosedPane { .. }
+        ));
+        assert!(!layout.is_sidebar_session_dismissed("s-active"));
+        assert_eq!(layout.session_for_pane(active), Some("s-original"));
+
+        // Closing the tab that contains the final reference dismisses the row.
+        assert!(matches!(
+            layout.close_tab_dismissing_sidebar(1),
+            ClosePaneOutcome::ClosedTab { .. }
+        ));
+        assert!(layout.is_sidebar_session_dismissed("s-active"));
+        assert_eq!(layout.session_for_pane(active), Some("s-original"));
+        assert!(layout.restore_sidebar_session("s-active"));
+        assert!(!layout.is_sidebar_session_dismissed("s-active"));
+    }
+
+    #[test]
+    fn closing_session_pane_hides_its_row_without_closing_other_tabs() {
+        let mut layout = WorkspaceLayout::default();
+        let base = layout.focused_pane_id();
+        layout.assign_session_to_pane(base, Some("s-base".into()));
+        let active = layout.split_focused(SplitAxis::Horizontal);
+        layout.assign_session_to_pane(active, Some("s-active".into()));
+        let (_, other_tab_pane) = layout.new_tab(None);
+        layout.assign_session_to_pane(other_tab_pane, Some("s-other-tab".into()));
+
+        assert!(matches!(
+            layout.close_pane_dismissing_sidebar(active),
+            ClosePaneOutcome::ClosedPane { .. }
+        ));
+        assert!(layout.is_sidebar_session_dismissed("s-active"));
+        assert_eq!(layout.tabs.len(), 2);
+        assert_eq!(layout.session_for_pane(base), Some("s-base"));
+        assert_eq!(layout.session_for_pane(other_tab_pane), Some("s-other-tab"));
+    }
+
+    #[test]
+    fn dismissed_sidebar_ids_round_trip_and_prune_from_authoritative_sessions() {
+        let mut layout = WorkspaceLayout::default();
+        layout.dismiss_sidebar_session("s-kept");
+        layout.dismiss_sidebar_session("s-gone");
+        let encoded = serde_json::to_string(&layout).expect("serialize layout");
+        let mut decoded: WorkspaceLayout = serde_json::from_str(&encoded).expect("deserialize");
+        assert!(decoded.is_sidebar_session_dismissed("s-kept"));
+        assert!(decoded.retain_dismissed_sessions(|id| id == "s-kept"));
+        assert!(decoded.is_sidebar_session_dismissed("s-kept"));
+        assert!(!decoded.is_sidebar_session_dismissed("s-gone"));
+
+        // Files written before the new field remain readable.
+        let legacy: WorkspaceLayout =
+            serde_json::from_str(r#"{"sidebar_width":280.0}"#).expect("deserialize old layout");
+        assert!(legacy.dismissed_sidebar_sessions.is_empty());
     }
 
     #[test]
