@@ -37,6 +37,8 @@ use crate::terminal::{
 
 mod agents_panel;
 mod brand;
+#[cfg(test)]
+mod gui_regression;
 mod launcher;
 mod team_model;
 mod team_workspace;
@@ -62,6 +64,41 @@ pub(super) fn titlebar_drag_container() -> Div {
 #[cfg(test)]
 thread_local! {
     static TITLEBAR_DOUBLE_CLICK_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "gui-visual"))]
+thread_local! {
+    static HIT_TARGETS: RefCell<HashMap<String, Bounds<Pixels>>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(any(test, feature = "gui-visual"))]
+pub(super) fn clear_hit_targets() {
+    HIT_TARGETS.with(|targets| targets.borrow_mut().clear());
+}
+
+#[cfg(not(any(test, feature = "gui-visual")))]
+pub(super) fn clear_hit_targets() {}
+
+#[cfg(any(test, feature = "gui-visual"))]
+pub(super) fn with_hit_target<E: ParentElement>(el: E, selector: impl Into<String>) -> E {
+    let selector = selector.into();
+    el.child(
+        gpui::canvas(
+            move |bounds, _window, _cx| {
+                HIT_TARGETS.with(|targets| {
+                    targets.borrow_mut().insert(selector.clone(), bounds);
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+#[cfg(not(any(test, feature = "gui-visual")))]
+pub(super) fn with_hit_target<E: ParentElement>(el: E, _selector: impl Into<String>) -> E {
+    el
 }
 
 // Cold slate team workspace palette.
@@ -94,6 +131,7 @@ pub(super) fn workspace_overlay(id: &'static str) -> gpui::Stateful<Div> {
         .justify_center()
         .bg(rgba(0x05080ECC))
         .occlude()
+        .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
 }
 
 /// Width of the dockable right-side Agent Inspector panel.
@@ -332,6 +370,55 @@ impl WellsAppView {
             _poll_task: poll_task,
             _activity_task: activity_task,
         }
+    }
+
+    /// Returns the laid-out window bounds of an interactive UI hit target from the latest frame.
+    #[cfg(any(test, feature = "gui-visual"))]
+    pub fn hit_target_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        HIT_TARGETS.with(|targets| targets.borrow().get(selector).copied())
+    }
+
+    /// Returns whether the view is currently connected to a live `wells-core` daemon.
+    #[cfg(any(test, feature = "gui-visual"))]
+    pub fn is_daemon_connected(&self) -> bool {
+        self.state.daemon_connected
+    }
+
+    /// Returns the number of sessions currently known to the view.
+    #[cfg(any(test, feature = "gui-visual"))]
+    pub fn session_count(&self) -> usize {
+        self.state.sessions.len()
+    }
+
+    /// Returns `true` if any live terminal pane has rendered `needle` in its VT100 grid.
+    #[cfg(any(test, feature = "gui-visual"))]
+    pub fn has_rendered_text(&self, needle: &str) -> bool {
+        self.panes.values().any(|rt| {
+            rt.grid
+                .rendered_lines()
+                .iter()
+                .any(|line| crate::line_plain_text(line).contains(needle))
+        })
+    }
+
+    /// Returns a compact diagnostic snapshot of active panels, tabs, and panes for E2E checks.
+    #[cfg(any(test, feature = "gui-visual"))]
+    pub fn e2e_snapshot(&self) -> (usize, usize, bool, bool, bool, bool, bool) {
+        (
+            self.state.layout.tabs.len(),
+            self.state.layout.active_tab().pane_count(),
+            self.palette.open,
+            self.settings_open,
+            self.state.layout.inspector_open,
+            self.agents_panel.open,
+            self.state.history.open,
+        )
+    }
+
+    /// Manually drains pending backend events (helpful in deterministic visual/E2E runners).
+    #[cfg(any(test, feature = "gui-visual"))]
+    pub fn poll_backend_now(&mut self) -> bool {
+        self.drain_backend_events()
     }
 
     fn apply_mono_font<E: Styled>(&self, mut el: E) -> E {
@@ -944,6 +1031,23 @@ impl WellsAppView {
         changed
     }
 
+    fn close_overlays(&mut self) {
+        self.palette.open = false;
+        self.agents_panel.open = false;
+        self.skill_open = false;
+        self.settings_open = false;
+        if self.launcher.can_dismiss() {
+            self.launcher.open = false;
+        }
+        self.state.history.close();
+        self.state.clear_text_focus();
+    }
+
+    pub(super) fn open_settings(&mut self) {
+        self.close_overlays();
+        self.settings_open = true;
+    }
+
     fn toggle_inspector(&mut self) {
         self.state.layout.toggle_inspector();
         self.save_layout();
@@ -956,79 +1060,83 @@ impl WellsAppView {
         let sidebar = self.state.layout.sidebar_visible;
         let inspector = self.state.layout.inspector_open;
         let compact = self.state.layout.compact_mode;
-        div()
-            .id("settings-modal")
-            .w(px(480.0))
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .rounded_lg()
-            .bg(rgb(COLOR_BG_ELEVATED))
-            .border_1()
-            .border_color(rgb(COLOR_BORDER))
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    )
-                    .child(
-                        button("settings-close", "Close · Esc").on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.settings_open = false;
-                                view.focus_handle.focus(window, cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(COLOR_TEXT_MUTED))
-                    .child("Workspace"),
-            )
-            .child(team_workspace::setting_row(
-                "settings-sidebar",
-                "Show team sidebar",
-                sidebar,
-                cx,
-                |view| {
-                    view.state.layout.sidebar_visible = !view.state.layout.sidebar_visible;
-                },
-            ))
-            .child(team_workspace::setting_row(
-                "settings-inspector",
-                "Show agent inspector",
-                inspector,
-                cx,
-                |view| view.toggle_inspector(),
-            ))
-            .child(team_workspace::setting_row(
-                "settings-compact",
-                "Compact controls",
-                compact,
-                cx,
-                |view| {
-                    view.state.layout.compact_mode = !view.state.layout.compact_mode;
-                },
-            ))
+        with_hit_target(
+            div()
+                .id("settings-modal")
+                .debug_selector(|| "settings-modal".to_owned())
+                .w(px(480.0))
+                .max_w_full()
+                .m_4()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .rounded_lg()
+                .bg(rgb(COLOR_BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(COLOR_BORDER))
+                .shadow_lg()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Settings"),
+                        )
+                        .child(
+                            button("settings-close", "Close · Esc").on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.settings_open = false;
+                                    view.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(COLOR_TEXT_MUTED))
+                        .child("Workspace"),
+                )
+                .child(team_workspace::setting_row(
+                    "settings-sidebar",
+                    "Show team sidebar",
+                    sidebar,
+                    cx,
+                    |view| {
+                        view.state.layout.sidebar_visible = !view.state.layout.sidebar_visible;
+                    },
+                ))
+                .child(team_workspace::setting_row(
+                    "settings-inspector",
+                    "Show agent inspector",
+                    inspector,
+                    cx,
+                    |view| view.toggle_inspector(),
+                ))
+                .child(team_workspace::setting_row(
+                    "settings-compact",
+                    "Compact controls",
+                    compact,
+                    cx,
+                    |view| {
+                        view.state.layout.compact_mode = !view.state.layout.compact_mode;
+                    },
+                )),
+            "settings-modal",
+        )
     }
 
     fn toggle_history_drawer(&mut self) {
         if self.state.history.open {
             self.state.history.close();
         } else {
-            self.state.clear_text_focus();
-            self.skill_open = false;
-            self.palette.open = false;
+            self.close_overlays();
             self.state.history.open_drawer();
             self.state.history.loading = true;
             self.backend.send(BackendCommand::RefreshHistory);
@@ -1473,7 +1581,7 @@ impl WellsAppView {
             return;
         }
         if cmd && !ctrl && !alt && !shift && (key == "," || key_char == Some(",")) {
-            self.settings_open = true;
+            self.open_settings();
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1891,14 +1999,16 @@ impl WellsAppView {
                                 .child(vis.icon_glyph),
                         )
                     })
-                    .child(
+                    .child(with_hit_target(
                         div()
+                            .debug_selector(move || format!("ws-tab-idx-{idx}"))
                             .min_w(px(0.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(label),
-                    )
+                        format!("ws-tab-idx-{idx}"),
+                    ))
                     .when(pane_count > 1, |pill| {
                         pill.child(
                             div()
@@ -1909,11 +2019,12 @@ impl WellsAppView {
                         )
                     })
                     .when(tab_count > 1, |pill| {
-                        pill.child(
+                        pill.child(with_hit_target(
                             div()
                                 .id(ElementId::Name(SharedString::from(format!(
                                     "ws-tab-close-{tab_id}"
                                 ))))
+                                .debug_selector(move || format!("ws-tab-close-{idx}"))
                                 .flex_none()
                                 .ml(px(2.0))
                                 .px(px(3.0))
@@ -1933,7 +2044,8 @@ impl WellsAppView {
                                     cx.notify();
                                 }))
                                 .child("×"),
-                        )
+                            format!("ws-tab-close-{idx}"),
+                        ))
                     })
             })
             .collect();
@@ -1967,7 +2079,7 @@ impl WellsAppView {
                         })),
                 )
             })
-            .child(
+            .child(with_hit_target(
                 div()
                     .id("terminal-tabs")
                     .debug_selector(|| "terminal-tabs".to_owned())
@@ -1978,7 +2090,8 @@ impl WellsAppView {
                     .flex_1()
                     .overflow_x_scroll()
                     .children(workspace_tabs),
-            )
+                "terminal-tabs",
+            ))
             .child(
                 button("ws-tab-new-btn", "+")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2059,31 +2172,35 @@ impl WellsAppView {
                 let target = item.session_id.clone();
                 let reply_text = choice.clone();
                 let label = choice.clone();
-                div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "ny-choice-{idx}-{label}"
-                    ))))
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded_sm()
-                    .bg(rgba(0xF59E0B2A))
-                    .border_1()
-                    .border_color(rgb(COLOR_ACCENT_AMBER))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(COLOR_ACCENT_AMBER))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xF59E0B44)))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.backend.send(BackendCommand::QuickReply {
-                            target: target.clone(),
-                            text: reply_text.clone(),
-                            no_enter: false,
-                        });
-                        cx.notify();
-                    }))
-                    .child(label)
+                with_hit_target(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "ny-choice-{idx}-{label}"
+                        ))))
+                        .debug_selector(move || format!("ny-choice-{idx}"))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .bg(rgba(0xF59E0B2A))
+                        .border_1()
+                        .border_color(rgb(COLOR_ACCENT_AMBER))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(COLOR_ACCENT_AMBER))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xF59E0B44)))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.focus_handle.focus(window, cx);
+                            view.backend.send(BackendCommand::QuickReply {
+                                target: target.clone(),
+                                text: reply_text.clone(),
+                                no_enter: false,
+                            });
+                            cx.notify();
+                        }))
+                        .child(label),
+                    format!("ny-choice-{idx}"),
+                )
             })
             .collect();
 
@@ -2128,6 +2245,7 @@ impl WellsAppView {
                         row.child(
                             div()
                                 .id("ny-cycle-btn")
+                                .debug_selector(|| "ny-cycle-btn".to_owned())
                                 .flex_none()
                                 .px_2()
                                 .py(px(2.0))
@@ -2209,9 +2327,10 @@ impl WellsAppView {
                     .items_center()
                     .gap_1()
                     .flex_none()
-                    .child(
+                    .child(with_hit_target(
                         div()
                             .id("ny-focus-btn")
+                            .debug_selector(|| "ny-focus-btn".to_owned())
                             .px_2()
                             .py(px(2.0))
                             .rounded_sm()
@@ -2230,11 +2349,13 @@ impl WellsAppView {
                                 cx.notify();
                             }))
                             .child("Focus"),
-                    )
+                        "ny-focus-btn",
+                    ))
                     .children(choice_buttons)
-                    .child(
+                    .child(with_hit_target(
                         self.apply_mono_font(div())
                             .id("ny-reply-input")
+                            .debug_selector(|| "ny-reply-input".to_owned())
                             .w(px(170.0))
                             .h(px(24.0))
                             .px_2()
@@ -2264,10 +2385,12 @@ impl WellsAppView {
                                 cx.notify();
                             }))
                             .child(draft_display),
-                    )
-                    .child(
+                        "ny-reply-input",
+                    ))
+                    .child(with_hit_target(
                         div()
                             .id("ny-reply-send-btn")
+                            .debug_selector(|| "ny-reply-send-btn".to_owned())
                             .px_2()
                             .py(px(2.0))
                             .rounded_sm()
@@ -2296,7 +2419,8 @@ impl WellsAppView {
                                 cx.notify();
                             }))
                             .child("Send"),
-                    ),
+                        "ny-reply-send-btn",
+                    )),
             )
     }
 
@@ -2313,6 +2437,7 @@ impl WellsAppView {
             && !self.launcher.open
             && !self.palette.open
             && !self.settings_open
+            && !self.agents_panel.open
             && !self.skill_open
             && !self.state.history.open;
         let bound_id = self.state.layout.session_for_pane(pane_id);
@@ -2336,28 +2461,32 @@ impl WellsAppView {
             || is_spawning;
 
         let close_btn = can_close_pane.then(|| {
-            div()
-                .id(ElementId::Name(SharedString::from(format!(
-                    "pane-close-btn-{}",
-                    pane_id.0
-                ))))
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded_sm()
-                .text_xs()
-                .text_color(rgb(COLOR_TEXT_MUTED))
-                .cursor_pointer()
-                .hover(|s| {
-                    s.bg(rgb(COLOR_BG_CARD_HOVER))
-                        .text_color(rgb(COLOR_TEXT_PRIMARY))
-                })
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    cx.stop_propagation();
-                    view.focus_handle.focus(window, cx);
-                    view.close_pane_by_id(pane_id, window);
-                    cx.notify();
-                }))
-                .child("×")
+            with_hit_target(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "pane-close-btn-{}",
+                        pane_id.0
+                    ))))
+                    .debug_selector(move || format!("pane-close-btn-{}", pane_id.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(COLOR_BG_CARD_HOVER))
+                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                    })
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.focus_handle.focus(window, cx);
+                        view.close_pane_by_id(pane_id, window);
+                        cx.notify();
+                    }))
+                    .child("×"),
+                format!("pane-close-btn-{}", pane_id.0),
+            )
         });
 
         let header = match session {
@@ -2426,12 +2555,15 @@ impl WellsAppView {
                             .gap_2()
                             .flex_none()
                             .when(self.has_non_empty_selection(pane_id), |row| {
-                                row.child(
+                                row.child(with_hit_target(
                                     div()
                                         .id(ElementId::Name(SharedString::from(format!(
                                             "pane-copy-btn-{}",
                                             pane_id.0
                                         ))))
+                                        .debug_selector(move || {
+                                            format!("pane-copy-btn-{}", pane_id.0)
+                                        })
                                         .px_2()
                                         .py(px(1.0))
                                         .rounded_full()
@@ -2452,15 +2584,19 @@ impl WellsAppView {
                                             }
                                         }))
                                         .child("Copy ⌘C"),
-                                )
+                                    format!("pane-copy-btn-{}", pane_id.0),
+                                ))
                             })
                             .when(!follow_tail, |row| {
-                                row.child(
+                                row.child(with_hit_target(
                                     div()
                                         .id(ElementId::Name(SharedString::from(format!(
                                             "pane-bottom-btn-{}",
                                             pane_id.0
                                         ))))
+                                        .debug_selector(move || {
+                                            format!("pane-bottom-btn-{}", pane_id.0)
+                                        })
                                         .px_2()
                                         .py(px(1.0))
                                         .rounded_full()
@@ -2480,7 +2616,8 @@ impl WellsAppView {
                                             cx.notify();
                                         }))
                                         .child("↓ Bottom"),
-                                )
+                                    format!("pane-bottom-btn-{}", pane_id.0),
+                                ))
                             })
                             .when(!single_pane, |row| {
                                 row.child(
@@ -2532,74 +2669,78 @@ impl WellsAppView {
                     .filter(|sel| !sel.is_empty())
                     .map(|sel| sel.normalized(&rendered));
                 let line_h = px(TERMINAL_LINE_HEIGHT_PX);
-                self.apply_mono_font(div())
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "term-scroll-{}",
-                        pane_id.0
-                    ))))
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .min_w(px(0.0))
-                    .cursor_text()
-                    .when(wants_pty_wheel, |el| el.overflow_hidden())
-                    .when(!wants_pty_wheel, |el| el.overflow_y_scroll())
-                    .track_scroll(&rt.scroll_handle)
-                    .on_scroll(cx.listener(move |view, event: &ScrollEvent, _window, cx| {
-                        view.handle_terminal_scroll(pane_id, event, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                            view.handle_terminal_mouse_down(pane_id, event, window, cx);
-                        }),
-                    )
-                    .p(px(TERMINAL_PADDING_PX))
-                    .bg(rgb(COLOR_BG_BASE))
-                    .text_size(px(TERMINAL_FONT_PX))
-                    .line_height(line_h)
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div().flex().flex_col().w_full().flex_shrink_0().children(
-                            rendered
-                                .into_iter()
-                                .enumerate()
-                                .map(move |(line_idx, line)| {
-                                    let line = apply_selection_to_line(
-                                        &line,
-                                        line_idx,
-                                        selection_range,
-                                        SELECTION_BG_RGB,
-                                    );
-                                    if line.runs.is_empty() {
-                                        div().h(line_h).flex_shrink_0().child(" ")
-                                    } else {
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_shrink_0()
-                                            .h(line_h)
-                                            .whitespace_nowrap()
-                                            .children(line.runs.into_iter().map(|run| {
-                                                let mut span = div()
-                                                    .text_color(rgb(run.fg))
-                                                    .whitespace_nowrap()
-                                                    .child(run.text);
-                                                if let Some(bg) = run.bg {
-                                                    span = span.bg(rgb(bg));
-                                                }
-                                                if run.bold {
-                                                    span = span.font_weight(FontWeight::BOLD);
-                                                }
-                                                if run.dim {
-                                                    span = span.opacity(0.65);
-                                                }
-                                                span
-                                            }))
-                                    }
-                                }),
+                with_hit_target(
+                    self.apply_mono_font(div())
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "term-scroll-{}",
+                            pane_id.0
+                        ))))
+                        .debug_selector(move || format!("term-scroll-{}", pane_id.0))
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .cursor_text()
+                        .when(wants_pty_wheel, |el| el.overflow_hidden())
+                        .when(!wants_pty_wheel, |el| el.overflow_y_scroll())
+                        .track_scroll(&rt.scroll_handle)
+                        .on_scroll(cx.listener(move |view, event: &ScrollEvent, _window, cx| {
+                            view.handle_terminal_scroll(pane_id, event, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                                view.handle_terminal_mouse_down(pane_id, event, window, cx);
+                            }),
+                        )
+                        .p(px(TERMINAL_PADDING_PX))
+                        .bg(rgb(COLOR_BG_BASE))
+                        .text_size(px(TERMINAL_FONT_PX))
+                        .line_height(line_h)
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div().flex().flex_col().w_full().flex_shrink_0().children(
+                                rendered
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(move |(line_idx, line)| {
+                                        let line = apply_selection_to_line(
+                                            &line,
+                                            line_idx,
+                                            selection_range,
+                                            SELECTION_BG_RGB,
+                                        );
+                                        if line.runs.is_empty() {
+                                            div().h(line_h).flex_shrink_0().child(" ")
+                                        } else {
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_shrink_0()
+                                                .h(line_h)
+                                                .whitespace_nowrap()
+                                                .children(line.runs.into_iter().map(|run| {
+                                                    let mut span = div()
+                                                        .text_color(rgb(run.fg))
+                                                        .whitespace_nowrap()
+                                                        .child(run.text);
+                                                    if let Some(bg) = run.bg {
+                                                        span = span.bg(rgb(bg));
+                                                    }
+                                                    if run.bold {
+                                                        span = span.font_weight(FontWeight::BOLD);
+                                                    }
+                                                    if run.dim {
+                                                        span = span.opacity(0.65);
+                                                    }
+                                                    span
+                                                }))
+                                        }
+                                    }),
+                            ),
                         ),
-                    )
+                    format!("term-scroll-{}", pane_id.0),
+                )
             } else {
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -2654,6 +2795,7 @@ impl WellsAppView {
                 "pane-{}",
                 pane_id.0
             ))))
+            .debug_selector(move || format!("pane-{}", pane_id.0))
             .flex_1()
             .size_full()
             .min_w(px(0.0))
@@ -2880,101 +3022,109 @@ impl WellsAppView {
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> Div {
         let vm = self.state.inspector_view_model();
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(INSPECTOR_WIDTH))
-            .h_full()
-            .bg(rgb(COLOR_BG_SIDEBAR))
-            .border_l_1()
-            .border_color(rgb(COLOR_BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(34.0))
-                    .px_3()
-                    .bg(rgb(COLOR_BG_ELEVATED))
-                    .border_b_1()
-                    .border_color(rgb(COLOR_BORDER))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
-                            .child("AGENT INSPECTOR"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("inspector-refresh-btn")
-                                    .px_2()
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .bg(rgb(COLOR_BG_INPUT))
-                                    .border_1()
-                                    .border_color(rgb(COLOR_BORDER))
-                                    .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                                    .on_click(cx.listener(|view, _, _window, cx| {
-                                        view.request_inspector_refresh(true);
-                                        cx.notify();
-                                    }))
-                                    .child("↻"),
-                            )
-                            .child(
-                                div()
-                                    .id("inspector-close-btn")
-                                    .px_2()
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .bg(rgb(COLOR_BG_INPUT))
-                                    .border_1()
-                                    .border_color(rgb(COLOR_BORDER))
-                                    .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
-                                    .on_click(cx.listener(|view, _, _window, cx| {
-                                        view.toggle_inspector();
-                                        cx.notify();
-                                    }))
-                                    .child("✕"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("inspector-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(match vm {
-                        Some(vm) => self.render_inspector_body(vm, cx),
-                        None => div()
-                            .p_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(COLOR_BORDER_SUBTLE))
-                            .text_xs()
-                            .text_color(rgb(COLOR_TEXT_MUTED))
-                            .child("Select a session to inspect identity, session hash, resume command, git status, and timeline."),
-                    }),
-            )
+        with_hit_target(
+            div()
+                .debug_selector(|| "inspector-panel".to_owned())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(INSPECTOR_WIDTH))
+                .h_full()
+                .bg(rgb(COLOR_BG_SIDEBAR))
+                .border_l_1()
+                .border_color(rgb(COLOR_BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(px(34.0))
+                        .px_3()
+                        .bg(rgb(COLOR_BG_ELEVATED))
+                        .border_b_1()
+                        .border_color(rgb(COLOR_BORDER))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .child("AGENT INSPECTOR"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(with_hit_target(
+                                    div()
+                                        .id("inspector-refresh-btn")
+                                        .debug_selector(|| "inspector-refresh-btn".to_owned())
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded_sm()
+                                        .bg(rgb(COLOR_BG_INPUT))
+                                        .border_1()
+                                        .border_color(rgb(COLOR_BORDER))
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                        .on_click(cx.listener(|view, _, _window, cx| {
+                                            view.request_inspector_refresh(true);
+                                            cx.notify();
+                                        }))
+                                        .child("↻"),
+                                    "inspector-refresh-btn",
+                                ))
+                                .child(with_hit_target(
+                                    div()
+                                        .id("inspector-close-btn")
+                                        .debug_selector(|| "inspector-close-btn".to_owned())
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded_sm()
+                                        .bg(rgb(COLOR_BG_INPUT))
+                                        .border_1()
+                                        .border_color(rgb(COLOR_BORDER))
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                        .on_click(cx.listener(|view, _, _window, cx| {
+                                            view.toggle_inspector();
+                                            cx.notify();
+                                        }))
+                                        .child("✕"),
+                                    "inspector-close-btn",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("inspector-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(match vm {
+                            Some(vm) => self.render_inspector_body(vm, cx),
+                            None => div()
+                                .p_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .child("Select a session to inspect identity, session hash, resume command, git status, and timeline."),
+                        }),
+                ),
+            "inspector-panel",
+        )
     }
 
     fn render_inspector_body(&self, vm: InspectorViewModel, cx: &mut Context<Self>) -> Div {
@@ -3767,17 +3917,22 @@ impl WellsAppView {
             .absolute()
             .inset_0()
             .bg(rgba(0x05080ECC))
+            .occlude()
+            .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
             .flex()
             .flex_row()
             .justify_end()
-            .on_click(cx.listener(|view, _, _window, cx| {
+            .on_click(cx.listener(|view, _, window, cx| {
                 view.state.history.close();
+                view.focus_handle.focus(window, cx);
                 cx.notify();
             }))
-            .child(
+            .child(with_hit_target(
                 div()
                     .id("history-drawer-panel")
+                    .debug_selector(|| "history-drawer-panel".to_owned())
                     .w(px(620.0))
+                    .max_w_full()
                     .h_full()
                     .bg(rgb(COLOR_BG_ELEVATED))
                     .border_l_1()
@@ -3824,9 +3979,10 @@ impl WellsAppView {
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .child(
+                                    .child(with_hit_target(
                                         div()
                                             .id("history-refresh-btn")
+                                            .debug_selector(|| "history-refresh-btn".to_owned())
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
@@ -3843,10 +3999,12 @@ impl WellsAppView {
                                                 cx.notify();
                                             }))
                                             .child("Refresh"),
-                                    )
-                                    .child(
+                                        "history-refresh-btn",
+                                    ))
+                                    .child(with_hit_target(
                                         div()
                                             .id("history-close-btn")
+                                            .debug_selector(|| "history-close-btn".to_owned())
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
@@ -3856,13 +4014,15 @@ impl WellsAppView {
                                             .text_xs()
                                             .text_color(rgb(COLOR_TEXT_SECONDARY))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|view, _, _window, cx| {
+                                            .on_click(cx.listener(|view, _, window, cx| {
                                                 cx.stop_propagation();
                                                 view.state.history.close();
+                                                view.focus_handle.focus(window, cx);
                                                 cx.notify();
                                             }))
                                             .child("Close"),
-                                    ),
+                                        "history-close-btn",
+                                    )),
                             ),
                     )
                     // Tabs + Search bar.
@@ -3881,48 +4041,56 @@ impl WellsAppView {
                                         HistoryTab::Sessions => drawer.sessions.len(),
                                         HistoryTab::Teams => drawer.teams.len(),
                                     };
-                                    div()
-                                        .id(ElementId::Name(SharedString::from(format!(
-                                            "hist-tab-{}",
-                                            tab.label()
-                                        ))))
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(if selected {
-                                            rgb(COLOR_ACCENT_SKY)
-                                        } else {
-                                            rgb(COLOR_BORDER)
-                                        })
-                                        .bg(if selected {
-                                            rgb(COLOR_BG_CARD_ACTIVE)
-                                        } else {
-                                            rgb(COLOR_BG_INPUT)
-                                        })
-                                        .text_xs()
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if selected {
-                                            rgb(COLOR_ACCENT_SKY)
-                                        } else {
-                                            rgb(COLOR_TEXT_SECONDARY)
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |view, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            view.state.history.tab = tab;
-                                            cx.notify();
-                                        }))
-                                        .child(format!("{} ({count})", tab.label()))
+                                    let tab_selector = format!("hist-tab-{}", tab.label());
+                                    with_hit_target(
+                                        div()
+                                            .id(ElementId::Name(SharedString::from(
+                                                tab_selector.clone(),
+                                            )))
+                                            .debug_selector({
+                                                let tab_selector = tab_selector.clone();
+                                                move || tab_selector.clone()
+                                            })
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if selected {
+                                                rgb(COLOR_ACCENT_SKY)
+                                            } else {
+                                                rgb(COLOR_BORDER)
+                                            })
+                                            .bg(if selected {
+                                                rgb(COLOR_BG_CARD_ACTIVE)
+                                            } else {
+                                                rgb(COLOR_BG_INPUT)
+                                            })
+                                            .text_xs()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected {
+                                                rgb(COLOR_ACCENT_SKY)
+                                            } else {
+                                                rgb(COLOR_TEXT_SECONDARY)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |view, _, _window, cx| {
+                                                cx.stop_propagation();
+                                                view.state.history.tab = tab;
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{} ({count})", tab.label())),
+                                        tab_selector,
+                                    )
                                 }),
                             ))
-                            .child(
+                            .child(with_hit_target(
                                 self.apply_mono_font(div())
                                     .id("history-search-input")
+                                    .debug_selector(|| "history-search-input".to_owned())
                                     .h(px(32.0))
                                     .px_3()
                                     .rounded_md()
@@ -3935,6 +4103,9 @@ impl WellsAppView {
                                     })
                                     .flex()
                                     .items_center()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_xs()
                                     .text_color(if drawer.query.is_empty() {
                                         rgb(COLOR_TEXT_MUTED)
@@ -3948,7 +4119,8 @@ impl WellsAppView {
                                         cx.notify();
                                     }))
                                     .child(query_display),
-                            ),
+                                "history-search-input",
+                            )),
                     )
                     // Results list.
                     .child(
@@ -3997,7 +4169,8 @@ impl WellsAppView {
                                 .child(banner),
                         )
                     }),
-            )
+                "history-drawer-panel",
+            ))
     }
 
     fn render_quick_reply_bar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -4026,9 +4199,10 @@ impl WellsAppView {
             .bg(rgb(COLOR_BG_ELEVATED))
             .border_t_1()
             .border_color(rgb(COLOR_BORDER))
-            .child(
+            .child(with_hit_target(
                 self.apply_mono_font(div())
                     .id("quick-reply-input")
+                    .debug_selector(|| "quick-reply-input".to_owned())
                     .flex_1()
                     .min_w(px(0.0))
                     .h(px(28.0))
@@ -4043,6 +4217,9 @@ impl WellsAppView {
                     })
                     .flex()
                     .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_xs()
                     .text_color(if has_text {
                         rgb(COLOR_TEXT_PRIMARY)
@@ -4057,10 +4234,13 @@ impl WellsAppView {
                         cx.notify();
                     }))
                     .child(display),
-            )
-            .child(
+                "quick-reply-input",
+            ))
+            .child(with_hit_target(
                 div()
                     .id("quick-reply-send-btn")
+                    .debug_selector(|| "quick-reply-send-btn".to_owned())
+                    .flex_none()
                     .px_3()
                     .py_1()
                     .rounded_md()
@@ -4089,7 +4269,8 @@ impl WellsAppView {
                         cx.notify();
                     }))
                     .child("Send"),
-            )
+                "quick-reply-send-btn",
+            ))
             .when_some(self.state.status_banner.clone(), |bar, banner| {
                 bar.child(
                     div()
@@ -4115,6 +4296,7 @@ impl Render for WellsAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_pane_runtimes();
         self.split_bounds.borrow_mut().clear();
+        clear_hit_targets();
 
         let compact = self.state.layout.compact_mode || window.bounds().size.width.as_f32() < 720.0;
         let settings_modal = self.settings_open.then(|| self.render_settings(cx));

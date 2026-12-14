@@ -45,17 +45,14 @@ struct AgentSection {
 
 impl WellsAppView {
     pub(super) fn toggle_agents_panel(&mut self) {
-        self.agents_panel.open = !self.agents_panel.open;
-        if self.agents_panel.open {
+        let opening = !self.agents_panel.open;
+        if opening {
+            self.close_overlays();
+            self.agents_panel.open = true;
             self.agents_panel.filter = AgentsFilter::All;
             self.agents_panel.selected = 0;
-            self.state.history.close();
-            self.state.clear_text_focus();
-            self.palette.open = false;
-            self.skill_open = false;
-            self.launcher.open = false;
-            self.state.banner_reply_focused = false;
-            self.state.quick_reply_focused = false;
+        } else {
+            self.agents_panel.open = false;
         }
     }
 
@@ -120,47 +117,51 @@ impl WellsAppView {
 
     pub(super) fn render_agents_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let count = self.state.needs_you_queue().len();
-        div()
-            .id("workspace-agents-open")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if count > 0 {
-                COLOR_ACCENT_AMBER
-            } else {
-                COLOR_TEXT_SECONDARY
-            }))
-            .cursor_pointer()
-            .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
-            .on_click(cx.listener(|view, _, window, cx| {
-                view.focus_handle.focus(window, cx);
-                view.toggle_agents_panel();
-                cx.notify();
-            }))
-            .child("Agents")
-            .child(
-                div()
-                    .px_1()
-                    .rounded_full()
-                    .bg(if count > 0 {
-                        rgba(0xF59E0B2A)
-                    } else {
-                        rgb(COLOR_BG_INPUT)
-                    })
-                    .text_xs()
-                    .text_color(rgb(if count > 0 {
-                        COLOR_ACCENT_AMBER
-                    } else {
-                        COLOR_TEXT_MUTED
-                    }))
-                    .child(count.to_string()),
-            )
+        super::with_hit_target(
+            div()
+                .id("workspace-agents-open")
+                .debug_selector(|| "workspace-agents-open".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if count > 0 {
+                    COLOR_ACCENT_AMBER
+                } else {
+                    COLOR_TEXT_SECONDARY
+                }))
+                .cursor_pointer()
+                .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.focus_handle.focus(window, cx);
+                    view.toggle_agents_panel();
+                    cx.notify();
+                }))
+                .child("Agents")
+                .child(
+                    div()
+                        .px_1()
+                        .rounded_full()
+                        .bg(if count > 0 {
+                            rgba(0xF59E0B2A)
+                        } else {
+                            rgb(COLOR_BG_INPUT)
+                        })
+                        .text_xs()
+                        .text_color(rgb(if count > 0 {
+                            COLOR_ACCENT_AMBER
+                        } else {
+                            COLOR_TEXT_MUTED
+                        }))
+                        .child(count.to_string()),
+                ),
+            "workspace-agents-open",
+        )
     }
 
     pub(super) fn render_agents_panel(
@@ -190,9 +191,10 @@ impl WellsAppView {
         workspace_overlay("agents-panel-overlay")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
-            .child(
+            .child(super::with_hit_target(
                 div()
                     .id("agents-panel-dialog")
+                    .debug_selector(|| "agents-panel-dialog".to_owned())
                     .w(px(650.0))
                     .max_w_full()
                     .max_h_full()
@@ -261,9 +263,10 @@ impl WellsAppView {
                                         cx,
                                     )),
                             )
-                            .child(
+                            .child(super::with_hit_target(
                                 div()
                                     .id("agents-panel-close")
+                                    .debug_selector(|| "agents-panel-close".to_owned())
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
@@ -271,12 +274,14 @@ impl WellsAppView {
                                     .text_color(rgb(COLOR_TEXT_SECONDARY))
                                     .cursor_pointer()
                                     .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         view.agents_panel.open = false;
+                                        view.focus_handle.focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child("Close  Esc"),
-                            ),
+                                "agents-panel-close",
+                            )),
                     )
                     .child(
                         div()
@@ -303,7 +308,8 @@ impl WellsAppView {
                             })
                             .children(rendered_sections),
                     ),
-            )
+                "agents-panel-dialog",
+            ))
     }
 
     fn filter_button(
@@ -314,35 +320,39 @@ impl WellsAppView {
         filter: AgentsFilter,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        div()
-            .id(id)
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(if selected {
-                COLOR_ACCENT_SKY
-            } else {
-                COLOR_BORDER
-            }))
-            .bg(if selected {
-                rgb(COLOR_BG_CARD_ACTIVE)
-            } else {
-                rgb(COLOR_BG_INPUT)
-            })
-            .text_xs()
-            .text_color(rgb(if selected {
-                COLOR_TEXT_PRIMARY
-            } else {
-                COLOR_TEXT_SECONDARY
-            }))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.agents_panel.filter = filter;
-                view.agents_panel.selected = 0;
-                cx.notify();
-            }))
-            .child(label.into())
+        super::with_hit_target(
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if selected {
+                    COLOR_ACCENT_SKY
+                } else {
+                    COLOR_BORDER
+                }))
+                .bg(if selected {
+                    rgb(COLOR_BG_CARD_ACTIVE)
+                } else {
+                    rgb(COLOR_BG_INPUT)
+                })
+                .text_xs()
+                .text_color(rgb(if selected {
+                    COLOR_TEXT_PRIMARY
+                } else {
+                    COLOR_TEXT_SECONDARY
+                }))
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.agents_panel.filter = filter;
+                    view.agents_panel.selected = 0;
+                    cx.notify();
+                }))
+                .child(label.into()),
+            id,
+        )
     }
 
     fn render_section(
@@ -370,91 +380,98 @@ impl WellsAppView {
             )
             .children(section.entries.iter().enumerate().map(|(index, entry)| {
                 let destination = entry.destination.clone();
-                div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "agents-entry-{}",
-                        entry.key
-                    ))))
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(COLOR_BORDER_SUBTLE))
-                    .when(offset + index == selected_index, |row| {
-                        row.bg(rgb(COLOR_BG_CARD_ACTIVE))
-                    })
-                    .cursor_pointer()
-                    .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.select_destination(&destination);
-                        view.agents_panel.open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .mt(px(5.0))
-                            .rounded_full()
-                            .bg(rgb(entry.color)),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w(px(0.0))
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(COLOR_TEXT_PRIMARY))
-                                            .child(entry.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_xs()
-                                            .text_color(rgb(entry.color))
-                                            .child(entry.state.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                    .child(entry.detail.clone()),
-                            )
-                            .when_some(entry.reason.clone(), |body, reason| {
-                                body.child(
+                let entry_selector = format!("agents-entry-{}", entry.key);
+                super::with_hit_target(
+                    div()
+                        .id(ElementId::Name(SharedString::from(entry_selector.clone())))
+                        .debug_selector({
+                            let entry_selector = entry_selector.clone();
+                            move || entry_selector.clone()
+                        })
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(COLOR_BORDER_SUBTLE))
+                        .when(offset + index == selected_index, |row| {
+                            row.bg(rgb(COLOR_BG_CARD_ACTIVE))
+                        })
+                        .cursor_pointer()
+                        .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.focus_handle.focus(window, cx);
+                            view.select_destination(&destination);
+                            view.agents_panel.open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size(px(8.0))
+                                .mt(px(5.0))
+                                .rounded_full()
+                                .bg(rgb(entry.color)),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                                .child(entry.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(rgb(entry.color))
+                                                .child(entry.state.clone()),
+                                        ),
+                                )
+                                .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(COLOR_ACCENT_AMBER))
-                                        .child(reason),
+                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .child(entry.detail.clone()),
                                 )
-                            })
-                            .when_some(entry.wait_since_ms, |body, since| {
-                                body.child(div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
-                                    format!(
-                                        "Waiting {}",
-                                        format_wait_duration(since, now_epoch_ms())
-                                    ),
-                                ))
-                            }),
-                    )
+                                .when_some(entry.reason.clone(), |body, reason| {
+                                    body.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(COLOR_ACCENT_AMBER))
+                                            .child(reason),
+                                    )
+                                })
+                                .when_some(entry.wait_since_ms, |body, since| {
+                                    body.child(
+                                        div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
+                                            format!(
+                                                "Waiting {}",
+                                                format_wait_duration(since, now_epoch_ms())
+                                            ),
+                                        ),
+                                    )
+                                }),
+                        ),
+                    entry_selector,
+                )
             }))
     }
 }

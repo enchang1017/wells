@@ -1,7 +1,7 @@
 # F62 — Full-Surface GUI Interactive Click, Shortcut & Native Metal Smoke Regression
 
 - **Phase**: Phase 6 (Workspace Stabilization & Regression)
-- **Status**: `todo`
+- **Status**: `done`
 - **Dependencies**: F26, F60, F61
 - **Crates**: `crates/wells-app`
 - **ADR**: [ADR-0016](../docs/adr/ADR-0016-e2e-gui-click-shortcut-regression.md)
@@ -33,6 +33,6 @@ Build a comprehensive, automated GUI regression suite that exercises every prima
   - Run `./scripts/gui-visual.sh e2e` on macOS, confirm all steps pass with exit code 0, zero leaks, and visually inspect the captured Metal PNG screenshots.
 
 ## Definition of Done
-- [ ] Tier 1 full-surface button-click & shortcut GPUI regression suite passes in `cargo test -p wells-app --lib` and `./scripts/verify.sh`.
-- [ ] Tier 2 `./scripts/gui-visual.sh e2e` launches a real isolated macOS Metal window, clicks through every core surface & shortcut, verifies non-blank rendered frames, and exits cleanly with zero leaks.
-- [ ] `docs/gui-testing.md` and `scripts/gui-visual.sh` updated and verified.
+- [x] Tier 1 full-surface button-click & shortcut GPUI regression suite passes in `cargo test -p wells-app --lib` and `./scripts/verify.sh`.
+- [x] Tier 2 `./scripts/gui-visual.sh e2e` launches a real isolated macOS Metal window, clicks through every core surface & shortcut, verifies non-blank rendered frames, and exits cleanly with zero leaks.
+- [x] `docs/gui-testing.md` and `scripts/gui-visual.sh` updated and verified.
