@@ -347,7 +347,7 @@ impl WellsAppView {
         .detach();
     }
 
-    fn launcher_edit(&mut self, text: Option<&str>) {
+    pub(super) fn launcher_edit(&mut self, text: Option<&str>) {
         if self.launcher.adopt_session_id.is_some()
             && (self.launcher.field != LauncherField::Team
                 || self.launcher.destination != Destination::NewTeam)

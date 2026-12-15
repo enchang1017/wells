@@ -26,9 +26,16 @@ pub use state::{
     format_wait_duration, parse_hex_rgb, resolve_agent_visual,
 };
 pub use terminal::{
-    RenderedLine, SELECTION_BG_RGB, SelectionMode, StyledRun, TermCellPos, TermSelection,
-    TerminalColor, TerminalGrid, apply_selection_to_line, char_width_for_col, encode_keystroke,
-    encode_mouse_wheel, encode_paste_for_mode, extract_selected_text, line_plain_text,
-    pixel_to_cell, select_terminal_fonts,
+    CellSegment, DetectedLink, ImeCompositionState, LinkKind, MAX_TERMINAL_FONT_PX,
+    MIN_TERMINAL_FONT_PX, RenderedLine, SEARCH_CURRENT_BG_RGB, SEARCH_CURRENT_FG_RGB,
+    SEARCH_MATCH_BG_RGB, SELECTION_BG_RGB, SearchMatch, SelectionMode, StyledRun, TERMINAL_FONT_PX,
+    TERMINAL_FONT_ZOOM_STEP_PX, TermCellPos, TermSelection, TerminalColor, TerminalGrid,
+    TerminalSearchState, apply_search_highlights, apply_selection_to_line, char_display_width,
+    char_width_for_col, clamp_terminal_font_size, compute_scroll_offset_for_line,
+    compute_scrollbar_thumb, detect_links_in_line, encode_keystroke, encode_keystroke_with_shift,
+    encode_mouse_wheel, encode_paste_for_mode, extract_selected_text, fit_terminal_cells,
+    fit_terminal_cells_with_metrics, is_box_drawing_char, line_needs_cell_grid_alignment,
+    line_plain_text, link_at_column, pixel_to_cell, resolve_link_target,
+    segment_line_for_cell_grid, select_terminal_fonts, terminal_metrics_for_font_size,
 };
 pub use ui::WellsAppView;

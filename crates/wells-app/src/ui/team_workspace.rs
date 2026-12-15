@@ -84,6 +84,11 @@ enum PaletteAction {
     PreviousTab,
     NextAgent,
     PreviousAgent,
+    FindInTerminal,
+    ClearTerminal,
+    ZoomIn,
+    ZoomOut,
+    ResetFontSize,
     Refresh,
 }
 
@@ -120,7 +125,7 @@ impl Palette {
         self.scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
-    fn insert(&mut self, text: &str) {
+    pub(super) fn insert(&mut self, text: &str) {
         if std::mem::take(&mut self.select_all) {
             self.query.clear();
         }
@@ -385,6 +390,15 @@ impl WellsAppView {
                     PaletteAction::PreviousTab => self.cycle_workspace_tab(-1),
                     PaletteAction::NextAgent => self.cycle_agent_focus(1),
                     PaletteAction::PreviousAgent => self.cycle_agent_focus(-1),
+                    PaletteAction::FindInTerminal => self.open_terminal_search(),
+                    PaletteAction::ClearTerminal => self.clear_focused_terminal(),
+                    PaletteAction::ZoomIn => self
+                        .zoom_terminal_font_by(crate::terminal::TERMINAL_FONT_ZOOM_STEP_PX, window),
+                    PaletteAction::ZoomOut => self.zoom_terminal_font_by(
+                        -crate::terminal::TERMINAL_FONT_ZOOM_STEP_PX,
+                        window,
+                    ),
+                    PaletteAction::ResetFontSize => self.reset_terminal_font_size(window),
                     PaletteAction::Refresh => {
                         self.backend.send(crate::backend::BackendCommand::Refresh);
                         self.backend
@@ -2104,6 +2118,36 @@ fn palette_actions_with_context(
             "Previous Agent",
             "Focus the previous session",
             "⌘[",
+        ),
+        (
+            PaletteAction::FindInTerminal,
+            "Find in Terminal",
+            "Search scrollback and output in focused pane",
+            "⌘⇧F",
+        ),
+        (
+            PaletteAction::ClearTerminal,
+            "Clear Terminal",
+            "Clear screen and scrollback in focused pane",
+            "⌘K",
+        ),
+        (
+            PaletteAction::ZoomIn,
+            "Zoom In",
+            "Increase terminal font size",
+            "⌘+",
+        ),
+        (
+            PaletteAction::ZoomOut,
+            "Zoom Out",
+            "Decrease terminal font size",
+            "⌘-",
+        ),
+        (
+            PaletteAction::ResetFontSize,
+            "Reset Font Size",
+            "Reset terminal font size to default",
+            "⌘0",
         ),
         (
             PaletteAction::Refresh,
