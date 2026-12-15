@@ -14,7 +14,7 @@ use super::{
     COLOR_BORDER, COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
     WellsAppView, brand, format_wait_duration, now_epoch_ms, titlebar_drag_container,
 };
-use crate::layout::SpaceId;
+use crate::layout::{NavDirection, SpaceId};
 
 const SIDEBAR_WIDTH: f32 = 252.0;
 const CARD_WIDTH: f32 = 226.0;
@@ -57,6 +57,24 @@ enum PaletteAction {
     NewClaudeTab,
     SplitRight,
     SplitDown,
+    ToggleZoomPane,
+    EqualizeSplits,
+    GrowSplit,
+    ShrinkSplit,
+    SwapPaneLeft,
+    SwapPaneRight,
+    SwapPaneUp,
+    SwapPaneDown,
+    RenameTab,
+    TogglePinTab,
+    MoveTabLeft,
+    MoveTabRight,
+    ParkTab,
+    RestoreParkedTab,
+    MoveTabToSpace(SpaceId),
+    ClosePane,
+    CloseTab,
+    KillPane,
     ToggleInspector,
     ToggleHistory,
     ToggleAgents,
@@ -74,6 +92,7 @@ enum PaletteTarget {
     Space(SpaceId),
     Destination(Destination),
     WorkspaceTab(u64),
+    ParkedTab(usize),
     History,
     Action(PaletteAction),
 }
@@ -189,6 +208,16 @@ impl WellsAppView {
         self.palette.mode = PaletteMode::Actions;
     }
 
+    pub(super) fn open_parked_tabs_palette(&mut self) {
+        self.close_overlays();
+        self.palette = Palette {
+            open: true,
+            query: "parked".to_owned(),
+            mode: PaletteMode::Navigate,
+            ..Palette::default()
+        };
+    }
+
     pub(super) fn record_recent_destination(&mut self, destination: Destination) {
         self.recent_destinations.retain(|item| item != &destination);
         self.recent_destinations.insert(0, destination);
@@ -204,7 +233,12 @@ impl WellsAppView {
         }
     }
 
-    pub(super) fn handle_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub(super) fn handle_palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         if key.eq_ignore_ascii_case("p")
@@ -232,7 +266,7 @@ impl WellsAppView {
                 if let Some(result) =
                     results.get(self.palette.selected.min(results.len().saturating_sub(1)))
                 {
-                    self.execute_palette_target(&result.target);
+                    self.execute_palette_target(&result.target, window);
                 }
             }
             ("up" | "down" | "tab", false) => {
@@ -274,7 +308,7 @@ impl WellsAppView {
         cx.notify();
     }
 
-    fn execute_palette_target(&mut self, target: &PaletteTarget) {
+    fn execute_palette_target(&mut self, target: &PaletteTarget, window: &mut Window) {
         match target {
             PaletteTarget::Space(space_id) => {
                 self.palette.open = false;
@@ -289,6 +323,10 @@ impl WellsAppView {
                     self.select_workspace_tab(tab_idx);
                     self.palette.open = false;
                 }
+            }
+            PaletteTarget::ParkedTab(index) => {
+                self.palette.open = false;
+                self.restore_parked_tab_at(*index);
             }
             PaletteTarget::History => {
                 self.palette.open = false;
@@ -311,6 +349,28 @@ impl WellsAppView {
                         self.show_terminal();
                         self.split_focused_pane(crate::layout::SplitAxis::Vertical);
                     }
+                    PaletteAction::ToggleZoomPane => self.toggle_zoom_focused_pane(),
+                    PaletteAction::EqualizeSplits => self.equalize_active_splits(),
+                    PaletteAction::GrowSplit => self.adjust_focused_split_ratio(true),
+                    PaletteAction::ShrinkSplit => self.adjust_focused_split_ratio(false),
+                    PaletteAction::SwapPaneLeft => self.swap_focused_pane(NavDirection::Left),
+                    PaletteAction::SwapPaneRight => self.swap_focused_pane(NavDirection::Right),
+                    PaletteAction::SwapPaneUp => self.swap_focused_pane(NavDirection::Up),
+                    PaletteAction::SwapPaneDown => self.swap_focused_pane(NavDirection::Down),
+                    PaletteAction::RenameTab => self.open_rename_active_tab_modal(),
+                    PaletteAction::TogglePinTab => self.toggle_pin_active_tab(),
+                    PaletteAction::MoveTabLeft => self.move_active_tab(-1),
+                    PaletteAction::MoveTabRight => self.move_active_tab(1),
+                    PaletteAction::ParkTab => self.park_active_tab(),
+                    PaletteAction::RestoreParkedTab => self.restore_latest_parked_tab(),
+                    PaletteAction::MoveTabToSpace(space_id) => {
+                        self.move_active_tab_to_space(space_id)
+                    }
+                    PaletteAction::ClosePane => self.close_focused_pane(window),
+                    PaletteAction::CloseTab => {
+                        self.close_tab_by_index(self.state.layout.active_tab_index(), window)
+                    }
+                    PaletteAction::KillPane => self.kill_focused_pane(window),
                     PaletteAction::ToggleInspector => self.toggle_inspector(),
                     PaletteAction::ToggleHistory => self.toggle_history_drawer(),
                     PaletteAction::ToggleAgents => self.toggle_agents_panel(),
@@ -338,9 +398,43 @@ impl WellsAppView {
         }
     }
 
+    fn palette_action_results(&self, query: &str) -> Vec<PaletteResult> {
+        let zoomed = self.state.layout.is_active_tab_zoomed();
+        let pinned = self.state.layout.active_tab().pinned;
+        let parked_count = self.state.layout.parked_tabs.len();
+        let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+
+        let mut results = palette_actions_with_context(query, zoomed, pinned, parked_count);
+
+        if self.state.layout.spaces.len() > 1 {
+            let active_space_id = self.state.layout.active_space_id();
+            for space in &self.state.layout.spaces {
+                if &space.id == active_space_id {
+                    continue;
+                }
+                let title = format!("Move Tab to Space · {}", space.name);
+                let detail = format!(
+                    "Move active tab into space {} (keep sessions alive)",
+                    space.name
+                );
+                if query_matches(&terms, &title, &detail) {
+                    results.push(PaletteResult {
+                        title,
+                        detail,
+                        badge: "Action",
+                        target: PaletteTarget::Action(PaletteAction::MoveTabToSpace(
+                            space.id.clone(),
+                        )),
+                    });
+                }
+            }
+        }
+        results
+    }
+
     fn palette_results(&self, teams: &[Team<'_>]) -> Vec<PaletteResult> {
         if self.palette.mode == PaletteMode::Actions {
-            return palette_actions(&self.palette.query);
+            return self.palette_action_results(&self.palette.query);
         }
         let query = self.palette.query.trim();
         let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
@@ -479,6 +573,49 @@ impl WellsAppView {
                         },
                     );
                 }
+            }
+        }
+        for (index, parked) in self.state.layout.parked_tabs.iter().enumerate() {
+            let label = parked
+                .tab
+                .title
+                .clone()
+                .or_else(|| {
+                    parked
+                        .tab
+                        .active_session_id()
+                        .and_then(|id| self.state.session_by_id(id))
+                        .and_then(|session| session.name.clone())
+                })
+                .unwrap_or_else(|| format!("Parked Tab {}", index + 1));
+            let space_name = self
+                .state
+                .layout
+                .spaces
+                .iter()
+                .find(|s| s.id == parked.source_space_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or(parked.source_space_id.as_str());
+            let detail = format!(
+                "Parked tab · from {space_name} · {} pane{} · Restore",
+                parked.tab.pane_count(),
+                if parked.tab.pane_count() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            );
+            if query_matches(&terms, &label, &detail) {
+                insert_unique_result(
+                    &mut results,
+                    &mut seen,
+                    PaletteResult {
+                        title: label,
+                        detail,
+                        badge: "Parked",
+                        target: PaletteTarget::ParkedTab(index),
+                    },
+                );
             }
         }
         if lower_query.contains("history") {
@@ -1081,7 +1218,7 @@ impl WellsAppView {
                             .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
-                                view.execute_palette_target(&target);
+                                view.execute_palette_target(&target, window);
                                 cx.notify();
                             }))
                             .child(
@@ -1748,7 +1885,33 @@ pub(super) fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String
     format!("{base} · {folder} · {ordinal}")
 }
 
+#[cfg(test)]
 fn palette_actions(query: &str) -> Vec<PaletteResult> {
+    palette_actions_with_context(query, false, false, 0)
+}
+
+fn palette_actions_with_context(
+    query: &str,
+    zoomed: bool,
+    pinned: bool,
+    parked_count: usize,
+) -> Vec<PaletteResult> {
+    let zoom_title = if zoomed { "Unzoom Pane" } else { "Zoom Pane" };
+    let zoom_detail = if zoomed {
+        "Restore split pane layout from zoomed view"
+    } else {
+        "Temporarily zoom focused split pane to full viewport"
+    };
+    let pin_detail = if pinned {
+        "Unpin active tab so it can be moved or closed"
+    } else {
+        "Pin active tab to front and protect from accidental close"
+    };
+    let restore_parked_detail = if parked_count > 0 {
+        "Restore most recently parked tab into active space"
+    } else {
+        "Restore a parked tab into active space"
+    };
     let actions = [
         (
             PaletteAction::NewSpace,
@@ -1785,6 +1948,108 @@ fn palette_actions(query: &str) -> Vec<PaletteResult> {
             "Split Down",
             "Open a terminal below the current pane",
             "⌘⇧D",
+        ),
+        (
+            PaletteAction::ToggleZoomPane,
+            zoom_title,
+            zoom_detail,
+            "⌘⇧↩",
+        ),
+        (
+            PaletteAction::EqualizeSplits,
+            "Equalize Splits",
+            "Reset all split ratios in active tab to 50/50",
+            "⌘⌥=",
+        ),
+        (
+            PaletteAction::GrowSplit,
+            "Grow Focused Split",
+            "Increase focused split pane ratio",
+            "⌘⌥]",
+        ),
+        (
+            PaletteAction::ShrinkSplit,
+            "Shrink Focused Split",
+            "Decrease focused split pane ratio",
+            "⌘⌥[",
+        ),
+        (
+            PaletteAction::SwapPaneLeft,
+            "Swap Pane Left",
+            "Swap focused pane with neighbor to the left",
+            "⌃⌥←",
+        ),
+        (
+            PaletteAction::SwapPaneRight,
+            "Swap Pane Right",
+            "Swap focused pane with neighbor to the right",
+            "⌃⌥→",
+        ),
+        (
+            PaletteAction::SwapPaneUp,
+            "Swap Pane Up",
+            "Swap focused pane with neighbor above",
+            "⌃⌥↑",
+        ),
+        (
+            PaletteAction::SwapPaneDown,
+            "Swap Pane Down",
+            "Swap focused pane with neighbor below",
+            "⌃⌥↓",
+        ),
+        (
+            PaletteAction::RenameTab,
+            "Rename Tab",
+            "Set or clear custom title for active tab",
+            "Tab",
+        ),
+        (
+            PaletteAction::TogglePinTab,
+            "Toggle Pin Tab",
+            pin_detail,
+            "Tab",
+        ),
+        (
+            PaletteAction::MoveTabLeft,
+            "Move Tab Left",
+            "Reorder active tab one slot to the left",
+            "Tab",
+        ),
+        (
+            PaletteAction::MoveTabRight,
+            "Move Tab Right",
+            "Reorder active tab one slot to the right",
+            "Tab",
+        ),
+        (
+            PaletteAction::ParkTab,
+            "Park Tab",
+            "Stash active tab out of tab bar (keep sessions running)",
+            "Tab",
+        ),
+        (
+            PaletteAction::RestoreParkedTab,
+            "Restore Parked Tab",
+            restore_parked_detail,
+            "Tab",
+        ),
+        (
+            PaletteAction::ClosePane,
+            "Close Pane (Detach)",
+            "Detach focused pane while keeping daemon session running",
+            "⌘W",
+        ),
+        (
+            PaletteAction::CloseTab,
+            "Close Tab (Detach)",
+            "Detach active tab while keeping daemon sessions running",
+            "⌘⇧W",
+        ),
+        (
+            PaletteAction::KillPane,
+            "Kill Pane Session (Terminate)",
+            "Terminate PTY process and close focused pane",
+            "⌘⌥W",
         ),
         (
             PaletteAction::ToggleInspector,
@@ -2209,9 +2474,9 @@ mod tests {
     #[test]
     fn action_search_is_filtered_by_verb_and_shortcut() {
         let split = palette_actions("split");
-        assert_eq!(split.len(), 2);
-        assert_eq!(split[0].title, "Split Right");
-        assert_eq!(split[1].title, "Split Down");
+        assert!(split.iter().any(|action| action.title == "Split Right"));
+        assert!(split.iter().any(|action| action.title == "Split Down"));
+        assert!(split.iter().any(|action| action.title == "Equalize Splits"));
         let history = palette_actions("⌘Y");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].title, "Open History");
@@ -2221,14 +2486,36 @@ mod tests {
             "Jump to Oldest Needs You",
             "New Tab",
             "New Claude Tab",
+            "Zoom Pane",
+            "Equalize Splits",
+            "Swap Pane Left",
+            "Swap Pane Right",
+            "Swap Pane Up",
+            "Swap Pane Down",
+            "Rename Tab",
+            "Toggle Pin Tab",
+            "Park Tab",
+            "Restore Parked Tab",
+            "Close Pane (Detach)",
+            "Close Tab (Detach)",
+            "Kill Pane Session (Terminate)",
             "Toggle Sidebar",
             "Next Tab",
             "Previous Tab",
             "Next Agent",
             "Previous Agent",
         ] {
-            assert!(all.iter().any(|action| action.title == expected));
+            assert!(
+                all.iter().any(|action| action.title == expected),
+                "missing expected action `{expected}`"
+            );
         }
+        let zoomed_actions = palette_actions_with_context("zoom", true, false, 0);
+        assert!(
+            zoomed_actions
+                .iter()
+                .any(|action| action.title == "Unzoom Pane")
+        );
     }
 
     #[test]

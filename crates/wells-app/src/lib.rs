@@ -16,8 +16,8 @@ pub use backend::{
 };
 pub use layout::{
     ClosePaneOutcome, CloseSpaceOutcome, DEFAULT_SPLIT_RATIO, LayoutConfig, MAX_SPLIT_RATIO,
-    MIN_SPLIT_RATIO, NavDirection, PaneId, SessionFilter, SpaceId, SplitAxis, SplitNode,
-    WorkspaceLayout, WorkspaceSpace, WorkspaceTab,
+    MIN_SPLIT_RATIO, MoveTabOutcome, NavDirection, PaneId, ParkTabOutcome, ParkedTab,
+    SessionFilter, SpaceId, SplitAxis, SplitNode, WorkspaceLayout, WorkspaceSpace, WorkspaceTab,
 };
 pub use state::{
     AgentVisual, AppState, AttentionCounts, GitSummary, HistoryDrawerState, HistoryTab,

@@ -144,6 +144,45 @@ pub enum ClosePaneOutcome {
     },
     /// Attempted to close the last pane of the last tab; caller should close the window.
     CloseWindow,
+    /// Attempted to close a pinned tab without unpinning or explicit force close.
+    PinnedTabProtected,
+}
+
+/// Result of parking (stashing) a workspace tab out of the active tab strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParkTabOutcome {
+    /// Stashed the tab into `parked_tabs` while keeping background daemon sessions alive.
+    Parked {
+        /// Identifier of the parked tab.
+        tab_id: u64,
+        /// Pane IDs from the parked tab that must be detached from `AppBackend`.
+        detached: Vec<PaneId>,
+        /// Newly focused pane ID in the surviving active tab.
+        new_focus: PaneId,
+    },
+    /// Cannot park the sole remaining tab of a Space (invariant: always `>= 1` tab per Space).
+    CannotParkLastTab,
+    /// No tab matched the requested tab ID.
+    NotFound,
+}
+
+/// Result of moving a workspace tab from one Space to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveTabOutcome {
+    /// Moved the tab to the target Space with its split tree and session bindings intact.
+    Moved {
+        /// Identifier of the moved tab.
+        tab_id: u64,
+        /// Newly created blank replacement pane in the source Space if the moved tab was
+        /// its sole remaining tab (preserving the `>= 1` tab per Space invariant).
+        replacement_pane: Option<PaneId>,
+        /// Focused pane ID after the move (inside the moved tab in the target Space).
+        new_focus: PaneId,
+    },
+    /// The tab already belongs to the requested target Space.
+    AlreadyInSpace,
+    /// Either the tab ID or the target Space ID was not found.
+    NotFound,
 }
 
 /// Result of deleting a [`WorkspaceSpace`].
@@ -173,10 +212,28 @@ pub struct WorkspaceTab {
     /// Optional explicit user title (falls back to focused session name or `Tab N`).
     #[serde(default)]
     pub title: Option<String>,
+    /// Whether this tab is pinned to the front of the tab strip and protected from accidental close.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Temporarily zoomed split pane filling the tab viewport while preserving the split tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_pane: Option<PaneId>,
     /// Root of this tab's recursive split tree.
     pub root: SplitNode,
     /// Currently focused leaf pane within this tab.
     pub focused_pane: PaneId,
+}
+
+/// A stashed workspace tab parked out of the active tab strip while keeping daemon sessions alive.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParkedTab {
+    /// The stashed workspace tab with its full split tree and session bindings preserved.
+    pub tab: WorkspaceTab,
+    /// The Space from which this tab was originally parked.
+    pub source_space_id: SpaceId,
+    /// UNIX epoch timestamp (ms) when this tab was parked.
+    #[serde(default)]
+    pub parked_at_ms: u64,
 }
 
 /// Top-level project workspace container orthogonal to Teams (ADR-0017).
@@ -267,6 +324,9 @@ pub struct WorkspaceLayout {
     /// Whether workspace controls use the compact presentation.
     #[serde(default)]
     pub compact_mode: bool,
+    /// Stashed workspace tabs parked out of the active strip while keeping daemon sessions alive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked_tabs: Vec<ParkedTab>,
     /// Fields this version does not interpret. They round-trip through `layout.json`.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -287,6 +347,8 @@ impl Default for WorkspaceLayout {
                 tabs: vec![WorkspaceTab {
                     id: 1,
                     title: None,
+                    pinned: false,
+                    zoomed_pane: None,
                     root: SplitNode::Leaf {
                         pane_id: initial_pane,
                         session_id: None,
@@ -306,6 +368,7 @@ impl Default for WorkspaceLayout {
             dismissed_sidebar_sessions: HashSet::new(),
             sidebar_visible: true,
             compact_mode: false,
+            parked_tabs: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -346,6 +409,8 @@ struct RawWorkspaceLayout {
     dismissed_sidebar_sessions: HashSet<String>,
     sidebar_visible: bool,
     compact_mode: bool,
+    #[serde(default)]
+    parked_tabs: Vec<ParkedTab>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -372,6 +437,7 @@ impl Default for RawWorkspaceLayout {
             dismissed_sidebar_sessions: HashSet::new(),
             sidebar_visible: true,
             compact_mode: false,
+            parked_tabs: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -433,6 +499,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             dismissed_sidebar_sessions: raw.dismissed_sidebar_sessions,
             sidebar_visible: raw.sidebar_visible,
             compact_mode: raw.compact_mode,
+            parked_tabs: raw.parked_tabs,
             extra: raw.extra,
         };
         layout.normalize();
@@ -519,6 +586,8 @@ fn migrate_legacy_layout(
     let tab = WorkspaceTab {
         id: 1,
         title: None,
+        pinned: false,
+        zoomed_pane: None,
         root,
         focused_pane,
     };
@@ -873,6 +942,175 @@ impl SplitNode {
             }
         }
     }
+
+    fn find_geometric_neighbor(&self, from: PaneId, dir: NavDirection) -> Option<PaneId> {
+        let mut rects = Vec::new();
+        self.collect_rects(0.0, 0.0, 1.0, 1.0, &mut rects);
+
+        let cur = rects.iter().copied().find(|rect| rect.pane_id == from)?;
+        const EPS: f32 = 1e-4;
+        let mut best: Option<(PaneId, bool, f32, f32, f32, f32)> = None;
+
+        for cand in rects {
+            if cand.pane_id == cur.pane_id {
+                continue;
+            }
+            let (valid, primary_dist, overlap, cross_dist) = match dir {
+                NavDirection::Right => {
+                    let valid = cand.x0 >= cur.x1 - EPS;
+                    let dist = (cand.x0 - cur.x1).max(0.0);
+                    let overlap = (cur.y1.min(cand.y1) - cur.y0.max(cand.y0)).max(0.0);
+                    let cross = (cand.center_y() - cur.center_y()).abs();
+                    (valid, dist, overlap, cross)
+                }
+                NavDirection::Left => {
+                    let valid = cand.x1 <= cur.x0 + EPS;
+                    let dist = (cur.x0 - cand.x1).max(0.0);
+                    let overlap = (cur.y1.min(cand.y1) - cur.y0.max(cand.y0)).max(0.0);
+                    let cross = (cand.center_y() - cur.center_y()).abs();
+                    (valid, dist, overlap, cross)
+                }
+                NavDirection::Down => {
+                    let valid = cand.y0 >= cur.y1 - EPS;
+                    let dist = (cand.y0 - cur.y1).max(0.0);
+                    let overlap = (cur.x1.min(cand.x1) - cur.x0.max(cand.x0)).max(0.0);
+                    let cross = (cand.center_x() - cur.center_x()).abs();
+                    (valid, dist, overlap, cross)
+                }
+                NavDirection::Up => {
+                    let valid = cand.y1 <= cur.y0 + EPS;
+                    let dist = (cur.y0 - cand.y1).max(0.0);
+                    let overlap = (cur.x1.min(cand.x1) - cur.x0.max(cand.x0)).max(0.0);
+                    let cross = (cand.center_x() - cur.center_x()).abs();
+                    (valid, dist, overlap, cross)
+                }
+            };
+            if !valid {
+                continue;
+            }
+
+            let has_overlap = overlap > EPS;
+            let candidate_key = (
+                cand.pane_id,
+                has_overlap,
+                primary_dist,
+                cross_dist,
+                cand.y0,
+                cand.x0,
+            );
+            let is_better = match best {
+                None => true,
+                Some((_, b_ov, b_prim, b_cross, b_y0, b_x0)) => {
+                    if has_overlap != b_ov {
+                        has_overlap
+                    } else if (primary_dist - b_prim).abs() > EPS {
+                        primary_dist < b_prim
+                    } else if (cross_dist - b_cross).abs() > EPS {
+                        cross_dist < b_cross
+                    } else if (cand.y0 - b_y0).abs() > EPS {
+                        cand.y0 < b_y0
+                    } else {
+                        cand.x0 < b_x0
+                    }
+                }
+            };
+            if is_better {
+                best = Some(candidate_key);
+            }
+        }
+
+        best.map(|(pane_id, ..)| pane_id)
+    }
+
+    fn swap_leaves_inner(
+        &mut self,
+        a: PaneId,
+        sess_a: &Option<String>,
+        b: PaneId,
+        sess_b: &Option<String>,
+    ) {
+        match self {
+            Self::Leaf {
+                pane_id,
+                session_id,
+            } => {
+                if *pane_id == a {
+                    *pane_id = b;
+                    *session_id = sess_b.clone();
+                } else if *pane_id == b {
+                    *pane_id = a;
+                    *session_id = sess_a.clone();
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.swap_leaves_inner(a, sess_a, b, sess_b);
+                second.swap_leaves_inner(a, sess_a, b, sess_b);
+            }
+        }
+    }
+
+    /// Swaps leaf `a` and leaf `b` (including their `PaneId` and `session_id`) in place.
+    pub fn swap_leaves(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !self.contains_pane(a) || !self.contains_pane(b) {
+            return false;
+        }
+        let sess_a = self.session_for_pane(a).map(str::to_owned);
+        let sess_b = self.session_for_pane(b).map(str::to_owned);
+        self.swap_leaves_inner(a, &sess_a, b, &sess_b);
+        true
+    }
+
+    /// Recursively resets every [`SplitNode::Split`] ratio in this subtree to `DEFAULT_SPLIT_RATIO`.
+    pub fn equalize_ratios(&mut self) -> bool {
+        match self {
+            Self::Leaf { .. } => false,
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                let mut changed = (*ratio - DEFAULT_SPLIT_RATIO).abs() > 1e-6;
+                *ratio = DEFAULT_SPLIT_RATIO;
+                changed |= first.equalize_ratios();
+                changed |= second.equalize_ratios();
+                changed
+            }
+        }
+    }
+
+    /// Adjusts the split ratio of the nearest parent [`SplitNode::Split`] containing `target`.
+    ///
+    /// Positive `delta` grows `target`'s side; negative `delta` shrinks it.
+    fn adjust_parent_split_ratio(&mut self, target: PaneId, delta: f32) -> Option<bool> {
+        match self {
+            Self::Leaf { .. } => None,
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if let Some(changed) = first.adjust_parent_split_ratio(target, delta) {
+                    return Some(changed);
+                }
+                if let Some(changed) = second.adjust_parent_split_ratio(target, delta) {
+                    return Some(changed);
+                }
+                let signed_delta = if first.contains_pane(target) {
+                    delta
+                } else if second.contains_pane(target) {
+                    -delta
+                } else {
+                    return None;
+                };
+                let next = clamp_ratio(*ratio + signed_delta);
+                let changed = (next - *ratio).abs() > 1e-6;
+                *ratio = next;
+                Some(changed)
+            }
+        }
+    }
 }
 
 impl WorkspaceTab {
@@ -889,6 +1127,15 @@ impl WorkspaceTab {
     /// Returns the session ID bound to this tab's focused pane, if any.
     pub fn active_session_id(&self) -> Option<&str> {
         self.root.session_for_pane(self.focused_pane)
+    }
+
+    /// Validates `zoomed_pane` against the current split tree, clearing it if invalid or single-pane.
+    fn validate_zoom(&mut self) {
+        if let Some(zoomed) = self.zoomed_pane
+            && (self.pane_count() <= 1 || !self.root.contains_pane(zoomed))
+        {
+            self.zoomed_pane = None;
+        }
     }
 }
 
@@ -990,7 +1237,25 @@ impl WorkspaceLayout {
     pub fn close_pane_dismissing_sidebar(&mut self, pane_id: PaneId) -> ClosePaneOutcome {
         let session_id = self.session_for_pane(pane_id).map(str::to_owned);
         let outcome = self.close_pane(pane_id);
-        self.dismiss_unreferenced_sessions(session_id);
+        if matches!(
+            outcome,
+            ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
+        ) {
+            self.dismiss_unreferenced_sessions(session_id);
+        }
+        outcome
+    }
+
+    /// Force-closes a pane (bypassing pinned-tab protection) and dismisses its unreferenced session.
+    pub fn force_close_pane_dismissing_sidebar(&mut self, pane_id: PaneId) -> ClosePaneOutcome {
+        let session_id = self.session_for_pane(pane_id).map(str::to_owned);
+        let outcome = self.close_pane_inner(pane_id, true);
+        if matches!(
+            outcome,
+            ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
+        ) {
+            self.dismiss_unreferenced_sessions(session_id);
+        }
         outcome
     }
 
@@ -998,7 +1263,25 @@ impl WorkspaceLayout {
     pub fn close_tab_dismissing_sidebar(&mut self, index: usize) -> ClosePaneOutcome {
         let session_ids = self.session_ids_in_tab(index);
         let outcome = self.close_tab(index);
-        self.dismiss_unreferenced_sessions(session_ids);
+        if matches!(
+            outcome,
+            ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
+        ) {
+            self.dismiss_unreferenced_sessions(session_ids);
+        }
+        outcome
+    }
+
+    /// Force-closes a tab (even if pinned) and dismisses its unreferenced sessions from the sidebar.
+    pub fn force_close_tab_dismissing_sidebar(&mut self, index: usize) -> ClosePaneOutcome {
+        let session_ids = self.session_ids_in_tab(index);
+        let outcome = self.force_close_tab(index);
+        if matches!(
+            outcome,
+            ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
+        ) {
+            self.dismiss_unreferenced_sessions(session_ids);
+        }
         outcome
     }
 
@@ -1027,6 +1310,8 @@ impl WorkspaceLayout {
                 tabs: vec![WorkspaceTab {
                     id: tab_id,
                     title: None,
+                    pinned: false,
+                    zoomed_pane: None,
                     root: SplitNode::Leaf {
                         pane_id,
                         session_id: None,
@@ -1044,7 +1329,8 @@ impl WorkspaceLayout {
         let mut max_tab_id = self.next_tab_id.max(1);
         let mut max_pane_id = self.next_pane_id.max(1);
 
-        // First scan max existing IDs across ALL spaces so newly allocated fallback IDs never collide.
+        // First scan max existing IDs across ALL spaces and parked tabs so newly allocated
+        // fallback IDs never collide.
         for space in &self.spaces {
             if let Some(num) = space
                 .id
@@ -1060,6 +1346,12 @@ impl WorkspaceLayout {
                 for pid in tab.root.pane_ids() {
                     max_pane_id = max_pane_id.max(pid.0.saturating_add(1));
                 }
+            }
+        }
+        for parked in &self.parked_tabs {
+            max_tab_id = max_tab_id.max(parked.tab.id.saturating_add(1));
+            for pid in parked.tab.root.pane_ids() {
+                max_pane_id = max_pane_id.max(pid.0.saturating_add(1));
             }
         }
         self.next_space_id = max_space_id;
@@ -1113,6 +1405,8 @@ impl WorkspaceLayout {
                 space.tabs.push(WorkspaceTab {
                     id: tab_id,
                     title: None,
+                    pinned: false,
+                    zoomed_pane: None,
                     root: SplitNode::Leaf {
                         pane_id,
                         session_id: None,
@@ -1137,11 +1431,54 @@ impl WorkspaceLayout {
                 if !tab.root.contains_pane(tab.focused_pane) {
                     tab.focused_pane = tab.root.first_pane();
                 }
+                tab.validate_zoom();
             }
 
             if space.active_tab >= space.tabs.len() {
                 space.active_tab = space.tabs.len() - 1;
             }
+            // Enforce pinned-before-unpinned ordering while keeping active_tab tracking the same tab.
+            let active_tab_id = space.tabs[space.active_tab].id;
+            let mut pinned_tabs = Vec::new();
+            let mut unpinned_tabs = Vec::new();
+            for tab in space.tabs.drain(..) {
+                if tab.pinned {
+                    pinned_tabs.push(tab);
+                } else {
+                    unpinned_tabs.push(tab);
+                }
+            }
+            space.tabs = pinned_tabs;
+            space.tabs.extend(unpinned_tabs);
+            if let Some(new_active) = space.tabs.iter().position(|t| t.id == active_tab_id) {
+                space.active_tab = new_active;
+            }
+        }
+
+        for parked in &mut self.parked_tabs {
+            let trimmed_source = parked.source_space_id.as_str().trim().to_owned();
+            if !trimmed_source.is_empty() {
+                parked.source_space_id = SpaceId::new(trimmed_source);
+            }
+            if parked.tab.id == 0 || !seen_tabs.insert(parked.tab.id) {
+                parked.tab.id = self.next_tab_id.max(1);
+                self.next_tab_id = parked.tab.id.saturating_add(1);
+                seen_tabs.insert(parked.tab.id);
+            }
+            parked.tab.title = parked
+                .tab
+                .title
+                .take()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty());
+            parked
+                .tab
+                .root
+                .normalize_ids(&mut seen_panes, &mut self.next_pane_id);
+            if !parked.tab.root.contains_pane(parked.tab.focused_pane) {
+                parked.tab.focused_pane = parked.tab.root.first_pane();
+            }
+            parked.tab.validate_zoom();
         }
 
         if self.active_space >= self.spaces.len() {
@@ -1179,6 +1516,7 @@ impl WorkspaceLayout {
             "dismissed_sidebar_sessions",
             "sidebar_visible",
             "compact_mode",
+            "parked_tabs",
         ] {
             self.extra.remove(key);
         }
@@ -1277,6 +1615,8 @@ impl WorkspaceLayout {
             tabs: vec![WorkspaceTab {
                 id: tab_id,
                 title: None,
+                pinned: false,
+                zoomed_pane: None,
                 root: SplitNode::Leaf {
                     pane_id,
                     session_id: None,
@@ -1485,6 +1825,9 @@ impl WorkspaceLayout {
         for (space_idx, space) in self.spaces.iter_mut().enumerate() {
             for (tab_idx, tab) in space.tabs.iter_mut().enumerate() {
                 if tab.root.contains_pane(pane_id) {
+                    if tab.zoomed_pane.is_some() && tab.zoomed_pane != Some(pane_id) {
+                        tab.zoomed_pane = None;
+                    }
                     tab.focused_pane = pane_id;
                     space.active_tab = tab_idx;
                     self.active_space = space_idx;
@@ -1499,6 +1842,7 @@ impl WorkspaceLayout {
     pub fn split_focused(&mut self, axis: SplitAxis) -> PaneId {
         let new_pane = self.alloc_pane_id();
         let tab = self.active_tab_mut();
+        tab.zoomed_pane = None;
         let target = tab.focused_pane;
         if tab.root.split_leaf(target, axis, new_pane) {
             tab.focused_pane = new_pane;
@@ -1514,9 +1858,14 @@ impl WorkspaceLayout {
 
     /// Closes `pane_id`:
     /// - If its tab has > 1 pane: removes the leaf, promotes its sibling, and returns `ClosedPane`.
+    /// - Else if its tab is pinned: returns `PinnedTabProtected` without closing.
     /// - Else if its Space has > 1 tab: removes that tab, clamps `active_tab`, and returns `ClosedTab`.
     /// - Else: returns `CloseWindow` without violating the `>= 1` tab per Space invariant.
     pub fn close_pane(&mut self, pane_id: PaneId) -> ClosePaneOutcome {
+        self.close_pane_inner(pane_id, false)
+    }
+
+    fn close_pane_inner(&mut self, pane_id: PaneId, force: bool) -> ClosePaneOutcome {
         let mut location = None;
         'outer: for (space_idx, space) in self.spaces.iter().enumerate() {
             for (tab_idx, tab) in space.tabs.iter().enumerate() {
@@ -1540,6 +1889,10 @@ impl WorkspaceLayout {
                     if tab.focused_pane == pane_id || !tab.root.contains_pane(tab.focused_pane) {
                         tab.focused_pane = new_focus;
                     }
+                    if tab.zoomed_pane == Some(pane_id) {
+                        tab.zoomed_pane = None;
+                    }
+                    tab.validate_zoom();
                     let focus_now = self.focused_pane_id();
                     ClosePaneOutcome::ClosedPane {
                         detached: vec![pane_id],
@@ -1554,7 +1907,7 @@ impl WorkspaceLayout {
                 }
             }
         } else {
-            self.close_tab_in_space(space_idx, tab_idx)
+            self.close_tab_in_space(space_idx, tab_idx, force)
         }
     }
 
@@ -1567,6 +1920,8 @@ impl WorkspaceLayout {
         space.tabs.push(WorkspaceTab {
             id: tab_id,
             title: clean_title,
+            pinned: false,
+            zoomed_pane: None,
             root: SplitNode::Leaf {
                 pane_id,
                 session_id: None,
@@ -1577,7 +1932,12 @@ impl WorkspaceLayout {
         (tab_id, pane_id)
     }
 
-    fn close_tab_in_space(&mut self, space_idx: usize, index: usize) -> ClosePaneOutcome {
+    fn close_tab_in_space(
+        &mut self,
+        space_idx: usize,
+        index: usize,
+        force: bool,
+    ) -> ClosePaneOutcome {
         let Some(space) = self.spaces.get_mut(space_idx) else {
             return ClosePaneOutcome::ClosedPane {
                 detached: Vec::new(),
@@ -1589,6 +1949,9 @@ impl WorkspaceLayout {
                 detached: Vec::new(),
                 new_focus: self.focused_pane_id(),
             };
+        }
+        if !force && space.tabs[index].pinned {
+            return ClosePaneOutcome::PinnedTabProtected;
         }
         if space.tabs.len() <= 1 {
             return ClosePaneOutcome::CloseWindow;
@@ -1608,10 +1971,17 @@ impl WorkspaceLayout {
     }
 
     /// Closes the workspace tab at `index` inside the active Space, returning all detached pane
-    /// IDs or `CloseWindow` if it is the last remaining tab in that Space.
+    /// IDs, `PinnedTabProtected` if pinned, or `CloseWindow` if it is the last remaining tab.
     pub fn close_tab(&mut self, index: usize) -> ClosePaneOutcome {
         let space_idx = self.active_space.min(self.spaces.len().saturating_sub(1));
-        self.close_tab_in_space(space_idx, index)
+        self.close_tab_in_space(space_idx, index, false)
+    }
+
+    /// Force-closes the workspace tab at `index` inside the active Space even if pinned,
+    /// returning `CloseWindow` if it is the sole remaining tab in that Space.
+    pub fn force_close_tab(&mut self, index: usize) -> ClosePaneOutcome {
+        let space_idx = self.active_space.min(self.spaces.len().saturating_sub(1));
+        self.close_tab_in_space(space_idx, index, true)
     }
 
     /// Switches to workspace tab `index` (`0..tabs().len()`) within the active Space.
@@ -1622,6 +1992,268 @@ impl WorkspaceLayout {
         }
         space.active_tab = index;
         true
+    }
+
+    /// Renames `tab_id` across any Space. Trims whitespace; `None` or whitespace-only resets
+    /// the tab back to its automatic session-derived title.
+    pub fn rename_tab(&mut self, tab_id: u64, new_title: Option<String>) -> bool {
+        let clean = new_title
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        for space in &mut self.spaces {
+            if let Some(tab) = space.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.title = clean;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reorders a tab within the active Space from `from_index` to `to_index`.
+    ///
+    /// Enforces the pinned-before-unpinned boundary (returns `false` if a move would cross
+    /// between pinned and unpinned groups) and keeps `active_tab` tracking the same tab.
+    pub fn reorder_tab(&mut self, from_index: usize, to_index: usize) -> bool {
+        let space = self.active_space_mut();
+        let len = space.tabs.len();
+        if from_index >= len || to_index >= len {
+            return false;
+        }
+        let pinned_count = space.tabs.iter().take_while(|t| t.pinned).count();
+        let from_pinned = from_index < pinned_count;
+        let to_pinned = to_index < pinned_count;
+        if from_pinned != to_pinned {
+            return false;
+        }
+        if from_index == to_index {
+            return true;
+        }
+        let active_id = space.active_tab().id;
+        let moved = space.tabs.remove(from_index);
+        space.tabs.insert(to_index, moved);
+        if let Some(new_active) = space.tabs.iter().position(|t| t.id == active_id) {
+            space.active_tab = new_active;
+        }
+        true
+    }
+
+    /// Moves the currently active tab by `delta` (`-1` left, `+1` right) within its pinned/unpinned group.
+    pub fn move_active_tab(&mut self, delta: isize) -> bool {
+        let from = self.active_tab_index();
+        let target = from as isize + delta;
+        if target < 0 {
+            return false;
+        }
+        self.reorder_tab(from, target as usize)
+    }
+
+    /// Toggles the `pinned` flag on `tab_id` and re-groups pinned tabs to the front of its Space
+    /// while preserving `active_tab`. Returns `Some(new_pinned_state)` or `None` if not found.
+    pub fn toggle_pin_tab(&mut self, tab_id: u64) -> Option<bool> {
+        let (space_idx, tab_idx) = self.find_tab_by_id(tab_id)?;
+        let space = &mut self.spaces[space_idx];
+        let active_id = space.active_tab().id;
+        let mut tab = space.tabs.remove(tab_idx);
+        tab.pinned = !tab.pinned;
+        let new_pinned = tab.pinned;
+
+        let pinned_prefix = space.tabs.iter().take_while(|t| t.pinned).count();
+        space.tabs.insert(pinned_prefix, tab);
+
+        if let Some(new_active) = space.tabs.iter().position(|t| t.id == active_id) {
+            space.active_tab = new_active;
+        }
+        Some(new_pinned)
+    }
+
+    /// Parks (stashes) `tab_id` out of the active tab strip into [`Self::parked_tabs`] while
+    /// keeping its underlying daemon sessions alive.
+    ///
+    /// Rejects parking the last remaining tab of its Space with [`ParkTabOutcome::CannotParkLastTab`].
+    pub fn park_tab(&mut self, tab_id: u64) -> ParkTabOutcome {
+        self.park_tab_at(tab_id, wells_core::now_epoch_ms())
+    }
+
+    /// Parks `tab_id` with an explicit `parked_at_ms` timestamp (useful for deterministic tests).
+    pub fn park_tab_at(&mut self, tab_id: u64, parked_at_ms: u64) -> ParkTabOutcome {
+        let Some((space_idx, tab_idx)) = self.find_tab_by_id(tab_id) else {
+            return ParkTabOutcome::NotFound;
+        };
+        if self.spaces[space_idx].tabs.len() <= 1 {
+            return ParkTabOutcome::CannotParkLastTab;
+        }
+        let source_space_id = self.spaces[space_idx].id.clone();
+        let removed = self.spaces[space_idx].tabs.remove(tab_idx);
+        let detached = removed.pane_ids();
+        let space = &mut self.spaces[space_idx];
+        if space.active_tab >= space.tabs.len() {
+            space.active_tab = space.tabs.len() - 1;
+        } else if tab_idx < space.active_tab {
+            space.active_tab = space.active_tab.saturating_sub(1);
+        }
+        self.parked_tabs.push(ParkedTab {
+            tab: removed,
+            source_space_id,
+            parked_at_ms,
+        });
+        let new_focus = self.focused_pane_id();
+        ParkTabOutcome::Parked {
+            tab_id,
+            detached,
+            new_focus,
+        }
+    }
+
+    /// Restores the parked tab at `index` from [`Self::parked_tabs`] into the active Space and selects it.
+    pub fn unpark_tab(&mut self, index: usize) -> Option<(u64, PaneId)> {
+        if index >= self.parked_tabs.len() {
+            return None;
+        }
+        let mut parked = self.parked_tabs.remove(index);
+        if !parked.tab.root.contains_pane(parked.tab.focused_pane) {
+            parked.tab.focused_pane = parked.tab.root.first_pane();
+        }
+        parked.tab.validate_zoom();
+        let tab_id = parked.tab.id;
+        let focused_pane = parked.tab.focused_pane;
+        let space = self.active_space_mut();
+        let insert_idx = if parked.tab.pinned {
+            space.tabs.iter().take_while(|t| t.pinned).count()
+        } else {
+            space.tabs.len()
+        };
+        space.tabs.insert(insert_idx, parked.tab);
+        space.active_tab = insert_idx;
+        Some((tab_id, focused_pane))
+    }
+
+    /// Moves `tab_id` to `target_space_id`, preserving its entire split tree and session bindings.
+    ///
+    /// If the moved tab was the sole remaining tab in its source Space, a fresh empty replacement
+    /// tab is created in the source Space to preserve the `>= 1` tab per Space invariant.
+    pub fn move_tab_to_space(&mut self, tab_id: u64, target_space_id: &SpaceId) -> MoveTabOutcome {
+        let Some((src_space_idx, tab_idx)) = self.find_tab_by_id(tab_id) else {
+            return MoveTabOutcome::NotFound;
+        };
+        let Some(dst_space_idx) = self
+            .spaces
+            .iter()
+            .position(|space| &space.id == target_space_id)
+        else {
+            return MoveTabOutcome::NotFound;
+        };
+        if src_space_idx == dst_space_idx {
+            return MoveTabOutcome::AlreadyInSpace;
+        }
+
+        let moved = self.spaces[src_space_idx].tabs.remove(tab_idx);
+        let replacement_pane = if self.spaces[src_space_idx].tabs.is_empty() {
+            let repl_tab_id = self.alloc_tab_id();
+            let repl_pane_id = self.alloc_pane_id();
+            self.spaces[src_space_idx].tabs.push(WorkspaceTab {
+                id: repl_tab_id,
+                title: None,
+                pinned: false,
+                zoomed_pane: None,
+                root: SplitNode::Leaf {
+                    pane_id: repl_pane_id,
+                    session_id: None,
+                },
+                focused_pane: repl_pane_id,
+            });
+            self.spaces[src_space_idx].active_tab = 0;
+            Some(repl_pane_id)
+        } else {
+            let src = &mut self.spaces[src_space_idx];
+            if src.active_tab >= src.tabs.len() {
+                src.active_tab = src.tabs.len() - 1;
+            } else if tab_idx < src.active_tab {
+                src.active_tab = src.active_tab.saturating_sub(1);
+            }
+            None
+        };
+
+        let dst = &mut self.spaces[dst_space_idx];
+        let insert_idx = if moved.pinned {
+            dst.tabs.iter().take_while(|t| t.pinned).count()
+        } else {
+            dst.tabs.len()
+        };
+        dst.tabs.insert(insert_idx, moved);
+        dst.active_tab = insert_idx;
+        self.active_space = dst_space_idx;
+
+        let new_focus = self.focused_pane_id();
+        MoveTabOutcome::Moved {
+            tab_id,
+            replacement_pane,
+            new_focus,
+        }
+    }
+
+    /// Toggles full-viewport zoom on the currently focused split pane while preserving the
+    /// underlying split tree and ratios intact.
+    ///
+    /// Returns `Some(pane_id)` when entering zoom, or `None` when unzoomed or when the active
+    /// tab has only a single pane.
+    pub fn toggle_zoom_focused_pane(&mut self) -> Option<PaneId> {
+        let tab = self.active_tab_mut();
+        if tab.pane_count() <= 1 {
+            tab.zoomed_pane = None;
+            return None;
+        }
+        if tab.zoomed_pane == Some(tab.focused_pane) {
+            tab.zoomed_pane = None;
+            None
+        } else {
+            tab.zoomed_pane = Some(tab.focused_pane);
+            tab.zoomed_pane
+        }
+    }
+
+    /// Returns the currently zoomed [`PaneId`] of the active tab, if valid and active.
+    pub fn zoomed_pane_id(&self) -> Option<PaneId> {
+        let tab = self.active_tab();
+        tab.zoomed_pane
+            .filter(|&pid| tab.pane_count() > 1 && tab.root.contains_pane(pid))
+    }
+
+    /// Returns `true` when the active tab is currently displaying a zoomed split pane.
+    pub fn is_active_tab_zoomed(&self) -> bool {
+        self.zoomed_pane_id().is_some()
+    }
+
+    /// Swaps the focused pane with its geometric neighbor in `dir`, preserving all split ratios
+    /// and keeping focus on the moved pane.
+    pub fn swap_focused_pane(&mut self, dir: NavDirection) -> Option<(PaneId, PaneId)> {
+        let tab = self.active_tab_mut();
+        let focused = tab.focused_pane;
+        let neighbor = tab.root.find_geometric_neighbor(focused, dir)?;
+        if !tab.root.swap_leaves(focused, neighbor) {
+            return None;
+        }
+        tab.zoomed_pane = None;
+        tab.focused_pane = focused;
+        Some((focused, neighbor))
+    }
+
+    /// Recursively resets all split ratios in the active tab to `0.5`, returning `true` if any
+    /// split ratio changed.
+    pub fn equalize_splits(&mut self) -> bool {
+        self.active_tab_mut().root.equalize_ratios()
+    }
+
+    /// Adjusts the split ratio of the nearest parent split containing the focused pane by `delta`
+    /// (positive grows the focused pane, negative shrinks it), clamped to `[0.15, 0.85]`.
+    pub fn adjust_focused_split_ratio(&mut self, delta: f32) -> bool {
+        if !delta.is_finite() || delta.abs() <= 1e-6 {
+            return false;
+        }
+        let tab = self.active_tab_mut();
+        let focused = tab.focused_pane;
+        tab.root
+            .adjust_parent_split_ratio(focused, delta)
+            .unwrap_or(false)
     }
 
     /// Cycles pane focus within the active tab (`+1` for `⌘]`, `-1` for `⌘[`).
@@ -1637,96 +2269,21 @@ impl WorkspaceLayout {
             .unwrap_or(0) as isize;
         let len = panes.len() as isize;
         let next_idx = ((cur_idx + delta).rem_euclid(len)) as usize;
-        tab.focused_pane = panes[next_idx];
+        let next_pane = panes[next_idx];
+        if next_pane != tab.focused_pane {
+            tab.zoomed_pane = None;
+        }
+        tab.focused_pane = next_pane;
         tab.focused_pane
     }
 
     /// Moves focus within the active tab to the best geometric neighbor in `dir` (`⌘⌥Arrows`).
     pub fn navigate_focus(&mut self, dir: NavDirection) -> PaneId {
         let tab = self.active_tab_mut();
-        let mut rects = Vec::new();
-        tab.root.collect_rects(0.0, 0.0, 1.0, 1.0, &mut rects);
-
-        let Some(cur) = rects
-            .iter()
-            .copied()
-            .find(|rect| rect.pane_id == tab.focused_pane)
-        else {
-            return tab.focused_pane;
-        };
-
-        const EPS: f32 = 1e-4;
-        let mut best: Option<(PaneId, bool, f32, f32, f32, f32)> = None;
-
-        for cand in rects {
-            if cand.pane_id == cur.pane_id {
-                continue;
+        if let Some(next_pane) = tab.root.find_geometric_neighbor(tab.focused_pane, dir) {
+            if next_pane != tab.focused_pane {
+                tab.zoomed_pane = None;
             }
-            let (valid, primary_dist, overlap, cross_dist) = match dir {
-                NavDirection::Right => {
-                    let valid = cand.x0 >= cur.x1 - EPS;
-                    let dist = (cand.x0 - cur.x1).max(0.0);
-                    let overlap = (cur.y1.min(cand.y1) - cur.y0.max(cand.y0)).max(0.0);
-                    let cross = (cand.center_y() - cur.center_y()).abs();
-                    (valid, dist, overlap, cross)
-                }
-                NavDirection::Left => {
-                    let valid = cand.x1 <= cur.x0 + EPS;
-                    let dist = (cur.x0 - cand.x1).max(0.0);
-                    let overlap = (cur.y1.min(cand.y1) - cur.y0.max(cand.y0)).max(0.0);
-                    let cross = (cand.center_y() - cur.center_y()).abs();
-                    (valid, dist, overlap, cross)
-                }
-                NavDirection::Down => {
-                    let valid = cand.y0 >= cur.y1 - EPS;
-                    let dist = (cand.y0 - cur.y1).max(0.0);
-                    let overlap = (cur.x1.min(cand.x1) - cur.x0.max(cand.x0)).max(0.0);
-                    let cross = (cand.center_x() - cur.center_x()).abs();
-                    (valid, dist, overlap, cross)
-                }
-                NavDirection::Up => {
-                    let valid = cand.y1 <= cur.y0 + EPS;
-                    let dist = (cur.y0 - cand.y1).max(0.0);
-                    let overlap = (cur.x1.min(cand.x1) - cur.x0.max(cand.x0)).max(0.0);
-                    let cross = (cand.center_x() - cur.center_x()).abs();
-                    (valid, dist, overlap, cross)
-                }
-            };
-            if !valid {
-                continue;
-            }
-
-            let has_overlap = overlap > EPS;
-            let candidate_key = (
-                cand.pane_id,
-                has_overlap,
-                primary_dist,
-                cross_dist,
-                cand.y0,
-                cand.x0,
-            );
-            let is_better = match best {
-                None => true,
-                Some((_, b_ov, b_prim, b_cross, b_y0, b_x0)) => {
-                    if has_overlap != b_ov {
-                        has_overlap
-                    } else if (primary_dist - b_prim).abs() > EPS {
-                        primary_dist < b_prim
-                    } else if (cross_dist - b_cross).abs() > EPS {
-                        cross_dist < b_cross
-                    } else if (cand.y0 - b_y0).abs() > EPS {
-                        cand.y0 < b_y0
-                    } else {
-                        cand.x0 < b_x0
-                    }
-                }
-            };
-            if is_better {
-                best = Some(candidate_key);
-            }
-        }
-
-        if let Some((next_pane, ..)) = best {
             tab.focused_pane = next_pane;
         }
         tab.focused_pane
@@ -1751,14 +2308,18 @@ impl WorkspaceLayout {
         self.retain_sessions(|bound| bound != session_id)
     }
 
-    /// Clears any pane binding across ALL Spaces and tabs where `keep(session_id)` returns `false`,
-    /// returning the list of cleared [`PaneId`]s.
+    /// Clears any pane binding across ALL Spaces, tabs, and parked tabs where `keep(session_id)`
+    /// returns `false`, returning the list of cleared active [`PaneId`]s.
     pub fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) -> Vec<PaneId> {
         let mut cleared = Vec::new();
         for space in &mut self.spaces {
             for tab in &mut space.tabs {
                 tab.root.retain_sessions(&keep, &mut cleared);
             }
+        }
+        let mut parked_cleared = Vec::new();
+        for parked in &mut self.parked_tabs {
+            parked.tab.root.retain_sessions(&keep, &mut parked_cleared);
         }
         cleared
     }
@@ -2533,6 +3094,451 @@ mod tests {
         assert_eq!(
             reloaded.layout.spaces[1].machine.as_deref(),
             Some("build-box")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_rename_pin_reorder_and_close_protection() {
+        let mut layout = WorkspaceLayout::default();
+        let t1 = layout.active_tab().id;
+        let p1 = layout.focused_pane_id();
+        layout.assign_session_to_pane(p1, Some("s-1".into()));
+        let (t2, p2) = layout.new_tab(Some("Logs".into()));
+        layout.assign_session_to_pane(p2, Some("s-2".into()));
+        let (t3, p3) = layout.new_tab(Some("Build".into()));
+        layout.assign_session_to_pane(p3, Some("s-3".into()));
+
+        // Rename trims whitespace, empty resets to auto title, unknown returns false.
+        assert!(!layout.rename_tab(999, Some("Nope".into())));
+        assert!(layout.rename_tab(t2, Some("  API Logs  ".into())));
+        assert_eq!(layout.tabs()[1].title.as_deref(), Some("API Logs"));
+        assert!(layout.rename_tab(t2, Some("   ".into())));
+        assert_eq!(layout.tabs()[1].title, None);
+        assert!(layout.rename_tab(t2, None));
+        assert_eq!(layout.tabs()[1].title, None);
+
+        // Pinning t3 moves it to front (index 0) and keeps active_tab tracking t3!
+        assert_eq!(layout.active_tab().id, t3);
+        assert_eq!(layout.toggle_pin_tab(999), None);
+        assert_eq!(layout.toggle_pin_tab(t3), Some(true));
+        assert_eq!(
+            layout.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t3, t1, t2]
+        );
+        assert_eq!(layout.active_tab_index(), 0);
+        assert_eq!(layout.active_tab().id, t3);
+        assert!(layout.tabs()[0].pinned);
+
+        // Pinning t2 places it right after t3 (index 1) while active_tab still tracks t3.
+        assert_eq!(layout.toggle_pin_tab(t2), Some(true));
+        assert_eq!(
+            layout.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t3, t2, t1]
+        );
+        assert_eq!(layout.active_tab_index(), 0);
+        assert_eq!(layout.active_tab().id, t3);
+
+        // Reorder respects pinned-before-unpinned boundary!
+        assert!(!layout.reorder_tab(0, 2)); // cannot drag pinned into unpinned zone
+        assert!(!layout.reorder_tab(2, 0)); // cannot drag unpinned into pinned zone
+        assert!(!layout.reorder_tab(0, 99)); // out of bounds
+        assert!(layout.reorder_tab(0, 0)); // no-op
+        // Reordering within pinned zone succeeds and preserves active_tab tracking t3.
+        assert!(layout.reorder_tab(0, 1));
+        assert_eq!(
+            layout.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t2, t3, t1]
+        );
+        assert_eq!(layout.active_tab_index(), 1);
+        assert_eq!(layout.active_tab().id, t3);
+
+        // Pinned tab cannot be accidentally closed by close_tab or close_pane on its sole pane!
+        assert_eq!(layout.close_tab(1), ClosePaneOutcome::PinnedTabProtected);
+        assert_eq!(layout.close_pane(p3), ClosePaneOutcome::PinnedTabProtected);
+        assert_eq!(layout.tabs().len(), 3);
+        assert!(!layout.is_sidebar_session_dismissed("s-3"));
+
+        // Splitting inside a pinned tab still allows closing the extra split pane,
+        // while protecting the final pane of the pinned tab.
+        let p3_split = layout.split_focused(SplitAxis::Horizontal);
+        assert_eq!(
+            layout.close_pane(p3_split),
+            ClosePaneOutcome::ClosedPane {
+                detached: vec![p3_split],
+                new_focus: p3,
+            }
+        );
+        assert_eq!(layout.close_pane(p3), ClosePaneOutcome::PinnedTabProtected);
+
+        // Explicit force_close_tab closes even a pinned tab cleanly.
+        assert_eq!(
+            layout.force_close_tab(1),
+            ClosePaneOutcome::ClosedTab {
+                detached: vec![p3],
+                new_focus: p1,
+            }
+        );
+        assert_eq!(
+            layout.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t2, t1]
+        );
+
+        // Unpinning t2 moves it into unpinned group and allows normal close_tab.
+        assert_eq!(layout.toggle_pin_tab(t2), Some(false));
+        assert!(!layout.tabs()[0].pinned);
+        assert_eq!(
+            layout.close_tab(0),
+            ClosePaneOutcome::ClosedTab {
+                detached: vec![p2],
+                new_focus: p1,
+            }
+        );
+        assert_eq!(layout.tabs().len(), 1);
+    }
+
+    #[test]
+    fn tab_park_and_unpark_round_trip_and_last_tab_guard() {
+        let mut layout = WorkspaceLayout::default();
+        let t1 = layout.active_tab().id;
+        let p1 = layout.focused_pane_id();
+        layout.assign_session_to_pane(p1, Some("s-main".into()));
+
+        // Cannot park the sole remaining tab of a Space.
+        assert_eq!(
+            layout.park_tab_at(t1, 1000),
+            ParkTabOutcome::CannotParkLastTab
+        );
+        assert_eq!(layout.park_tab_at(999, 1000), ParkTabOutcome::NotFound);
+        assert!(layout.parked_tabs.is_empty());
+
+        // Create a second tab with a split tree and park it.
+        let (t2, p2) = layout.new_tab(Some("Refactor".into()));
+        layout.assign_session_to_pane(p2, Some("s-ref-1".into()));
+        let p3 = layout.split_focused(SplitAxis::Vertical);
+        layout.assign_session_to_pane(p3, Some("s-ref-2".into()));
+        layout.set_split_ratio(&[], 0.35);
+
+        assert_eq!(
+            layout.park_tab_at(t2, 12_345),
+            ParkTabOutcome::Parked {
+                tab_id: t2,
+                detached: vec![p2, p3],
+                new_focus: p1,
+            }
+        );
+        assert_eq!(layout.tabs().len(), 1);
+        assert_eq!(layout.active_tab().id, t1);
+        assert_eq!(layout.parked_tabs.len(), 1);
+        assert_eq!(layout.parked_tabs[0].parked_at_ms, 12_345);
+        assert_eq!(
+            layout.parked_tabs[0].source_space_id,
+            SpaceId::new("space-1")
+        );
+        assert_eq!(layout.parked_tabs[0].tab.title.as_deref(), Some("Refactor"));
+        assert_eq!(layout.parked_tabs[0].tab.pane_ids(), vec![p2, p3]);
+
+        // Unparking out of bounds returns None.
+        assert_eq!(layout.unpark_tab(5), None);
+
+        // Unparking restores the entire split tree, ratio, title, and session bindings into the active Space!
+        assert_eq!(layout.unpark_tab(0), Some((t2, p3)));
+        assert!(layout.parked_tabs.is_empty());
+        assert_eq!(layout.tabs().len(), 2);
+        assert_eq!(layout.active_tab().id, t2);
+        assert_eq!(layout.active_tab().title.as_deref(), Some("Refactor"));
+        assert_eq!(layout.focused_pane_id(), p3);
+        assert_eq!(layout.session_for_pane(p2), Some("s-ref-1"));
+        assert_eq!(layout.session_for_pane(p3), Some("s-ref-2"));
+        match &layout.active_tab().root {
+            SplitNode::Split { ratio, .. } => assert!((*ratio - 0.35).abs() < 1e-6),
+            _ => panic!("expected split ratio preserved across park/unpark"),
+        }
+    }
+
+    #[test]
+    fn move_tab_to_space_preserves_split_tree_and_space_invariants() {
+        let mut layout = WorkspaceLayout::default();
+        let space1_id = layout.active_space().id.clone();
+        let t1 = layout.active_tab().id;
+        let p1 = layout.focused_pane_id();
+        layout.assign_session_to_pane(p1, Some("s-a".into()));
+        let p1_split = layout.split_focused(SplitAxis::Horizontal);
+        layout.assign_session_to_pane(p1_split, Some("s-b".into()));
+        layout.rename_tab(t1, Some("Pair".into()));
+
+        let (space2_id, _p2) = {
+            let (sp, p) = layout.create_space("Backend", None, Some("/tmp/backend".into()));
+            (sp.id.clone(), p)
+        };
+
+        // Unknown tab or unknown target space returns NotFound; same space returns AlreadyInSpace.
+        assert_eq!(
+            layout.move_tab_to_space(999, &space2_id),
+            MoveTabOutcome::NotFound
+        );
+        assert_eq!(
+            layout.move_tab_to_space(t1, &SpaceId::new("missing")),
+            MoveTabOutcome::NotFound
+        );
+        assert_eq!(
+            layout.move_tab_to_space(t1, &space1_id),
+            MoveTabOutcome::AlreadyInSpace
+        );
+
+        // Moving space1's sole tab creates a replacement leaf tab in space1 so invariant (>=1 tab) holds!
+        let outcome = layout.move_tab_to_space(t1, &space2_id);
+        let replacement_pane = match outcome {
+            MoveTabOutcome::Moved {
+                tab_id,
+                replacement_pane: Some(repl),
+                new_focus,
+            } => {
+                assert_eq!(tab_id, t1);
+                assert_eq!(new_focus, p1_split);
+                repl
+            }
+            other => panic!("expected Moved with replacement_pane, got {other:?}"),
+        };
+
+        assert_eq!(layout.spaces[0].tabs.len(), 1);
+        assert_eq!(
+            layout.spaces[0].active_tab().pane_ids(),
+            vec![replacement_pane]
+        );
+        assert_eq!(layout.spaces[1].tabs.len(), 2);
+        assert_eq!(layout.active_space_id(), &space2_id);
+        assert_eq!(layout.active_tab().id, t1);
+        assert_eq!(layout.active_tab().title.as_deref(), Some("Pair"));
+        assert_eq!(layout.active_tab().pane_ids(), vec![p1, p1_split]);
+        assert_eq!(layout.session_for_pane(p1), Some("s-a"));
+        assert_eq!(layout.session_for_pane(p1_split), Some("s-b"));
+
+        // Moving from a space with 2 tabs produces replacement_pane = None.
+        assert_eq!(
+            layout.move_tab_to_space(t1, &space1_id),
+            MoveTabOutcome::Moved {
+                tab_id: t1,
+                replacement_pane: None,
+                new_focus: p1_split,
+            }
+        );
+        assert_eq!(layout.spaces[0].tabs.len(), 2);
+        assert_eq!(layout.spaces[1].tabs.len(), 1);
+        assert_eq!(layout.active_space_id(), &space1_id);
+    }
+
+    #[test]
+    fn pane_zoom_toggle_restore_and_auto_clear_on_close_or_focus() {
+        let mut layout = WorkspaceLayout::default();
+        let p1 = layout.focused_pane_id();
+
+        // Single-pane tab cannot zoom.
+        assert_eq!(layout.toggle_zoom_focused_pane(), None);
+        assert!(!layout.is_active_tab_zoomed());
+
+        // Split into 2 panes with custom ratio 0.35 -> zoom p2 -> ratio & tree stay intact!
+        let p2 = layout.split_focused(SplitAxis::Horizontal);
+        layout.set_split_ratio(&[], 0.35);
+        assert_eq!(layout.toggle_zoom_focused_pane(), Some(p2));
+        assert!(layout.is_active_tab_zoomed());
+        assert_eq!(layout.zoomed_pane_id(), Some(p2));
+        assert_eq!(layout.pane_ids(), vec![p1, p2]);
+
+        // Toggle zoom again restores unzoomed view with exact 0.35 ratio preserved.
+        assert_eq!(layout.toggle_zoom_focused_pane(), None);
+        assert!(!layout.is_active_tab_zoomed());
+        match &layout.active_tab().root {
+            SplitNode::Split { ratio, .. } => assert!((*ratio - 0.35).abs() < 1e-6),
+            _ => panic!("expected split ratio preserved after unzoom"),
+        }
+
+        // Re-zoom p2, then navigate focus to p1 -> zoom clears cleanly so p1 is visible.
+        assert_eq!(layout.toggle_zoom_focused_pane(), Some(p2));
+        assert_eq!(layout.navigate_focus(NavDirection::Left), p1);
+        assert!(!layout.is_active_tab_zoomed());
+
+        // Zoom p1, then close p1 -> zoom clears cleanly as p2 becomes sole pane.
+        assert_eq!(layout.toggle_zoom_focused_pane(), Some(p1));
+        assert!(matches!(
+            layout.close_pane(p1),
+            ClosePaneOutcome::ClosedPane { .. }
+        ));
+        assert_eq!(layout.active_tab().zoomed_pane, None);
+        assert!(!layout.is_active_tab_zoomed());
+    }
+
+    #[test]
+    fn swap_focused_pane_all_directions_equalize_and_keyboard_resize() {
+        // Build 2x2 grid: TL=p1(s1), BL=p4(s4), TR=p2(s2), BR=p3(s3).
+        let mut layout = WorkspaceLayout::default();
+        let p1 = layout.focused_pane_id();
+        layout.assign_session_to_pane(p1, Some("s1".into()));
+        let p2 = layout.split_focused(SplitAxis::Horizontal);
+        layout.assign_session_to_pane(p2, Some("s2".into()));
+        let p3 = layout.split_focused(SplitAxis::Vertical);
+        layout.assign_session_to_pane(p3, Some("s3".into()));
+        layout.focus_pane(p1);
+        let p4 = layout.split_focused(SplitAxis::Vertical);
+        layout.assign_session_to_pane(p4, Some("s4".into()));
+
+        // Initial leaf order: [p1, p4, p2, p3].
+        assert_eq!(layout.pane_ids(), vec![p1, p4, p2, p3]);
+
+        // Focus p1 (TL): cannot swap Left or Up.
+        layout.focus_pane(p1);
+        assert_eq!(layout.swap_focused_pane(NavDirection::Left), None);
+        assert_eq!(layout.swap_focused_pane(NavDirection::Up), None);
+
+        // Swap Right: p1 swaps with p2 (TR) -> [p2, p4, p1, p3], focus remains p1 (now TR).
+        assert_eq!(
+            layout.swap_focused_pane(NavDirection::Right),
+            Some((p1, p2))
+        );
+        assert_eq!(layout.pane_ids(), vec![p2, p4, p1, p3]);
+        assert_eq!(layout.focused_pane_id(), p1);
+        assert_eq!(layout.session_for_pane(p1), Some("s1"));
+        assert_eq!(layout.session_for_pane(p2), Some("s2"));
+
+        // Swap Down: p1 (TR) swaps with p3 (BR) -> [p2, p4, p3, p1], focus remains p1 (now BR).
+        assert_eq!(layout.swap_focused_pane(NavDirection::Down), Some((p1, p3)));
+        assert_eq!(layout.pane_ids(), vec![p2, p4, p3, p1]);
+        assert_eq!(layout.focused_pane_id(), p1);
+
+        // Swap Left: p1 (BR) swaps with p4 (BL) -> [p2, p1, p3, p4].
+        assert_eq!(layout.swap_focused_pane(NavDirection::Left), Some((p1, p4)));
+        assert_eq!(layout.pane_ids(), vec![p2, p1, p3, p4]);
+        assert_eq!(layout.focused_pane_id(), p1);
+
+        // Swap Up: p1 (BL) swaps with p2 (TL) -> [p1, p2, p3, p4] (back in TL!).
+        assert_eq!(layout.swap_focused_pane(NavDirection::Up), Some((p1, p2)));
+        assert_eq!(layout.pane_ids(), vec![p1, p2, p3, p4]);
+        assert_eq!(layout.focused_pane_id(), p1);
+
+        // Keyboard split ratio resize grows & shrinks nearest parent split and clamps [0.15, 0.85].
+        assert!(!layout.adjust_focused_split_ratio(0.0));
+        assert!(!layout.adjust_focused_split_ratio(f32::NAN));
+        assert!(layout.adjust_focused_split_ratio(0.2)); // p1 is `first` of left vertical split -> 0.7
+        match &layout.active_tab().root {
+            SplitNode::Split { first, .. } => match first.as_ref() {
+                SplitNode::Split { ratio, .. } => assert!((*ratio - 0.7).abs() < 1e-6),
+                _ => panic!("expected left vertical split"),
+            },
+            _ => panic!("expected root horizontal split"),
+        }
+        // Clamp at MAX_SPLIT_RATIO (0.85).
+        assert!(layout.adjust_focused_split_ratio(0.5));
+        assert!(!layout.adjust_focused_split_ratio(0.1)); // already at clamp boundary
+        // Focus p2 (second child of left vertical split): growing p2 decreases `ratio` toward 0.15!
+        layout.focus_pane(p2);
+        assert!(layout.adjust_focused_split_ratio(0.8)); // clamps to MIN_SPLIT_RATIO (0.15)
+        match &layout.active_tab().root {
+            SplitNode::Split { first, .. } => match first.as_ref() {
+                SplitNode::Split { ratio, .. } => {
+                    assert!((*ratio - MIN_SPLIT_RATIO).abs() < 1e-6)
+                }
+                _ => panic!("expected left vertical split"),
+            },
+            _ => panic!("expected root horizontal split"),
+        }
+
+        // Skew root and right splits too, then equalize_splits() resets EVERY split to 0.5!
+        assert!(layout.set_split_ratio(&[], 0.25));
+        assert!(layout.set_split_ratio(&[true], 0.8));
+        assert!(layout.equalize_splits());
+        // Second call is idempotent (no ratios changed).
+        assert!(!layout.equalize_splits());
+        match &layout.active_tab().root {
+            SplitNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                assert!((*ratio - DEFAULT_SPLIT_RATIO).abs() < 1e-6);
+                match first.as_ref() {
+                    SplitNode::Split { ratio, .. } => {
+                        assert!((*ratio - DEFAULT_SPLIT_RATIO).abs() < 1e-6)
+                    }
+                    _ => panic!("expected first split"),
+                }
+                match second.as_ref() {
+                    SplitNode::Split { ratio, .. } => {
+                        assert!((*ratio - DEFAULT_SPLIT_RATIO).abs() < 1e-6)
+                    }
+                    _ => panic!("expected second split"),
+                }
+            }
+            _ => panic!("expected root split"),
+        }
+    }
+
+    #[test]
+    fn f28_layout_json_persistence_and_backwards_compatibility() {
+        let dir = unique_temp_dir("f28-roundtrip");
+        let path = dir.join("layout.json");
+
+        // 1. Existing v4 layout JSON without `pinned`, `zoomed_pane`, or `parked_tabs` loads cleanly.
+        let v4_without_f28 = r#"{
+            "spaces": [
+                {
+                    "id": "space-1",
+                    "name": "Default",
+                    "tabs": [
+                        {
+                            "id": 1,
+                            "title": "Main",
+                            "root": { "kind": "leaf", "pane_id": 1, "session_id": "s-1" },
+                            "focused_pane": 1
+                        }
+                    ],
+                    "active_tab": 0
+                }
+            ],
+            "active_space": 0,
+            "next_space_id": 2,
+            "next_tab_id": 2,
+            "next_pane_id": 2,
+            "sidebar_width": 280.0,
+            "filter": "all",
+            "sidebar_visible": true
+        }"#;
+        fs::write(&path, v4_without_f28).expect("write v4 baseline");
+        let loaded_v4 = WorkspaceLayout::load_from_path(&path);
+        assert!(loaded_v4.persist);
+        assert!(!loaded_v4.layout.active_tab().pinned);
+        assert_eq!(loaded_v4.layout.active_tab().zoomed_pane, None);
+        assert!(loaded_v4.layout.parked_tabs.is_empty());
+
+        // 2. Full F28 state (pinned tab, zoomed split pane, parked tab) round-trips identically.
+        let mut layout = WorkspaceLayout::default();
+        let t1 = layout.active_tab().id;
+        let p1 = layout.focused_pane_id();
+        layout.assign_session_to_pane(p1, Some("s-pin".into()));
+        let p2 = layout.split_focused(SplitAxis::Horizontal);
+        layout.assign_session_to_pane(p2, Some("s-pin-2".into()));
+        layout.rename_tab(t1, Some("Pinned Work".into()));
+        assert_eq!(layout.toggle_pin_tab(t1), Some(true));
+        assert_eq!(layout.toggle_zoom_focused_pane(), Some(p2));
+
+        let (t2, p3) = layout.new_tab(Some("Parked Job".into()));
+        layout.assign_session_to_pane(p3, Some("s-parked".into()));
+        assert!(matches!(
+            layout.park_tab_at(t2, 555_000),
+            ParkTabOutcome::Parked { .. }
+        ));
+
+        layout.save_to_path(&path).expect("save f28 layout");
+        let reloaded = WorkspaceLayout::load_from_path(&path);
+        assert!(reloaded.persist);
+        assert_eq!(reloaded.layout, layout);
+        assert!(reloaded.layout.active_tab().pinned);
+        assert_eq!(reloaded.layout.active_tab().zoomed_pane, Some(p2));
+        assert_eq!(reloaded.layout.parked_tabs.len(), 1);
+        assert_eq!(
+            reloaded.layout.parked_tabs[0].tab.title.as_deref(),
+            Some("Parked Job")
         );
 
         let _ = fs::remove_dir_all(&dir);

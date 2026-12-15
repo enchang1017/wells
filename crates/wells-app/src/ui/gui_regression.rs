@@ -1393,3 +1393,278 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     assert!(disk_after_delete.persist);
     assert_eq!(disk_after_delete.layout.spaces.len(), 1);
 }
+
+#[gpui::test]
+fn gui_regression_tabs_rename_pin_park_move_and_pane_zoom_swap_equalize(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let layout_path = sandbox.root_dir().join("layout.json");
+    WorkspaceLayout::default()
+        .save_to_path(&layout_path)
+        .expect("seed layout.json");
+
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), Some(layout_path.clone()));
+    seed_populated_view(&view, cx);
+
+    let pane1 = view.read_with(cx, |v, _| v.state.layout.focused_pane_id());
+
+    // 1. Split into 2 panes -> assign BETA_ID to pane2 -> skew ratio to 0.35 -> Zoom via Cmd+Shift+Enter!
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    let pane2 = view.update(cx, |v, cx| {
+        let p2 = v.state.layout.focused_pane_id();
+        v.spawning_panes.remove(&p2);
+        v.state
+            .layout
+            .assign_session_to_pane(p2, Some(BETA_ID.to_owned()));
+        v.state.live_panes.insert(p2, BETA_ID.to_owned());
+        v.state.layout.set_split_ratio(&[], 0.35);
+        cx.notify();
+        p2
+    });
+    draw_frame(cx);
+    require_bounds(cx, &format!("term-scroll-{}", pane1.0));
+    require_bounds(cx, &format!("term-scroll-{}", pane2.0));
+    require_bounds(cx, &format!("pane-kill-btn-{}", pane2.0));
+    require_bounds(cx, &format!("pane-close-btn-{}", pane2.0));
+
+    cx.simulate_keystrokes("cmd-shift-enter");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.zoomed_pane_id()),
+        Some(pane2),
+        "Cmd+Shift+Enter should zoom the focused split pane"
+    );
+    // Only the zoomed pane renders; sibling pane is hidden while tree & ratio remain intact.
+    require_bounds(cx, &format!("term-scroll-{}", pane2.0));
+    assert!(
+        query_bounds(&format!("term-scroll-{}", pane1.0)).is_none(),
+        "sibling pane must not render while focused pane is zoomed"
+    );
+    // Clicking the ZOOMED badge pill restores the split tree with its exact 0.35 ratio preserved!
+    click_target(cx, "pane-zoom-badge");
+    assert!(!view.read_with(cx, |v, _| v.state.layout.is_active_tab_zoomed()));
+    require_bounds(cx, &format!("term-scroll-{}", pane1.0));
+    require_bounds(cx, &format!("term-scroll-{}", pane2.0));
+    view.read_with(cx, |v, _| match &v.state.layout.active_tab().root {
+        crate::SplitNode::Split { ratio, .. } => {
+            assert!(
+                (*ratio - 0.35).abs() < 1e-6,
+                "ratio should stay 0.35 after unzoom"
+            )
+        }
+        other => panic!("expected split node after unzoom, got {other:?}"),
+    });
+
+    // 2. Swap pane2 left (Ctrl+Alt+Left) -> verify pane order swapped and focus follows pane2.
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.pane_ids()),
+        vec![pane1, pane2]
+    );
+    cx.simulate_keystrokes("ctrl-alt-left");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.pane_ids()),
+        vec![pane2, pane1]
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.focused_pane_id()),
+        pane2
+    );
+
+    // 3. Keyboard resize (Cmd+Alt+]) and Equalize Splits via Command Palette.
+    cx.simulate_keystrokes("cmd-alt-]");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| match &v.state.layout.active_tab().root {
+        crate::SplitNode::Split { ratio, .. } => {
+            assert!(
+                (*ratio - 0.40).abs() < 1e-4,
+                "expected ratio ~0.40, got {ratio}"
+            )
+        }
+        other => panic!("expected split node, got {other:?}"),
+    });
+
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    cx.simulate_input("Equalize Splits");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| match &v.state.layout.active_tab().root {
+        crate::SplitNode::Split { ratio, .. } => {
+            assert!(
+                (*ratio - crate::DEFAULT_SPLIT_RATIO).abs() < 1e-6,
+                "Equalize Splits must reset ratio to 0.5, got {ratio}"
+            )
+        }
+        other => panic!("expected split node, got {other:?}"),
+    });
+
+    // 4. Rename Tab via double-click on tab label -> verify strict input isolation -> save title.
+    let tab0_bounds = require_bounds(cx, "ws-tab-idx-0");
+    dispatch_mouse_click(
+        cx,
+        tab0_bounds.center().x.as_f32(),
+        tab0_bounds.center().y.as_f32(),
+        2,
+    );
+    assert!(
+        view.read_with(cx, |v, _| v.tab_rename_modal.open),
+        "double-clicking a tab pill must open the rename modal"
+    );
+    require_bounds(cx, "tab-rename-modal");
+    assert!(
+        view.read_with(cx, |v, _| !v.terminal_edit_target_available()),
+        "hidden PTY must receive zero keystrokes while tab rename modal is open"
+    );
+    cx.simulate_input("Deploy Ops");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| !v.tab_rename_modal.open));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().title.clone()),
+        Some("Deploy Ops".to_owned())
+    );
+
+    // 5. Open a second tab, assign SOLO_ID, Pin it via Command Palette, verify close protection!
+    cx.simulate_keystrokes("cmd-t");
+    draw_frame(cx);
+    let tab2_id = view.update(cx, |v, cx| {
+        let p = v.state.layout.focused_pane_id();
+        v.spawning_panes.remove(&p);
+        v.state
+            .layout
+            .assign_session_to_pane(p, Some(SOLO_ID.to_owned()));
+        v.state.live_panes.insert(p, SOLO_ID.to_owned());
+        let tid = v.state.layout.active_tab().id;
+        v.state.layout.rename_tab(tid, Some("Solo Tab".into()));
+        cx.notify();
+        tid
+    });
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 2);
+
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    cx.simulate_input("Toggle Pin Tab");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| {
+        v.state.layout.tabs()[0].id == tab2_id
+            && v.state.layout.tabs()[0].pinned
+            && v.state.layout.active_tab_index() == 0
+    }));
+    // Pinned tab hides its close `×` button and rejects accidental Cmd+W / Cmd+Shift+W!
+    assert!(query_bounds("ws-tab-close-0").is_none());
+    cx.simulate_keystrokes("cmd-w");
+    draw_frame(cx);
+    cx.simulate_keystrokes("cmd-shift-w");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.tabs().len()),
+        2,
+        "pinned tab must be protected from accidental close"
+    );
+
+    // Unpin tab 2 before parking it.
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    cx.simulate_input("Toggle Pin Tab");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| !v.state.layout.active_tab().pinned));
+
+    // 6. Park active tab via Command Palette -> Parked pill appears -> click pill & Enter restores it!
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    cx.simulate_input("Park Tab");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.parked_tabs.len()),
+        1
+    );
+    // Parked tab's daemon session remains alive & visible in sidebar.
+    assert!(view.read_with(cx, |v, _| {
+        !v.state.layout.is_sidebar_session_dismissed(SOLO_ID)
+    }));
+
+    click_target(cx, "ws-parked-tabs-btn");
+    assert!(view.read_with(cx, |v, _| v.palette.open));
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| !v.palette.open));
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 2);
+    assert!(view.read_with(cx, |v, _| v.state.layout.parked_tabs.is_empty()));
+    assert_eq!(
+        view.read_with(cx, |v, _| v
+            .state
+            .layout
+            .active_session_id()
+            .map(str::to_owned)),
+        Some(SOLO_ID.to_owned())
+    );
+
+    // 7. Create a second Space and move the active tab to it via Command Palette!
+    click_target(cx, "space-new-btn");
+    cx.simulate_input("Ops Space");
+    draw_frame(cx);
+    click_target(cx, "space-form-submit");
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 2);
+
+    // Switch back to Space 0, select Solo Tab, and move it into Ops Space.
+    click_target(cx, "space-item-0");
+    let solo_idx = view.read_with(cx, |v, _| {
+        v.state
+            .layout
+            .tabs()
+            .iter()
+            .position(|t| t.id == tab2_id)
+            .expect("solo tab in space 0")
+    });
+    click_target(cx, &format!("ws-tab-idx-{solo_idx}"));
+
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    cx.simulate_input("Move Tab to Space");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_space().name.clone()),
+        "Ops Space"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_tab().id),
+        tab2_id
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v
+            .state
+            .layout
+            .active_session_id()
+            .map(str::to_owned)),
+        Some(SOLO_ID.to_owned())
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.spaces[0].tabs.len()),
+        1
+    );
+
+    // Verify full persisted layout round-trip on disk.
+    let disk = WorkspaceLayout::load_from_path(&layout_path);
+    assert!(disk.persist);
+    assert_eq!(disk.layout.spaces.len(), 2);
+    assert_eq!(
+        disk.layout.spaces[0].tabs[0].title.as_deref(),
+        Some("Deploy Ops")
+    );
+    assert!(disk.layout.spaces[1].tabs.iter().any(|t| t.id == tab2_id));
+}
