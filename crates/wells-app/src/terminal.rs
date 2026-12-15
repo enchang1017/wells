@@ -7,9 +7,15 @@ use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 /// Scrollback history lines retained per terminal pane in `wells-app`.
 pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
 
-/// Monospace point size used by the terminal pane. Cell fitting uses the same value.
-pub const TERMINAL_FONT_PX: f32 = 12.5;
-/// Line box height in logical pixels.
+/// Monospace point size used by the terminal pane by default.
+pub const TERMINAL_FONT_PX: f32 = 13.0;
+/// Minimum allowed terminal font size in logical pixels (`⌘-`).
+pub const MIN_TERMINAL_FONT_PX: f32 = 10.0;
+/// Maximum allowed terminal font size in logical pixels (`⌘+`).
+pub const MAX_TERMINAL_FONT_PX: f32 = 24.0;
+/// Font zoom step in logical pixels for `⌘+` / `⌘-`.
+pub const TERMINAL_FONT_ZOOM_STEP_PX: f32 = 1.0;
+/// Line box height in logical pixels at [`TERMINAL_FONT_PX`].
 pub const TERMINAL_LINE_HEIGHT_PX: f32 = 17.0;
 /// Monospace advance width at [`TERMINAL_FONT_PX`].
 pub const TERMINAL_CELL_WIDTH_PX: f32 = 7.5;
@@ -57,6 +63,12 @@ pub const CURSOR_BG_RGB: u32 = 0x38BDF8;
 pub const CURSOR_FG_RGB: u32 = 0x0D1117;
 /// Selected terminal text background highlight color (crisp VS Code / Zed slate blue).
 pub const SELECTION_BG_RGB: u32 = 0x264F78;
+/// Non-active terminal search match highlight background (soft amber tint).
+pub const SEARCH_MATCH_BG_RGB: u32 = 0x5C4312;
+/// Active/current terminal search match highlight background (bright amber).
+pub const SEARCH_CURRENT_BG_RGB: u32 = 0xF59E0B;
+/// Active/current terminal search match highlight foreground (high-contrast dark).
+pub const SEARCH_CURRENT_FG_RGB: u32 = 0x0D1117;
 
 /// Standard 16-color ANSI palette tuned for a dark macOS terminal theme.
 const ANSI_16_PALETTE: [u32; 16] = [
@@ -199,6 +211,11 @@ impl TerminalGrid {
         self.parser = vt100::Parser::new(self.rows, self.cols, TERMINAL_SCROLLBACK_LINES);
         self.history.clear();
         self.last_window.clear();
+    }
+
+    /// Clears both scrollback history and visible screen contents (`⌘K`), preserving grid size.
+    pub fn clear_scrollback_and_screen(&mut self) {
+        self.reset();
     }
 
     /// Feeds raw ANSI/VT100 bytes from a daemon snapshot or live output stream.
@@ -636,24 +653,119 @@ fn is_nerd_font_name(name: &str) -> bool {
     lower.contains("nerd font") || lower.ends_with(" nf") || lower.contains(" nf ")
 }
 
-/// Columns and rows that fit in a terminal viewport of `width_px` by `height_px`.
+/// Clamps a terminal font size into `[MIN_TERMINAL_FONT_PX, MAX_TERMINAL_FONT_PX]`,
+/// falling back to [`TERMINAL_FONT_PX`] for non-finite values.
+pub fn clamp_terminal_font_size(size_px: f32) -> f32 {
+    if !size_px.is_finite() {
+        TERMINAL_FONT_PX
+    } else {
+        size_px.clamp(MIN_TERMINAL_FONT_PX, MAX_TERMINAL_FONT_PX)
+    }
+}
+
+/// Computes fallback `(cell_width_px, line_height_px)` proportionally scaled for `font_size_px`.
+pub fn terminal_metrics_for_font_size(font_size_px: f32) -> (f32, f32) {
+    let clamped = clamp_terminal_font_size(font_size_px);
+    let scale = clamped / TERMINAL_FONT_PX;
+    let cell_w = (TERMINAL_CELL_WIDTH_PX * scale).max(4.0);
+    let line_h = (TERMINAL_LINE_HEIGHT_PX * scale).round().max(12.0);
+    (cell_w, line_h)
+}
+
+/// Columns and rows that fit in a terminal viewport of `width_px` by `height_px` using explicit
+/// `cell_width_px` and `line_height_px`.
 ///
-/// Returns `None` when the box is non-finite or smaller than one cell after padding.
-pub fn fit_terminal_cells(width_px: f32, height_px: f32) -> Option<(u16, u16)> {
-    if !width_px.is_finite() || !height_px.is_finite() {
+/// Returns `None` when any metric is non-finite/non-positive or the box is smaller than one cell
+/// after padding.
+pub fn fit_terminal_cells_with_metrics(
+    width_px: f32,
+    height_px: f32,
+    cell_width_px: f32,
+    line_height_px: f32,
+) -> Option<(u16, u16)> {
+    if !width_px.is_finite()
+        || !height_px.is_finite()
+        || !cell_width_px.is_finite()
+        || !line_height_px.is_finite()
+        || cell_width_px <= 0.0
+        || line_height_px <= 0.0
+    {
         return None;
     }
     let inner_w = width_px - TERMINAL_PADDING_PX * 2.0;
     let inner_h = height_px - TERMINAL_PADDING_PX * 2.0;
-    if inner_w < TERMINAL_CELL_WIDTH_PX || inner_h < TERMINAL_LINE_HEIGHT_PX {
+    if inner_w < cell_width_px || inner_h < line_height_px {
         return None;
     }
-    let cols = (inner_w / TERMINAL_CELL_WIDTH_PX).floor();
-    let rows = (inner_h / TERMINAL_LINE_HEIGHT_PX).floor();
+    let cols = (inner_w / cell_width_px).floor();
+    let rows = (inner_h / line_height_px).floor();
     if cols < 1.0 || rows < 1.0 || cols > f32::from(u16::MAX) || rows > f32::from(u16::MAX) {
         return None;
     }
     Some((cols as u16, rows as u16))
+}
+
+/// Columns and rows that fit in a terminal viewport of `width_px` by `height_px`.
+///
+/// Returns `None` when the box is non-finite or smaller than one cell after padding.
+pub fn fit_terminal_cells(width_px: f32, height_px: f32) -> Option<(u16, u16)> {
+    fit_terminal_cells_with_metrics(
+        width_px,
+        height_px,
+        TERMINAL_CELL_WIDTH_PX,
+        TERMINAL_LINE_HEIGHT_PX,
+    )
+}
+
+/// Computes vertical scrollbar thumb `(top_px, height_px)` within a track of height `viewport_h`
+/// for scrollable content of height `content_h` and GPUI scroll offset `offset_y` (`<= 0.0`).
+///
+/// Returns `None` when the content does not overflow the viewport.
+pub fn compute_scrollbar_thumb(
+    viewport_h: f32,
+    content_h: f32,
+    offset_y: f32,
+) -> Option<(f32, f32)> {
+    if !viewport_h.is_finite()
+        || !content_h.is_finite()
+        || !offset_y.is_finite()
+        || viewport_h <= 4.0
+        || content_h <= viewport_h + 0.5
+    {
+        return None;
+    }
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let scrolled = (-offset_y).clamp(0.0, max_scroll);
+    let min_thumb = 24.0_f32.min(viewport_h);
+    let thumb_h = ((viewport_h / content_h) * viewport_h).clamp(min_thumb, viewport_h);
+    let travel = (viewport_h - thumb_h).max(0.0);
+    let thumb_top = (scrolled / max_scroll) * travel;
+    Some((thumb_top, thumb_h))
+}
+
+/// Computes the clamped GPUI scroll offset (`<= 0.0`) that brings `line_idx` comfortably into view.
+pub fn compute_scroll_offset_for_line(
+    line_idx: usize,
+    line_height_px: f32,
+    padding_px: f32,
+    viewport_h: f32,
+    max_offset_y: f32,
+) -> f32 {
+    if !line_height_px.is_finite()
+        || line_height_px <= 0.0
+        || !max_offset_y.is_finite()
+        || max_offset_y <= 0.0
+    {
+        return 0.0;
+    }
+    let line_top = padding_px.max(0.0) + line_idx as f32 * line_height_px;
+    let center_bias = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h * 0.4
+    } else {
+        0.0
+    };
+    let desired_top = (line_top - center_bias).max(0.0);
+    (-desired_top).clamp(-max_offset_y, 0.0)
 }
 
 /// Encodes pasted text for a PTY. Newlines become carriage returns.
@@ -840,9 +952,17 @@ pub fn line_plain_text(line: &RenderedLine) -> String {
     out
 }
 
-/// Display column width of a character (`1` for ASCII/normal, `2` for CJK / East Asian wide /
-/// Fullwidth / Hangul / Emoji, `0` for control chars and combining marks).
-pub fn char_width_for_col(ch: char) -> usize {
+/// Returns `true` if `ch` is a Unicode Box Drawing glyph (`U+2500..=U+257F`).
+#[inline]
+pub fn is_box_drawing_char(ch: char) -> bool {
+    matches!(ch as u32, 0x2500..=0x257F)
+}
+
+/// Display column width of a character:
+/// - `0` for control characters, combining marks, zero-width joiners, and variation selectors
+/// - `1` for ASCII, Box Drawing (`U+2500..=U+257F`), Block Elements, and normal narrow glyphs
+/// - `2` for CJK / East Asian Wide / Fullwidth / Hangul / Wide Emoji glyphs
+pub fn char_display_width(ch: char) -> usize {
     if ch.is_ascii() {
         return if ch.is_ascii_control() { 0 } else { 1 };
     }
@@ -859,10 +979,47 @@ pub fn char_width_for_col(ch: char) -> usize {
     ) {
         return 0;
     }
+    // Box Drawing & Block Elements are always 1 terminal cell wide.
+    if matches!(cp, 0x2500..=0x259F) {
+        return 1;
+    }
     if matches!(
         cp,
         0x1100..=0x115F
+            | 0x231A..=0x231B
             | 0x2329..=0x232A
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
             | 0x2E80..=0x303E
             | 0x3040..=0xA4CF
             | 0xAC00..=0xD7A3
@@ -871,12 +1028,771 @@ pub fn char_width_for_col(ch: char) -> usize {
             | 0xFE30..=0xFE6F
             | 0xFF00..=0xFF60
             | 0xFFE0..=0xFFE6
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F200..=0x1F2FF
             | 0x1F300..=0x1FAFF
             | 0x20000..=0x3FFFD
     ) {
         2
     } else {
         1
+    }
+}
+
+/// Display column width of a character (alias for [`char_display_width`]).
+#[inline]
+pub fn char_width_for_col(ch: char) -> usize {
+    char_display_width(ch)
+}
+
+/// A cell-grid-aligned horizontal segment produced by [`segment_line_for_cell_grid`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellSegment {
+    /// UTF-8 text belonging to this segment.
+    pub text: String,
+    /// Zero-based starting display column on the row.
+    pub col_start: usize,
+    /// Number of monospace columns occupied by this segment (`1` per ASCII/box-drawing, `2` per CJK/wide emoji).
+    pub col_span: usize,
+    /// Packed `0xRRGGBB` foreground color.
+    pub fg: u32,
+    /// Optional packed `0xRRGGBB` cell background color.
+    pub bg: Option<u32>,
+    /// Bold attribute.
+    pub bold: bool,
+    /// Dim/faint attribute.
+    pub dim: bool,
+    /// Active cursor flag.
+    pub is_cursor: bool,
+    /// When `true`, GPUI pins this segment's width to `col_span * cell_width_px` so mixed
+    /// CJK/Emoji/Box-Drawing rows align their table columns pixel-perfectly.
+    pub fixed_width: bool,
+}
+
+/// Returns `true` when `line` contains any wide glyph (CJK / Fullwidth / Wide Emoji) or
+/// Box-Drawing glyph (`U+2500..=U+257F`) whose fallback font advance could drift table columns.
+pub fn line_needs_cell_grid_alignment(line: &RenderedLine) -> bool {
+    line.runs.iter().any(|run| {
+        run.text
+            .chars()
+            .any(|ch| char_display_width(ch) == 2 || is_box_drawing_char(ch))
+    })
+}
+
+/// Segments a [`RenderedLine`] for GPUI rendering.
+///
+/// Pure narrow ASCII rows return one non-fixed-width segment per [`StyledRun`] for zero overhead.
+/// Rows containing wide CJK/Emoji or Box-Drawing characters split into exact cell-span segments
+/// (`fixed_width = true`) so every narrow run, box-drawing glyph, and 2-column CJK/Emoji cell
+/// occupies precisely `col_span * cell_width_px` and Markdown/TUI tables align cleanly.
+pub fn segment_line_for_cell_grid(line: &RenderedLine) -> Vec<CellSegment> {
+    if line.runs.is_empty() {
+        return Vec::new();
+    }
+    let needs_grid = line_needs_cell_grid_alignment(line);
+    if !needs_grid {
+        let mut col = 0usize;
+        return line
+            .runs
+            .iter()
+            .map(|run| {
+                let span: usize = run.text.chars().map(char_display_width).sum();
+                let seg = CellSegment {
+                    text: run.text.clone(),
+                    col_start: col,
+                    col_span: span,
+                    fg: run.fg,
+                    bg: run.bg,
+                    bold: run.bold,
+                    dim: run.dim,
+                    is_cursor: run.is_cursor,
+                    fixed_width: false,
+                };
+                col += span;
+                seg
+            })
+            .collect();
+    }
+
+    let mut segments: Vec<CellSegment> = Vec::with_capacity(line.runs.len() * 2);
+    let mut col = 0usize;
+
+    for run in &line.runs {
+        let mut narrow_buf = String::new();
+        let mut narrow_start = col;
+        let mut narrow_span = 0usize;
+        let mut narrow_is_box = false;
+
+        let flush_narrow =
+            |segments: &mut Vec<CellSegment>, buf: &mut String, start: usize, span: &mut usize| {
+                if !buf.is_empty() {
+                    segments.push(CellSegment {
+                        text: std::mem::take(buf),
+                        col_start: start,
+                        col_span: *span,
+                        fg: run.fg,
+                        bg: run.bg,
+                        bold: run.bold,
+                        dim: run.dim,
+                        is_cursor: run.is_cursor,
+                        fixed_width: true,
+                    });
+                    *span = 0;
+                }
+            };
+
+        let mut chars = run.text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let w = char_display_width(ch);
+            if w == 0 {
+                // Attach combining marks / variation selectors to the immediately preceding segment.
+                if !narrow_buf.is_empty() {
+                    narrow_buf.push(ch);
+                } else if let Some(last) = segments.last_mut() {
+                    last.text.push(ch);
+                } else {
+                    narrow_buf.push(ch);
+                }
+                continue;
+            }
+            if w == 2 {
+                flush_narrow(
+                    &mut segments,
+                    &mut narrow_buf,
+                    narrow_start,
+                    &mut narrow_span,
+                );
+                let mut wide_text = String::with_capacity(ch.len_utf8());
+                wide_text.push(ch);
+                while let Some(&next_ch) = chars.peek() {
+                    if char_display_width(next_ch) == 0 {
+                        wide_text.push(chars.next().unwrap_or(next_ch));
+                    } else {
+                        break;
+                    }
+                }
+                segments.push(CellSegment {
+                    text: wide_text,
+                    col_start: col,
+                    col_span: 2,
+                    fg: run.fg,
+                    bg: run.bg,
+                    bold: run.bold,
+                    dim: run.dim,
+                    is_cursor: run.is_cursor,
+                    fixed_width: true,
+                });
+                col += 2;
+                narrow_start = col;
+                continue;
+            }
+
+            let ch_is_box = is_box_drawing_char(ch);
+            if !narrow_buf.is_empty() && narrow_is_box != ch_is_box {
+                flush_narrow(
+                    &mut segments,
+                    &mut narrow_buf,
+                    narrow_start,
+                    &mut narrow_span,
+                );
+            }
+            if narrow_buf.is_empty() {
+                narrow_start = col;
+                narrow_is_box = ch_is_box;
+            }
+            narrow_buf.push(ch);
+            narrow_span += w;
+            col += w;
+        }
+
+        flush_narrow(
+            &mut segments,
+            &mut narrow_buf,
+            narrow_start,
+            &mut narrow_span,
+        );
+    }
+
+    segments
+}
+
+/// A single in-terminal search hit across scrollback + viewport lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Zero-based line index in `TerminalGrid::rendered_lines()`.
+    pub line: usize,
+    /// Inclusive starting display column.
+    pub start_col: usize,
+    /// Exclusive ending display column.
+    pub end_col: usize,
+}
+
+/// Interactive in-terminal scrollback search bar state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TerminalSearchState {
+    /// Whether the search bar overlay is visible on the focused terminal pane.
+    pub open: bool,
+    /// Current search query string.
+    pub query: String,
+    /// Case-sensitive matching toggle (`false` = case-insensitive by default).
+    pub case_sensitive: bool,
+    /// Ordered search matches across all scrollback + viewport lines.
+    pub matches: Vec<SearchMatch>,
+    /// Zero-based index of the currently highlighted active match inside `matches`.
+    pub current: usize,
+}
+
+impl TerminalSearchState {
+    /// Opens the search bar without discarding an existing query.
+    pub fn open_bar(&mut self) {
+        self.open = true;
+    }
+
+    /// Closes the search bar and clears active match highlights.
+    pub fn close_bar(&mut self) {
+        self.open = false;
+        self.matches.clear();
+        self.current = 0;
+    }
+
+    /// Recomputes `matches` against `lines`. When `reset_current` is `true`, resets `current`
+    /// to `0`; otherwise clamps it within bounds.
+    pub fn recompute(&mut self, lines: &[RenderedLine], reset_current: bool) {
+        self.matches = find_terminal_matches(lines, &self.query, self.case_sensitive);
+        if self.matches.is_empty() || reset_current {
+            self.current = 0;
+        } else if self.current >= self.matches.len() {
+            self.current = self.matches.len() - 1;
+        }
+    }
+
+    /// Advances to the next match (wrapping around) and returns it.
+    pub fn next_match(&mut self) -> Option<SearchMatch> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        self.current = (self.current + 1) % self.matches.len();
+        self.matches.get(self.current).copied()
+    }
+
+    /// Moves to the previous match (wrapping around) and returns it.
+    pub fn prev_match(&mut self) -> Option<SearchMatch> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        self.current = if self.current == 0 {
+            self.matches.len() - 1
+        } else {
+            self.current - 1
+        };
+        self.matches.get(self.current).copied()
+    }
+
+    /// Returns the currently focused match, if any.
+    pub fn current_match(&self) -> Option<SearchMatch> {
+        self.matches.get(self.current).copied()
+    }
+
+    /// Formats the `N / M` match counter label (`"0 / 0"` when no matches).
+    pub fn counter_label(&self) -> String {
+        if self.matches.is_empty() {
+            "0 / 0".to_owned()
+        } else {
+            format!("{} / {}", self.current + 1, self.matches.len())
+        }
+    }
+}
+
+/// Finds all non-overlapping occurrences of `query` across `lines`, returning display-column
+/// coordinates (`start_col..end_col`) that respect wide CJK/Emoji characters and safe UTF-8
+/// case-insensitive matching.
+pub fn find_terminal_matches(
+    lines: &[RenderedLine],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<SearchMatch> {
+    if query.is_empty() || lines.is_empty() {
+        return Vec::new();
+    }
+
+    let needle = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_lowercase()
+    };
+    if needle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        let plain = line_plain_text(line);
+        if plain.is_empty() {
+            continue;
+        }
+
+        // Build searchable string + (byte_offset, col_start, col_end) map for every char.
+        let mut searchable = String::with_capacity(plain.len());
+        let mut char_cols: Vec<(usize, usize, usize)> = Vec::new();
+        let mut col = 0usize;
+        for ch in plain.chars() {
+            let w = char_display_width(ch);
+            let c_start = col;
+            let c_end = col + w;
+            if case_sensitive {
+                char_cols.push((searchable.len(), c_start, c_end));
+                searchable.push(ch);
+            } else {
+                for lc in ch.to_lowercase() {
+                    char_cols.push((searchable.len(), c_start, c_end));
+                    searchable.push(lc);
+                }
+            }
+            col = c_end;
+        }
+        if char_cols.is_empty() {
+            continue;
+        }
+
+        let mut offset = 0usize;
+        while offset <= searchable.len() {
+            let Some(rel) = searchable[offset..].find(&needle) else {
+                break;
+            };
+            let match_start = offset + rel;
+            let match_end = match_start + needle.len();
+
+            let start_idx = char_cols.partition_point(|&(b, _, _)| b < match_start);
+            let end_idx = char_cols.partition_point(|&(b, _, _)| b < match_end);
+            if start_idx < char_cols.len() && end_idx > start_idx {
+                let start_col = char_cols[start_idx].1;
+                let end_col = char_cols[end_idx - 1].2;
+                if end_col > start_col {
+                    out.push(SearchMatch {
+                        line: line_idx,
+                        start_col,
+                        end_col,
+                    });
+                }
+            }
+            offset = match_end;
+        }
+    }
+
+    out
+}
+
+/// Applies search match highlights to `line` without breaking UTF-8 character boundaries.
+///
+/// Non-active matches receive [`SEARCH_MATCH_BG_RGB`]; the active match (`current_idx`) receives
+/// bright amber [`SEARCH_CURRENT_BG_RGB`] with high-contrast dark foreground
+/// [`SEARCH_CURRENT_FG_RGB`].
+pub fn apply_search_highlights(
+    line: &RenderedLine,
+    line_idx: usize,
+    matches: &[SearchMatch],
+    current_idx: Option<usize>,
+) -> RenderedLine {
+    if line.runs.is_empty() || matches.is_empty() {
+        return line.clone();
+    }
+
+    let line_matches: Vec<(usize, usize, bool)> = matches
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.line == line_idx && m.end_col > m.start_col)
+        .map(|(idx, m)| (m.start_col, m.end_col, current_idx == Some(idx)))
+        .collect();
+    if line_matches.is_empty() {
+        return line.clone();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HitKind {
+        None,
+        Match,
+        Current,
+    }
+
+    let classify = |c_start: usize, c_end: usize| -> HitKind {
+        let mut kind = HitKind::None;
+        for &(m_start, m_end, is_current) in &line_matches {
+            if c_start < m_end && c_end > m_start {
+                if is_current {
+                    return HitKind::Current;
+                }
+                kind = HitKind::Match;
+            }
+        }
+        kind
+    };
+
+    let push_subrun = |out: &mut Vec<StyledRun>, base: &StyledRun, text: String, kind: HitKind| {
+        let (fg, bg, is_cursor) = match kind {
+            HitKind::None => (base.fg, base.bg, base.is_cursor),
+            HitKind::Match => (
+                if base.is_cursor {
+                    DEFAULT_FG_RGB
+                } else {
+                    base.fg
+                },
+                Some(SEARCH_MATCH_BG_RGB),
+                false,
+            ),
+            HitKind::Current => (SEARCH_CURRENT_FG_RGB, Some(SEARCH_CURRENT_BG_RGB), false),
+        };
+        out.push(StyledRun {
+            text,
+            fg,
+            bg,
+            bold: base.bold || matches!(kind, HitKind::Current),
+            dim: base.dim && matches!(kind, HitKind::None),
+            is_cursor,
+        });
+    };
+
+    let mut out_runs = Vec::with_capacity(line.runs.len() + line_matches.len() * 2);
+    let mut col = 0usize;
+    let mut prev_kind = HitKind::None;
+
+    for run in &line.runs {
+        let mut cur_buf = String::new();
+        let mut cur_kind: Option<HitKind> = None;
+
+        for ch in run.text.chars() {
+            let w = char_display_width(ch);
+            let c_start = col;
+            let c_end = col + w;
+            let kind = if w == 0 {
+                prev_kind
+            } else {
+                classify(c_start, c_end)
+            };
+
+            if let Some(prev) = cur_kind
+                && prev != kind
+                && !cur_buf.is_empty()
+            {
+                push_subrun(&mut out_runs, run, std::mem::take(&mut cur_buf), prev);
+            }
+            cur_kind = Some(kind);
+            cur_buf.push(ch);
+            prev_kind = kind;
+            col = c_end;
+        }
+
+        if let Some(kind) = cur_kind
+            && !cur_buf.is_empty()
+        {
+            push_subrun(&mut out_runs, run, cur_buf, kind);
+        }
+    }
+
+    RenderedLine { runs: out_runs }
+}
+
+/// Pure IME preedit composition state backing GPUI's `EntityInputHandler`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImeCompositionState {
+    /// Current unmarked/marked IME preedit string (empty when not composing).
+    pub marked_text: String,
+    /// Selected UTF-16 code-unit range within `marked_text`.
+    pub selected_range: std::ops::Range<usize>,
+}
+
+impl ImeCompositionState {
+    /// Returns `true` while an active IME preedit composition is in progress.
+    pub fn is_composing(&self) -> bool {
+        !self.marked_text.is_empty()
+    }
+
+    /// Length of `marked_text` in UTF-16 code units.
+    pub fn marked_utf16_len(&self) -> usize {
+        self.marked_text.encode_utf16().count()
+    }
+
+    /// Updates preedit composition text and selected UTF-16 range (`replace_and_mark_text_in_range`).
+    pub fn set_marked(
+        &mut self,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+    ) {
+        self.marked_text.clear();
+        self.marked_text.push_str(new_text);
+        let utf16_len = self.marked_utf16_len();
+        self.selected_range = match new_selected_range {
+            Some(range) => {
+                let start = range.start.min(utf16_len);
+                let end = range.end.clamp(start, utf16_len);
+                start..end
+            }
+            None => utf16_len..utf16_len,
+        };
+    }
+
+    /// Commits text (`replace_text_in_range`), clearing any active preedit buffer and returning
+    /// the committed UTF-8 string.
+    pub fn commit(&mut self, committed_text: &str) -> String {
+        self.unmark();
+        committed_text.to_owned()
+    }
+
+    /// Clears the active preedit buffer (`unmark_text` / cancel).
+    pub fn unmark(&mut self) {
+        self.marked_text.clear();
+        self.selected_range = 0..0;
+    }
+
+    /// Returns the active marked UTF-16 range (`Some(0..len)` while composing, `None` otherwise).
+    pub fn marked_range_utf16(&self) -> Option<std::ops::Range<usize>> {
+        let len = self.marked_utf16_len();
+        (len > 0).then_some(0..len)
+    }
+
+    /// Returns the clamped selected UTF-16 range inside `marked_text`.
+    pub fn selected_range_utf16(&self) -> std::ops::Range<usize> {
+        let len = self.marked_utf16_len();
+        let start = self.selected_range.start.min(len);
+        let end = self.selected_range.end.clamp(start, len);
+        start..end
+    }
+
+    /// Slices `marked_text` by a UTF-16 code-unit range, returning `(text, clamped_range)`.
+    pub fn text_for_utf16_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        let utf16_units: Vec<u16> = self.marked_text.encode_utf16().collect();
+        let len = utf16_units.len();
+        let start = range.start.min(len);
+        let end = range.end.clamp(start, len);
+        let slice = String::from_utf16_lossy(&utf16_units[start..end]);
+        Some((slice, start..end))
+    }
+}
+
+/// Classification of a clickable link detected inside terminal output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkKind {
+    /// HTTP/HTTPS URL (`https://...` or `http://...`).
+    Url,
+    /// Local file path with optional `:line` and `:col` (`src/main.rs:42`, `/tmp/foo.ts:10:3`).
+    FilePath {
+        /// File path portion without `:line[:col]`.
+        path: String,
+        /// Optional 1-based line number.
+        line: Option<u32>,
+        /// Optional 1-based column number.
+        col: Option<u32>,
+    },
+}
+
+/// A clickable URL or `file:line` link detected on a terminal row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedLink {
+    /// Raw matched display text (without surrounding punctuation wrappers).
+    pub text: String,
+    /// Inclusive starting display column on the row.
+    pub start_col: usize,
+    /// Exclusive ending display column on the row.
+    pub end_col: usize,
+    /// Parsed link kind and target payload.
+    pub kind: LinkKind,
+}
+
+/// Detects clickable `http://` / `https://` URLs and local `path/to/file.ext:line[:col]` links
+/// in a single terminal line, trimming trailing punctuation safely.
+pub fn detect_links_in_line(text: &str) -> Vec<DetectedLink> {
+    let mut links = Vec::new();
+    let mut col = 0usize;
+    let mut chars = text.char_indices().peekable();
+
+    while let Some(&(byte_start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            col += char_display_width(ch);
+            chars.next();
+            continue;
+        }
+
+        let token_start_col = col;
+        let mut byte_end = byte_start;
+        while let Some(&(idx, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            col += char_display_width(c);
+            byte_end = idx + c.len_utf8();
+            chars.next();
+        }
+
+        let raw_token = &text[byte_start..byte_end];
+        if let Some(link) = parse_link_token(raw_token, token_start_col) {
+            links.push(link);
+        }
+    }
+
+    links
+}
+
+fn parse_link_token(raw_token: &str, token_start_col: usize) -> Option<DetectedLink> {
+    // Strip leading wrapper punctuation (`(`, `[`, `<`, `'`, `"`, `` ` ``).
+    let mut start_bytes = 0usize;
+    let mut start_col = token_start_col;
+    for (idx, ch) in raw_token.char_indices() {
+        if matches!(ch, '(' | '[' | '<' | '\'' | '"' | '`') {
+            start_bytes = idx + ch.len_utf8();
+            start_col += char_display_width(ch);
+        } else {
+            break;
+        }
+    }
+    let trimmed_front = &raw_token[start_bytes..];
+    if trimmed_front.is_empty() {
+        return None;
+    }
+
+    // Trim trailing punctuation while keeping balanced `)` / `]` inside URLs.
+    let mut end_bytes = trimmed_front.len();
+    while end_bytes > 0 {
+        let slice = &trimmed_front[..end_bytes];
+        let Some(last_ch) = slice.chars().next_back() else {
+            break;
+        };
+        let should_trim = match last_ch {
+            '.' | ',' | ';' | '!' | '?' | '\'' | '"' | '`' | '>' => true,
+            ':' => !slice.ends_with("://"),
+            ')' => {
+                let opens = slice.chars().filter(|&c| c == '(').count();
+                let closes = slice.chars().filter(|&c| c == ')').count();
+                closes > opens
+            }
+            ']' => {
+                let opens = slice.chars().filter(|&c| c == '[').count();
+                let closes = slice.chars().filter(|&c| c == ']').count();
+                closes > opens
+            }
+            _ => false,
+        };
+        if should_trim {
+            end_bytes -= last_ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let candidate = &trimmed_front[..end_bytes];
+    if candidate.is_empty() {
+        return None;
+    }
+    let width: usize = candidate.chars().map(char_display_width).sum();
+    let end_col = start_col + width;
+
+    if let Some(rest) = candidate
+        .strip_prefix("https://")
+        .or_else(|| candidate.strip_prefix("http://"))
+    {
+        if rest.is_empty() || rest.starts_with('/') {
+            return None;
+        }
+        return Some(DetectedLink {
+            text: candidate.to_owned(),
+            start_col,
+            end_col,
+            kind: LinkKind::Url,
+        });
+    }
+
+    // Match local `path/to/file.rs:123` or `path/to/file.rs:123:45`.
+    if let Some((path, line, col_num)) = parse_file_line_reference(candidate) {
+        return Some(DetectedLink {
+            text: candidate.to_owned(),
+            start_col,
+            end_col,
+            kind: LinkKind::FilePath {
+                path,
+                line: Some(line),
+                col: col_num,
+            },
+        });
+    }
+
+    None
+}
+
+fn parse_file_line_reference(candidate: &str) -> Option<(String, u32, Option<u32>)> {
+    if candidate.contains("://") {
+        return None;
+    }
+    let parts: Vec<&str> = candidate.rsplitn(3, ':').collect();
+    let (path_part, line_str, col_str) = match parts.as_slice() {
+        [last, prev, head]
+            if last.chars().all(|c| c.is_ascii_digit())
+                && !last.is_empty()
+                && prev.chars().all(|c| c.is_ascii_digit())
+                && !prev.is_empty() =>
+        {
+            (*head, *prev, Some(*last))
+        }
+        [last, head] | [last, head, ..]
+            if last.chars().all(|c| c.is_ascii_digit()) && !last.is_empty() =>
+        {
+            let head_full = candidate.strip_suffix(&format!(":{last}"))?;
+            (head_full, *last, None)
+        }
+        _ => return None,
+    };
+
+    if path_part.is_empty() || path_part.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        return None;
+    }
+    // Must look like a file path (contains `/` or a plausible `.ext` suffix).
+    let looks_like_file = path_part.contains('/')
+        || path_part.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 10
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+    if !looks_like_file {
+        return None;
+    }
+
+    let line: u32 = line_str.parse().ok().filter(|&n| n > 0)?;
+    let col = match col_str {
+        Some(c) => Some(c.parse::<u32>().ok().filter(|&n| n > 0)?),
+        None => None,
+    };
+    Some((path_part.to_owned(), line, col))
+}
+
+/// Finds the clickable link intersecting display column `col` on `line`, if any.
+pub fn link_at_column(line: &RenderedLine, col: usize) -> Option<DetectedLink> {
+    let plain = line_plain_text(line);
+    detect_links_in_line(&plain)
+        .into_iter()
+        .find(|link| col >= link.start_col && col < link.end_col)
+}
+
+/// Resolves a [`DetectedLink`] into a launchable URL or filesystem path for macOS `open`.
+pub fn resolve_link_target(link: &DetectedLink, session_cwd: Option<&str>) -> String {
+    match &link.kind {
+        LinkKind::Url => link.text.clone(),
+        LinkKind::FilePath { path, .. } => {
+            if path.starts_with('/') || path.starts_with('~') {
+                path.clone()
+            } else if let Some(cwd) = session_cwd.filter(|cwd| !cwd.is_empty()) {
+                std::path::Path::new(cwd)
+                    .join(path)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                path.clone()
+            }
+        }
     }
 }
 
@@ -1165,6 +2081,21 @@ pub fn encode_keystroke(
     alt: bool,
     cmd: bool,
 ) -> Option<Vec<u8>> {
+    encode_keystroke_with_shift(key, key_char, false, ctrl, alt, cmd)
+}
+
+/// Encodes a GPUI keystroke into raw PTY stdin bytes, supporting `Shift+Enter` CSI u (`\x1b[13;2u`)
+/// so Claude Code / Codex / modern TUIs insert a newline instead of submitting.
+///
+/// Plain `Enter` continues to emit `\r`. Returns `None` for macOS `Cmd` shortcuts (`cmd == true`).
+pub fn encode_keystroke_with_shift(
+    key: &str,
+    key_char: Option<&str>,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    cmd: bool,
+) -> Option<Vec<u8>> {
     if cmd {
         return None;
     }
@@ -1191,6 +2122,7 @@ pub fn encode_keystroke(
     }
 
     match lower.as_str() {
+        "enter" | "return" if shift && !alt => return Some(b"\x1b[13;2u".to_vec()),
         "enter" | "return" => return Some(b"\r".to_vec()),
         "backspace" => return Some(b"\x7f".to_vec()),
         "delete" => return Some(b"\x1b[3~".to_vec()),
@@ -1866,6 +2798,292 @@ mod tests {
         let (primary, fallbacks) = select_terminal_fonts(&empty, None);
         assert_eq!(primary, "Menlo");
         assert_eq!(fallbacks, vec!["PingFang TC", "Apple Color Emoji"]);
+    }
+
+    #[test]
+    fn f31_search_matches_scrollback_and_viewport_ascii_cjk_case_wrap_and_highlights() {
+        let mut grid = TerminalGrid::new(40, 3);
+        grid.feed(b"Alpha beta alpha\r\n");
+        grid.feed("中文測試 ALPHA 關鍵字\r\n".as_bytes());
+        grid.feed(b"Line three\r\n");
+        grid.feed(b"Line four alpha\r\n");
+        grid.feed(b"Line five");
+
+        let lines = grid.rendered_lines();
+        assert!(lines.len() > 3, "should include scrollback + viewport");
+
+        // Empty query returns zero matches.
+        assert!(find_terminal_matches(&lines, "", false).is_empty());
+
+        // Case-insensitive search finds matches in both scrollback and viewport.
+        let mut search = TerminalSearchState::default();
+        search.open_bar();
+        search.query = "alpha".to_owned();
+        search.recompute(&lines, true);
+        assert_eq!(search.matches.len(), 4);
+        assert_eq!(search.counter_label(), "1 / 4");
+        // Verify CJK line column offset: '中'(0..2) '文'(2..4) '測'(4..6) '試'(6..8) ' '(8..9) 'ALPHA'(9..14)
+        let cjk_match = search.matches[2];
+        assert_eq!(cjk_match.line, 1);
+        assert_eq!(cjk_match.start_col, 9);
+        assert_eq!(cjk_match.end_col, 14);
+
+        // Next & prev wrap-around.
+        assert_eq!(search.next_match(), Some(search.matches[1]));
+        assert_eq!(search.counter_label(), "2 / 4");
+        assert_eq!(search.next_match(), Some(search.matches[2]));
+        assert_eq!(search.next_match(), Some(search.matches[3]));
+        assert_eq!(search.next_match(), Some(search.matches[0]));
+        assert_eq!(search.counter_label(), "1 / 4");
+        assert_eq!(search.prev_match(), Some(search.matches[3]));
+        assert_eq!(search.counter_label(), "4 / 4");
+
+        // Case-sensitive search narrows matches.
+        search.case_sensitive = true;
+        search.recompute(&lines, true);
+        assert_eq!(search.matches.len(), 2);
+
+        // CJK search query & highlight splitting without breaking UTF-8.
+        search.query = "測試".to_owned();
+        search.case_sensitive = false;
+        search.recompute(&lines, true);
+        assert_eq!(search.matches.len(), 1);
+        assert_eq!(search.matches[0].start_col, 4);
+        assert_eq!(search.matches[0].end_col, 8);
+
+        let highlighted = apply_search_highlights(&lines[1], 1, &search.matches, Some(0));
+        assert_eq!(line_plain_text(&highlighted), line_plain_text(&lines[1]));
+        let current_run = highlighted
+            .runs
+            .iter()
+            .find(|r| r.bg == Some(SEARCH_CURRENT_BG_RGB))
+            .expect("active search highlight run");
+        assert_eq!(current_run.text, "測試");
+        assert_eq!(current_run.fg, SEARCH_CURRENT_FG_RGB);
+
+        // Multiple matches on the same line differentiate current vs non-current highlights.
+        let multi = find_terminal_matches(&lines, "alpha", false);
+        let row0_highlighted = apply_search_highlights(&lines[0], 0, &multi, Some(0));
+        assert_eq!(
+            row0_highlighted
+                .runs
+                .iter()
+                .filter(|r| r.bg == Some(SEARCH_CURRENT_BG_RGB))
+                .count(),
+            1
+        );
+        assert_eq!(
+            row0_highlighted
+                .runs
+                .iter()
+                .filter(|r| r.bg == Some(SEARCH_MATCH_BG_RGB))
+                .count(),
+            1
+        );
+
+        // Close clears active matches and resets counter.
+        search.close_bar();
+        assert!(!search.open);
+        assert_eq!(search.counter_label(), "0 / 0");
+    }
+
+    #[test]
+    fn f31_ime_composition_state_lifecycle_mark_commit_and_cancel() {
+        let mut ime = ImeCompositionState::default();
+        assert!(!ime.is_composing());
+        assert_eq!(ime.marked_range_utf16(), None);
+        assert_eq!(ime.selected_range_utf16(), 0..0);
+
+        // Start Zhuyin / Pinyin preedit composition.
+        ime.set_marked("ㄋㄧˇㄏㄠˇ", Some(0..3));
+        assert!(ime.is_composing());
+        let expected_len = "ㄋㄧˇㄏㄠˇ".encode_utf16().count();
+        assert_eq!(ime.marked_range_utf16(), Some(0..expected_len));
+        assert_eq!(ime.selected_range_utf16(), 0..3);
+        assert_eq!(
+            ime.text_for_utf16_range(0..3),
+            Some(("ㄋㄧˇ".to_owned(), 0..3))
+        );
+
+        // Update preedit with emoji (surrogate pair = 2 UTF-16 units) and out-of-bounds range clamp.
+        ime.set_marked("你好🚀", Some(0..999));
+        assert_eq!(ime.marked_utf16_len(), 4);
+        assert_eq!(ime.selected_range_utf16(), 0..4);
+
+        // Commit clears preedit and returns committed UTF-8.
+        let committed = ime.commit("你好世界");
+        assert_eq!(committed, "你好世界");
+        assert!(!ime.is_composing());
+        assert_eq!(ime.marked_range_utf16(), None);
+
+        // Unmark / cancel clears preedit cleanly.
+        ime.set_marked("にほんご", None);
+        assert!(ime.is_composing());
+        ime.unmark();
+        assert!(!ime.is_composing());
+        assert_eq!(ime.marked_range_utf16(), None);
+    }
+
+    #[test]
+    fn f31_shift_enter_emits_csi_u_while_plain_enter_emits_cr() {
+        assert_eq!(
+            encode_keystroke_with_shift("enter", None, true, false, false, false),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke_with_shift("return", None, true, false, false, false),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke_with_shift("enter", None, false, false, false, false),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke("enter", None, false, false, false),
+            Some(b"\r".to_vec())
+        );
+        // Cmd+Shift+Enter is a window shortcut (ToggleZoomPane), never sent to PTY.
+        assert_eq!(
+            encode_keystroke_with_shift("enter", None, true, false, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn f31_cjk_box_drawing_emoji_width_and_table_column_alignment() {
+        assert_eq!(char_display_width('A'), 1);
+        assert_eq!(char_display_width('│'), 1);
+        assert_eq!(char_display_width('─'), 1);
+        assert_eq!(char_display_width('┌'), 1);
+        assert!(is_box_drawing_char('│'));
+        assert!(!is_box_drawing_char('|'));
+        assert_eq!(char_display_width('階'), 2);
+        assert_eq!(char_display_width('段'), 2);
+        assert_eq!(char_display_width('🚀'), 2);
+        assert_eq!(char_display_width('✅'), 2);
+        assert_eq!(char_display_width('\u{FE0F}'), 0);
+
+        // Mixed Chinese & ASCII table rows must sum to identical display column spans.
+        let zh_row = plain_rendered_line("│ 階段 │ 項目 │ 狀態 │");
+        let en_row = plain_rendered_line("│ Step │ Item │ Done │");
+        let ascii_plain = plain_rendered_line("plain ascii log line");
+
+        assert!(line_needs_cell_grid_alignment(&zh_row));
+        assert!(line_needs_cell_grid_alignment(&en_row));
+        assert!(!line_needs_cell_grid_alignment(&ascii_plain));
+
+        let zh_segs = segment_line_for_cell_grid(&zh_row);
+        let en_segs = segment_line_for_cell_grid(&en_row);
+        let ascii_segs = segment_line_for_cell_grid(&ascii_plain);
+
+        assert!(zh_segs.iter().all(|s| s.fixed_width));
+        assert!(en_segs.iter().all(|s| s.fixed_width));
+        assert!(ascii_segs.iter().all(|s| !s.fixed_width));
+
+        let zh_total_cols: usize = zh_segs.iter().map(|s| s.col_span).sum();
+        let en_total_cols: usize = en_segs.iter().map(|s| s.col_span).sum();
+        assert_eq!(
+            zh_total_cols, en_total_cols,
+            "Chinese and ASCII table rows must align to the exact same column count"
+        );
+
+        // Verify right border '│' starts at the exact same column on both rows!
+        let zh_last_border = zh_segs.last().expect("zh right border");
+        let en_last_border = en_segs.last().expect("en right border");
+        assert_eq!(zh_last_border.text, "│");
+        assert_eq!(en_last_border.text, "│");
+        assert_eq!(zh_last_border.col_start, en_last_border.col_start);
+    }
+
+    #[test]
+    fn f31_detect_links_in_line_handles_urls_punctuation_file_lines_and_non_links() {
+        let line = "See (https://example.com/docs/intro), https://en.wikipedia.org/wiki/Rust_(programming_language). and crates/wells-app/src/ui.rs:42:7!";
+        let links = detect_links_in_line(line);
+        assert_eq!(links.len(), 3, "links={links:?}");
+
+        assert_eq!(links[0].text, "https://example.com/docs/intro");
+        assert_eq!(links[0].kind, LinkKind::Url);
+
+        assert_eq!(
+            links[1].text,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(links[1].kind, LinkKind::Url);
+
+        assert_eq!(links[2].text, "crates/wells-app/src/ui.rs:42:7");
+        assert_eq!(
+            links[2].kind,
+            LinkKind::FilePath {
+                path: "crates/wells-app/src/ui.rs".to_owned(),
+                line: Some(42),
+                col: Some(7),
+            }
+        );
+
+        // Relative file target resolves against session CWD; URL returns unchanged.
+        assert_eq!(
+            resolve_link_target(&links[0], Some("/tmp/repo")),
+            "https://example.com/docs/intro"
+        );
+        assert_eq!(
+            resolve_link_target(&links[2], Some("/tmp/repo")),
+            "/tmp/repo/crates/wells-app/src/ui.rs"
+        );
+
+        // Hit-test by column on a CJK-prefixed line.
+        let cjk_line = plain_rendered_line("錯誤 crates/wells-app/src/main.rs:12 詳情");
+        // '錯'(0..2) '誤'(2..4) ' '(4..5) 'crates/...:12'(5..34)
+        let hit = link_at_column(&cjk_line, 10).expect("link at col 10");
+        assert_eq!(hit.text, "crates/wells-app/src/main.rs:12");
+        assert!(link_at_column(&cjk_line, 1).is_none());
+
+        // Non-links (timestamps, bare scheme, plain words) are ignored.
+        assert!(detect_links_in_line("12:34:56 https:// foo:bar plain_word").is_empty());
+    }
+
+    #[test]
+    fn f31_font_zoom_clamping_metrics_scrollbar_and_clear_screen() {
+        assert_eq!(clamp_terminal_font_size(6.0), MIN_TERMINAL_FONT_PX);
+        assert_eq!(clamp_terminal_font_size(40.0), MAX_TERMINAL_FONT_PX);
+        assert_eq!(clamp_terminal_font_size(f32::NAN), TERMINAL_FONT_PX);
+        assert_eq!(clamp_terminal_font_size(16.0), 16.0);
+
+        let (base_w, base_h) = terminal_metrics_for_font_size(TERMINAL_FONT_PX);
+        let (big_w, big_h) = terminal_metrics_for_font_size(20.0);
+        assert!(big_w > base_w && big_h > base_h);
+
+        let base_cells =
+            fit_terminal_cells_with_metrics(1000.0, 600.0, base_w, base_h).expect("base cells");
+        let big_cells =
+            fit_terminal_cells_with_metrics(1000.0, 600.0, big_w, big_h).expect("big cells");
+        assert!(big_cells.0 < base_cells.0 && big_cells.1 < base_cells.1);
+
+        // Scrollbar thumb: hidden when content fits; moves from top (0) to bottom (viewport - thumb_h).
+        assert_eq!(compute_scrollbar_thumb(400.0, 350.0, 0.0), None);
+        let (top_0, h_0) = compute_scrollbar_thumb(400.0, 1600.0, 0.0).expect("thumb at top");
+        assert_eq!(top_0, 0.0);
+        assert!((h_0 - 100.0).abs() < 0.1);
+        let (top_end, h_end) =
+            compute_scrollbar_thumb(400.0, 1600.0, -1200.0).expect("thumb at bottom");
+        assert!((top_end + h_end - 400.0).abs() < 0.1);
+
+        // Scroll-to-line helper clamps cleanly within [-max_offset_y, 0.0].
+        assert_eq!(
+            compute_scroll_offset_for_line(0, 17.0, 12.0, 400.0, 800.0),
+            0.0
+        );
+        let mid = compute_scroll_offset_for_line(30, 17.0, 12.0, 400.0, 800.0);
+        assert!((-800.0..0.0).contains(&mid));
+
+        // clear_scrollback_and_screen wipes both scrollback history and visible screen.
+        let mut grid = TerminalGrid::new(30, 3);
+        for i in 1..=10 {
+            grid.feed(format!("hist-{i}\r\n").as_bytes());
+        }
+        assert!(grid.rendered_lines().len() > 3);
+        grid.clear_scrollback_and_screen();
+        assert_eq!(grid.rendered_lines().len(), 3);
+        assert!(grid.plain_text().trim().is_empty());
     }
 
     fn line_text(grid: &TerminalGrid) -> Vec<String> {

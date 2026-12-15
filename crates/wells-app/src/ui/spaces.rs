@@ -100,7 +100,7 @@ impl SpaceModalState {
         }
     }
 
-    fn insert(&mut self, text: &str) {
+    pub(super) fn insert(&mut self, text: &str) {
         if std::mem::take(&mut self.select_all) {
             self.active_field_mut().clear();
         }

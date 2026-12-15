@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use wells_app::{
     AppBackend, AppBackendConfig, AppState, BackendCommand, BackendEvent, ClosePaneOutcome,
-    MoveTabOutcome, PaneId, ParkTabOutcome, SplitAxis, TerminalGrid,
+    MoveTabOutcome, PaneId, ParkTabOutcome, SplitAxis, TerminalGrid, WorkspaceLayout,
+    fit_terminal_cells_with_metrics, terminal_metrics_for_font_size,
 };
 use wells_core::{
     DaemonClient, DaemonServer, MockNotifier, NotificationConfig, Notifier, RuntimePaths,
@@ -2325,6 +2326,222 @@ async fn park_and_move_tab_keeps_daemon_sessions_alive_while_kill_terminates_pty
     )
     .await
     .expect("Kill terminated sess_b while preserving sess_a");
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test]
+async fn f31_font_zoom_triggers_real_pty_resize_and_zero_leaks() {
+    let mut sandbox = TestSandbox::new().expect("create sandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let spawned = rpc
+        .session_spawn(&SessionSpawnParams {
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "stty -echo; echo ZOOM_READY; while IFS= read -r line; do stty size; done"
+                    .to_owned(),
+            ],
+            name: Some("zoom-pty".to_owned()),
+            cwd: Some(cwd),
+            cols: Some(80),
+            rows: Some(24),
+            env: std::collections::BTreeMap::new(),
+            agent_kind: Some(AgentKind::Shell),
+            team_id: None,
+            team_name: None,
+            role: None,
+            parent_session_id: None,
+            agent_session_hash: None,
+            worktree_path: None,
+            task_summary: None,
+            labels: std::collections::BTreeMap::new(),
+        })
+        .await
+        .expect("spawn zoom session");
+    let session_id = spawned.session.id.as_str().to_owned();
+
+    let mut config = AppBackendConfig::new(paths.clone());
+    config.autostart_daemon = false;
+    let backend = AppBackend::start_with_config(config);
+
+    let pane_id = PaneId(1);
+    let mut grid = TerminalGrid::default();
+    let mut attached = false;
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id,
+        target: session_id.clone(),
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(15),
+        "ZOOM_READY snapshot",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::PaneSnapshot {
+                        pane_id: pid,
+                        bytes,
+                        ..
+                    } if pid == pane_id => {
+                        attached = true;
+                        grid.reset();
+                        grid.feed(&bytes);
+                    }
+                    BackendEvent::PaneOutput {
+                        pane_id: pid,
+                        bytes,
+                        ..
+                    } if pid == pane_id => {
+                        grid.feed(&bytes);
+                    }
+                    _ => {}
+                }
+            }
+            let ok = attached && grid.plain_text().contains("ZOOM_READY");
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("attached zoom-pty");
+
+    // 1. Default 13px font size on a 1000x600 viewport -> compute cols/rows and resize PTY.
+    let mut layout = WorkspaceLayout::default();
+    let (w13, h13) = terminal_metrics_for_font_size(layout.effective_terminal_font_size());
+    let (cols_13, rows_13) =
+        fit_terminal_cells_with_metrics(1000.0, 600.0, w13, h13).expect("13px cells");
+    assert!(backend.send(BackendCommand::Resize {
+        pane_id,
+        cols: cols_13,
+        rows: rows_13,
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "daemon PTY resized for 13px font",
+        || {
+            let sock = paths.socket_path.clone();
+            let sid = session_id.clone();
+            async move {
+                let mut client = DaemonClient::connect(&sock).await.ok()?;
+                let list = client
+                    .session_list(&SessionListParams {
+                        include_exited: false,
+                    })
+                    .await
+                    .ok()?;
+                let s = list.sessions.iter().find(|s| s.id.as_str() == sid)?;
+                (s.cols == cols_13 && s.rows == rows_13).then_some(())
+            }
+        },
+    )
+    .await
+    .expect("13px PTY resize reflected in daemon");
+
+    // 2. Zoom font in to 20px -> strictly fewer cols & rows -> triggers real PTY SIGWINCH resize!
+    let zoomed = layout.zoom_terminal_font(7.0);
+    assert_eq!(zoomed, 20.0);
+    let (w20, h20) = terminal_metrics_for_font_size(zoomed);
+    let (cols_20, rows_20) =
+        fit_terminal_cells_with_metrics(1000.0, 600.0, w20, h20).expect("20px cells");
+    assert!(cols_20 < cols_13 && rows_20 < rows_13);
+
+    assert!(backend.send(BackendCommand::Resize {
+        pane_id,
+        cols: cols_20,
+        rows: rows_20,
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "daemon PTY resized for 20px zoomed font",
+        || {
+            let sock = paths.socket_path.clone();
+            let sid = session_id.clone();
+            async move {
+                let mut client = DaemonClient::connect(&sock).await.ok()?;
+                let list = client
+                    .session_list(&SessionListParams {
+                        include_exited: false,
+                    })
+                    .await
+                    .ok()?;
+                let s = list.sessions.iter().find(|s| s.id.as_str() == sid)?;
+                (s.cols == cols_20 && s.rows == rows_20).then_some(())
+            }
+        },
+    )
+    .await
+    .expect("20px zoomed PTY resize reflected in daemon");
+
+    // Probe actual kernel PTY dimensions inside the shell via `stty size` (`<rows> <cols>`).
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id,
+        bytes: b"check\r".to_vec(),
+    }));
+    let expected_stty = format!("{rows_20} {cols_20}");
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "shell stty size matches zoomed PTY dimensions",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput {
+                    pane_id: pid,
+                    bytes,
+                    ..
+                } = ev
+                    && pid == pane_id
+                {
+                    grid.feed(&bytes);
+                }
+            }
+            let ok = grid.plain_text().contains(&expected_stty);
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("live PTY ioctl TIOCSWINSZ matches zoomed 20px grid");
+
+    // 3. Reset font back to 13px -> PTY resizes back cleanly.
+    let reset = layout.reset_terminal_font_size();
+    assert_eq!(reset, 13.0);
+    assert!(backend.send(BackendCommand::Resize {
+        pane_id,
+        cols: cols_13,
+        rows: rows_13,
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "daemon PTY resized back to 13px default",
+        || {
+            let sock = paths.socket_path.clone();
+            let sid = session_id.clone();
+            async move {
+                let mut client = DaemonClient::connect(&sock).await.ok()?;
+                let list = client
+                    .session_list(&SessionListParams {
+                        include_exited: false,
+                    })
+                    .await
+                    .ok()?;
+                let s = list.sessions.iter().find(|s| s.id.as_str() == sid)?;
+                (s.cols == cols_13 && s.rows == rows_13).then_some(())
+            }
+        },
+    )
+    .await
+    .expect("reset PTY resize reflected in daemon");
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;

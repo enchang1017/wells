@@ -1668,3 +1668,332 @@ fn gui_regression_tabs_rename_pin_park_move_and_pane_zoom_swap_equalize(cx: &mut
     );
     assert!(disk.layout.spaces[1].tabs.iter().any(|t| t.id == tab2_id));
 }
+
+#[gpui::test]
+fn gui_regression_f31_terminal_search_ime_links_clear_and_font_zoom(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let layout_path = sandbox.state_dir().join("layout-f31.json");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), Some(layout_path.clone()));
+    seed_populated_view(&view, cx);
+
+    // Seed rich multi-line scrollback + viewport with ASCII, CJK table, Emoji, and URLs.
+    view.update(cx, |v, cx| {
+        let pane_id = v.state.layout.focused_pane_id();
+        let rt = v.pane_runtime_mut(pane_id);
+        rt.grid.resize(80, 6);
+        rt.grid.reset();
+        for i in 1..=12 {
+            rt.grid
+                .feed(format!("scrollback-{i:02} Alpha entry\r\n").as_bytes());
+        }
+        rt.grid.feed("│ 階段 │ 項目 │ 狀態 │\r\n".as_bytes());
+        rt.grid.feed("│ Step │ Item │ Done │ 🚀\r\n".as_bytes());
+        rt.grid
+            .feed(b"Docs: https://example.com/wells and crates/wells-app/src/ui.rs:42\r\n");
+        rt.grid.feed(b"final alpha line");
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    // 1. Bare Cmd+F MUST remain unbound (F25 / Herdr profile rule).
+    cx.simulate_keystrokes("cmd-f");
+    draw_frame(cx);
+    assert!(
+        view.read_with(cx, |v, _| !v.term_search.open),
+        "bare Cmd+F must not open terminal search"
+    );
+
+    // 2. Open Terminal Search via Cmd+Shift+F and verify all hit targets render.
+    cx.simulate_keystrokes("cmd-shift-f");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.term_search.open));
+    for selector in [
+        "term-search-bar",
+        "term-search-input",
+        "term-search-prev",
+        "term-search-next",
+        "term-search-case",
+        "term-search-close",
+    ] {
+        require_bounds(cx, selector);
+    }
+
+    // Type query -> live matches across scrollback + viewport, navigate Next / Prev / Case toggle.
+    cx.simulate_input("alpha");
+    draw_frame(cx);
+    let total_ci = view.read_with(cx, |v, _| v.term_search.matches.len());
+    assert_eq!(total_ci, 13, "expected 12 Alpha + 1 alpha matches");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.term_search.counter_label()),
+        format!("1 / {total_ci}")
+    );
+
+    // Enter jumps to next match; Shift+Enter jumps back; Prev/Next buttons work too.
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.term_search.current), 1);
+
+    cx.simulate_keystrokes("shift-enter");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.term_search.current), 0);
+
+    click_target(cx, "term-search-next");
+    assert_eq!(view.read_with(cx, |v, _| v.term_search.current), 1);
+    click_target(cx, "term-search-prev");
+    assert_eq!(view.read_with(cx, |v, _| v.term_search.current), 0);
+
+    // Toggle case sensitivity -> only lowercase "alpha" (1 match).
+    click_target(cx, "term-search-case");
+    assert!(view.read_with(cx, |v, _| v.term_search.case_sensitive));
+    assert_eq!(view.read_with(cx, |v, _| v.term_search.matches.len()), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.term_search.counter_label()),
+        "1 / 1"
+    );
+
+    // 3. IME composition via EntityInputHandler marks preedit cleanly & commits UTF-8 to search input.
+    use gpui::EntityInputHandler as _;
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "ㄐㄧㄝ", Some(0..3), window, cx);
+        });
+    });
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.ime.is_composing()));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.term_search.query.clone()),
+        "alpha",
+        "unfinished IME preedit must not alter committed search query"
+    );
+    // Raw keystrokes while IME is composing are guarded and do not duplicate.
+    cx.simulate_keystrokes("x");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.term_search.query.clone()),
+        "alpha"
+    );
+
+    // Commit Chinese text via IME -> clears marked text and appends to search query.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.term_search.query.clear();
+            v.term_search.case_sensitive = false;
+            v.replace_text_in_range(None, "階段", window, cx);
+        });
+    });
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| !v.ime.is_composing()));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.term_search.query.clone()),
+        "階段"
+    );
+    assert_eq!(view.read_with(cx, |v, _| v.term_search.matches.len()), 1);
+
+    // Esc closes search bar cleanly.
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| !v.term_search.open));
+    assert!(query_bounds("term-search-bar").is_none());
+
+    // 4. Open Terminal Search via Command Palette ("Find in Terminal").
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    cx.simulate_input("Find in Terminal");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.term_search.open));
+    click_target(cx, "term-search-close");
+    assert!(view.read_with(cx, |v, _| !v.term_search.open));
+
+    // 5. Cmd+Click over a detected URL opens it via the testable handler without starting selection.
+    let (click_x, click_y) = view.read_with(cx, |v, _| {
+        let pane_id = v.state.layout.focused_pane_id();
+        let rt = v.panes.get(&pane_id).expect("pane runtime");
+        let lines = rt.grid.rendered_lines();
+        let url_line_idx = lines
+            .iter()
+            .position(|l| crate::terminal::line_plain_text(l).contains("https://example.com/wells"))
+            .expect("url line");
+        let bounds = rt.scroll_handle.bounds();
+        let offset_y = rt.scroll_handle.offset().y.as_f32();
+        let x = bounds.origin.x.as_f32()
+            + crate::terminal::TERMINAL_PADDING_PX
+            + 12.0 * v.terminal_char_width;
+        let y = bounds.origin.y.as_f32()
+            + crate::terminal::TERMINAL_PADDING_PX
+            + (url_line_idx as f32 + 0.5) * v.terminal_line_height
+            + offset_y;
+        (x, y)
+    });
+    let cmd_pos = point(px(click_x), px(click_y));
+    cx.simulate_event(MouseDownEvent {
+        position: cmd_pos,
+        button: MouseButton::Left,
+        modifiers: Modifiers {
+            platform: true,
+            ..Modifiers::none()
+        },
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position: cmd_pos,
+        button: MouseButton::Left,
+        modifiers: Modifiers {
+            platform: true,
+            ..Modifiers::none()
+        },
+        click_count: 1,
+    });
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.opened_links.borrow().clone()),
+        vec!["https://example.com/wells".to_owned()]
+    );
+
+    // 6. Font zoom (`⌘=`, `⌘-`, `⌘0`) updates metrics, persists to `layout.json`, and renders cleanly.
+    assert_eq!(
+        view.read_with(cx, |v, _| v.terminal_font_size),
+        crate::terminal::TERMINAL_FONT_PX
+    );
+    cx.simulate_keystrokes("cmd-=");
+    draw_frame(cx);
+    cx.simulate_keystrokes("cmd-=");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.terminal_font_size), 15.0);
+    let persisted = WorkspaceLayout::load_from_path(&layout_path);
+    assert!(persisted.persist);
+    assert_eq!(persisted.layout.terminal_font_size, Some(15.0));
+
+    cx.simulate_keystrokes("cmd--");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.terminal_font_size), 14.0);
+
+    cx.simulate_keystrokes("cmd-0");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.terminal_font_size),
+        crate::terminal::TERMINAL_FONT_PX
+    );
+    let persisted_reset = WorkspaceLayout::load_from_path(&layout_path);
+    assert_eq!(persisted_reset.layout.terminal_font_size, None);
+
+    // 7. Cmd+K clears scrollback and visible screen cleanly.
+    cx.simulate_keystrokes("cmd-k");
+    draw_frame(cx);
+    let remaining_text = view.read_with(cx, |v, _| {
+        let pane_id = v.state.layout.focused_pane_id();
+        v.panes
+            .get(&pane_id)
+            .map(|rt| rt.grid.plain_text())
+            .unwrap_or_default()
+    });
+    assert!(
+        remaining_text.trim().is_empty(),
+        "Cmd+K must clear terminal screen and scrollback, got: {remaining_text:?}"
+    );
+}
+
+#[gpui::test]
+fn gui_regression_f31_search_isolates_live_pty_and_ime_commits_to_pty(cx: &mut TestAppContext) {
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let paths = sandbox_paths(&sandbox);
+    let mut daemon = IsolatedDaemonHandle::start(paths.clone());
+
+    let live_session_id = {
+        let sock = paths.socket_path.clone();
+        let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("seed runtime");
+        rt.block_on(async move {
+            let mut rpc = DaemonClient::connect(&sock)
+                .await
+                .expect("connect to isolated daemon");
+            let spawned = rpc
+                .session_spawn(&SessionSpawnParams {
+                    command: vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "stty -echo; echo READY_F31; while IFS= read -r line; do printf 'PTY:%s\\n' \"$line\"; done".to_owned(),
+                    ],
+                    name: Some("F31 Live Shell".to_owned()),
+                    cwd: Some(cwd),
+                    cols: Some(DEFAULT_COLS),
+                    rows: Some(DEFAULT_ROWS),
+                    env: std::collections::BTreeMap::new(),
+                    agent_kind: Some(AgentKind::Shell),
+                    team_id: None,
+                    team_name: None,
+                    role: None,
+                    parent_session_id: None,
+                    agent_session_hash: None,
+                    worktree_path: None,
+                    task_summary: None,
+                    labels: std::collections::BTreeMap::new(),
+                })
+                .await
+                .expect("spawn live echo shell");
+            spawned.session.id.as_str().to_owned()
+        })
+    };
+
+    let layout_path = sandbox.state_dir().join("layout-f31-live.json");
+    let (view, vcx) = open_test_view(cx, paths.clone(), Some(layout_path));
+
+    poll_view_until(
+        &view,
+        vcx,
+        Duration::from_secs(8),
+        "READY_F31 rendered in pane",
+        |v| {
+            v.state.daemon_connected
+                && v.state.session_by_id(&live_session_id).is_some()
+                && v.has_rendered_text("READY_F31")
+        },
+    );
+
+    // 1. Open terminal search, type a query + Enter + Esc -> ZERO keys leak to live PTY!
+    vcx.simulate_keystrokes("cmd-shift-f");
+    draw_frame(vcx);
+    vcx.simulate_input("READY_F31");
+    draw_frame(vcx);
+    vcx.simulate_keystrokes("enter");
+    draw_frame(vcx);
+    assert_eq!(view.read_with(vcx, |v, _| v.term_search.matches.len()), 1);
+    vcx.simulate_keystrokes("escape");
+    draw_frame(vcx);
+    assert!(view.read_with(vcx, |v, _| !v.term_search.open));
+
+    // 2. Commit UTF-8 text via GPUI EntityInputHandler + Enter -> arrives cleanly at live PTY!
+    use gpui::EntityInputHandler as _;
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "ㄋㄧˇ", Some(0..3), window, cx);
+            v.replace_text_in_range(None, "IME_OK_你好", window, cx);
+        });
+    });
+    draw_frame(vcx);
+    vcx.simulate_keystrokes("enter");
+    draw_frame(vcx);
+
+    poll_view_until(
+        &view,
+        vcx,
+        Duration::from_secs(6),
+        "PTY:IME_OK_你好 rendered in pane",
+        |v| v.has_rendered_text("PTY:IME_OK_你好"),
+    );
+
+    // Confirm zero leaked search keystrokes ever reached the PTY!
+    assert!(
+        !view.read_with(vcx, |v, _| v.has_rendered_text("PTY:READY_F31")),
+        "search bar keystrokes must NEVER leak into the live PTY"
+    );
+
+    drop(view);
+    daemon.shutdown();
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}

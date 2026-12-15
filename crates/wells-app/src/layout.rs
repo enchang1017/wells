@@ -327,6 +327,9 @@ pub struct WorkspaceLayout {
     /// Stashed workspace tabs parked out of the active strip while keeping daemon sessions alive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked_tabs: Vec<ParkedTab>,
+    /// Optional custom terminal monospace font size in logical pixels (`[10.0, 24.0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_font_size: Option<f32>,
     /// Fields this version does not interpret. They round-trip through `layout.json`.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -369,6 +372,7 @@ impl Default for WorkspaceLayout {
             sidebar_visible: true,
             compact_mode: false,
             parked_tabs: Vec::new(),
+            terminal_font_size: None,
             extra: BTreeMap::new(),
         }
     }
@@ -411,6 +415,8 @@ struct RawWorkspaceLayout {
     compact_mode: bool,
     #[serde(default)]
     parked_tabs: Vec<ParkedTab>,
+    #[serde(default)]
+    terminal_font_size: Option<f32>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -438,6 +444,7 @@ impl Default for RawWorkspaceLayout {
             sidebar_visible: true,
             compact_mode: false,
             parked_tabs: Vec::new(),
+            terminal_font_size: None,
             extra: BTreeMap::new(),
         }
     }
@@ -500,6 +507,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             sidebar_visible: raw.sidebar_visible,
             compact_mode: raw.compact_mode,
             parked_tabs: raw.parked_tabs,
+            terminal_font_size: raw.terminal_font_size,
             extra: raw.extra,
         };
         layout.normalize();
@@ -1285,6 +1293,43 @@ impl WorkspaceLayout {
         outcome
     }
 
+    /// Returns the effective terminal monospace font size in logical pixels (`[10.0, 24.0]`).
+    pub fn effective_terminal_font_size(&self) -> f32 {
+        self.terminal_font_size
+            .map(crate::terminal::clamp_terminal_font_size)
+            .unwrap_or(crate::terminal::TERMINAL_FONT_PX)
+    }
+
+    /// Sets or resets (`None`) the persisted terminal font size, returning `true` when changed.
+    pub fn set_terminal_font_size(&mut self, size_px: Option<f32>) -> bool {
+        let next = size_px.map(crate::terminal::clamp_terminal_font_size);
+        let changed = match (self.terminal_font_size, next) {
+            (None, None) => false,
+            (Some(a), Some(b)) => (a - b).abs() > 0.01,
+            _ => true,
+        };
+        if changed {
+            self.terminal_font_size = next;
+        }
+        changed
+    }
+
+    /// Adjusts the terminal font size by `delta_px`, clamping to `[10.0, 24.0]`, and returns
+    /// the resulting font size.
+    pub fn zoom_terminal_font(&mut self, delta_px: f32) -> f32 {
+        let next = crate::terminal::clamp_terminal_font_size(
+            self.effective_terminal_font_size() + delta_px,
+        );
+        self.terminal_font_size = Some(next);
+        next
+    }
+
+    /// Resets the persisted terminal font size back to the default (`13.0px`).
+    pub fn reset_terminal_font_size(&mut self) -> f32 {
+        self.terminal_font_size = None;
+        crate::terminal::TERMINAL_FONT_PX
+    }
+
     /// Clamps and enforces all structural invariants after deserialization or mutation.
     pub fn normalize(&mut self) {
         if !self.sidebar_width.is_finite() {
@@ -1294,6 +1339,9 @@ impl WorkspaceLayout {
                 .sidebar_width
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         }
+        self.terminal_font_size = self
+            .terminal_font_size
+            .map(crate::terminal::clamp_terminal_font_size);
 
         if self.spaces.is_empty() {
             let space_id = SpaceId::new(format!("space-{}", self.next_space_id.max(1)));
@@ -3540,6 +3588,59 @@ mod tests {
             reloaded.layout.parked_tabs[0].tab.title.as_deref(),
             Some("Parked Job")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f31_terminal_font_size_persists_clamps_and_stays_backwards_compatible() {
+        let dir = std::env::temp_dir().join(format!(
+            "wells-layout-f31-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("layout.json");
+
+        let mut layout = WorkspaceLayout::default();
+        assert_eq!(
+            layout.effective_terminal_font_size(),
+            crate::terminal::TERMINAL_FONT_PX
+        );
+        assert_eq!(layout.terminal_font_size, None);
+
+        // Zoom in / out / clamping.
+        assert_eq!(layout.zoom_terminal_font(1.0), 14.0);
+        assert_eq!(layout.terminal_font_size, Some(14.0));
+        assert_eq!(layout.zoom_terminal_font(50.0), 24.0);
+        assert_eq!(layout.zoom_terminal_font(-50.0), 10.0);
+        assert_eq!(layout.reset_terminal_font_size(), 13.0);
+        assert_eq!(layout.terminal_font_size, None);
+
+        // Persist custom font size and reload.
+        layout.set_terminal_font_size(Some(16.0));
+        layout
+            .save_to_path(&path)
+            .expect("save layout with font size");
+        let reloaded = WorkspaceLayout::load_from_path(&path);
+        assert!(reloaded.persist);
+        assert_eq!(reloaded.layout.terminal_font_size, Some(16.0));
+        assert_eq!(reloaded.layout.effective_terminal_font_size(), 16.0);
+
+        // Out-of-range value in JSON is clamped safely during normalize.
+        let out_of_range = serde_json::json!({
+            "terminal_font_size": 99.0,
+            "sidebar_width": 280.0,
+            "filter": "all",
+            "sidebar_visible": true
+        });
+        fs::write(&path, out_of_range.to_string()).expect("write out of range");
+        let clamped = WorkspaceLayout::load_from_path(&path);
+        assert!(clamped.persist);
+        assert_eq!(clamped.layout.terminal_font_size, Some(24.0));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -7,10 +7,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId, FocusHandle, Focusable,
-    FontFallbacks, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, ScrollEvent, ScrollHandle, SharedString, Task, Window, WindowControlArea,
-    div, font, point, prelude::*, px, rgb, rgba,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, FontFallbacks, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent, ScrollHandle,
+    SharedString, Task, UTF16Selection, Window, WindowControlArea, canvas, div, font, point,
+    prelude::*, px, rgb, rgba, size,
 };
 use wells_core::activity::{NativeActivity, read_activity};
 use wells_core::{RuntimePaths, now_epoch_ms};
@@ -28,11 +29,13 @@ use crate::state::{
     note_live_pane,
 };
 use crate::terminal::{
-    DEFAULT_BG_RGB, DEFAULT_FG_RGB, ENV_WELLS_FONT_FAMILY, SELECTION_BG_RGB, SelectionMode,
-    TERMINAL_CELL_WIDTH_PX, TERMINAL_FONT_PX, TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX,
-    TermCellPos, TermSelection, TerminalGrid, apply_selection_to_line, encode_keystroke,
-    encode_mouse_wheel, encode_paste_for_mode, extract_selected_text, fit_terminal_cells,
-    pixel_to_cell, select_terminal_fonts,
+    DEFAULT_BG_RGB, DEFAULT_FG_RGB, DetectedLink, ENV_WELLS_FONT_FAMILY, ImeCompositionState,
+    SELECTION_BG_RGB, SelectionMode, TERMINAL_FONT_ZOOM_STEP_PX, TERMINAL_PADDING_PX, TermCellPos,
+    TermSelection, TerminalGrid, TerminalSearchState, apply_search_highlights,
+    apply_selection_to_line, compute_scroll_offset_for_line, compute_scrollbar_thumb,
+    encode_keystroke_with_shift, encode_mouse_wheel, encode_paste_for_mode, extract_selected_text,
+    fit_terminal_cells_with_metrics, link_at_column, pixel_to_cell, resolve_link_target,
+    segment_line_for_cell_grid, select_terminal_fonts, terminal_metrics_for_font_size,
 };
 
 mod agents_panel;
@@ -154,6 +157,7 @@ struct PaneRuntime {
     scroll_handle: ScrollHandle,
     follow_tail: bool,
     measured: (u16, u16),
+    last_viewport_px: Option<(f32, f32)>,
     pending_attach: Option<String>,
     wheel_accum_y: f32,
     selection: Option<TermSelection>,
@@ -166,6 +170,7 @@ impl Default for PaneRuntime {
             scroll_handle: ScrollHandle::new(),
             follow_tail: true,
             measured: (DEFAULT_COLS, DEFAULT_ROWS),
+            last_viewport_px: None,
             pending_attach: None,
             wheel_accum_y: 0.0,
             selection: None,
@@ -195,7 +200,13 @@ pub struct WellsAppView {
     tab_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     terminal_font_family: SharedString,
     terminal_font_fallbacks: FontFallbacks,
+    terminal_font_size: f32,
+    terminal_line_height: f32,
     terminal_char_width: f32,
+    term_search: TerminalSearchState,
+    ime: ImeCompositionState,
+    #[cfg(test)]
+    opened_links: Rc<RefCell<Vec<String>>>,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
     surface: Surface,
@@ -262,6 +273,9 @@ impl WellsAppView {
         let env_font_override = std::env::var(ENV_WELLS_FONT_FAMILY).ok();
         let (primary_font, fallback_fonts) =
             select_terminal_fonts(&available_fonts, env_font_override.as_deref());
+        let terminal_font_size = state.layout.effective_terminal_font_size();
+        let (fallback_char_width, terminal_line_height) =
+            terminal_metrics_for_font_size(terminal_font_size);
         let terminal_font_family = SharedString::from(primary_font);
         let terminal_font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
         let mut mono_font = font(terminal_font_family.clone());
@@ -269,11 +283,11 @@ impl WellsAppView {
         let mono_font_id = window.text_system().resolve_font(&mono_font);
         let terminal_char_width = window
             .text_system()
-            .ch_advance(mono_font_id, px(TERMINAL_FONT_PX))
+            .ch_advance(mono_font_id, px(terminal_font_size))
             .ok()
             .map(|width| width.as_f32())
-            .filter(|width| width.is_finite() && (4.0..=24.0).contains(width))
-            .unwrap_or(TERMINAL_CELL_WIDTH_PX);
+            .filter(|width| width.is_finite() && (4.0..=32.0).contains(width))
+            .unwrap_or(fallback_char_width);
 
         let poll_task = cx.spawn(async move |this, cx| {
             let mut last_session_refresh = std::time::Instant::now();
@@ -365,7 +379,13 @@ impl WellsAppView {
             tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             terminal_font_family,
             terminal_font_fallbacks,
+            terminal_font_size,
+            terminal_line_height,
             terminal_char_width,
+            term_search: TerminalSearchState::default(),
+            ime: ImeCompositionState::default(),
+            #[cfg(test)]
+            opened_links: Rc::new(RefCell::new(Vec::new())),
             last_inspected_id: None,
             focus_handle,
             surface: Surface::Terminal,
@@ -970,6 +990,9 @@ impl WellsAppView {
                     scrollback_lines,
                 } => {
                     self.accept_snapshot(pane_id, &session_id, &bytes, &scrollback_lines);
+                    if self.term_search.open && self.state.layout.focused_pane_id() == pane_id {
+                        self.recompute_terminal_search(false, false);
+                    }
                 }
                 BackendEvent::PaneOutput {
                     pane_id,
@@ -1001,6 +1024,9 @@ impl WellsAppView {
                             }
                         } else if !is_alt && rt.follow_tail {
                             rt.scroll_handle.scroll_to_bottom();
+                        }
+                        if self.term_search.open && self.state.layout.focused_pane_id() == pane_id {
+                            self.recompute_terminal_search(false, false);
                         }
                     }
                 }
@@ -1239,7 +1265,7 @@ impl WellsAppView {
             local_y,
             TERMINAL_PADDING_PX,
             self.terminal_char_width,
-            TERMINAL_LINE_HEIGHT_PX,
+            self.terminal_line_height,
             offset_y,
             line_count,
         )
@@ -1294,17 +1320,15 @@ impl WellsAppView {
         let expected = self.state.layout.session_for_pane(pane_id);
         let can_send = expected.is_some()
             && self.state.live_panes.get(&pane_id).map(String::as_str) == expected;
+        let line_h = self.terminal_line_height;
+        let char_w = self.terminal_char_width;
         let Some(rt) = self.panes.get_mut(&pane_id) else {
             return;
         };
         // In GPUI 0.3.0 (`div.rs`), `scroll_offset.y += delta_y` where `0.0` is the top
         // (earlier lines) and `-max_y` is the bottom (latest lines), so `dy > 0.0` scrolls UP
         // and `dy < 0.0` scrolls DOWN.
-        let dy = event
-            .delta
-            .pixel_delta(px(TERMINAL_LINE_HEIGHT_PX))
-            .y
-            .as_f32();
+        let dy = event.delta.pixel_delta(px(line_h)).y.as_f32();
 
         if can_send && rt.grid.wants_pty_wheel() {
             if (dy > 0.0 && rt.wheel_accum_y < 0.0) || (dy < 0.0 && rt.wheel_accum_y > 0.0) {
@@ -1312,7 +1336,7 @@ impl WellsAppView {
             }
             rt.wheel_accum_y += dy;
 
-            let step = TERMINAL_LINE_HEIGHT_PX;
+            let step = line_h;
             let raw_ticks = (rt.wheel_accum_y.abs() / step).floor() as usize;
             if raw_ticks > 0 {
                 let scroll_up = rt.wheel_accum_y > 0.0;
@@ -1327,10 +1351,8 @@ impl WellsAppView {
                 let local_x = (event.position.x - bounds.origin.x).as_f32();
                 let local_y = (event.position.y - bounds.origin.y).as_f32();
                 let (cols, rows) = rt.grid.size();
-                let col_0 = ((local_x - TERMINAL_PADDING_PX).max(0.0) / self.terminal_char_width)
-                    .floor() as u16;
-                let row_0 = ((local_y - TERMINAL_PADDING_PX).max(0.0) / TERMINAL_LINE_HEIGHT_PX)
-                    .floor() as u16;
+                let col_0 = ((local_x - TERMINAL_PADDING_PX).max(0.0) / char_w).floor() as u16;
+                let row_0 = ((local_y - TERMINAL_PADDING_PX).max(0.0) / line_h).floor() as u16;
                 let col_1 = col_0.min(cols.saturating_sub(1)).saturating_add(1);
                 let row_1 = row_0.min(rows.saturating_sub(1)).saturating_add(1);
                 if let Some(bytes) = encode_mouse_wheel(
@@ -1377,6 +1399,28 @@ impl WellsAppView {
         self.state.layout.focus_pane(pane_id);
         self.save_layout();
         self.request_inspector_refresh(false);
+
+        // Cmd+Click opens detected URLs or local `file:line` references without starting selection.
+        if event.modifiers.platform && event.click_count == 1 {
+            let cell = self.pane_cell_from_window_pos(pane_id, event.position, false);
+            let detected = self.panes.get(&pane_id).and_then(|rt| {
+                let lines = rt.grid.rendered_lines();
+                lines
+                    .get(cell.line)
+                    .and_then(|line| link_at_column(line, cell.col))
+            });
+            if let Some(link) = detected {
+                let cwd = self
+                    .state
+                    .layout
+                    .session_for_pane(pane_id)
+                    .and_then(|sid| self.state.session_by_id(sid))
+                    .map(|s| s.cwd.clone());
+                self.open_detected_link(&link, cwd.as_deref());
+                cx.notify();
+                return;
+            }
+        }
 
         let mode = match event.click_count {
             0 | 1 => SelectionMode::Char,
@@ -1531,11 +1575,12 @@ impl WellsAppView {
     }
 
     fn scroll_pane_by_page(&mut self, pane_id: PaneId, direction_up: bool) {
+        let line_h = self.terminal_line_height;
         let Some(rt) = self.panes.get_mut(&pane_id) else {
             return;
         };
         let page_rows = f32::from(rt.measured.1.saturating_sub(2).max(1));
-        let page_px = page_rows * TERMINAL_LINE_HEIGHT_PX;
+        let page_px = page_rows * line_h;
         let max_y = rt.scroll_handle.max_offset().y.as_f32().max(0.0);
         let cur = rt.scroll_handle.offset();
         let delta = if direction_up { page_px } else { -page_px };
@@ -1544,11 +1589,36 @@ impl WellsAppView {
         rt.follow_tail = is_scrolled_to_bottom(next_y, max_y);
     }
 
+    fn scroll_pane_to_line(&mut self, pane_id: PaneId, line_idx: usize) {
+        let line_h = self.terminal_line_height;
+        let Some(rt) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+        let viewport_h = rt.scroll_handle.bounds().size.height.as_f32();
+        let max_y = rt.scroll_handle.max_offset().y.as_f32().max(0.0);
+        let target_y = compute_scroll_offset_for_line(
+            line_idx,
+            line_h,
+            TERMINAL_PADDING_PX,
+            viewport_h,
+            max_y,
+        );
+        let cur_x = rt.scroll_handle.offset().x;
+        rt.scroll_handle.set_offset(point(cur_x, px(target_y)));
+        rt.follow_tail = is_scrolled_to_bottom(target_y, max_y);
+    }
+
     fn apply_measured_size(&mut self, pane_id: PaneId, width_px: f32, height_px: f32) -> bool {
         if !self.state.layout.contains_pane(pane_id) {
             return false;
         }
-        let Some((cols, rows)) = fit_terminal_cells(width_px, height_px) else {
+        let char_w = self.terminal_char_width;
+        let line_h = self.terminal_line_height;
+        let rt_viewport = self.pane_runtime_mut(pane_id);
+        rt_viewport.last_viewport_px = Some((width_px, height_px));
+        let Some((cols, rows)) =
+            fit_terminal_cells_with_metrics(width_px, height_px, char_w, line_h)
+        else {
             return false;
         };
         let rt = self.pane_runtime_mut(pane_id);
@@ -1566,6 +1636,277 @@ impl WellsAppView {
             cols,
             rows,
         });
+        true
+    }
+
+    fn recompute_terminal_font_metrics(&mut self, window: &mut Window) {
+        let font_size = self.state.layout.effective_terminal_font_size();
+        let (fallback_char_width, line_height) = terminal_metrics_for_font_size(font_size);
+        let mut mono_font = font(self.terminal_font_family.clone());
+        mono_font.fallbacks = Some(self.terminal_font_fallbacks.clone());
+        let mono_font_id = window.text_system().resolve_font(&mono_font);
+        let measured_w = window
+            .text_system()
+            .ch_advance(mono_font_id, px(font_size))
+            .ok()
+            .map(|width| width.as_f32())
+            .filter(|width| width.is_finite() && (4.0..=32.0).contains(width))
+            .unwrap_or(fallback_char_width);
+        self.terminal_font_size = font_size;
+        self.terminal_char_width = measured_w;
+        self.terminal_line_height = line_height;
+    }
+
+    fn remeasure_all_panes_after_font_change(&mut self) {
+        let pane_viewports: Vec<(PaneId, f32, f32)> = self
+            .panes
+            .iter()
+            .filter_map(|(&pane_id, rt)| {
+                let (w, h) = rt.last_viewport_px?;
+                Some((pane_id, w, h))
+            })
+            .collect();
+        for (pane_id, width_px, height_px) in pane_viewports {
+            self.apply_measured_size(pane_id, width_px, height_px);
+        }
+    }
+
+    pub(super) fn zoom_terminal_font_by(&mut self, delta_px: f32, window: &mut Window) {
+        let next = self.state.layout.zoom_terminal_font(delta_px);
+        self.save_layout();
+        self.recompute_terminal_font_metrics(window);
+        self.remeasure_all_panes_after_font_change();
+        self.state.status_banner = Some(format!("Font size: {next:.0}px"));
+    }
+
+    pub(super) fn reset_terminal_font_size(&mut self, window: &mut Window) {
+        let reset = self.state.layout.reset_terminal_font_size();
+        self.save_layout();
+        self.recompute_terminal_font_metrics(window);
+        self.remeasure_all_panes_after_font_change();
+        self.state.status_banner = Some(format!("Font size reset: {reset:.0}px"));
+    }
+
+    pub(super) fn open_terminal_search(&mut self) {
+        self.show_terminal();
+        self.term_search.open_bar();
+        self.recompute_terminal_search(true, true);
+    }
+
+    fn close_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.term_search.close_bar();
+        self.ime.unmark();
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn recompute_terminal_search(&mut self, reset_current: bool, scroll_to_current: bool) {
+        let pane_id = self.state.layout.focused_pane_id();
+        let lines = self
+            .panes
+            .get(&pane_id)
+            .map(|rt| rt.grid.rendered_lines())
+            .unwrap_or_default();
+        self.term_search.recompute(&lines, reset_current);
+        if scroll_to_current && let Some(hit) = self.term_search.current_match() {
+            self.scroll_pane_to_line(pane_id, hit.line);
+        }
+    }
+
+    fn next_terminal_search_match(&mut self) {
+        let pane_id = self.state.layout.focused_pane_id();
+        if let Some(hit) = self.term_search.next_match() {
+            self.scroll_pane_to_line(pane_id, hit.line);
+        }
+    }
+
+    fn prev_terminal_search_match(&mut self) {
+        let pane_id = self.state.layout.focused_pane_id();
+        if let Some(hit) = self.term_search.prev_match() {
+            self.scroll_pane_to_line(pane_id, hit.line);
+        }
+    }
+
+    fn toggle_terminal_search_case(&mut self) {
+        self.term_search.case_sensitive = !self.term_search.case_sensitive;
+        self.recompute_terminal_search(true, true);
+    }
+
+    pub(super) fn clear_focused_terminal(&mut self) {
+        let pane_id = self.state.layout.focused_pane_id();
+        if let Some(rt) = self.panes.get_mut(&pane_id) {
+            rt.grid.clear_scrollback_and_screen();
+            rt.selection = None;
+            rt.follow_tail = true;
+            rt.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        }
+        if self.term_search.open {
+            self.recompute_terminal_search(true, false);
+        }
+        self.state.status_banner = Some("Cleared terminal scrollback".to_owned());
+    }
+
+    fn open_detected_link(&mut self, link: &DetectedLink, session_cwd: Option<&str>) {
+        let target = resolve_link_target(link, session_cwd);
+        self.state.status_banner = Some(format!("Opened {}", link.text));
+        #[cfg(test)]
+        {
+            self.opened_links.borrow_mut().push(target);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = std::process::Command::new("open").arg(&target).spawn();
+        }
+    }
+
+    fn commit_ime_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let single_line = text.replace(['\r', '\n'], " ");
+        if self.space_modal.open {
+            self.space_modal.insert(&single_line);
+            return;
+        }
+        if self.tab_rename_modal.open {
+            self.tab_rename_modal.insert(&single_line);
+            return;
+        }
+        if self.launcher.open {
+            self.launcher_edit(Some(&single_line));
+            return;
+        }
+        if self.palette.open {
+            self.palette.insert(&single_line);
+            return;
+        }
+        if self.term_search.open {
+            self.term_search.query.push_str(&single_line);
+            self.recompute_terminal_search(true, true);
+            return;
+        }
+        if self.state.history.open {
+            self.state.history.push_str(&single_line);
+            return;
+        }
+        if self.state.banner_reply_focused {
+            self.state.banner_reply_draft.push_str(&single_line);
+            return;
+        }
+        if self.state.quick_reply_focused {
+            self.state.quick_reply.push_str(&single_line);
+            return;
+        }
+        if let Some(pane_id) = terminal_input_target(&self.state, &self.surface) {
+            if let Some(rt) = self.panes.get_mut(&pane_id) {
+                rt.selection = None;
+            }
+            self.snap_pane_to_bottom(pane_id);
+            self.backend.send(BackendCommand::SendRawInput {
+                pane_id,
+                bytes: text.as_bytes().to_vec(),
+            });
+        }
+    }
+
+    fn handle_terminal_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.term_search.open {
+            return false;
+        }
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let key_char = ks.key_char.as_deref();
+        let cmd = ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+        let ctrl = ks.modifiers.control;
+        let alt = ks.modifiers.alt;
+
+        // Allow font zoom shortcuts while search bar is open.
+        if cmd && !ctrl && !alt {
+            match key.to_ascii_lowercase().as_str() {
+                "f" if shift => {
+                    cx.stop_propagation();
+                    return true;
+                }
+                "=" | "+" => {
+                    self.zoom_terminal_font_by(TERMINAL_FONT_ZOOM_STEP_PX, window);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "-" if !shift => {
+                    self.zoom_terminal_font_by(-TERMINAL_FONT_ZOOM_STEP_PX, window);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "0" if !shift => {
+                    self.reset_terminal_font_size(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "v" if !shift => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let single_line = text.replace(['\r', '\n'], " ");
+                        self.term_search.query.push_str(&single_line);
+                        self.recompute_terminal_search(true, true);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "backspace" if !shift => {
+                    self.term_search.query.clear();
+                    self.recompute_terminal_search(true, false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                _ => {
+                    cx.stop_propagation();
+                    return true;
+                }
+            }
+        }
+
+        match key.to_ascii_lowercase().as_str() {
+            "escape" => {
+                self.close_terminal_search(window, cx);
+            }
+            "enter" | "return" => {
+                if shift {
+                    self.prev_terminal_search_match();
+                } else {
+                    self.next_terminal_search_match();
+                }
+            }
+            "backspace" => {
+                self.term_search.query.pop();
+                self.recompute_terminal_search(true, true);
+            }
+            "space" => {
+                self.term_search.query.push(' ');
+                self.recompute_terminal_search(true, true);
+            }
+            _ => {
+                if !ctrl
+                    && !alt
+                    && let Some(ch) = key_char
+                    && !ch.is_empty()
+                    && !ch.chars().all(char::is_control)
+                {
+                    self.term_search.query.push_str(ch);
+                    self.recompute_terminal_search(true, true);
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
         true
     }
 
@@ -1626,6 +1967,17 @@ impl WellsAppView {
         let shift = ks.modifiers.shift;
         let ctrl = ks.modifiers.control;
         let alt = ks.modifiers.alt;
+
+        // While IME preedit composition is active, suppress raw non-command keystrokes so
+        // composition never leaks or duplicates into PTY/inputs.
+        if self.ime.is_composing() && !cmd && !ctrl {
+            if key == "escape" {
+                self.ime.unmark();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
 
         if self.settings_open {
             if key == "escape" || (cmd && key == "w") {
@@ -1695,6 +2047,9 @@ impl WellsAppView {
                 cx.notify();
             }
             cx.stop_propagation();
+            return;
+        }
+        if self.handle_terminal_search_key(event, window, cx) {
             return;
         }
 
@@ -1775,6 +2130,13 @@ impl WellsAppView {
                 Action::TerminalWordLeft => self.send_terminal_edit(b"\x1bb"),
                 Action::TerminalWordRight => self.send_terminal_edit(b"\x1bf"),
                 Action::TerminalDeleteWord => self.send_terminal_edit(b"\x17"),
+                Action::FindInTerminal => self.open_terminal_search(),
+                Action::ClearTerminal if self.surface.is_terminal() && !self.state.history.open => {
+                    self.clear_focused_terminal();
+                }
+                Action::ZoomIn => self.zoom_terminal_font_by(TERMINAL_FONT_ZOOM_STEP_PX, window),
+                Action::ZoomOut => self.zoom_terminal_font_by(-TERMINAL_FONT_ZOOM_STEP_PX, window),
+                Action::ResetFontSize => self.reset_terminal_font_size(window),
                 _ => return,
             }
             cx.stop_propagation();
@@ -1784,6 +2146,7 @@ impl WellsAppView {
 
         // macOS Command shortcuts.
         if cmd && !ctrl && !alt {
+            cx.stop_propagation();
             match key.to_ascii_lowercase().as_str() {
                 "n" | "o" if !shift => {
                     self.open_launcher(None);
@@ -1892,6 +2255,7 @@ impl WellsAppView {
                     }
                 }
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1899,6 +2263,7 @@ impl WellsAppView {
         if !self.surface.is_terminal() {
             if key == "escape" {
                 self.show_terminal();
+                cx.stop_propagation();
                 cx.notify();
             }
             return;
@@ -1924,6 +2289,7 @@ impl WellsAppView {
                     }
                 }
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1948,6 +2314,7 @@ impl WellsAppView {
                     }
                 }
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1958,12 +2325,14 @@ impl WellsAppView {
                 "pageup" => {
                     let pane_id = self.state.layout.focused_pane_id();
                     self.scroll_pane_by_page(pane_id, true);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "pagedown" => {
                     let pane_id = self.state.layout.focused_pane_id();
                     self.scroll_pane_by_page(pane_id, false);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -1973,7 +2342,7 @@ impl WellsAppView {
 
         // Forward raw terminal keystrokes to the focused attached pane.
         if let Some(pane_id) = terminal_input_target(&self.state, &self.surface)
-            && let Some(bytes) = encode_keystroke(key, key_char, ctrl, alt, cmd)
+            && let Some(bytes) = encode_keystroke_with_shift(key, key_char, shift, ctrl, alt, cmd)
         {
             let cleared_sel = self
                 .panes
@@ -1983,6 +2352,7 @@ impl WellsAppView {
             let snapped = self.snap_pane_to_bottom(pane_id);
             self.backend
                 .send(BackendCommand::SendRawInput { pane_id, bytes });
+            cx.stop_propagation();
             if snapped || cleared_sel {
                 cx.notify();
             }
@@ -2572,6 +2942,199 @@ impl WellsAppView {
             )
     }
 
+    fn render_terminal_search_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let query_text = self.term_search.query.clone();
+        let preedit = self.ime.marked_text.clone();
+        let counter = self.term_search.counter_label();
+        let case_active = self.term_search.case_sensitive;
+        let has_matches = !self.term_search.matches.is_empty();
+
+        with_hit_target(
+            div()
+                .id("term-search-bar")
+                .debug_selector(|| "term-search-bar".to_owned())
+                .absolute()
+                .top(px(8.0))
+                .right(px(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py(px(4.0))
+                .rounded_md()
+                .bg(rgb(COLOR_BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(COLOR_ACCENT_SKY))
+                .shadow_md()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
+                .child(with_hit_target(
+                    div()
+                        .id("term-search-input")
+                        .debug_selector(|| "term-search-input".to_owned())
+                        .w(px(176.0))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .bg(rgb(COLOR_BG_INPUT))
+                        .border_1()
+                        .border_color(rgb(COLOR_BORDER))
+                        .text_xs()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(if query_text.is_empty() && preedit.is_empty() {
+                            div()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .child("Find in terminal...")
+                        } else {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .child(query_text)
+                                .when(!preedit.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .border_b_1()
+                                            .border_color(rgb(COLOR_ACCENT_SKY))
+                                            .text_color(rgb(COLOR_ACCENT_SKY))
+                                            .child(preedit),
+                                    )
+                                })
+                        }),
+                    "term-search-input",
+                ))
+                .child(
+                    div()
+                        .min_w(px(40.0))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(if has_matches {
+                            COLOR_TEXT_SECONDARY
+                        } else {
+                            COLOR_TEXT_MUTED
+                        }))
+                        .child(counter),
+                )
+                .child(with_hit_target(
+                    div()
+                        .id("term-search-case")
+                        .debug_selector(|| "term-search-case".to_owned())
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if case_active {
+                            COLOR_ACCENT_SKY
+                        } else {
+                            COLOR_BORDER_SUBTLE
+                        }))
+                        .bg(if case_active {
+                            rgba(0x66D6FF26)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if case_active {
+                            COLOR_ACCENT_SKY
+                        } else {
+                            COLOR_TEXT_SECONDARY
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.focus_handle.focus(window, cx);
+                            view.toggle_terminal_search_case();
+                            cx.notify();
+                        }))
+                        .child("Aa"),
+                    "term-search-case",
+                ))
+                .child(with_hit_target(
+                    div()
+                        .id("term-search-prev")
+                        .debug_selector(|| "term-search-prev".to_owned())
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.focus_handle.focus(window, cx);
+                            view.prev_terminal_search_match();
+                            cx.notify();
+                        }))
+                        .child("↑"),
+                    "term-search-prev",
+                ))
+                .child(with_hit_target(
+                    div()
+                        .id("term-search-next")
+                        .debug_selector(|| "term-search-next".to_owned())
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.focus_handle.focus(window, cx);
+                            view.next_terminal_search_match();
+                            cx.notify();
+                        }))
+                        .child("↓"),
+                    "term-search-next",
+                ))
+                .child(with_hit_target(
+                    div()
+                        .id("term-search-close")
+                        .debug_selector(|| "term-search-close".to_owned())
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgb(COLOR_TEXT_MUTED))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.close_terminal_search(window, cx);
+                            cx.notify();
+                        }))
+                        .child("×"),
+                    "term-search-close",
+                )),
+            "term-search-bar",
+        )
+    }
+
     fn render_terminal_pane(
         &self,
         pane_id: PaneId,
@@ -2591,6 +3154,9 @@ impl WellsAppView {
             && !self.agents_panel.open
             && !self.skill_open
             && !self.state.history.open;
+        let show_search_bar = self.term_search.open
+            && self.surface.is_terminal()
+            && self.state.layout.focused_pane_id() == pane_id;
         let bound_id = self.state.layout.session_for_pane(pane_id);
         let session = bound_id.and_then(|id| self.state.session_by_id(id));
         let is_attached = bound_id.is_some()
@@ -2933,18 +3499,67 @@ impl WellsAppView {
                 ),
         };
 
-        let body =
-            if session.is_some()
-                && let Some(rt) = self.panes.get(&pane_id)
-            {
-                let rendered = rt.grid.rendered_lines();
-                let wants_pty_wheel = rt.grid.wants_pty_wheel();
-                let selection_range = rt
-                    .selection
-                    .filter(|sel| !sel.is_empty())
-                    .map(|sel| sel.normalized(&rendered));
-                let line_h = px(TERMINAL_LINE_HEIGHT_PX);
-                with_hit_target(
+        let body = if session.is_some()
+            && let Some(rt) = self.panes.get(&pane_id)
+        {
+            let rendered = rt.grid.rendered_lines();
+            let wants_pty_wheel = rt.grid.wants_pty_wheel();
+            let selection_range = rt
+                .selection
+                .filter(|sel| !sel.is_empty())
+                .map(|sel| sel.normalized(&rendered));
+            let search_matches = if show_search_bar {
+                self.term_search.matches.clone()
+            } else {
+                Vec::new()
+            };
+            let search_current = if show_search_bar && !search_matches.is_empty() {
+                Some(self.term_search.current)
+            } else {
+                None
+            };
+            let font_px = self.terminal_font_size;
+            let line_h_f32 = self.terminal_line_height;
+            let line_h = px(line_h_f32);
+            let char_w = self.terminal_char_width;
+
+            // Visible 4px right-edge scrollbar geometry for scrollable normal-screen panes.
+            let scroll_bounds = rt.scroll_handle.bounds();
+            let viewport_h = scroll_bounds.size.height.as_f32();
+            let max_offset_y = rt.scroll_handle.max_offset().y.as_f32();
+            let offset_y = rt.scroll_handle.offset().y.as_f32();
+            let track_h = (viewport_h - 8.0).max(0.0);
+            let scrollbar_thumb = if !wants_pty_wheel && max_offset_y > 0.5 && track_h > 4.0 {
+                compute_scrollbar_thumb(track_h, track_h + max_offset_y, offset_y)
+            } else {
+                None
+            };
+
+            // Subtle inline IME preedit pill positioned at the active terminal cursor.
+            let ime_overlay = if is_focused && !show_search_bar && self.ime.is_composing() {
+                let (cursor_row, cursor_col) = rt.grid.cursor_pos();
+                let hist_len = if rt.grid.alternate_screen() {
+                    0
+                } else {
+                    rendered.len().saturating_sub(usize::from(rt.grid.size().1))
+                };
+                let total_row = hist_len + usize::from(cursor_row);
+                let top_px =
+                    (TERMINAL_PADDING_PX + total_row as f32 * line_h_f32 + offset_y).max(4.0);
+                let left_px = (TERMINAL_PADDING_PX + f32::from(cursor_col) * char_w).max(4.0);
+                Some((left_px, top_px, self.ime.marked_text.clone()))
+            } else {
+                None
+            };
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(with_hit_target(
                     self.apply_mono_font(div())
                         .id(ElementId::Name(SharedString::from(format!(
                             "term-scroll-{}",
@@ -2969,7 +3584,7 @@ impl WellsAppView {
                         )
                         .p(px(TERMINAL_PADDING_PX))
                         .bg(rgb(COLOR_BG_BASE))
-                        .text_size(px(TERMINAL_FONT_PX))
+                        .text_size(px(font_px))
                         .line_height(line_h)
                         .flex()
                         .flex_col()
@@ -2979,6 +3594,12 @@ impl WellsAppView {
                                     .into_iter()
                                     .enumerate()
                                     .map(move |(line_idx, line)| {
+                                        let line = apply_search_highlights(
+                                            &line,
+                                            line_idx,
+                                            &search_matches,
+                                            search_current,
+                                        );
                                         let line = apply_selection_to_line(
                                             &line,
                                             line_idx,
@@ -2988,24 +3609,31 @@ impl WellsAppView {
                                         if line.runs.is_empty() {
                                             div().h(line_h).flex_shrink_0().child(" ")
                                         } else {
+                                            let segments = segment_line_for_cell_grid(&line);
                                             div()
                                                 .flex()
                                                 .flex_row()
                                                 .flex_shrink_0()
                                                 .h(line_h)
                                                 .whitespace_nowrap()
-                                                .children(line.runs.into_iter().map(|run| {
+                                                .children(segments.into_iter().map(|seg| {
                                                     let mut span = div()
-                                                        .text_color(rgb(run.fg))
+                                                        .text_color(rgb(seg.fg))
                                                         .whitespace_nowrap()
-                                                        .child(run.text);
-                                                    if let Some(bg) = run.bg {
+                                                        .child(seg.text);
+                                                    if seg.fixed_width {
+                                                        span = span
+                                                            .w(px(seg.col_span as f32 * char_w))
+                                                            .flex_none()
+                                                            .overflow_hidden();
+                                                    }
+                                                    if let Some(bg) = seg.bg {
                                                         span = span.bg(rgb(bg));
                                                     }
-                                                    if run.bold {
+                                                    if seg.bold {
                                                         span = span.font_weight(FontWeight::BOLD);
                                                     }
-                                                    if run.dim {
+                                                    if seg.dim {
                                                         span = span.opacity(0.65);
                                                     }
                                                     span
@@ -3015,39 +3643,97 @@ impl WellsAppView {
                             ),
                         ),
                     format!("term-scroll-{}", pane_id.0),
-                )
-            } else {
-                div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "term-empty-{}",
-                        pane_id.0
-                    ))))
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .bg(rgb(COLOR_BG_BASE))
-                    .child(
+                ))
+                .when_some(scrollbar_thumb, |wrap, (thumb_top, thumb_h)| {
+                    wrap.child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
-                            .child(if is_spawning {
-                                "Starting Shell..."
-                            } else {
-                                "No Session Attached"
-                            }),
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "term-scrollbar-{}",
+                                pane_id.0
+                            ))))
+                            .absolute()
+                            .top(px(4.0))
+                            .bottom(px(4.0))
+                            .right(px(3.0))
+                            .w(px(4.0))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(thumb_top))
+                                    .left_0()
+                                    .w(px(4.0))
+                                    .h(px(thumb_h))
+                                    .rounded_full()
+                                    .bg(rgba(0x98AABC66)),
+                            ),
                     )
-                    .child(div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
-                        if is_spawning {
-                            "Spawning terminal session in wells daemon..."
-                        } else {
-                            "Click a session in the sidebar, press ⌘D to split, or ⌘N to spawn."
-                        },
-                    ))
-            };
+                })
+                .when_some(ime_overlay, |wrap, (left_px, top_px, preedit)| {
+                    wrap.child(
+                        self.apply_mono_font(div())
+                            .id("term-ime-preedit")
+                            .debug_selector(|| "term-ime-preedit".to_owned())
+                            .absolute()
+                            .left(px(left_px))
+                            .top(px(top_px))
+                            .px(px(3.0))
+                            .h(line_h)
+                            .rounded_sm()
+                            .bg(rgb(0x1E293B))
+                            .border_b_2()
+                            .border_color(rgb(COLOR_ACCENT_SKY))
+                            .text_size(px(font_px))
+                            .line_height(line_h)
+                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .whitespace_nowrap()
+                            .child(preedit),
+                    )
+                })
+                .when(show_search_bar, |wrap| {
+                    wrap.child(self.render_terminal_search_bar(cx))
+                })
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "term-empty-{}",
+                            pane_id.0
+                        ))))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .bg(rgb(COLOR_BG_BASE))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .child(if is_spawning {
+                                    "Starting Shell..."
+                                } else {
+                                    "No Session Attached"
+                                }),
+                        )
+                        .child(div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
+                            if is_spawning {
+                                "Spawning terminal session in wells daemon..."
+                            } else {
+                                "Click a session in the sidebar, press ⌘D to split, or ⌘N to spawn."
+                            },
+                        )),
+                )
+                .when(show_search_bar, |wrap| {
+                    wrap.child(self.render_terminal_search_bar(cx))
+                })
+        };
 
         let view = cx.entity();
         div()
@@ -4581,6 +5267,142 @@ impl Focusable for WellsAppView {
     }
 }
 
+impl EntityInputHandler for WellsAppView {
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.term_search.open
+            || self.palette.open
+            || self.space_modal.open
+            || self.tab_rename_modal.open
+            || self.launcher.open
+            || self.state.history.open
+            || self.state.banner_reply_focused
+            || self.state.quick_reply_focused
+            || terminal_input_target(&self.state, &self.surface).is_some()
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, clamped) = self.ime.text_for_utf16_range(range)?;
+        *adjusted_range = Some(clamped);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.ime.selected_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.ime.marked_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime.is_composing() {
+            self.ime.unmark();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let committed = self.ime.commit(text);
+        if !committed.is_empty() {
+            self.commit_ime_text(&committed);
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime.set_marked(new_text, new_selected_range);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        if self.surface.is_terminal() && !self.term_search.open && !self.palette.open {
+            let pane_id = self.state.layout.focused_pane_id();
+            if let Some(rt) = self.panes.get(&pane_id) {
+                let pane_bounds = rt.scroll_handle.bounds();
+                if pane_bounds.size.width.as_f32() > 0.0 && pane_bounds.size.height.as_f32() > 0.0 {
+                    let (cursor_row, cursor_col) = rt.grid.cursor_pos();
+                    let hist_len = if rt.grid.alternate_screen() {
+                        0
+                    } else {
+                        rt.grid
+                            .rendered_line_count()
+                            .saturating_sub(usize::from(rt.grid.size().1))
+                    };
+                    let total_row = hist_len + usize::from(cursor_row);
+                    let offset_y = rt.scroll_handle.offset().y.as_f32();
+                    let x = pane_bounds.origin.x.as_f32()
+                        + TERMINAL_PADDING_PX
+                        + f32::from(cursor_col) * self.terminal_char_width;
+                    let y = pane_bounds.origin.y.as_f32()
+                        + TERMINAL_PADDING_PX
+                        + total_row as f32 * self.terminal_line_height
+                        + offset_y;
+                    return Some(Bounds::new(
+                        point(px(x), px(y)),
+                        size(
+                            px(self.terminal_char_width.max(8.0)),
+                            px(self.terminal_line_height.max(14.0)),
+                        ),
+                    ));
+                }
+            }
+        }
+        Some(Bounds::new(
+            point(
+                element_bounds.origin.x + px(48.0),
+                element_bounds.origin.y + px(48.0),
+            ),
+            size(px(8.0), px(self.terminal_line_height.max(16.0))),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for WellsAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_pane_runtimes();
@@ -4630,6 +5452,8 @@ impl Render for WellsAppView {
             self.render_team_surface(&teams, cx)
         };
 
+        let ime_view = cx.entity();
+        let ime_focus = self.focus_handle.clone();
         div()
             .id("wells-app-root")
             .relative()
@@ -4641,6 +5465,20 @@ impl Render for WellsAppView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &ime_focus,
+                            ElementInputHandler::new(bounds, ime_view),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .when(self.state.layout.sidebar_visible, |root| {
                 root.child(self.render_team_sidebar(&teams, compact, cx))
             })

@@ -36,6 +36,11 @@ pub(crate) enum Action {
     TerminalWordLeft,
     TerminalWordRight,
     TerminalDeleteWord,
+    FindInTerminal,
+    ClearTerminal,
+    ZoomIn,
+    ZoomOut,
+    ResetFontSize,
 }
 
 /// Resolves a key chord using the user's Herdr macOS defaults. `platform` is Cmd on macOS.
@@ -96,6 +101,11 @@ pub(crate) fn resolve(
             "[" => Some(Action::PreviousAgent),
             "b" if !shift => Some(Action::ToggleSidebar),
             "y" if !shift => Some(Action::History),
+            "f" if shift => Some(Action::FindInTerminal),
+            "k" if !shift => Some(Action::ClearTerminal),
+            "=" | "+" => Some(Action::ZoomIn),
+            "-" if !shift => Some(Action::ZoomOut),
+            "0" if !shift => Some(Action::ResetFontSize),
             _ if !shift && key.len() == 1 && matches!(key.as_bytes()[0], b'1'..=b'9') => {
                 key.parse().ok().map(Action::SelectTab)
             }
@@ -212,6 +222,33 @@ mod tests {
         assert_eq!(
             resolve(false, false, true, true, "down"),
             Some(Action::SwapDown)
+        );
+        // F25/F31: bare Cmd+F stays unbound (per Herdr profile); Cmd+Shift+F opens Find in Terminal.
+        assert_eq!(resolve(true, false, false, false, "f"), None);
+        assert_eq!(
+            resolve(true, true, false, false, "f"),
+            Some(Action::FindInTerminal)
+        );
+        assert_eq!(
+            resolve(true, false, false, false, "k"),
+            Some(Action::ClearTerminal)
+        );
+        assert_eq!(
+            resolve(true, false, false, false, "="),
+            Some(Action::ZoomIn)
+        );
+        assert_eq!(resolve(true, true, false, false, "="), Some(Action::ZoomIn));
+        assert_eq!(
+            resolve(true, false, false, false, "+"),
+            Some(Action::ZoomIn)
+        );
+        assert_eq!(
+            resolve(true, false, false, false, "-"),
+            Some(Action::ZoomOut)
+        );
+        assert_eq!(
+            resolve(true, false, false, false, "0"),
+            Some(Action::ResetFontSize)
         );
     }
 }
