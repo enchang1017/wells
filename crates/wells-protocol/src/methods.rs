@@ -6,11 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::DaemonEvent;
 use crate::types::{
-    AgentKind, AgentState, AgentStatus, DeliveryStatus, SessionId, SessionInfo, TeamRole,
-    WaitCondition,
+    AgentKind, AgentState, AgentStatus, ChildJobStatus, DeliveryStatus, InterruptReport,
+    OutputCondition, OutputMatchResult, SessionId, SessionInfo, SuperviseMode,
+    SuperviseProgressReport, SuperviseStatus, TeamRole, WaitCondition,
 };
 
-/// RPC method name constants for all 21 request/response methods.
+/// RPC method name constants for all 24 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -47,6 +48,12 @@ pub mod method {
     pub const SESSION_ADOPT: &str = "session.adopt";
     /// Block until a session reaches one of the requested states or exits.
     pub const SESSION_WAIT: &str = "session.wait";
+    /// Supervise a set of child jobs with output conditions, timed reports, and verifiable interrupts.
+    pub const SESSION_SUPERVISE: &str = "session.supervise";
+    /// Cancel one or all active supervisions, optionally terminating watched children with verification.
+    pub const SESSION_SUPERVISE_CANCEL: &str = "session.supervise_cancel";
+    /// Query or toggle draft-safe parent session notifications for child exit / Needs You events.
+    pub const SESSION_PARENT_NOTIFY: &str = "session.parent_notify";
     /// Terminate a session's process group (`SIGTERM` -> grace -> `SIGKILL`).
     pub const SESSION_KILL: &str = "session.kill";
     /// Remove an exited (or force-killed) session from the daemon registry.
@@ -73,8 +80,17 @@ pub const METHOD_SESSION_DELIVER: &str = method::SESSION_DELIVER;
 /// Top-level alias for [`method::SESSION_DELIVER_CANCEL`].
 pub const METHOD_SESSION_DELIVER_CANCEL: &str = method::SESSION_DELIVER_CANCEL;
 
-/// Complete list of all 21 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 21] = [
+/// Top-level alias for [`method::SESSION_SUPERVISE`].
+pub const METHOD_SESSION_SUPERVISE: &str = method::SESSION_SUPERVISE;
+
+/// Top-level alias for [`method::SESSION_SUPERVISE_CANCEL`].
+pub const METHOD_SESSION_SUPERVISE_CANCEL: &str = method::SESSION_SUPERVISE_CANCEL;
+
+/// Top-level alias for [`method::SESSION_PARENT_NOTIFY`].
+pub const METHOD_SESSION_PARENT_NOTIFY: &str = method::SESSION_PARENT_NOTIFY;
+
+/// Complete list of all 24 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 24] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -92,6 +108,9 @@ pub const ALL_METHODS: [&str; 21] = [
     method::SESSION_LABEL,
     method::SESSION_ADOPT,
     method::SESSION_WAIT,
+    method::SESSION_SUPERVISE,
+    method::SESSION_SUPERVISE_CANCEL,
+    method::SESSION_PARENT_NOTIFY,
     method::SESSION_KILL,
     method::SESSION_REMOVE,
     method::SESSION_ATTACH,
@@ -583,6 +602,133 @@ pub struct SessionWaitResult {
     pub session: SessionInfo,
     /// Specific condition that satisfied the wait.
     pub matched: WaitCondition,
+}
+
+/// Parameters for `session.supervise`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSuperviseParams {
+    /// Optional client-supplied supervision ID (auto-assigned `"sup-N"` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervision_id: Option<String>,
+    /// Explicit list of child targets (short addresses, names, IDs, or unique prefixes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    /// Optional parent session target; when `targets` is empty, supervises all children of `parent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Completion semantics (`all` default, or `any`).
+    #[serde(default)]
+    pub mode: SuperviseMode,
+    /// Watched conditions (defaults to `[Exited, Blocked]` when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<WaitCondition>,
+    /// Optional terminal output condition (substring or regex) watched across all children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_match: Option<OutputCondition>,
+    /// Optional supervision deadline in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional periodic progress report interval in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_interval_ms: Option<u64>,
+    /// If `true`, terminate still-running children via `killpg` when `timeout_ms` elapses.
+    #[serde(default)]
+    pub interrupt_on_timeout: bool,
+    /// Optional grace period in milliseconds between `SIGTERM` and `SIGKILL` during interrupt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_grace_ms: Option<u64>,
+    /// If `true`, escalate immediately to `SIGKILL` during interrupt without waiting for `SIGTERM`.
+    #[serde(default)]
+    pub force_interrupt: bool,
+    /// Optional toggle applied to the resolved parent session's automatic child notification flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_parent: Option<bool>,
+}
+
+/// Result for `session.supervise`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSuperviseResult {
+    /// Identifier of this supervision run.
+    pub supervision_id: String,
+    /// Aggregate outcome status.
+    pub status: SuperviseStatus,
+    /// Completion semantics used (`all` or `any`).
+    pub mode: SuperviseMode,
+    /// Resolved parent session ID, if provided or unambiguously shared by all children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    /// Total elapsed wall time in milliseconds.
+    pub elapsed_ms: u64,
+    /// Child session that triggered `any`, `needs_you`, `output_matched`, or first failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_session_id: Option<SessionId>,
+    /// Matched output details when `status == SuperviseStatus::OutputMatched`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_match: Option<OutputMatchResult>,
+    /// Final status snapshot for every supervised child, including exact exit codes.
+    pub children: Vec<ChildJobStatus>,
+    /// Periodic timed progress reports captured while waiting (`report_interval_ms`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<SuperviseProgressReport>,
+    /// Verifiable interrupt report when timeout-interrupt or cancel-interrupt occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt: Option<InterruptReport>,
+    /// Optional human-readable summary reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Parameters for `session.supervise_cancel`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSuperviseCancelParams {
+    /// Specific supervision ID to cancel; `None` cancels all active supervisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervision_id: Option<String>,
+    /// If `true`, terminate still-running watched children via `killpg` and verify termination.
+    #[serde(default)]
+    pub interrupt_children: bool,
+    /// Optional grace period in milliseconds between `SIGTERM` and `SIGKILL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_ms: Option<u64>,
+    /// If `true`, escalate immediately to `SIGKILL`.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result for `session.supervise_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSuperviseCancelResult {
+    /// Cancelled supervision IDs.
+    pub cancelled_ids: Vec<String>,
+    /// Number of active supervisions cancelled.
+    pub cancelled_count: usize,
+    /// Verifiable interrupt report across watched children when `interrupt_children` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt: Option<InterruptReport>,
+}
+
+/// Parameters for `session.parent_notify`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionParentNotifyParams {
+    /// Parent session short address (e.g., `"t1"`), name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// `Some(true)` enables notifications, `Some(false)` disables them, `None` queries current state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional draft inactivity window override (milliseconds) for parent notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_ms: Option<u64>,
+}
+
+/// Result for `session.parent_notify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionParentNotifyResult {
+    /// Resolved parent session ID.
+    pub session_id: SessionId,
+    /// Current parent notification enabled flag after applying any requested change.
+    pub enabled: bool,
+    /// Active draft inactivity window (milliseconds) used when delivering child notifications.
+    pub quiet_ms: u64,
 }
 
 /// Parameters for `session.kill`.
@@ -1156,6 +1302,97 @@ mod tests {
             },
             EventsSubscribeResult { subscribed: true },
         );
+
+        // 16. session.supervise
+        assert_rpc_round_trip(
+            16,
+            method::SESSION_SUPERVISE,
+            SessionSuperviseParams {
+                supervision_id: Some("sup-42".into()),
+                targets: vec!["t2".into(), "t3".into()],
+                parent: Some("t1".into()),
+                mode: SuperviseMode::All,
+                states: vec![WaitCondition::Exited, WaitCondition::Blocked],
+                output_match: Some(OutputCondition {
+                    pattern: "READY".into(),
+                    regex: false,
+                    raw: false,
+                }),
+                timeout_ms: Some(5_000),
+                report_interval_ms: Some(1_000),
+                interrupt_on_timeout: true,
+                interrupt_grace_ms: Some(500),
+                force_interrupt: false,
+                notify_parent: Some(false),
+            },
+            SessionSuperviseResult {
+                supervision_id: "sup-42".into(),
+                status: SuperviseStatus::Completed,
+                mode: SuperviseMode::All,
+                parent_session_id: Some(SessionId::new("01lead00")),
+                elapsed_ms: 120,
+                trigger_session_id: Some(SessionId::new("01sess01")),
+                output_match: None,
+                children: vec![ChildJobStatus {
+                    session_id: SessionId::new("01sess01"),
+                    address: Some("t2".into()),
+                    name: Some("worker-1".into()),
+                    process: ProcessState::Exited {
+                        exit_code: Some(0),
+                        signal: None,
+                        exited_at_ms: 1_700_000_002_000,
+                    },
+                    status: AgentStatus::default(),
+                    exit_code: Some(0),
+                    signal: None,
+                    matched_condition: Some(WaitCondition::Exited),
+                    completed: true,
+                    failed: false,
+                    needs_you: false,
+                    last_line: Some("done".into()),
+                }],
+                reports: vec![],
+                interrupt: None,
+                reason: None,
+            },
+        );
+
+        // 17. session.supervise_cancel
+        assert_rpc_round_trip(
+            17,
+            method::SESSION_SUPERVISE_CANCEL,
+            SessionSuperviseCancelParams {
+                supervision_id: Some("sup-42".into()),
+                interrupt_children: true,
+                grace_ms: Some(250),
+                force: false,
+            },
+            SessionSuperviseCancelResult {
+                cancelled_ids: vec!["sup-42".into()],
+                cancelled_count: 1,
+                interrupt: Some(InterruptReport {
+                    requested: true,
+                    all_terminated: true,
+                    children: vec![],
+                }),
+            },
+        );
+
+        // 18. session.parent_notify
+        assert_rpc_round_trip(
+            18,
+            method::SESSION_PARENT_NOTIFY,
+            SessionParentNotifyParams {
+                target: "t1".into(),
+                enabled: Some(false),
+                quiet_ms: Some(2_000),
+            },
+            SessionParentNotifyResult {
+                session_id: SessionId::new("01lead00"),
+                enabled: false,
+                quiet_ms: 2_000,
+            },
+        );
     }
 
     #[test]
@@ -1237,6 +1474,24 @@ mod tests {
         }))
         .expect("minimal deliver_cancel params");
         assert!(cancel.delivery_id.is_none());
+
+        let supervise: SessionSuperviseParams =
+            serde_json::from_str("{}").expect("default supervise params");
+        assert_eq!(supervise.mode, SuperviseMode::All);
+        assert!(supervise.targets.is_empty());
+        assert!(!supervise.interrupt_on_timeout);
+
+        let sup_cancel: SessionSuperviseCancelParams =
+            serde_json::from_str("{}").expect("default supervise_cancel params");
+        assert!(sup_cancel.supervision_id.is_none());
+        assert!(!sup_cancel.interrupt_children);
+
+        let parent_notify: SessionParentNotifyParams = serde_json::from_value(serde_json::json!({
+            "target": "t1"
+        }))
+        .expect("minimal parent_notify params");
+        assert!(parent_notify.enabled.is_none());
+        assert!(parent_notify.quiet_ms.is_none());
     }
 
     #[test]

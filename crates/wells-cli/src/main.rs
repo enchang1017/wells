@@ -5,6 +5,7 @@ mod launchd;
 mod logs;
 mod machine;
 mod skill;
+mod supervision;
 mod team;
 mod templates;
 
@@ -26,9 +27,10 @@ use wells_core::{
 use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, DeliveryStatus, EventsNotification, EventsSubscribeParams,
     PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionDeliverCancelParams,
-    SessionDeliverParams, SessionId, SessionKillParams, SessionLabelParams, SessionReadParams,
-    SessionRemoveParams, SessionReportParams, SessionSendParams, SessionSpawnParams,
-    SessionUpdateMetaParams, SessionWaitParams, TeamRole, WaitCondition, error_code,
+    SessionDeliverParams, SessionId, SessionKillParams, SessionLabelParams,
+    SessionParentNotifyParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
+    SessionSendParams, SessionSpawnParams, SessionSuperviseCancelParams, SessionUpdateMetaParams,
+    SessionWaitParams, TeamRole, WaitCondition, error_code,
 };
 
 /// Standard POSIX exit code returned by `wells wait` when `--timeout` elapses.
@@ -355,6 +357,128 @@ enum Commands {
         /// Optional timeout in seconds (e.g., 5 or 0.5). Exits with code 124 on timeout.
         #[arg(long, value_name = "SECS")]
         timeout: Option<f64>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Supervise child jobs (exit codes, output conditions, timed reports, verifiable interrupts).
+    ///
+    /// Exit codes: 0=completed, 1=child failed, 2=needs_you/blocked, 3=output_matched, 124=timed_out, 130=interrupted.
+    Supervise {
+        /// Explicit child targets (short addresses, names, IDs, or unique prefixes). Omit to supervise all children of --parent / $WELLS_SESSION_ID.
+        #[arg(value_name = "TARGET")]
+        targets: Vec<String>,
+
+        /// Parent session target (used to expand all child jobs when TARGETs are omitted, or to configure parent notifications).
+        #[arg(long, value_name = "PARENT")]
+        parent: Option<String>,
+
+        /// Resolve as soon as any watched child matches (default waits for all children).
+        #[arg(long)]
+        any: bool,
+
+        /// Watched conditions (repeatable or comma-separated; defaults to exited,blocked).
+        #[arg(long = "state", value_name = "STATE", value_delimiter = ',')]
+        states: Vec<WaitCondition>,
+
+        /// Trigger immediately when any watched child prints a line containing TEXT.
+        #[arg(long = "match", value_name = "TEXT", conflicts_with = "match_regex")]
+        match_text: Option<String>,
+
+        /// Trigger immediately when any watched child output matches REGEX.
+        #[arg(
+            long = "match-regex",
+            value_name = "REGEX",
+            conflicts_with = "match_text"
+        )]
+        match_regex: Option<String>,
+
+        /// Evaluate --match / --match-regex against raw PTY ring-buffer bytes instead of VT100 plain text.
+        #[arg(long)]
+        raw: bool,
+
+        /// Supervision deadline in milliseconds (exits with code 124 on timeout).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+
+        /// Periodic timed progress report interval in milliseconds.
+        #[arg(long, value_name = "MS")]
+        report_interval_ms: Option<u64>,
+
+        /// Terminate still-running children via killpg when --timeout-ms elapses and return verified proof.
+        #[arg(long)]
+        interrupt_on_timeout: bool,
+
+        /// Grace period in milliseconds between SIGTERM and SIGKILL during child interrupt.
+        #[arg(long, value_name = "MS")]
+        interrupt_grace_ms: Option<u64>,
+
+        /// Escalate immediately to SIGKILL during interrupt without waiting for SIGTERM grace.
+        #[arg(long)]
+        force_interrupt: bool,
+
+        /// On SIGINT, cancel supervision without terminating watched child processes.
+        #[arg(long)]
+        no_interrupt_on_cancel: bool,
+
+        /// Enable draft-safe parent notifications on the resolved parent session before waiting.
+        #[arg(long, conflicts_with = "no_notify_parent")]
+        notify_parent: bool,
+
+        /// Disable automatic parent notifications on the resolved parent session before waiting.
+        #[arg(long, conflicts_with = "notify_parent")]
+        no_notify_parent: bool,
+
+        /// Optional client-chosen supervision ID (for targeted `wells supervise-cancel --id`).
+        #[arg(long = "id", value_name = "SUPERVISION_ID")]
+        supervision_id: Option<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Cancel one or all active supervisions, optionally terminating watched children with verification.
+    SuperviseCancel {
+        /// Specific supervision ID to cancel; omit to cancel all active supervisions.
+        #[arg(long = "id", value_name = "SUPERVISION_ID")]
+        supervision_id: Option<String>,
+
+        /// Terminate still-running watched children via killpg and return verifiable proof.
+        #[arg(long)]
+        interrupt: bool,
+
+        /// Grace period in milliseconds between SIGTERM and SIGKILL.
+        #[arg(long, value_name = "MS")]
+        grace_ms: Option<u64>,
+
+        /// Skip SIGTERM grace period and send SIGKILL immediately.
+        #[arg(long)]
+        force: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Query or toggle draft-safe parent notifications for child exit / Needs You events.
+    ParentNotify {
+        /// Parent session short address, name, exact ID, or unique prefix (defaults to $WELLS_SESSION_ID).
+        target: Option<String>,
+
+        /// Enable draft-safe parent notifications.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+
+        /// Disable parent notifications (zero bytes injected into parent PTY on child events).
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+
+        /// Override draft inactivity window in milliseconds for parent notifications.
+        #[arg(long, value_name = "MS")]
+        quiet_ms: Option<u64>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -943,6 +1067,130 @@ fn main() -> ExitCode {
                         resolved.session,
                         normalized_states,
                         timeout_ms,
+                        json,
+                    )
+                    .await
+                },
+            )
+        }
+        Some(Commands::Supervise {
+            targets,
+            parent,
+            any,
+            states,
+            match_text,
+            match_regex,
+            raw,
+            timeout_ms,
+            report_interval_ms,
+            interrupt_on_timeout,
+            interrupt_grace_ms,
+            force_interrupt,
+            no_interrupt_on_cancel,
+            notify_parent,
+            no_notify_parent,
+            supervision_id,
+            json,
+        }) => {
+            let output_match =
+                match supervision::build_output_condition(match_text, match_regex, raw) {
+                    Ok(cond) => cond,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            let notify_toggle = if notify_parent {
+                Some(true)
+            } else if no_notify_parent {
+                Some(false)
+            } else {
+                None
+            };
+            let env_session_id = std::env::var("WELLS_SESSION_ID").ok();
+            let resolved_parent = supervision::resolve_supervise_parent(
+                &targets,
+                parent,
+                notify_toggle,
+                env_session_id,
+            );
+            run_client_command(cli.socket, autostart, move |paths| async move {
+                supervision::handle_supervise(
+                    paths,
+                    supervision::SuperviseCliOptions {
+                        targets,
+                        parent: resolved_parent,
+                        any,
+                        states,
+                        output_match,
+                        timeout_ms,
+                        report_interval_ms,
+                        interrupt_on_timeout,
+                        interrupt_grace_ms,
+                        force_interrupt,
+                        interrupt_on_cancel: !no_interrupt_on_cancel,
+                        notify_parent: notify_toggle,
+                        supervision_id,
+                        as_json: json,
+                    },
+                )
+                .await
+            })
+        }
+        Some(Commands::SuperviseCancel {
+            supervision_id,
+            interrupt,
+            grace_ms,
+            force,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            supervision::handle_supervise_cancel(
+                paths,
+                SessionSuperviseCancelParams {
+                    supervision_id,
+                    interrupt_children: interrupt,
+                    grace_ms,
+                    force,
+                },
+                json,
+            )
+            .await
+        }),
+        Some(Commands::ParentNotify {
+            target,
+            on,
+            off,
+            quiet_ms,
+            json,
+        }) => {
+            let env_session_id = std::env::var("WELLS_SESSION_ID").ok();
+            let resolved_target =
+                match supervision::resolve_parent_notify_target(target, env_session_id) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            let enabled = if on {
+                Some(true)
+            } else if off {
+                Some(false)
+            } else {
+                None
+            };
+            machine::run_routed_client_command(
+                cli.socket,
+                autostart,
+                resolved_target,
+                move |resolved| async move {
+                    supervision::handle_parent_notify(
+                        resolved.paths,
+                        SessionParentNotifyParams {
+                            target: resolved.session,
+                            enabled,
+                            quiet_ms,
+                        },
                         json,
                     )
                     .await
@@ -3884,5 +4132,149 @@ mod tests {
             delivery_exit_code(DeliveryStatus::Cancelled),
             ExitCode::FAILURE
         );
+    }
+
+    #[test]
+    fn cli_parses_supervise_cancel_and_parent_notify_flags() {
+        let sup = Cli::try_parse_from([
+            "wells",
+            "supervise",
+            "t2",
+            "t3",
+            "--parent",
+            "t1",
+            "--any",
+            "--state",
+            "exited,needs_you",
+            "--match-regex",
+            "READY\\d+",
+            "--timeout-ms",
+            "5000",
+            "--report-interval-ms",
+            "500",
+            "--interrupt-on-timeout",
+            "--interrupt-grace-ms",
+            "200",
+            "--no-notify-parent",
+            "--id",
+            "sup-99",
+            "--json",
+        ])
+        .expect("parse supervise");
+        match sup.command {
+            Some(Commands::Supervise {
+                targets,
+                parent,
+                any,
+                states,
+                match_text,
+                match_regex,
+                timeout_ms,
+                report_interval_ms,
+                interrupt_on_timeout,
+                interrupt_grace_ms,
+                no_notify_parent,
+                supervision_id,
+                json,
+                ..
+            }) => {
+                assert_eq!(targets, vec!["t2", "t3"]);
+                assert_eq!(parent.as_deref(), Some("t1"));
+                assert!(any);
+                assert_eq!(states, vec![WaitCondition::Exited, WaitCondition::Blocked]);
+                assert!(match_text.is_none());
+                assert_eq!(match_regex.as_deref(), Some("READY\\d+"));
+                assert_eq!(timeout_ms, Some(5000));
+                assert_eq!(report_interval_ms, Some(500));
+                assert!(interrupt_on_timeout);
+                assert_eq!(interrupt_grace_ms, Some(200));
+                assert!(no_notify_parent);
+                assert_eq!(supervision_id.as_deref(), Some("sup-99"));
+                assert!(json);
+            }
+            other => panic!("expected Supervise, got {other:?}"),
+        }
+
+        // Conflicting --match and --match-regex rejected by clap.
+        assert!(
+            Cli::try_parse_from([
+                "wells",
+                "supervise",
+                "t2",
+                "--match",
+                "a",
+                "--match-regex",
+                "b"
+            ])
+            .is_err()
+        );
+        // Conflicting --notify-parent and --no-notify-parent rejected by clap.
+        assert!(
+            Cli::try_parse_from([
+                "wells",
+                "supervise",
+                "t2",
+                "--notify-parent",
+                "--no-notify-parent",
+            ])
+            .is_err()
+        );
+
+        let cancel = Cli::try_parse_from([
+            "wells",
+            "supervise-cancel",
+            "--id",
+            "sup-99",
+            "--interrupt",
+            "--grace-ms",
+            "150",
+            "--force",
+            "--json",
+        ])
+        .expect("parse supervise-cancel");
+        match cancel.command {
+            Some(Commands::SuperviseCancel {
+                supervision_id,
+                interrupt,
+                grace_ms,
+                force,
+                json,
+            }) => {
+                assert_eq!(supervision_id.as_deref(), Some("sup-99"));
+                assert!(interrupt);
+                assert_eq!(grace_ms, Some(150));
+                assert!(force);
+                assert!(json);
+            }
+            other => panic!("expected SuperviseCancel, got {other:?}"),
+        }
+
+        let pn = Cli::try_parse_from([
+            "wells",
+            "parent-notify",
+            "t1",
+            "--off",
+            "--quiet-ms",
+            "2500",
+            "--json",
+        ])
+        .expect("parse parent-notify");
+        match pn.command {
+            Some(Commands::ParentNotify {
+                target,
+                on,
+                off,
+                quiet_ms,
+                json,
+            }) => {
+                assert_eq!(target.as_deref(), Some("t1"));
+                assert!(!on);
+                assert!(off);
+                assert_eq!(quiet_ms, Some(2500));
+                assert!(json);
+            }
+            other => panic!("expected ParentNotify, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["wells", "parent-notify", "t1", "--on", "--off"]).is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! macOS PTY session lifecycle manager, target resolution, and process-group cleanup.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -8,19 +8,22 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
-use tokio::sync::{Notify, broadcast, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use wells_protocol::{
-    AgentKind, AgentState, AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent,
-    DeliveryStatus, JsonRpcError, ProcessState, SessionAdoptParams, SessionAdoptResult,
+    AgentKind, AgentState, AgentStatus, AttentionInfo, ChildInterruptResult, ChildJobStatus,
+    DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, DeliveryStatus, InterruptAction, InterruptReport,
+    JsonRpcError, OutputMatchResult, ProcessState, SessionAdoptParams, SessionAdoptResult,
     SessionAttachParams, SessionDeliverCancelParams, SessionDeliverCancelResult,
     SessionDeliverParams, SessionDeliverResult, SessionGetResult, SessionId, SessionInfo,
     SessionKillParams, SessionKillResult, SessionLabelParams, SessionLabelResult,
-    SessionListParams, SessionListResult, SessionMeta, SessionQuickReplyParams,
-    SessionQuickReplyResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
-    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
-    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
-    SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult,
-    SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
+    SessionListParams, SessionListResult, SessionMeta, SessionParentNotifyParams,
+    SessionParentNotifyResult, SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams,
+    SessionReadResult, SessionRemoveParams, SessionRemoveResult, SessionReportParams,
+    SessionReportResult, SessionResizeParams, SessionResizeResult, SessionSendParams,
+    SessionSendResult, SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
+    SessionSuperviseCancelParams, SessionSuperviseCancelResult, SessionSuperviseParams,
+    SessionSuperviseResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
+    SessionWaitResult, SuperviseStatus, TeamRole, WaitCondition,
 };
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
@@ -34,6 +37,12 @@ use crate::keys::encode_send_payload;
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
 use crate::persist::SessionStore;
 use crate::stuck::{STUCK_TRAILING_LINES, should_infer_needs_you};
+use crate::supervision::{
+    CompiledOutputCondition, DEFAULT_PARENT_NOTIFY_ENABLED, DEFAULT_SUPERVISE_CONDITIONS,
+    ParentNotifyTarget, build_progress_report, classify_child_status, evaluate_supervision,
+    extract_last_non_empty_line, extract_process_exit, next_supervision_id,
+    summarize_interrupt_report,
+};
 use crate::team::{TeamStore, validate_team_id};
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
@@ -312,6 +321,8 @@ struct SessionMutableState {
     meta: SessionMeta,
     labels: BTreeMap<String, String>,
     last_output_at: Instant,
+    parent_notify_enabled: bool,
+    parent_notify_quiet_ms: u64,
 }
 
 struct AttachClientGuard {
@@ -649,10 +660,17 @@ impl EventSink {
     }
 }
 
+struct ActiveSupervision {
+    targets: Vec<SessionId>,
+    cancelling: Arc<AtomicBool>,
+    cancel_tx: oneshot::Sender<Option<InterruptReport>>,
+}
+
 /// Registry and lifecycle manager for persistent macOS PTY sessions inside the daemon.
 pub struct SessionManager {
     socket_path: PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<SessionEntry>>>,
+    supervisions: Arc<Mutex<HashMap<String, ActiveSupervision>>>,
     next_address: AtomicU64,
     adoption_lock: Mutex<()>,
     sink: EventSink,
@@ -679,6 +697,7 @@ impl SessionManager {
         Self {
             socket_path,
             sessions: Mutex::new(HashMap::new()),
+            supervisions: Arc::new(Mutex::new(HashMap::new())),
             next_address: AtomicU64::new(initial_next_address),
             adoption_lock: Mutex::new(()),
             sink: EventSink { tx, store },
@@ -910,6 +929,8 @@ impl SessionManager {
                 meta,
                 labels: params.labels,
                 last_output_at: Instant::now(),
+                parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
+                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
             }),
             pty: Mutex::new(Some(PtyHandles {
                 master: Some(pair.master),
@@ -2318,6 +2339,632 @@ impl SessionManager {
         }
     }
 
+    /// Queries or toggles automatic draft-safe parent notifications for a parent session
+    /// (F38, ADR-0022).
+    pub fn parent_notify(
+        &self,
+        params: SessionParentNotifyParams,
+    ) -> Result<SessionParentNotifyResult, JsonRpcError> {
+        let entry = self.lookup_entry(&params.target)?;
+        let (enabled, quiet_ms) = {
+            let mut state = entry.state.lock().expect("session state mutex poisoned");
+            if let Some(flag) = params.enabled {
+                state.parent_notify_enabled = flag;
+            }
+            if let Some(q) = params.quiet_ms {
+                state.parent_notify_quiet_ms = q;
+            }
+            (state.parent_notify_enabled, state.parent_notify_quiet_ms)
+        };
+        Ok(SessionParentNotifyResult {
+            session_id: entry.id.clone(),
+            enabled,
+            quiet_ms,
+        })
+    }
+
+    /// Resolves parent notification eligibility for a child session event.
+    ///
+    /// Returns `Some(ParentNotifyTarget)` only when `child_id` has a `parent_session_id`,
+    /// that parent session is currently live (not exited), and `parent_notify_enabled == true`.
+    pub(crate) fn parent_notification_target(
+        &self,
+        child_id: &SessionId,
+    ) -> Option<ParentNotifyTarget> {
+        let (parent_id, child_address, child_name, parent_entry) = {
+            let guard = self.sessions.lock().expect("sessions mutex poisoned");
+            let child_entry = guard.get(child_id)?;
+            let parent_id = {
+                let st = child_entry
+                    .state
+                    .lock()
+                    .expect("session state mutex poisoned");
+                st.meta.parent_session_id.clone()?
+            };
+            let parent_entry = guard.get(&parent_id)?.clone();
+            (
+                parent_id,
+                child_entry.address.clone(),
+                child_entry.name.clone(),
+                parent_entry,
+            )
+        };
+
+        let (enabled, quiet_ms) = {
+            let st = parent_entry
+                .state
+                .lock()
+                .expect("session state mutex poisoned");
+            if st.process.is_exited() || !st.parent_notify_enabled {
+                return None;
+            }
+            (st.parent_notify_enabled, st.parent_notify_quiet_ms)
+        };
+
+        if !enabled {
+            return None;
+        }
+
+        Some(ParentNotifyTarget {
+            parent_id,
+            quiet_ms,
+            child_address,
+            child_name,
+        })
+    }
+
+    /// Supervises a set of child sessions (explicit `targets` or all children of `parent`)
+    /// with `--all` / `--any` semantics, optional output condition matching (substring or regex),
+    /// periodic timed progress reports, timeout deadline, verifiable `killpg` interrupts, and
+    /// optional parent-notification toggle (F38, ADR-0022).
+    pub async fn supervise(
+        &self,
+        params: SessionSuperviseParams,
+    ) -> Result<SessionSuperviseResult, JsonRpcError> {
+        let supervision_id = match params.supervision_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(JsonRpcError::invalid_params(
+                        "supervision_id must not be empty when provided",
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => next_supervision_id(),
+        };
+
+        if params.report_interval_ms == Some(0) {
+            return Err(JsonRpcError::invalid_params(
+                "report_interval_ms must be greater than 0",
+            ));
+        }
+
+        let compiled_output = match params.output_match.as_ref() {
+            Some(cond) => Some(CompiledOutputCondition::compile(cond)?),
+            None => None,
+        };
+
+        let conditions: Vec<WaitCondition> = if params.states.is_empty() {
+            DEFAULT_SUPERVISE_CONDITIONS.to_vec()
+        } else {
+            params.states
+        };
+
+        // CRITICAL: Subscribe BEFORE resolving/inspecting session state (zero TOCTOU race).
+        let mut event_rx = self.subscribe_events();
+
+        let explicit_parent_entry = match params.parent.as_deref() {
+            Some(parent_target) => Some(self.lookup_entry(parent_target)?),
+            None => None,
+        };
+
+        let target_entries = self.resolve_supervise_targets(
+            &params.targets,
+            explicit_parent_entry.as_ref(),
+            params.parent.as_deref(),
+        )?;
+
+        let watched_ids: HashSet<SessionId> = target_entries.iter().map(|e| e.id.clone()).collect();
+        let target_id_list: Vec<SessionId> = target_entries.iter().map(|e| e.id.clone()).collect();
+
+        // Determine resolved parent session ID (explicit `--parent` or shared parent of all targets).
+        let resolved_parent_id: Option<SessionId> = explicit_parent_entry
+            .as_ref()
+            .map(|e| e.id.clone())
+            .or_else(|| {
+                let mut distinct: HashSet<Option<SessionId>> = HashSet::new();
+                for entry in &target_entries {
+                    let st = entry.state.lock().expect("session state mutex poisoned");
+                    distinct.insert(st.meta.parent_session_id.clone());
+                }
+                if distinct.len() == 1 {
+                    distinct.into_iter().next().flatten()
+                } else {
+                    None
+                }
+            });
+
+        // Apply optional `notify_parent` toggle to explicit parent and any live parents of watched children.
+        if let Some(enabled) = params.notify_parent {
+            let mut parent_ids: HashSet<SessionId> = HashSet::new();
+            if let Some(ref pid) = resolved_parent_id {
+                parent_ids.insert(pid.clone());
+            }
+            for entry in &target_entries {
+                let st = entry.state.lock().expect("session state mutex poisoned");
+                if let Some(ref pid) = st.meta.parent_session_id {
+                    parent_ids.insert(pid.clone());
+                }
+            }
+            let parent_entries: Vec<Arc<SessionEntry>> = {
+                let guard = self.sessions.lock().expect("sessions mutex poisoned");
+                parent_ids
+                    .iter()
+                    .filter_map(|pid| guard.get(pid).cloned())
+                    .collect()
+            };
+            for p_entry in parent_entries {
+                let mut st = p_entry.state.lock().expect("session state mutex poisoned");
+                st.parent_notify_enabled = enabled;
+            }
+        }
+
+        // Register active supervision so `session.supervise_cancel` can cancel/interrupt it.
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<Option<InterruptReport>>();
+        let cancelling = Arc::new(AtomicBool::new(false));
+        {
+            let mut sup_guard = self
+                .supervisions
+                .lock()
+                .expect("supervisions mutex poisoned");
+            if sup_guard.contains_key(&supervision_id) {
+                return Err(JsonRpcError::invalid_state(format!(
+                    "supervision_id {supervision_id:?} is already active"
+                )));
+            }
+            sup_guard.insert(
+                supervision_id.clone(),
+                ActiveSupervision {
+                    targets: target_id_list,
+                    cancelling: Arc::clone(&cancelling),
+                    cancel_tx,
+                },
+            );
+        }
+        let _registry_guard = SupervisionRegistryGuard {
+            supervisions: Arc::clone(&self.supervisions),
+            supervision_id: supervision_id.clone(),
+        };
+
+        // Subscribe to per-child PTY output streams BEFORE initial output scan so no bytes are missed.
+        let (mut out_rx, _output_guard) = if compiled_output.is_some() {
+            let (tx, rx) = mpsc::channel::<()>(64);
+            let mut handles = Vec::with_capacity(target_entries.len());
+            for entry in &target_entries {
+                let mut child_out_rx = entry.output_tx.subscribe();
+                let wake_tx = tx.clone();
+                handles.push(tokio::spawn(async move {
+                    while let Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) =
+                        child_out_rx.recv().await
+                    {
+                        let _ = wake_tx.try_send(());
+                    }
+                }));
+            }
+            (Some(rx), OutputWatchersGuard { handles })
+        } else {
+            (None, OutputWatchersGuard { handles: vec![] })
+        };
+
+        let started_at = Instant::now();
+        let mut reports = Vec::new();
+
+        // Initial zero-TOCTOU evaluation before entering event loop.
+        let initial_children = snapshot_supervise_children(&target_entries, &conditions);
+        let initial_output_match = compiled_output
+            .as_ref()
+            .and_then(|c| scan_supervise_output_match(&target_entries, c));
+        if let Some(decision) = evaluate_supervision(
+            params.mode,
+            &conditions,
+            &initial_children,
+            initial_output_match,
+        ) {
+            return Ok(SessionSuperviseResult {
+                supervision_id,
+                status: decision.status,
+                mode: params.mode,
+                parent_session_id: resolved_parent_id,
+                elapsed_ms: started_at.elapsed().as_millis() as u64,
+                trigger_session_id: decision.trigger_session_id,
+                output_match: decision.output_match,
+                children: initial_children,
+                reports,
+                interrupt: None,
+                reason: decision.reason,
+            });
+        }
+
+        let deadline = params
+            .timeout_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let mut report_ticker = params.report_interval_ms.map(|ms| {
+            let mut ticker = tokio::time::interval(Duration::from_millis(ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker
+        });
+        if let Some(ref mut ticker) = report_ticker {
+            // Skip immediate tick at t=0; first report fires after `report_interval_ms`.
+            ticker.tick().await;
+        }
+
+        loop {
+            enum LoopEvent {
+                Cancelled(Option<InterruptReport>),
+                TimedOut,
+                ReportTick,
+                DaemonEvent(Box<Result<DaemonEvent, broadcast::error::RecvError>>),
+                OutputTick,
+            }
+
+            let ev = tokio::select! {
+                biased;
+                res = &mut cancel_rx => {
+                    LoopEvent::Cancelled(res.ok().flatten())
+                }
+                _ = async {
+                    if let Some(dl) = deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    LoopEvent::TimedOut
+                }
+                _ = async {
+                    if let Some(ref mut ticker) = report_ticker {
+                        ticker.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    LoopEvent::ReportTick
+                }
+                recv = event_rx.recv() => {
+                    LoopEvent::DaemonEvent(Box::new(recv))
+                }
+                Some(()) = async {
+                    if let Some(ref mut rx) = out_rx {
+                        rx.recv().await
+                    } else {
+                        std::future::pending::<Option<()>>().await
+                    }
+                } => {
+                    LoopEvent::OutputTick
+                }
+            };
+
+            match ev {
+                LoopEvent::Cancelled(interrupt) => {
+                    let children = snapshot_supervise_children(&target_entries, &conditions);
+                    let reason = if let Some(ref rep) = interrupt {
+                        if rep.all_terminated {
+                            "supervision cancelled and all watched children verified terminated"
+                                .to_owned()
+                        } else {
+                            "supervision cancelled; some watched children remain running".to_owned()
+                        }
+                    } else {
+                        "supervision cancelled".to_owned()
+                    };
+                    return Ok(SessionSuperviseResult {
+                        supervision_id,
+                        status: SuperviseStatus::Interrupted,
+                        mode: params.mode,
+                        parent_session_id: resolved_parent_id,
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                        trigger_session_id: None,
+                        output_match: None,
+                        children,
+                        reports,
+                        interrupt,
+                        reason: Some(reason),
+                    });
+                }
+                LoopEvent::TimedOut => {
+                    if cancelling.load(Ordering::Acquire) {
+                        let interrupt = cancel_rx.await.ok().flatten();
+                        let children = snapshot_supervise_children(&target_entries, &conditions);
+                        return Ok(SessionSuperviseResult {
+                            supervision_id,
+                            status: SuperviseStatus::Interrupted,
+                            mode: params.mode,
+                            parent_session_id: resolved_parent_id,
+                            elapsed_ms: started_at.elapsed().as_millis() as u64,
+                            trigger_session_id: None,
+                            output_match: None,
+                            children,
+                            reports,
+                            interrupt,
+                            reason: Some("supervision cancelled".to_owned()),
+                        });
+                    }
+                    let interrupt = if params.interrupt_on_timeout {
+                        let grace_ms = params.interrupt_grace_ms.unwrap_or(DEFAULT_KILL_GRACE_MS);
+                        Some(
+                            interrupt_supervise_entries(
+                                &target_entries,
+                                grace_ms,
+                                params.force_interrupt,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    };
+                    let children = snapshot_supervise_children(&target_entries, &conditions);
+                    let timeout_ms = params.timeout_ms.unwrap_or(0);
+                    let reason = match &interrupt {
+                        Some(rep) if rep.all_terminated => format!(
+                            "timed out after {timeout_ms}ms; all watched children verified terminated"
+                        ),
+                        Some(_) => format!(
+                            "timed out after {timeout_ms}ms; child interrupt completed with remaining live process group(s)"
+                        ),
+                        None => format!("timed out after {timeout_ms}ms"),
+                    };
+                    return Ok(SessionSuperviseResult {
+                        supervision_id,
+                        status: SuperviseStatus::TimedOut,
+                        mode: params.mode,
+                        parent_session_id: resolved_parent_id,
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                        trigger_session_id: None,
+                        output_match: None,
+                        children,
+                        reports,
+                        interrupt,
+                        reason: Some(reason),
+                    });
+                }
+                LoopEvent::ReportTick => {
+                    if cancelling.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let children = snapshot_supervise_children(&target_entries, &conditions);
+                    reports.push(build_progress_report(
+                        started_at.elapsed().as_millis() as u64,
+                        current_unix_ms(),
+                        &children,
+                    ));
+                }
+                LoopEvent::DaemonEvent(boxed) => match *boxed {
+                    Ok(event) => {
+                        if cancelling.load(Ordering::Acquire)
+                            || !watched_ids.contains(event.session_id())
+                        {
+                            continue;
+                        }
+                        let children = snapshot_supervise_children(&target_entries, &conditions);
+                        let output_match = compiled_output
+                            .as_ref()
+                            .and_then(|c| scan_supervise_output_match(&target_entries, c));
+                        if let Some(decision) =
+                            evaluate_supervision(params.mode, &conditions, &children, output_match)
+                        {
+                            return Ok(SessionSuperviseResult {
+                                supervision_id,
+                                status: decision.status,
+                                mode: params.mode,
+                                parent_session_id: resolved_parent_id,
+                                elapsed_ms: started_at.elapsed().as_millis() as u64,
+                                trigger_session_id: decision.trigger_session_id,
+                                output_match: decision.output_match,
+                                children,
+                                reports,
+                                interrupt: None,
+                                reason: decision.reason,
+                            });
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if cancelling.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let children = snapshot_supervise_children(&target_entries, &conditions);
+                        let output_match = compiled_output
+                            .as_ref()
+                            .and_then(|c| scan_supervise_output_match(&target_entries, c));
+                        if let Some(decision) =
+                            evaluate_supervision(params.mode, &conditions, &children, output_match)
+                        {
+                            return Ok(SessionSuperviseResult {
+                                supervision_id,
+                                status: decision.status,
+                                mode: params.mode,
+                                parent_session_id: resolved_parent_id,
+                                elapsed_ms: started_at.elapsed().as_millis() as u64,
+                                trigger_session_id: decision.trigger_session_id,
+                                output_match: decision.output_match,
+                                children,
+                                reports,
+                                interrupt: None,
+                                reason: decision.reason,
+                            });
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(JsonRpcError::internal_error("daemon event bus closed"));
+                    }
+                },
+                LoopEvent::OutputTick => {
+                    if cancelling.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let children = snapshot_supervise_children(&target_entries, &conditions);
+                    let output_match = compiled_output
+                        .as_ref()
+                        .and_then(|c| scan_supervise_output_match(&target_entries, c));
+                    if let Some(decision) =
+                        evaluate_supervision(params.mode, &conditions, &children, output_match)
+                    {
+                        return Ok(SessionSuperviseResult {
+                            supervision_id,
+                            status: decision.status,
+                            mode: params.mode,
+                            parent_session_id: resolved_parent_id,
+                            elapsed_ms: started_at.elapsed().as_millis() as u64,
+                            trigger_session_id: decision.trigger_session_id,
+                            output_match: decision.output_match,
+                            children,
+                            reports,
+                            interrupt: None,
+                            reason: decision.reason,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancels a specific active supervision (`params.supervision_id = Some(...)`) or all active
+    /// supervisions (`None`), optionally terminating still-running watched children via `killpg`
+    /// and returning verifiable termination proof (F38, ADR-0022).
+    pub async fn supervise_cancel(
+        &self,
+        params: SessionSuperviseCancelParams,
+    ) -> Result<SessionSuperviseCancelResult, JsonRpcError> {
+        let requested_id = match params.supervision_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(JsonRpcError::invalid_params(
+                        "supervision_id must not be empty when provided",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let drained: Vec<(String, ActiveSupervision)> = {
+            let mut sup_guard = self
+                .supervisions
+                .lock()
+                .expect("supervisions mutex poisoned");
+            let drained: Vec<(String, ActiveSupervision)> = match requested_id {
+                Some(id) => sup_guard
+                    .remove(&id)
+                    .map(|sup| vec![(id, sup)])
+                    .unwrap_or_default(),
+                None => sup_guard.drain().collect(),
+            };
+            // Mark cancelling BEFORE terminating any child so the waiting supervise loop never
+            // mistakes cancel-induced `SessionExited` events for an ordinary child failure.
+            for (_, sup) in &drained {
+                sup.cancelling.store(true, Ordering::Release);
+            }
+            drained
+        };
+
+        let mut cancelled_ids: Vec<String> = drained.iter().map(|(id, _)| id.clone()).collect();
+        cancelled_ids.sort();
+        let cancelled_count = cancelled_ids.len();
+
+        let overall_interrupt = if params.interrupt_children && !drained.is_empty() {
+            let mut seen = HashSet::new();
+            let mut unique_ids = Vec::new();
+            for (_, sup) in &drained {
+                for sid in &sup.targets {
+                    if seen.insert(sid.clone()) {
+                        unique_ids.push(sid.clone());
+                    }
+                }
+            }
+            let entries: Vec<Arc<SessionEntry>> = {
+                let guard = self.sessions.lock().expect("sessions mutex poisoned");
+                unique_ids
+                    .iter()
+                    .filter_map(|sid| guard.get(sid).cloned())
+                    .collect()
+            };
+            let grace_ms = params.grace_ms.unwrap_or(DEFAULT_KILL_GRACE_MS);
+            Some(interrupt_supervise_entries(&entries, grace_ms, params.force).await)
+        } else {
+            None
+        };
+
+        for (_, sup) in drained {
+            let per_sup_report = overall_interrupt.as_ref().map(|overall| {
+                let target_set: HashSet<&SessionId> = sup.targets.iter().collect();
+                let filtered: Vec<ChildInterruptResult> = overall
+                    .children
+                    .iter()
+                    .filter(|c| target_set.contains(&c.session_id))
+                    .cloned()
+                    .collect();
+                summarize_interrupt_report(overall.requested, filtered)
+            });
+            let _ = sup.cancel_tx.send(per_sup_report);
+        }
+
+        Ok(SessionSuperviseCancelResult {
+            cancelled_ids,
+            cancelled_count,
+            interrupt: overall_interrupt,
+        })
+    }
+
+    fn resolve_supervise_targets(
+        &self,
+        explicit_targets: &[String],
+        parent_entry: Option<&Arc<SessionEntry>>,
+        parent_label: Option<&str>,
+    ) -> Result<Vec<Arc<SessionEntry>>, JsonRpcError> {
+        if !explicit_targets.is_empty() {
+            let mut seen = HashSet::new();
+            let mut entries = Vec::with_capacity(explicit_targets.len());
+            for raw in explicit_targets {
+                let entry = self.lookup_entry(raw)?;
+                if seen.insert(entry.id.clone()) {
+                    entries.push(entry);
+                }
+            }
+            return Ok(entries);
+        }
+
+        let Some(parent) = parent_entry else {
+            return Err(JsonRpcError::invalid_params(
+                "session.supervise requires at least one target or a parent session",
+            ));
+        };
+
+        let mut children: Vec<(u64, Arc<SessionEntry>)> = {
+            let guard = self.sessions.lock().expect("sessions mutex poisoned");
+            guard
+                .values()
+                .filter_map(|entry| {
+                    let is_child = {
+                        let st = entry.state.lock().expect("session state mutex poisoned");
+                        st.meta.parent_session_id.as_ref() == Some(&parent.id)
+                    };
+                    is_child.then(|| (entry.created_seq, Arc::clone(entry)))
+                })
+                .collect()
+        };
+        children.sort_by_key(|(seq, _)| *seq);
+
+        if children.is_empty() {
+            return Err(JsonRpcError::invalid_params(format!(
+                "no child sessions found for parent {}",
+                parent_label.unwrap_or(parent.id.as_str())
+            )));
+        }
+
+        Ok(children.into_iter().map(|(_, entry)| entry).collect())
+    }
+
     /// Terminates a running session's process group via `SIGTERM` -> grace -> `SIGKILL`.
     ///
     /// Returns [`wells_protocol::error_code::SESSION_ALREADY_EXITED`] (`-32003`) if the session
@@ -2521,6 +3168,8 @@ impl SessionManager {
                 meta: SessionMeta::default(),
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
+                parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
+                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -2568,6 +3217,135 @@ impl SessionManager {
             .delivery
             .cancel_all("session exited before delivery could be sent");
     }
+}
+
+struct SupervisionRegistryGuard {
+    supervisions: Arc<Mutex<HashMap<String, ActiveSupervision>>>,
+    supervision_id: String,
+}
+
+impl Drop for SupervisionRegistryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.supervisions.lock() {
+            guard.remove(&self.supervision_id);
+        }
+    }
+}
+
+struct OutputWatchersGuard {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for OutputWatchersGuard {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+fn snapshot_supervise_children(
+    entries: &[Arc<SessionEntry>],
+    conditions: &[WaitCondition],
+) -> Vec<ChildJobStatus> {
+    entries
+        .iter()
+        .map(|entry| {
+            let info = entry.snapshot_info();
+            let last_line = {
+                let mut screen = entry.screen.lock().expect("session screen mutex poisoned");
+                let (content, _, _) = screen.read_plain(Some(8));
+                extract_last_non_empty_line(&content)
+            };
+            classify_child_status(&info, conditions, last_line)
+        })
+        .collect()
+}
+
+fn scan_supervise_output_match(
+    entries: &[Arc<SessionEntry>],
+    compiled: &CompiledOutputCondition,
+) -> Option<OutputMatchResult> {
+    for entry in entries {
+        let content = {
+            let mut screen = entry.screen.lock().expect("session screen mutex poisoned");
+            if compiled.is_raw() {
+                screen.read_raw(None).0
+            } else {
+                screen.read_plain(None).0
+            }
+        };
+        if let Some(matched_line) = compiled.find_match(&content) {
+            return Some(OutputMatchResult {
+                session_id: entry.id.clone(),
+                address: entry.address.clone(),
+                name: entry.name.clone(),
+                pattern: compiled.pattern().to_owned(),
+                regex: compiled.is_regex(),
+                matched_line,
+            });
+        }
+    }
+    None
+}
+
+async fn interrupt_supervise_entries(
+    entries: &[Arc<SessionEntry>],
+    grace_ms: u64,
+    force: bool,
+) -> InterruptReport {
+    let mut results = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let already_dead = entry.is_exited() && !is_process_group_alive(entry.pgid);
+        if already_dead {
+            let info = entry.snapshot_info();
+            let (exit_code, signal) = extract_process_exit(&info.process);
+            results.push(ChildInterruptResult {
+                session_id: entry.id.clone(),
+                address: entry.address.clone(),
+                name: entry.name.clone(),
+                action: InterruptAction::AlreadyExited,
+                verified_terminated: true,
+                process_group_alive: false,
+                exit_code,
+                signal,
+                error: None,
+            });
+            continue;
+        }
+
+        let escalated = terminate_entry(entry, grace_ms, force).await;
+        let pg_alive = is_process_group_alive(entry.pgid);
+        let info = entry.snapshot_info();
+        let (exit_code, signal) = extract_process_exit(&info.process);
+        let verified_terminated = info.process.is_exited() && !pg_alive;
+        let action = if !verified_terminated {
+            InterruptAction::Failed
+        } else if force || escalated {
+            InterruptAction::EscalatedSigkill
+        } else {
+            InterruptAction::SignalledSigterm
+        };
+        let error = (!verified_terminated).then(|| {
+            if pg_alive {
+                format!("process group {} still alive after termination", entry.pgid)
+            } else {
+                "child exit was not observed within reap timeout".to_owned()
+            }
+        });
+        results.push(ChildInterruptResult {
+            session_id: entry.id.clone(),
+            address: entry.address.clone(),
+            name: entry.name.clone(),
+            action,
+            verified_terminated,
+            process_group_alive: pg_alive,
+            exit_code,
+            signal,
+            error,
+        });
+    }
+    summarize_interrupt_report(true, results)
 }
 
 struct QueuedDeliveryCancelGuard {
@@ -3444,6 +4222,8 @@ mod tests {
                 meta: SessionMeta::default(),
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
+                parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
+                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -3524,6 +4304,8 @@ mod tests {
                 meta: SessionMeta::default(),
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
+                parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
+                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -3646,6 +4428,8 @@ mod tests {
                     meta: SessionMeta::default(),
                     labels: BTreeMap::new(),
                     last_output_at: Instant::now(),
+                    parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
+                    parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
                 }),
                 pty: Mutex::new(None),
                 screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -3782,6 +4566,8 @@ mod tests {
                 meta: SessionMeta::default(),
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
+                parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
+                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -5194,5 +5980,298 @@ mod tests {
             written.lock().unwrap().as_slice(),
             b"\x1b[200~pasting...AFTER_DISCONNECT\rtyping"
         );
+    }
+
+    #[tokio::test]
+    async fn supervise_validates_inputs_deduplicates_targets_and_expands_parent() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from("/tmp/w-sup-unit.sock")));
+
+        // 1. Neither targets nor parent -> INVALID_PARAMS.
+        let err = mgr
+            .supervise(SessionSuperviseParams::default())
+            .await
+            .expect_err("empty targets and no parent must fail");
+        assert_eq!(err.code, error_code::INVALID_PARAMS);
+
+        // 2. Empty supervision_id -> INVALID_PARAMS.
+        let err = mgr
+            .supervise(SessionSuperviseParams {
+                supervision_id: Some("   ".into()),
+                targets: vec!["t1".into()],
+                ..Default::default()
+            })
+            .await
+            .expect_err("blank supervision_id must fail");
+        assert_eq!(err.code, error_code::INVALID_PARAMS);
+
+        // 3. report_interval_ms == 0 -> INVALID_PARAMS.
+        let err = mgr
+            .supervise(SessionSuperviseParams {
+                targets: vec!["t1".into()],
+                report_interval_ms: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect_err("zero report_interval_ms must fail");
+        assert_eq!(err.code, error_code::INVALID_PARAMS);
+
+        // 4. Invalid regex -> INVALID_PARAMS.
+        let err = mgr
+            .supervise(SessionSuperviseParams {
+                targets: vec!["t1".into()],
+                output_match: Some(wells_protocol::OutputCondition {
+                    pattern: "(unclosed".into(),
+                    regex: true,
+                    raw: false,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect_err("invalid regex must fail");
+        assert_eq!(err.code, error_code::INVALID_PARAMS);
+
+        // Insert parent (t1) and two exited children (t2 ok, t3 failed).
+        let parent_id = mgr.insert_test_session(
+            "parent01",
+            Some("lead"),
+            ProcessState::Running { pid: 1000 },
+            AgentState::Working,
+        );
+        // Parent with no children yet -> INVALID_PARAMS.
+        let err = mgr
+            .supervise(SessionSuperviseParams {
+                parent: Some("lead".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("parent without children must fail");
+        assert_eq!(err.code, error_code::INVALID_PARAMS);
+
+        let c1 = mgr.insert_test_session(
+            "child001",
+            Some("w1"),
+            ProcessState::Exited {
+                exit_code: Some(0),
+                signal: None,
+                exited_at_ms: 100,
+            },
+            AgentState::Idle,
+        );
+        let c2 = mgr.insert_test_session(
+            "child002",
+            Some("w2"),
+            ProcessState::Exited {
+                exit_code: Some(5),
+                signal: None,
+                exited_at_ms: 200,
+            },
+            AgentState::Idle,
+        );
+        for cid in [&c1, &c2] {
+            mgr.update_meta(SessionUpdateMetaParams {
+                target: cid.0.clone(),
+                parent_session_id: Some(parent_id.clone()),
+                ..Default::default()
+            })
+            .expect("bind parent_session_id");
+        }
+
+        // Deduplicates explicit targets (`w1` and `child001` resolve to the same child).
+        let dedup = mgr
+            .supervise(SessionSuperviseParams {
+                targets: vec!["w1".into(), "child001".into()],
+                ..Default::default()
+            })
+            .await
+            .expect("dedup supervise");
+        assert_eq!(dedup.status, SuperviseStatus::Completed);
+        assert_eq!(dedup.children.len(), 1);
+        assert_eq!(dedup.children[0].exit_code, Some(0));
+        assert_eq!(dedup.parent_session_id, Some(parent_id.clone()));
+
+        // Parent expansion picks up both children; non-zero child causes Failed status.
+        let by_parent = mgr
+            .supervise(SessionSuperviseParams {
+                parent: Some("lead".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("parent supervise");
+        assert_eq!(by_parent.status, SuperviseStatus::Failed);
+        assert_eq!(by_parent.children.len(), 2);
+        assert_eq!(by_parent.children[0].exit_code, Some(0));
+        assert_eq!(by_parent.children[1].exit_code, Some(5));
+        assert_eq!(by_parent.trigger_session_id, Some(c2));
+    }
+
+    #[tokio::test]
+    async fn supervise_cancel_rejects_duplicate_id_and_cancels_active_wait() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from("/tmp/w-sup-cancel.sock")));
+        let _c1 = mgr.insert_test_session(
+            "live0001",
+            Some("runner"),
+            ProcessState::Running { pid: 0 },
+            AgentState::Working,
+        );
+
+        let mgr_a = Arc::clone(&mgr);
+        let sup_task = tokio::spawn(async move {
+            mgr_a
+                .supervise(SessionSuperviseParams {
+                    supervision_id: Some("sup-custom".into()),
+                    targets: vec!["runner".into()],
+                    timeout_ms: Some(5_000),
+                    ..Default::default()
+                })
+                .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !mgr.supervisions.lock().unwrap().contains_key("sup-custom")
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(mgr.supervisions.lock().unwrap().contains_key("sup-custom"));
+
+        // Duplicate active supervision_id -> INVALID_STATE.
+        let dup_err = mgr
+            .supervise(SessionSuperviseParams {
+                supervision_id: Some("sup-custom".into()),
+                targets: vec!["runner".into()],
+                ..Default::default()
+            })
+            .await
+            .expect_err("duplicate active supervision_id must fail");
+        assert_eq!(dup_err.code, error_code::INVALID_STATE);
+
+        // Blank supervision_id on cancel -> INVALID_PARAMS.
+        let bad_cancel = mgr
+            .supervise_cancel(SessionSuperviseCancelParams {
+                supervision_id: Some("   ".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("blank cancel id must fail");
+        assert_eq!(bad_cancel.code, error_code::INVALID_PARAMS);
+
+        // Cancel active supervision cleanly.
+        let cancelled = mgr
+            .supervise_cancel(SessionSuperviseCancelParams {
+                supervision_id: Some("sup-custom".into()),
+                interrupt_children: false,
+                grace_ms: None,
+                force: false,
+            })
+            .await
+            .expect("cancel active supervision");
+        assert_eq!(cancelled.cancelled_count, 1);
+        assert_eq!(cancelled.cancelled_ids, vec!["sup-custom".to_owned()]);
+
+        let sup_res = sup_task
+            .await
+            .expect("join supervise")
+            .expect("supervise interrupted result");
+        assert_eq!(sup_res.status, SuperviseStatus::Interrupted);
+        assert_eq!(sup_res.supervision_id, "sup-custom");
+    }
+
+    #[tokio::test]
+    async fn parent_notify_toggle_and_draft_safe_dispatcher_unit() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from("/tmp/w-pnotify.sock")));
+        let (parent_id, written) =
+            insert_delivery_test_session(&mgr, "parent01", Some("lead"), AgentState::Working);
+        let child_id = mgr.insert_test_session(
+            "child001",
+            Some("worker"),
+            ProcessState::Running { pid: 0 },
+            AgentState::Working,
+        );
+        mgr.update_meta(SessionUpdateMetaParams {
+            target: child_id.0.clone(),
+            parent_session_id: Some(parent_id.clone()),
+            ..Default::default()
+        })
+        .expect("bind parent");
+
+        // Default is enabled; query returns enabled=true.
+        let initial = mgr
+            .parent_notify(SessionParentNotifyParams {
+                target: "lead".into(),
+                enabled: None,
+                quiet_ms: None,
+            })
+            .expect("query parent_notify");
+        assert!(initial.enabled);
+        assert_eq!(initial.quiet_ms, DEFAULT_DELIVERY_QUIET_MS);
+
+        // Start ParentNotificationDispatcher.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let dispatcher =
+            crate::supervision::ParentNotificationDispatcher::spawn(Arc::clone(&mgr), shutdown_rx);
+
+        // Disable parent notifications -> child Blocked MUST inject 0 bytes.
+        let off = mgr
+            .parent_notify(SessionParentNotifyParams {
+                target: "lead".into(),
+                enabled: Some(false),
+                quiet_ms: Some(50),
+            })
+            .expect("disable parent_notify");
+        assert!(!off.enabled);
+        assert_eq!(off.quiet_ms, 50);
+
+        mgr.report(SessionReportParams {
+            target: "worker".into(),
+            state: AgentState::Blocked,
+            message: Some("Hidden prompt".into()),
+            ..Default::default()
+        })
+        .expect("child blocked while notify off");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "parent notify disabled must inject zero bytes"
+        );
+
+        // Re-enable parent notifications and start a user draft in parent -> notification defers!
+        mgr.parent_notify(SessionParentNotifyParams {
+            target: "lead".into(),
+            enabled: Some(true),
+            quiet_ms: Some(5_000),
+        })
+        .expect("enable parent_notify");
+        mgr.write_raw_input(&parent_id, b"draft")
+            .expect("user draft in parent");
+
+        mgr.mark_test_session_exited("worker", 0);
+        // Wait for dispatcher to enqueue notification behind draft.
+        let parent_entry = mgr.lookup_entry("lead").expect("lookup lead");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while parent_entry.delivery.queued_len() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(parent_entry.delivery.queued_len(), 1);
+        assert_eq!(
+            written.lock().unwrap().as_slice(),
+            b"draft",
+            "child exit notification must NOT corrupt active parent draft"
+        );
+
+        // User submits draft (`\r`) -> queued parent notification flushes cleanly right after `\r`!
+        mgr.write_raw_input(&parent_id, b"\r")
+            .expect("submit draft");
+        let flush_deadline = Instant::now() + Duration::from_secs(1);
+        while parent_entry.delivery.queued_len() > 0 && Instant::now() < flush_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let final_bytes = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        assert!(
+            final_bytes.starts_with("draft\r[wells] child worker (t2) exited (code=0)\r"),
+            "unexpected parent PTY stream: {final_bytes:?}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = dispatcher.await;
     }
 }

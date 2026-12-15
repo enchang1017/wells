@@ -21,8 +21,9 @@ use wells_protocol::{
     ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAttachParams,
     SessionAttachResult, SessionDeliverCancelParams, SessionDeliverParams, SessionGetParams,
     SessionId, SessionInputNotification, SessionKillParams, SessionLabelParams, SessionListParams,
-    SessionOutputNotification, SessionQuickReplyParams, SessionReadParams, SessionRemoveParams,
-    SessionReportParams, SessionResizeParams, SessionSendParams, SessionSpawnParams,
+    SessionOutputNotification, SessionParentNotifyParams, SessionQuickReplyParams,
+    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionResizeParams,
+    SessionSendParams, SessionSpawnParams, SessionSuperviseCancelParams, SessionSuperviseParams,
     SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method,
     notification,
 };
@@ -40,6 +41,7 @@ use crate::pid::{
 };
 use crate::session::{AttachSession, SessionManager, event_matches_filter};
 use crate::stuck::{stuck_threshold_from_env, sweep_interval_for_threshold};
+use crate::supervision::ParentNotificationDispatcher;
 use crate::team::TeamStore;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -362,6 +364,31 @@ impl DaemonState {
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            method::SESSION_SUPERVISE => match req.parse_params::<SessionSuperviseParams>() {
+                Ok(params) => match self.sessions.supervise(params).await {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_SUPERVISE_CANCEL => {
+                match req.parse_params::<SessionSuperviseCancelParams>() {
+                    Ok(params) => match self.sessions.supervise_cancel(params).await {
+                        Ok(result) => typed_ok_outcome(req.id, &result, false),
+                        Err(err) => error_outcome(req.id, err),
+                    },
+                    Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+                }
+            }
+            method::SESSION_PARENT_NOTIFY => {
+                match req.parse_params::<SessionParentNotifyParams>() {
+                    Ok(params) => match self.sessions.parent_notify(params) {
+                        Ok(result) => typed_ok_outcome(req.id, &result, false),
+                        Err(err) => error_outcome(req.id, err),
+                    },
+                    Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+                }
+            }
             method::SESSION_KILL => match req.parse_params::<SessionKillParams>() {
                 Ok(params) => match self.sessions.kill(params).await {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
@@ -590,6 +617,10 @@ impl DaemonServer {
         let mut notification_task = self
             .notifications
             .spawn(self.state.sessions_arc(), self.shutdown_rx.clone());
+        let mut parent_notify_task = ParentNotificationDispatcher::spawn(
+            self.state.sessions_arc(),
+            self.shutdown_rx.clone(),
+        );
         let log_rotation_task = spawn_log_rotation_task(
             self.paths.daemon_log_path(),
             LogRotationPolicy::default(),
@@ -651,6 +682,11 @@ impl DaemonServer {
                     notification_task = self
                         .notifications
                         .spawn(self.state.sessions_arc(), self.shutdown_rx.clone());
+                    parent_notify_task.abort();
+                    parent_notify_task = ParentNotificationDispatcher::spawn(
+                        self.state.sessions_arc(),
+                        self.shutdown_rx.clone(),
+                    );
                     if let Some(task) = stuck_sweep_task.take() {
                         task.abort();
                     }
@@ -689,6 +725,12 @@ impl DaemonServer {
             .is_err()
         {
             notification_task.abort();
+        }
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut parent_notify_task)
+            .await
+            .is_err()
+        {
+            parent_notify_task.abort();
         }
 
         // Explicit drop order: close listener before unlinking socket & PID files.
