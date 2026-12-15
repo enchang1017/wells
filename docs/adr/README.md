@@ -32,3 +32,4 @@
 | [ADR-0018](./ADR-0018-terminal-search-ime-and-text-precision.md) | 終端搜尋、中文 IME 組字、全形字格精度與媒體貼上（F31、F32） | Accepted | 2026-12-14 |
 | [ADR-0019](./ADR-0019-terminal-addresses-labels-and-action-keymap.md) | 終端短位址、標籤系統與統一動作／自訂快捷鍵註冊表（F33、F35） | Accepted | 2026-12-14 |
 | [ADR-0020](./ADR-0020-single-task-templates-and-first-message.md) | 單一工作範本（個人與專案）與首次訊息投遞策略（F36） | Accepted | 2026-12-14 |
+| [ADR-0021](./ADR-0021-draft-protection-and-message-delivery.md) | 草稿保護與受控訊息投遞（F37） | Accepted | 2026-12-15 |

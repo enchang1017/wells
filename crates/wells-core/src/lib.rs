@@ -5,6 +5,7 @@
 pub mod activity;
 pub mod adapters;
 pub mod client;
+pub mod delivery;
 pub mod error;
 pub mod handshake;
 pub mod keys;
@@ -34,6 +35,11 @@ pub use client::{
     DEFAULT_START_TIMEOUT, DEFAULT_STOP_TIMEOUT, DaemonClient, EventSubscription, StopOutcome,
     ensure_running, ensure_running_with_env, probe_daemon, spawn_detached_daemon,
     spawn_detached_daemon_with_env, stop_daemon,
+};
+pub use delivery::{
+    BLOCKED_REFUSED_REASON, DEFAULT_DELIVERY_QUIET_MS, DEFAULT_DELIVERY_TIMEOUT_MS,
+    DUPLICATE_IGNORED_REASON, DraftActivity, DraftObservation, DraftWait, IdempotencyCache,
+    MAX_DELIVERY_IDEMPOTENCY_KEYS, draft_remaining_wait, is_user_typing_draft, next_delivery_id,
 };
 pub use error::CoreError;
 pub use handshake::{

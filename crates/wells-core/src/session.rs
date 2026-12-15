@@ -8,20 +8,27 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, oneshot};
 use wells_protocol::{
     AgentKind, AgentState, AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent,
-    JsonRpcError, ProcessState, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
-    SessionGetResult, SessionId, SessionInfo, SessionKillParams, SessionKillResult,
-    SessionLabelParams, SessionLabelResult, SessionListParams, SessionListResult, SessionMeta,
-    SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
-    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
-    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
-    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
+    DeliveryStatus, JsonRpcError, ProcessState, SessionAdoptParams, SessionAdoptResult,
+    SessionAttachParams, SessionDeliverCancelParams, SessionDeliverCancelResult,
+    SessionDeliverParams, SessionDeliverResult, SessionGetResult, SessionId, SessionInfo,
+    SessionKillParams, SessionKillResult, SessionLabelParams, SessionLabelResult,
+    SessionListParams, SessionListResult, SessionMeta, SessionQuickReplyParams,
+    SessionQuickReplyResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
+    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
+    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
+    SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult,
+    SessionWaitParams, SessionWaitResult, TeamRole, WaitCondition,
 };
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
+use crate::delivery::{
+    BLOCKED_REFUSED_REASON, DEFAULT_DELIVERY_QUIET_MS, DEFAULT_DELIVERY_TIMEOUT_MS,
+    DUPLICATE_IGNORED_REASON, DeliveryResolution, DeliveryState, DraftWait, QueuedDelivery,
+    draft_remaining_wait, is_user_typing_draft, next_delivery_id,
+};
 use crate::error::CoreError;
 use crate::keys::encode_send_payload;
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
@@ -293,7 +300,7 @@ static SESSION_SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// running, and dropped once the child exits and the reader drains so exited sessions do not
 /// consume macOS `/dev/ttys*` slots.
 struct PtyHandles {
-    master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     writer: Box<dyn Write + Send>,
 }
 
@@ -309,11 +316,15 @@ struct SessionMutableState {
 
 struct AttachClientGuard {
     counter: Arc<AtomicUsize>,
+    delivery: Arc<DeliveryState>,
 }
 
 impl Drop for AttachClientGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.counter.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            self.delivery.on_all_clients_disconnected();
+        }
     }
 }
 
@@ -363,6 +374,7 @@ struct SessionEntry {
     screen: Arc<Mutex<TerminalScreen>>,
     output_tx: broadcast::Sender<Vec<u8>>,
     attached_clients: Arc<AtomicUsize>,
+    delivery: Arc<DeliveryState>,
     exit_persisted: Arc<AtomicBool>,
     exit_persist_failed: AtomicBool,
     exit_notify: Arc<Notify>,
@@ -372,7 +384,7 @@ impl SessionEntry {
     fn observe_foreground_agent(&self) -> Option<AgentKind> {
         let foreground_pgid = {
             let pty = self.pty.try_lock().ok()?;
-            pty.as_ref()?.master.process_group_leader()?
+            pty.as_ref()?.master.as_ref()?.process_group_leader()?
         };
         process_group_agent(foreground_pgid)
     }
@@ -872,6 +884,7 @@ impl SessionManager {
         let screen = Arc::new(Mutex::new(TerminalScreen::new(cols, rows)));
         let (output_tx, _) = broadcast::channel(ATTACH_OUTPUT_CAPACITY);
         let attached_clients = Arc::new(AtomicUsize::new(0));
+        let delivery = Arc::new(DeliveryState::new());
         let exit_notify = Arc::new(Notify::new());
 
         let entry = Arc::new(SessionEntry {
@@ -899,12 +912,13 @@ impl SessionManager {
                 last_output_at: Instant::now(),
             }),
             pty: Mutex::new(Some(PtyHandles {
-                master: pair.master,
+                master: Some(pair.master),
                 writer,
             })),
             screen: Arc::clone(&screen),
             output_tx,
             attached_clients,
+            delivery,
             exit_persisted: Arc::new(AtomicBool::new(false)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::clone(&exit_notify),
@@ -999,6 +1013,9 @@ impl SessionManager {
                                             update.message,
                                             Vec::new(),
                                         );
+                                        if current.state == AgentState::Blocked {
+                                            reader_entry.delivery.wake();
+                                        }
                                         let timestamp_ms = current.updated_at_ms;
                                         reader_sink.emit(DaemonEvent::SessionStatusChanged {
                                             session_id: reader_entry.id.clone(),
@@ -1123,6 +1140,9 @@ impl SessionManager {
                 if committed.is_ok() {
                     let _ = waiter_sink.tx.send(exit_event);
                 }
+                waiter_entry
+                    .delivery
+                    .cancel_all("session exited before delivery could be sent");
                 waiter_entry.exit_notify.notify_waiters();
             });
 
@@ -1234,6 +1254,311 @@ impl SessionManager {
         })
     }
 
+    /// Safely delivers an automated message to a live session with draft protection,
+    /// blocked-state refusal, FIFO concurrency queueing, cancellation, and `idempotency_key`
+    /// deduplication (F37, ADR-0021).
+    pub async fn deliver(
+        &self,
+        params: SessionDeliverParams,
+    ) -> Result<SessionDeliverResult, JsonRpcError> {
+        let payload = encode_send_payload(Some(params.text.as_str()), &[], !params.no_enter)
+            .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?;
+        if payload.is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "session.deliver requires non-empty text when no_enter is true",
+            ));
+        }
+
+        let idempotency_key = match params.idempotency_key {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(JsonRpcError::invalid_params(
+                        "idempotency_key must not be empty when provided",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let quiet_window =
+            Duration::from_millis(params.quiet_ms.unwrap_or(DEFAULT_DELIVERY_QUIET_MS));
+        let entry = self.lookup_entry_live(&params.target)?;
+        let delivery_id = next_delivery_id();
+        let now = Instant::now();
+
+        enum EnqueueOutcome {
+            Immediate(SessionDeliverResult),
+            Wait {
+                rx: oneshot::Receiver<DeliveryResolution>,
+                wait_timeout: Duration,
+                spawn_flusher: bool,
+            },
+            NonBlockingQueued {
+                result: SessionDeliverResult,
+                spawn_flusher: bool,
+            },
+        }
+
+        let outcome = {
+            let mut inner = entry
+                .delivery
+                .inner
+                .lock()
+                .expect("delivery state mutex poisoned");
+
+            // 1. Deduplicate against both completed deliveries and currently queued items.
+            if let Some(ref key) = idempotency_key
+                && inner.is_duplicate_key(key)
+            {
+                EnqueueOutcome::Immediate(SessionDeliverResult {
+                    session_id: entry.id.clone(),
+                    delivery_id: delivery_id.clone(),
+                    status: DeliveryStatus::DuplicateIgnored,
+                    bytes_written: 0,
+                    waited_ms: 0,
+                    queued_depth: inner.queue.len(),
+                    reason: Some(DUPLICATE_IGNORED_REASON.to_owned()),
+                })
+            } else {
+                // 2. Check liveness & Blocked guard (lock order: delivery.inner -> entry.state).
+                let (is_exited, is_blocked) = {
+                    let st = entry.state.lock().expect("session state mutex poisoned");
+                    (
+                        st.process.is_exited(),
+                        st.status.state == AgentState::Blocked,
+                    )
+                };
+
+                if is_exited {
+                    return Err(JsonRpcError::session_already_exited(&params.target));
+                }
+
+                if is_blocked && !params.allow_while_blocked {
+                    EnqueueOutcome::Immediate(SessionDeliverResult {
+                        session_id: entry.id.clone(),
+                        delivery_id: delivery_id.clone(),
+                        status: DeliveryStatus::BlockedRefused,
+                        bytes_written: 0,
+                        waited_ms: 0,
+                        queued_depth: inner.queue.len(),
+                        reason: Some(BLOCKED_REFUSED_REASON.to_owned()),
+                    })
+                } else if inner.queue.is_empty()
+                    && !is_user_typing_draft(&inner.draft, now, quiet_window)
+                {
+                    // 3. Fast path: no active draft and empty queue -> write atomically right now.
+                    let bytes_written = write_entry_pty_bytes(&entry, &payload, &params.target)?;
+                    if let Some(key) = idempotency_key {
+                        inner.delivered_keys.insert(key);
+                    }
+                    EnqueueOutcome::Immediate(SessionDeliverResult {
+                        session_id: entry.id.clone(),
+                        delivery_id: delivery_id.clone(),
+                        status: DeliveryStatus::Sent,
+                        bytes_written,
+                        waited_ms: 0,
+                        queued_depth: 0,
+                        reason: None,
+                    })
+                } else if params.timeout_ms == Some(0) {
+                    // 4. Non-blocking queue mode: enqueue in background and return immediately.
+                    inner.queue.push_back(QueuedDelivery {
+                        delivery_id: delivery_id.clone(),
+                        payload,
+                        idempotency_key,
+                        quiet_window,
+                        allow_while_blocked: params.allow_while_blocked,
+                        enqueued_at: now,
+                        responder: None,
+                    });
+                    let queued_depth = inner.queue.len();
+                    let spawn_flusher = !inner.flusher_running;
+                    if spawn_flusher {
+                        inner.flusher_running = true;
+                    }
+                    EnqueueOutcome::NonBlockingQueued {
+                        result: SessionDeliverResult {
+                            session_id: entry.id.clone(),
+                            delivery_id: delivery_id.clone(),
+                            status: DeliveryStatus::Queued,
+                            bytes_written: 0,
+                            waited_ms: 0,
+                            queued_depth,
+                            reason: None,
+                        },
+                        spawn_flusher,
+                    }
+                } else {
+                    // 5. Blocking deferred FIFO wait up to `timeout_ms`.
+                    let (tx, rx) = oneshot::channel();
+                    inner.queue.push_back(QueuedDelivery {
+                        delivery_id: delivery_id.clone(),
+                        payload,
+                        idempotency_key,
+                        quiet_window,
+                        allow_while_blocked: params.allow_while_blocked,
+                        enqueued_at: now,
+                        responder: Some(tx),
+                    });
+                    let spawn_flusher = !inner.flusher_running;
+                    if spawn_flusher {
+                        inner.flusher_running = true;
+                    }
+                    let wait_timeout = Duration::from_millis(
+                        params.timeout_ms.unwrap_or(DEFAULT_DELIVERY_TIMEOUT_MS),
+                    );
+                    EnqueueOutcome::Wait {
+                        rx,
+                        wait_timeout,
+                        spawn_flusher,
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            EnqueueOutcome::Immediate(result) => Ok(result),
+            EnqueueOutcome::NonBlockingQueued {
+                result,
+                spawn_flusher,
+            } => {
+                if spawn_flusher {
+                    spawn_delivery_flusher(Arc::clone(&entry));
+                }
+                entry.delivery.wake();
+                Ok(result)
+            }
+            EnqueueOutcome::Wait {
+                mut rx,
+                wait_timeout,
+                spawn_flusher,
+            } => {
+                if spawn_flusher {
+                    spawn_delivery_flusher(Arc::clone(&entry));
+                }
+                entry.delivery.wake();
+
+                let mut cancel_guard = QueuedDeliveryCancelGuard {
+                    delivery: Arc::clone(&entry.delivery),
+                    delivery_id: delivery_id.clone(),
+                    armed: true,
+                };
+
+                match tokio::time::timeout(wait_timeout, &mut rx).await {
+                    Ok(Ok(resolution)) => {
+                        cancel_guard.armed = false;
+                        Ok(SessionDeliverResult {
+                            session_id: entry.id.clone(),
+                            delivery_id,
+                            status: resolution.status,
+                            bytes_written: resolution.bytes_written,
+                            waited_ms: resolution.waited_ms,
+                            queued_depth: resolution.queued_depth,
+                            reason: resolution.reason,
+                        })
+                    }
+                    Ok(Err(_)) => {
+                        cancel_guard.armed = false;
+                        Ok(SessionDeliverResult {
+                            session_id: entry.id.clone(),
+                            delivery_id,
+                            status: DeliveryStatus::Cancelled,
+                            bytes_written: 0,
+                            waited_ms: now.elapsed().as_millis() as u64,
+                            queued_depth: entry.delivery.queued_len(),
+                            reason: Some("delivery cancelled".to_owned()),
+                        })
+                    }
+                    Err(_elapsed) => {
+                        cancel_guard.armed = false;
+                        let (removed, remaining_depth) = {
+                            let mut inner = entry
+                                .delivery
+                                .inner
+                                .lock()
+                                .expect("delivery state mutex poisoned");
+                            let removed = inner.remove_by_id(&delivery_id).is_some();
+                            let depth = inner.queue.len();
+                            (removed, depth)
+                        };
+                        if removed {
+                            entry.delivery.wake();
+                            Ok(SessionDeliverResult {
+                                session_id: entry.id.clone(),
+                                delivery_id,
+                                status: DeliveryStatus::TimedOut,
+                                bytes_written: 0,
+                                waited_ms: now.elapsed().as_millis() as u64,
+                                queued_depth: remaining_depth,
+                                reason: Some(format!(
+                                    "timed out after {}ms while waiting for active user draft to finish",
+                                    wait_timeout.as_millis()
+                                )),
+                            })
+                        } else if let Ok(resolution) = rx.try_recv() {
+                            // Flusher already completed this delivery right at the timeout boundary.
+                            Ok(SessionDeliverResult {
+                                session_id: entry.id.clone(),
+                                delivery_id,
+                                status: resolution.status,
+                                bytes_written: resolution.bytes_written,
+                                waited_ms: resolution.waited_ms,
+                                queued_depth: resolution.queued_depth,
+                                reason: resolution.reason,
+                            })
+                        } else {
+                            Ok(SessionDeliverResult {
+                                session_id: entry.id.clone(),
+                                delivery_id,
+                                status: DeliveryStatus::TimedOut,
+                                bytes_written: 0,
+                                waited_ms: now.elapsed().as_millis() as u64,
+                                queued_depth: remaining_depth,
+                                reason: Some(format!(
+                                    "timed out after {}ms while waiting for active user draft to finish",
+                                    wait_timeout.as_millis()
+                                )),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancels one specific queued delivery (`params.delivery_id = Some(...)`) or all queued
+    /// deliveries (`params.delivery_id = None`) for `params.target`.
+    pub fn deliver_cancel(
+        &self,
+        params: SessionDeliverCancelParams,
+    ) -> Result<SessionDeliverCancelResult, JsonRpcError> {
+        let delivery_id = match params.delivery_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(JsonRpcError::invalid_params(
+                        "delivery_id must not be empty when provided",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let entry = self.lookup_entry(&params.target)?;
+        let cancelled = entry.delivery.cancel_matching(
+            delivery_id.as_deref(),
+            "cancelled by session.deliver_cancel",
+        );
+
+        Ok(SessionDeliverCancelResult {
+            session_id: entry.id.clone(),
+            cancelled,
+        })
+    }
+
     /// Resizes both the live macOS PTY and the session's VT100 screen engine.
     pub fn resize(&self, params: SessionResizeParams) -> Result<SessionResizeResult, JsonRpcError> {
         if params.cols == 0 || params.rows == 0 {
@@ -1253,16 +1578,18 @@ impl SessionManager {
             let Some(pty) = pty_guard.as_ref() else {
                 return Err(JsonRpcError::session_already_exited(&params.target));
             };
-            pty.master
-                .resize(PtySize {
-                    rows: params.rows,
-                    cols: params.cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|err| {
-                    JsonRpcError::internal_error(format!("failed to resize PTY: {err}"))
-                })?;
+            if let Some(master) = pty.master.as_ref() {
+                master
+                    .resize(PtySize {
+                        rows: params.rows,
+                        cols: params.cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|err| {
+                        JsonRpcError::internal_error(format!("failed to resize PTY: {err}"))
+                    })?;
+            }
         }
 
         {
@@ -1306,16 +1633,18 @@ impl SessionManager {
             let resized_pty = {
                 let pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
                 if let Some(pty) = pty_guard.as_ref() {
-                    pty.master
-                        .resize(PtySize {
-                            rows: params.rows,
-                            cols: params.cols,
-                            pixel_width: 0,
-                            pixel_height: 0,
-                        })
-                        .map_err(|err| {
-                            JsonRpcError::internal_error(format!("failed to resize PTY: {err}"))
-                        })?;
+                    if let Some(master) = pty.master.as_ref() {
+                        master
+                            .resize(PtySize {
+                                rows: params.rows,
+                                cols: params.cols,
+                                pixel_width: 0,
+                                pixel_height: 0,
+                            })
+                            .map_err(|err| {
+                                JsonRpcError::internal_error(format!("failed to resize PTY: {err}"))
+                            })?;
+                    }
                     true
                 } else {
                     false
@@ -1360,6 +1689,7 @@ impl SessionManager {
         entry.attached_clients.fetch_add(1, Ordering::SeqCst);
         let guard = AttachClientGuard {
             counter: Arc::clone(&entry.attached_clients),
+            delivery: Arc::clone(&entry.delivery),
         };
 
         Ok(AttachSession {
@@ -1373,7 +1703,9 @@ impl SessionManager {
         })
     }
 
-    /// Writes raw stdin bytes directly to a running session's PTY master without key encoding.
+    /// Writes raw stdin bytes directly to a running session's PTY master without key encoding,
+    /// atomically updating the session's interactive draft/paste activity tracker so automated
+    /// `session.deliver` writes never interleave with active user input.
     pub fn write_raw_input(&self, id: &SessionId, bytes: &[u8]) -> Result<(), JsonRpcError> {
         if bytes.is_empty() {
             return Ok(());
@@ -1386,29 +1718,56 @@ impl SessionManager {
                 .cloned()
                 .ok_or_else(|| JsonRpcError::session_not_found(id.as_str()))?
         };
-        if entry.is_exited() {
-            return Err(JsonRpcError::session_already_exited(id.as_str()));
-        }
 
-        let mut pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
-        let Some(pty) = pty_guard.as_mut() else {
-            return Err(JsonRpcError::session_already_exited(id.as_str()));
+        // Strict lock order: delivery.inner -> entry.state -> entry.pty.
+        // Holding delivery.inner across the synchronous PTY write guarantees that:
+        //  - user typing/paste bytes mark DraftActivity active before any delivery can slip in,
+        //  - user submit/clear bytes (`\r`, `\n`, Ctrl-C/D/U) are fully flushed to the PTY
+        //    before DraftActivity clears and wakes queued deliveries.
+        let should_wake = {
+            let mut delivery_inner = entry
+                .delivery
+                .inner
+                .lock()
+                .expect("delivery state mutex poisoned");
+
+            if entry.is_exited() {
+                return Err(JsonRpcError::session_already_exited(id.as_str()));
+            }
+
+            {
+                let mut pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
+                let Some(pty) = pty_guard.as_mut() else {
+                    return Err(JsonRpcError::session_already_exited(id.as_str()));
+                };
+
+                pty.writer.write_all(bytes).map_err(|err| {
+                    if entry.is_exited() {
+                        JsonRpcError::session_already_exited(id.as_str())
+                    } else {
+                        JsonRpcError::internal_error(format!(
+                            "failed to write raw PTY input: {err}"
+                        ))
+                    }
+                })?;
+                pty.writer.flush().map_err(|err| {
+                    if entry.is_exited() {
+                        JsonRpcError::session_already_exited(id.as_str())
+                    } else {
+                        JsonRpcError::internal_error(format!(
+                            "failed to flush raw PTY input: {err}"
+                        ))
+                    }
+                })?;
+            }
+
+            let obs = delivery_inner.draft.observe_input(bytes, Instant::now());
+            obs.draft_cleared || obs.paste_ended || !delivery_inner.queue.is_empty()
         };
 
-        pty.writer.write_all(bytes).map_err(|err| {
-            if entry.is_exited() {
-                JsonRpcError::session_already_exited(id.as_str())
-            } else {
-                JsonRpcError::internal_error(format!("failed to write raw PTY input: {err}"))
-            }
-        })?;
-        pty.writer.flush().map_err(|err| {
-            if entry.is_exited() {
-                JsonRpcError::session_already_exited(id.as_str())
-            } else {
-                JsonRpcError::internal_error(format!("failed to flush raw PTY input: {err}"))
-            }
-        })?;
+        if should_wake {
+            entry.delivery.wake();
+        }
 
         Ok(())
     }
@@ -1453,6 +1812,9 @@ impl SessionManager {
             .filter(|c| !c.is_empty())
             .collect();
         let (previous, current) = entry.apply_status_update(params.state, app, message, choices);
+        if current.state == AgentState::Blocked {
+            entry.delivery.wake();
+        }
         let timestamp_ms = current.updated_at_ms;
         self.emit_event(DaemonEvent::SessionStatusChanged {
             session_id: entry.id.clone(),
@@ -1628,6 +1990,7 @@ impl SessionManager {
             };
 
             if let Some((previous, current)) = transition {
+                entry.delivery.wake();
                 let timestamp_ms = current.updated_at_ms;
                 self.emit_event(DaemonEvent::SessionStatusChanged {
                     session_id: entry.id.clone(),
@@ -2163,6 +2526,7 @@ impl SessionManager {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            delivery: Arc::new(DeliveryState::new()),
             exit_persisted: Arc::new(AtomicBool::new(already_exited)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
@@ -2200,7 +2564,193 @@ impl SessionManager {
             timestamp_ms: exited_at_ms,
         });
         entry.exit_persisted.store(true, Ordering::Release);
+        entry
+            .delivery
+            .cancel_all("session exited before delivery could be sent");
     }
+}
+
+struct QueuedDeliveryCancelGuard {
+    delivery: Arc<DeliveryState>,
+    delivery_id: String,
+    armed: bool,
+}
+
+impl Drop for QueuedDeliveryCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let removed = {
+                let mut inner = self
+                    .delivery
+                    .inner
+                    .lock()
+                    .expect("delivery state mutex poisoned");
+                inner.remove_by_id(&self.delivery_id).is_some()
+            };
+            if removed {
+                self.delivery.wake();
+            }
+        }
+    }
+}
+
+fn write_entry_pty_bytes(
+    entry: &SessionEntry,
+    payload: &[u8],
+    target_label: &str,
+) -> Result<usize, JsonRpcError> {
+    let mut pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
+    let Some(pty) = pty_guard.as_mut() else {
+        return Err(JsonRpcError::session_already_exited(target_label));
+    };
+    pty.writer.write_all(payload).map_err(|err| {
+        if entry.is_exited() {
+            JsonRpcError::session_already_exited(target_label)
+        } else {
+            JsonRpcError::internal_error(format!("failed to write to PTY stdin: {err}"))
+        }
+    })?;
+    pty.writer.flush().map_err(|err| {
+        if entry.is_exited() {
+            JsonRpcError::session_already_exited(target_label)
+        } else {
+            JsonRpcError::internal_error(format!("failed to flush PTY stdin: {err}"))
+        }
+    })?;
+    Ok(payload.len())
+}
+
+fn spawn_delivery_flusher(entry: Arc<SessionEntry>) {
+    tokio::spawn(async move {
+        loop {
+            // Register notification BEFORE locking `delivery.inner` to avoid missed wakeups.
+            let notified = entry.delivery.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let next_wait: Option<DraftWait> = {
+                let mut inner = entry
+                    .delivery
+                    .inner
+                    .lock()
+                    .expect("delivery state mutex poisoned");
+
+                loop {
+                    if inner.queue.is_empty() {
+                        inner.flusher_running = false;
+                        return;
+                    }
+
+                    // Strict lock order: delivery.inner -> entry.state.
+                    let (is_exited, is_blocked) = {
+                        let st = entry.state.lock().expect("session state mutex poisoned");
+                        (
+                            st.process.is_exited(),
+                            st.status.state == AgentState::Blocked,
+                        )
+                    };
+
+                    if is_exited {
+                        let drained: Vec<QueuedDelivery> = inner.queue.drain(..).collect();
+                        inner.flusher_running = false;
+                        drop(inner);
+                        for item in drained {
+                            if let Some(tx) = item.responder {
+                                let _ = tx.send(DeliveryResolution {
+                                    status: DeliveryStatus::Cancelled,
+                                    bytes_written: 0,
+                                    waited_ms: item.enqueued_at.elapsed().as_millis() as u64,
+                                    queued_depth: 0,
+                                    reason: Some(
+                                        "session exited before delivery could be sent".to_owned(),
+                                    ),
+                                });
+                            }
+                        }
+                        return;
+                    }
+
+                    let front_allow_blocked = inner
+                        .queue
+                        .front()
+                        .expect("queue checked non-empty")
+                        .allow_while_blocked;
+                    if is_blocked && !front_allow_blocked {
+                        let item = inner.queue.pop_front().expect("queue checked non-empty");
+                        let remaining_depth = inner.queue.len();
+                        if let Some(tx) = item.responder {
+                            let _ = tx.send(DeliveryResolution {
+                                status: DeliveryStatus::BlockedRefused,
+                                bytes_written: 0,
+                                waited_ms: item.enqueued_at.elapsed().as_millis() as u64,
+                                queued_depth: remaining_depth,
+                                reason: Some(BLOCKED_REFUSED_REASON.to_owned()),
+                            });
+                        }
+                        continue;
+                    }
+
+                    let now = Instant::now();
+                    let front_quiet = inner
+                        .queue
+                        .front()
+                        .expect("queue checked non-empty")
+                        .quiet_window;
+                    match draft_remaining_wait(&inner.draft, now, front_quiet) {
+                        DraftWait::Ready => {
+                            let item = inner.queue.pop_front().expect("queue checked non-empty");
+                            let write_res =
+                                write_entry_pty_bytes(&entry, &item.payload, entry.id.as_str());
+                            let remaining_depth = inner.queue.len();
+                            match write_res {
+                                Ok(bytes_written) => {
+                                    if let Some(key) = item.idempotency_key {
+                                        inner.delivered_keys.insert(key);
+                                    }
+                                    if let Some(tx) = item.responder {
+                                        let _ = tx.send(DeliveryResolution {
+                                            status: DeliveryStatus::Sent,
+                                            bytes_written,
+                                            waited_ms: item.enqueued_at.elapsed().as_millis()
+                                                as u64,
+                                            queued_depth: remaining_depth,
+                                            reason: None,
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(tx) = item.responder {
+                                        let _ = tx.send(DeliveryResolution {
+                                            status: DeliveryStatus::Cancelled,
+                                            bytes_written: 0,
+                                            waited_ms: item.enqueued_at.elapsed().as_millis()
+                                                as u64,
+                                            queued_depth: remaining_depth,
+                                            reason: Some(err.message),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        wait => break Some(wait),
+                    }
+                }
+            };
+
+            match next_wait {
+                Some(DraftWait::QuietRemaining(dur)) => {
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep(dur) => {}
+                    }
+                }
+                Some(DraftWait::InBracketedPaste) => {
+                    notified.await;
+                }
+                Some(DraftWait::Ready) | None => {}
+            }
+        }
+    });
 }
 
 /// Evaluates an ordered list of [`WaitCondition`]s against a session's process and agent status,
@@ -2899,6 +3449,7 @@ mod tests {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            delivery: Arc::new(DeliveryState::new()),
             exit_persisted: Arc::new(AtomicBool::new(true)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
@@ -2978,6 +3529,7 @@ mod tests {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            delivery: Arc::new(DeliveryState::new()),
             exit_persisted: Arc::new(AtomicBool::new(true)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
@@ -3099,6 +3651,7 @@ mod tests {
                 screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
                 output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
                 attached_clients: Arc::new(AtomicUsize::new(0)),
+                delivery: Arc::new(DeliveryState::new()),
                 exit_persisted: Arc::new(AtomicBool::new(false)),
                 exit_persist_failed: AtomicBool::new(false),
                 exit_notify: Arc::new(Notify::new()),
@@ -3234,6 +3787,7 @@ mod tests {
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
             output_tx: broadcast::channel(ATTACH_OUTPUT_CAPACITY).0,
             attached_clients: Arc::new(AtomicUsize::new(0)),
+            delivery: Arc::new(DeliveryState::new()),
             exit_persisted: Arc::new(AtomicBool::new(already_exited)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
@@ -4305,5 +4859,340 @@ mod tests {
         assert_eq!(scan.records.len(), 1);
         assert_eq!(scan.records[0].address.as_deref(), Some("t1"));
         assert_eq!(scan.records[0].labels, mod_res.labels);
+    }
+
+    struct SharedBufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("shared writer lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn insert_delivery_test_session(
+        mgr: &SessionManager,
+        id: &str,
+        name: Option<&str>,
+        state: AgentState,
+    ) -> (SessionId, Arc<Mutex<Vec<u8>>>) {
+        let sid = mgr.insert_test_session(id, name, ProcessState::Running { pid: 1234 }, state);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let entry = mgr.lookup_entry(id).expect("lookup inserted session");
+        *entry.pty.lock().expect("pty lock") = Some(PtyHandles {
+            master: None,
+            writer: Box::new(SharedBufferWriter(Arc::clone(&written))),
+        });
+        (sid, written)
+    }
+
+    #[tokio::test]
+    async fn deliver_immediate_dedupe_blocked_guard_and_validation() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/w-deliver-u1.sock"));
+        let (sid, written) = insert_delivery_test_session(&mgr, "s1", Some("w1"), AgentState::Idle);
+
+        // Validation: empty text with no_enter=true is rejected.
+        let err = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: String::new(),
+                no_enter: true,
+                ..Default::default()
+            })
+            .await
+            .expect_err("empty payload must error");
+        assert_eq!(err.code, error_code::INVALID_PARAMS);
+
+        // Validation: blank idempotency_key is rejected.
+        let key_err = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "hi".into(),
+                idempotency_key: Some("   ".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("blank idempotency_key must error");
+        assert_eq!(key_err.code, error_code::INVALID_PARAMS);
+
+        // Immediate delivery when no user draft is active.
+        let sent = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "echo hi".into(),
+                idempotency_key: Some("evt-1".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("immediate deliver");
+        assert_eq!(sent.session_id, sid);
+        assert_eq!(sent.status, DeliveryStatus::Sent);
+        assert_eq!(sent.bytes_written, b"echo hi\r".len());
+        assert_eq!(sent.queued_depth, 0);
+        assert_eq!(written.lock().unwrap().as_slice(), b"echo hi\r");
+
+        // Duplicate idempotency_key is ignored with zero extra writes.
+        let dup = mgr
+            .deliver(SessionDeliverParams {
+                target: "local:t1".into(),
+                text: "echo hi".into(),
+                idempotency_key: Some("evt-1".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("duplicate deliver");
+        assert_eq!(dup.status, DeliveryStatus::DuplicateIgnored);
+        assert_eq!(dup.bytes_written, 0);
+        assert_eq!(written.lock().unwrap().as_slice(), b"echo hi\r");
+
+        // Blocked session refuses automated delivery by default (zero bytes written).
+        mgr.report(SessionReportParams {
+            target: "t1".into(),
+            state: AgentState::Blocked,
+            message: Some("Approve?".into()),
+            ..Default::default()
+        })
+        .expect("report blocked");
+
+        let refused = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "y".into(),
+                idempotency_key: Some("evt-blocked".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("blocked deliver");
+        assert_eq!(refused.status, DeliveryStatus::BlockedRefused);
+        assert_eq!(refused.bytes_written, 0);
+        assert!(refused.reason.is_some());
+        assert_eq!(written.lock().unwrap().as_slice(), b"echo hi\r");
+
+        // Refused key was NOT recorded as delivered, so explicit allow_while_blocked can send it.
+        let allowed = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "y".into(),
+                idempotency_key: Some("evt-blocked".into()),
+                allow_while_blocked: true,
+                ..Default::default()
+            })
+            .await
+            .expect("explicit override deliver");
+        assert_eq!(allowed.status, DeliveryStatus::Sent);
+        assert_eq!(allowed.bytes_written, 2);
+        assert_eq!(written.lock().unwrap().as_slice(), b"echo hi\ry\r");
+
+        // Exited session is strictly refused with SESSION_ALREADY_EXITED (LiveOnly).
+        mgr.mark_test_session_exited("t1", 0);
+        let exited_err = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "after exit".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("exited target must fail");
+        assert_eq!(exited_err.code, error_code::SESSION_ALREADY_EXITED);
+    }
+
+    #[tokio::test]
+    async fn deliver_defers_behind_draft_preserves_fifo_and_flushes_on_submit() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from("/tmp/w-deliver-u2.sock")));
+        let (sid, written) = insert_delivery_test_session(&mgr, "s2", Some("w2"), AgentState::Idle);
+
+        // User starts typing a partial draft (no Enter).
+        mgr.write_raw_input(&sid, b"git sta")
+            .expect("write partial draft");
+
+        // Enqueue 3 concurrent automated deliveries in FIFO order while draft is active.
+        let mgr1 = Arc::clone(&mgr);
+        let h1 = tokio::spawn(async move {
+            mgr1.deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "MSG1".into(),
+                quiet_ms: Some(5_000),
+                timeout_ms: Some(3_000),
+                ..Default::default()
+            })
+            .await
+        });
+
+        // Wait until h1 is queued so FIFO order is deterministic.
+        let entry = mgr.lookup_entry("t1").expect("lookup t1");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while entry.delivery.queued_len() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(entry.delivery.queued_len(), 1);
+
+        let mgr2 = Arc::clone(&mgr);
+        let h2 = tokio::spawn(async move {
+            mgr2.deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "MSG2".into(),
+                quiet_ms: Some(5_000),
+                timeout_ms: Some(3_000),
+                ..Default::default()
+            })
+            .await
+        });
+        while entry.delivery.queued_len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(entry.delivery.queued_len(), 2);
+
+        // Verify zero automated bytes leaked while user is still typing.
+        assert_eq!(written.lock().unwrap().as_slice(), b"git sta");
+
+        // User clears line with Ctrl-U -> both queued deliveries flush immediately in FIFO order!
+        mgr.write_raw_input(&sid, &[0x15]).expect("write Ctrl-U");
+
+        let r1 = h1.await.unwrap().expect("r1");
+        let r2 = h2.await.unwrap().expect("r2");
+        assert_eq!(r1.status, DeliveryStatus::Sent);
+        assert_eq!(r2.status, DeliveryStatus::Sent);
+        assert_eq!(
+            written.lock().unwrap().as_slice(),
+            b"git sta\x15MSG1\rMSG2\r"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_timeout_nonblocking_queue_cancel_blocked_mid_queue_and_paste_disconnect() {
+        let mgr = Arc::new(SessionManager::new(PathBuf::from("/tmp/w-deliver-u3.sock")));
+        let (sid, written) = insert_delivery_test_session(&mgr, "s3", Some("w3"), AgentState::Idle);
+
+        // Attach a client and open bracketed paste without closing it.
+        let attach = mgr
+            .attach(SessionAttachParams {
+                target: "t1".into(),
+                cols: 80,
+                rows: 24,
+            })
+            .expect("attach");
+        mgr.write_raw_input(&sid, b"\x1b[200~pasting...")
+            .expect("open paste");
+
+        // 1. Timeout while bracketed paste is open -> TimedOut, zero bytes leaked.
+        let timed = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "SHOULD_TIMEOUT".into(),
+                idempotency_key: Some("k-timeout".into()),
+                quiet_ms: Some(10),
+                timeout_ms: Some(80),
+                ..Default::default()
+            })
+            .await
+            .expect("timeout deliver");
+        assert_eq!(timed.status, DeliveryStatus::TimedOut);
+        assert_eq!(timed.bytes_written, 0);
+        assert_eq!(written.lock().unwrap().as_slice(), b"\x1b[200~pasting...");
+
+        // 2. Non-blocking queue (`timeout_ms = 0`) + duplicate detection + explicit cancel.
+        let queued = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "BG_MSG".into(),
+                idempotency_key: Some("k-bg".into()),
+                quiet_ms: Some(10),
+                timeout_ms: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("queued deliver");
+        assert_eq!(queued.status, DeliveryStatus::Queued);
+        assert_eq!(queued.bytes_written, 0);
+        assert_eq!(queued.queued_depth, 1);
+
+        let dup_queued = mgr
+            .deliver(SessionDeliverParams {
+                target: "t1".into(),
+                text: "BG_MSG".into(),
+                idempotency_key: Some("k-bg".into()),
+                quiet_ms: Some(10),
+                timeout_ms: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("dup queued");
+        assert_eq!(dup_queued.status, DeliveryStatus::DuplicateIgnored);
+
+        let cancel = mgr
+            .deliver_cancel(SessionDeliverCancelParams {
+                target: "t1".into(),
+                delivery_id: Some(queued.delivery_id.clone()),
+            })
+            .expect("cancel queued");
+        assert_eq!(cancel.cancelled, 1);
+
+        // 3. Disconnect of last attached client clears wedged bracketed paste and flushes queued delivery!
+        let mgr_d = Arc::clone(&mgr);
+        let flush_handle = tokio::spawn(async move {
+            mgr_d
+                .deliver(SessionDeliverParams {
+                    target: "t1".into(),
+                    text: "AFTER_DISCONNECT".into(),
+                    quiet_ms: Some(20),
+                    timeout_ms: Some(2_000),
+                    ..Default::default()
+                })
+                .await
+        });
+        let entry = mgr.lookup_entry("t1").expect("lookup t1");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while entry.delivery.queued_len() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(entry.delivery.queued_len(), 1);
+        // Drop the sole AttachSession -> clears wedged bracketed paste!
+        drop(attach);
+
+        let flushed = flush_handle.await.unwrap().expect("flushed");
+        assert_eq!(flushed.status, DeliveryStatus::Sent);
+        assert_eq!(
+            written.lock().unwrap().as_slice(),
+            b"\x1b[200~pasting...AFTER_DISCONNECT\r"
+        );
+
+        // 4. Transitioning to Blocked while a delivery is queued refuses it with BlockedRefused.
+        mgr.write_raw_input(&sid, b"typing").expect("draft");
+        let mgr_b = Arc::clone(&mgr);
+        let blocked_wait = tokio::spawn(async move {
+            mgr_b
+                .deliver(SessionDeliverParams {
+                    target: "t1".into(),
+                    text: "AUTO_Y".into(),
+                    quiet_ms: Some(5_000),
+                    timeout_ms: Some(2_000),
+                    ..Default::default()
+                })
+                .await
+        });
+        while entry.delivery.queued_len() < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        mgr.report(SessionReportParams {
+            target: "t1".into(),
+            state: AgentState::Blocked,
+            ..Default::default()
+        })
+        .expect("report blocked");
+
+        let refused = blocked_wait.await.unwrap().expect("blocked mid-queue");
+        assert_eq!(refused.status, DeliveryStatus::BlockedRefused);
+        assert_eq!(refused.bytes_written, 0);
+        assert_eq!(
+            written.lock().unwrap().as_slice(),
+            b"\x1b[200~pasting...AFTER_DISCONNECT\rtyping"
+        );
     }
 }
