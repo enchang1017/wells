@@ -192,6 +192,7 @@ impl IsolatedE2eDaemon {
                     agent_session_hash: None,
                     worktree_path: None,
                     task_summary: Some("Coordinate interactive Metal E2E checks".to_owned()),
+                    labels: BTreeMap::new(),
                 })
                 .await
                 .context("spawn e2e lead session")?;
@@ -215,6 +216,7 @@ impl IsolatedE2eDaemon {
                     agent_session_hash: None,
                     worktree_path: None,
                     task_summary: Some("Verify splits, overlays, and responsive bounds".to_owned()),
+                    labels: BTreeMap::new(),
                 })
                 .await
                 .context("spawn e2e worker session")?;
