@@ -559,6 +559,259 @@ impl fmt::Display for DeliveryStatus {
     }
 }
 
+/// Error returned when parsing an invalid [`SuperviseMode`] string.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid supervise mode {0:?}; expected one of: all, any")]
+pub struct ParseSuperviseModeError(pub String);
+
+/// Completion aggregation semantics for `session.supervise`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuperviseMode {
+    /// Wait until every watched child reaches a completion condition (early-stops on `Blocked` / output match).
+    #[default]
+    All,
+    /// Complete as soon as any watched child reaches a watched condition or output match.
+    Any,
+}
+
+impl SuperviseMode {
+    /// Canonical lowercase snake_case wire representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+        }
+    }
+}
+
+impl fmt::Display for SuperviseMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SuperviseMode {
+    type Err = ParseSuperviseModeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "any" => Ok(Self::Any),
+            _ => Err(ParseSuperviseModeError(raw.to_owned())),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SuperviseMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(de::Error::custom)
+    }
+}
+
+/// Final outcome status returned by `session.supervise`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuperviseStatus {
+    /// Required child jobs completed cleanly (exit code 0 / `done`, no failure or signal).
+    Completed,
+    /// Supervision completed with at least one failed child (non-zero exit code, signal, or `error`).
+    Failed,
+    /// A watched child entered `blocked` (`Needs You`) waiting for human attention.
+    NeedsYou,
+    /// A watched child's terminal output matched the requested [`OutputCondition`].
+    OutputMatched,
+    /// Supervision deadline (`timeout_ms`) elapsed before completion.
+    TimedOut,
+    /// Supervision was cancelled explicitly via `session.supervise_cancel` or `SIGINT`.
+    Interrupted,
+}
+
+impl SuperviseStatus {
+    /// Canonical lowercase snake_case wire representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::NeedsYou => "needs_you",
+            Self::OutputMatched => "output_matched",
+            Self::TimedOut => "timed_out",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+impl fmt::Display for SuperviseStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Output condition watched across supervised children.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputCondition {
+    /// Substring or regular expression pattern to match against child output.
+    pub pattern: String,
+    /// If `true`, interpret `pattern` as a regular expression; otherwise literal substring match.
+    #[serde(default)]
+    pub regex: bool,
+    /// If `true`, scan the raw PTY ring buffer instead of VT100-rendered plain text.
+    #[serde(default)]
+    pub raw: bool,
+}
+
+/// Details of the child session and line that satisfied an [`OutputCondition`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputMatchResult {
+    /// Matching child session identifier.
+    pub session_id: SessionId,
+    /// Optional monotonic short terminal address (e.g., `"t2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Optional human-readable child session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Pattern that matched.
+    pub pattern: String,
+    /// Whether `pattern` was evaluated as a regular expression.
+    #[serde(default)]
+    pub regex: bool,
+    /// Matching output line or bounded snippet.
+    pub matched_line: String,
+}
+
+/// Per-child snapshot included in supervision results and timed progress reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildJobStatus {
+    /// Child session identifier.
+    pub session_id: SessionId,
+    /// Optional monotonic short terminal address (e.g., `"t2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Optional human-readable child session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Current OS process lifecycle state.
+    pub process: ProcessState,
+    /// Current semantic agent status.
+    pub status: AgentStatus,
+    /// Exact exit code when the child exited normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Termination signal name when killed by signal (e.g., `"SIGTERM"`, `"SIGKILL"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// First watched [`WaitCondition`] currently satisfied by this child, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_condition: Option<WaitCondition>,
+    /// `true` when this child has reached a non-blocked watched completion condition.
+    pub completed: bool,
+    /// `true` when this child exited non-zero, died by signal, or is in `error` state.
+    pub failed: bool,
+    /// `true` when this live child is currently in `blocked` (`Needs You`) state.
+    pub needs_you: bool,
+    /// Optional last non-empty rendered output line from this child's screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_line: Option<String>,
+}
+
+/// Periodic timed progress report captured during `session.supervise`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperviseProgressReport {
+    /// Milliseconds elapsed since supervision began.
+    pub elapsed_ms: u64,
+    /// UNIX epoch timestamp in milliseconds when this report was captured.
+    pub timestamp_ms: u64,
+    /// Number of watched children still running.
+    pub running_count: usize,
+    /// Number of watched children that have reached completion.
+    pub completed_count: usize,
+    /// Number of watched children that failed.
+    pub failed_count: usize,
+    /// Number of live watched children currently in `blocked` (`Needs You`) state.
+    pub blocked_count: usize,
+    /// Per-child status snapshots at this tick.
+    pub children: Vec<ChildJobStatus>,
+}
+
+/// Action taken against a single child process group during a supervision interrupt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptAction {
+    /// Child had already exited and its process group was no longer alive.
+    AlreadyExited,
+    /// Child process group terminated cleanly after `SIGTERM`.
+    SignalledSigterm,
+    /// Child process group required escalation to `SIGKILL` (or `force = true`).
+    EscalatedSigkill,
+    /// Child was not signalled (e.g., `interrupt_children = false`).
+    NotSignalled,
+    /// Termination failed or process group could not be verified terminated.
+    Failed,
+}
+
+impl InterruptAction {
+    /// Canonical lowercase snake_case wire representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AlreadyExited => "already_exited",
+            Self::SignalledSigterm => "signalled_sigterm",
+            Self::EscalatedSigkill => "escalated_sigkill",
+            Self::NotSignalled => "not_signalled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for InterruptAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-child verifiable interrupt result produced when stopping supervised children.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildInterruptResult {
+    /// Child session identifier.
+    pub session_id: SessionId,
+    /// Optional monotonic short terminal address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Optional human-readable child session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Action taken to stop this child.
+    pub action: InterruptAction,
+    /// `true` iff the child exited and its OS process group is verified dead (`killpg` zero orphans).
+    pub verified_terminated: bool,
+    /// Live OS check (`is_process_group_alive`) right after interrupt handling.
+    pub process_group_alive: bool,
+    /// Final exit code if exited normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Final termination signal name if killed by signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// Optional diagnostic error if termination could not be verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Aggregate verifiable interrupt report across all supervised children.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptReport {
+    /// `true` when child termination was requested (`interrupt_on_timeout` or `interrupt_children`).
+    pub requested: bool,
+    /// `true` iff every child in `children` has `verified_terminated == true`.
+    pub all_terminated: bool,
+    /// Per-child interrupt verification outcomes.
+    pub children: Vec<ChildInterruptResult>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,5 +1116,74 @@ mod tests {
                 serde_json::from_str(&encoded).expect("deserialize DeliveryStatus");
             assert_eq!(decoded, status);
         }
+    }
+
+    #[test]
+    fn supervise_mode_status_and_interrupt_types_round_trip() {
+        for (raw, expected) in [
+            ("all", SuperviseMode::All),
+            ("ALL", SuperviseMode::All),
+            ("any", SuperviseMode::Any),
+            (" Any ", SuperviseMode::Any),
+        ] {
+            let parsed: SuperviseMode = raw.parse().expect("valid supervise mode");
+            assert_eq!(parsed, expected);
+            let encoded = serde_json::to_string(&parsed).expect("serialize SuperviseMode");
+            let decoded: SuperviseMode =
+                serde_json::from_str(&encoded).expect("deserialize SuperviseMode");
+            assert_eq!(decoded, expected);
+        }
+        assert!("some".parse::<SuperviseMode>().is_err());
+
+        for (status, expected_str) in [
+            (SuperviseStatus::Completed, "completed"),
+            (SuperviseStatus::Failed, "failed"),
+            (SuperviseStatus::NeedsYou, "needs_you"),
+            (SuperviseStatus::OutputMatched, "output_matched"),
+            (SuperviseStatus::TimedOut, "timed_out"),
+            (SuperviseStatus::Interrupted, "interrupted"),
+        ] {
+            assert_eq!(status.as_str(), expected_str);
+            assert_eq!(status.to_string(), expected_str);
+            let encoded = serde_json::to_string(&status).expect("serialize SuperviseStatus");
+            let decoded: SuperviseStatus =
+                serde_json::from_str(&encoded).expect("deserialize SuperviseStatus");
+            assert_eq!(decoded, status);
+        }
+
+        for (action, expected_str) in [
+            (InterruptAction::AlreadyExited, "already_exited"),
+            (InterruptAction::SignalledSigterm, "signalled_sigterm"),
+            (InterruptAction::EscalatedSigkill, "escalated_sigkill"),
+            (InterruptAction::NotSignalled, "not_signalled"),
+            (InterruptAction::Failed, "failed"),
+        ] {
+            assert_eq!(action.as_str(), expected_str);
+            assert_eq!(action.to_string(), expected_str);
+            let encoded = serde_json::to_string(&action).expect("serialize InterruptAction");
+            let decoded: InterruptAction =
+                serde_json::from_str(&encoded).expect("deserialize InterruptAction");
+            assert_eq!(decoded, action);
+        }
+
+        let report = InterruptReport {
+            requested: true,
+            all_terminated: true,
+            children: vec![ChildInterruptResult {
+                session_id: SessionId::new("c1"),
+                address: Some("t2".into()),
+                name: Some("worker-1".into()),
+                action: InterruptAction::SignalledSigterm,
+                verified_terminated: true,
+                process_group_alive: false,
+                exit_code: None,
+                signal: Some("SIGTERM".into()),
+                error: None,
+            }],
+        };
+        let encoded = serde_json::to_string(&report).expect("serialize InterruptReport");
+        let decoded: InterruptReport =
+            serde_json::from_str(&encoded).expect("deserialize InterruptReport");
+        assert_eq!(decoded, report);
     }
 }

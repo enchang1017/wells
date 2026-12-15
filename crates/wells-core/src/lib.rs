@@ -21,6 +21,7 @@ pub mod server;
 pub mod session;
 pub mod statefile;
 pub mod stuck;
+pub mod supervision;
 pub mod team;
 pub mod templates;
 pub mod vt;
@@ -112,6 +113,15 @@ pub use stuck::{
     DEFAULT_STUCK_THRESHOLD_SECS, DetectedPrompt, ENV_STUCK_SECS, STUCK_TRAILING_LINES,
     detect_interactive_prompt, parse_stuck_threshold, should_infer_needs_you,
     stuck_threshold_from_env, sweep_interval_for_threshold,
+};
+pub use supervision::{
+    CompiledOutputCondition, DEFAULT_PARENT_NOTIFY_ENABLED, DEFAULT_SUPERVISE_CONDITIONS,
+    MAX_MATCHED_LINE_CHARS, MAX_PARENT_NOTIFY_REASON_CHARS, ParentNotificationDispatcher,
+    ParentNotificationKind, SuperviseDecision, build_progress_report, classify_child_status,
+    evaluate_supervision, extract_last_non_empty_line, extract_process_exit, format_child_label,
+    format_parent_notification_text, is_child_failed, next_supervision_id,
+    parent_notification_idempotency_key, sanitize_single_line,
+    should_notify_parent_on_status_change, summarize_interrupt_report,
 };
 pub use team::{
     DEFAULT_HANDOFF_LINES, ENV_WELLS_TEAMS_CONFIG_DIR, GitWorktreeOutcome, HistoryFilter,

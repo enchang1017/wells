@@ -21,13 +21,14 @@ use wells_protocol::{
     SessionDeliverCancelParams, SessionDeliverCancelResult, SessionDeliverParams,
     SessionDeliverResult, SessionGetParams, SessionGetResult, SessionId, SessionInputNotification,
     SessionKillParams, SessionKillResult, SessionLabelParams, SessionLabelResult,
-    SessionListParams, SessionListResult, SessionOutputNotification, SessionQuickReplyParams,
-    SessionQuickReplyResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
-    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
-    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
-    SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult,
-    SessionWaitParams, SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method,
-    notification,
+    SessionListParams, SessionListResult, SessionOutputNotification, SessionParentNotifyParams,
+    SessionParentNotifyResult, SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams,
+    SessionReadResult, SessionRemoveParams, SessionRemoveResult, SessionReportParams,
+    SessionReportResult, SessionResizeParams, SessionResizeResult, SessionSendParams,
+    SessionSendResult, SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
+    SessionSuperviseCancelParams, SessionSuperviseCancelResult, SessionSuperviseParams,
+    SessionSuperviseResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
+    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::delivery::DEFAULT_DELIVERY_TIMEOUT_MS;
@@ -317,6 +318,52 @@ impl DaemonClient {
             .map(|ms| Duration::from_millis(ms.saturating_add(5_000)));
         self.call_with_timeout(method::SESSION_WAIT, params, wait_timeout)
             .await
+    }
+
+    /// Invokes `session.supervise` with headroom matching `params.timeout_ms` and any interrupt
+    /// grace period so structured timeout/interrupt results always arrive cleanly.
+    pub async fn session_supervise(
+        &mut self,
+        params: &SessionSuperviseParams,
+    ) -> Result<SessionSuperviseResult, CoreError> {
+        let headroom_ms = params
+            .interrupt_grace_ms
+            .unwrap_or(crate::session::DEFAULT_KILL_GRACE_MS)
+            .saturating_add(8_000);
+        let rpc_timeout = params
+            .timeout_ms
+            .map(|ms| Duration::from_millis(ms.saturating_add(headroom_ms)));
+        self.call_with_timeout(method::SESSION_SUPERVISE, params, rpc_timeout)
+            .await
+    }
+
+    /// Invokes `session.supervise_cancel` with headroom for optional child `killpg` termination.
+    pub async fn session_supervise_cancel(
+        &mut self,
+        params: &SessionSuperviseCancelParams,
+    ) -> Result<SessionSuperviseCancelResult, CoreError> {
+        let grace_ms = if params.interrupt_children {
+            params
+                .grace_ms
+                .unwrap_or(crate::session::DEFAULT_KILL_GRACE_MS)
+                .saturating_add(5_000)
+        } else {
+            5_000
+        };
+        self.call_with_timeout(
+            method::SESSION_SUPERVISE_CANCEL,
+            params,
+            Some(Duration::from_millis(grace_ms)),
+        )
+        .await
+    }
+
+    /// Invokes `session.parent_notify`.
+    pub async fn session_parent_notify(
+        &mut self,
+        params: &SessionParentNotifyParams,
+    ) -> Result<SessionParentNotifyResult, CoreError> {
+        self.call(method::SESSION_PARENT_NOTIFY, params).await
     }
 
     /// Invokes `session.kill`.

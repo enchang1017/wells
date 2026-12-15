@@ -49,7 +49,7 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 21 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 24 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     json!({
@@ -515,6 +515,109 @@ pub fn openrpc_schema() -> Value {
                 ]),
             }),
             rpc_method(MethodSpec {
+                name: method::SESSION_SUPERVISE,
+                summary: "Supervise child jobs with output conditions, timed reports, and verifiable interrupts",
+                description: "Monitors a set of explicit child targets or all children of a parent session until all/any reach target states, match a terminal output condition, time out, or are cancelled. Reports per-child exit codes, periodic progress snapshots, and verifiable killpg interrupt results.",
+                params: json!([
+                    param("supervision_id", false, "Optional client-supplied supervision ID (auto-assigned sup-N when omitted).", json!({ "type": "string" })),
+                    param("targets", false, "Explicit list of child targets (short address, name, ID, or unique prefix).", json!({ "type": "array", "items": { "type": "string" } })),
+                    param("parent", false, "Parent session target; when targets is empty, supervises all children of parent.", json!({ "type": "string" })),
+                    param("mode", false, "Completion semantics: all (default) or any.", json!({ "$ref": "#/components/schemas/SuperviseMode" })),
+                    param("states", false, "Watched conditions (defaults to [exited, blocked]).", json!({ "type": "array", "items": { "$ref": "#/components/schemas/WaitCondition" } })),
+                    param("output_match", false, "Optional substring or regex output condition across watched children.", json!({ "$ref": "#/components/schemas/OutputCondition" })),
+                    param("timeout_ms", false, "Optional supervision deadline in milliseconds.", json!({ "type": "integer", "minimum": 0 })),
+                    param("report_interval_ms", false, "Optional periodic progress report interval in milliseconds.", json!({ "type": "integer", "minimum": 1 })),
+                    param("interrupt_on_timeout", false, "Terminate still-running children via killpg when timeout_ms elapses (default false).", json!({ "type": "boolean", "default": false })),
+                    param("interrupt_grace_ms", false, "Grace period in milliseconds between SIGTERM and SIGKILL during interrupt.", json!({ "type": "integer", "minimum": 0 })),
+                    param("force_interrupt", false, "Escalate immediately to SIGKILL during interrupt (default false).", json!({ "type": "boolean", "default": false })),
+                    param("notify_parent", false, "Optional toggle applied to the parent session's automatic child notification flag.", json!({ "type": "boolean" }))
+                ]),
+                result_name: "superviseResult",
+                result_desc: "Structured supervision outcome with per-child exit codes, timed reports, and verifiable interrupt report.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["supervision_id", "status", "mode", "elapsed_ms", "children"],
+                    "properties": {
+                        "supervision_id": { "type": "string" },
+                        "status": { "$ref": "#/components/schemas/SuperviseStatus" },
+                        "mode": { "$ref": "#/components/schemas/SuperviseMode" },
+                        "parent_session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "elapsed_ms": { "type": "integer", "minimum": 0 },
+                        "trigger_session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "output_match": { "$ref": "#/components/schemas/OutputMatchResult" },
+                        "children": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/ChildJobStatus" }
+                        },
+                        "reports": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/SuperviseProgressReport" }
+                        },
+                        "interrupt": { "$ref": "#/components/schemas/InterruptReport" },
+                        "reason": { "type": "string" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("InvalidState"),
+                    error_ref("InternalError")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_SUPERVISE_CANCEL,
+                summary: "Cancel active supervision(s) with optional verifiable child interrupt",
+                description: "Cancels a specific supervision by supervision_id or all active supervisions, optionally terminating still-running watched children via killpg and returning verifiable termination proof.",
+                params: json!([
+                    param("supervision_id", false, "Optional specific supervision ID to cancel; omit to cancel all active supervisions.", json!({ "type": "string" })),
+                    param("interrupt_children", false, "Terminate still-running watched children via killpg (default false).", json!({ "type": "boolean", "default": false })),
+                    param("grace_ms", false, "Grace period in milliseconds between SIGTERM and SIGKILL.", json!({ "type": "integer", "minimum": 0 })),
+                    param("force", false, "Send SIGKILL immediately without waiting for SIGTERM (default false).", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "superviseCancelResult",
+                result_desc: "Cancelled supervision IDs and optional verifiable interrupt report.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["cancelled_ids", "cancelled_count"],
+                    "properties": {
+                        "cancelled_ids": { "type": "array", "items": { "type": "string" } },
+                        "cancelled_count": { "type": "integer", "minimum": 0 },
+                        "interrupt": { "$ref": "#/components/schemas/InterruptReport" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("InternalError")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_PARENT_NOTIFY,
+                summary: "Query or toggle draft-safe parent session notifications",
+                description: "Queries or sets whether child exit and Needs You (Blocked) events automatically deliver draft-safe notifications to the target parent session via session.deliver.",
+                params: json!([
+                    param("target", true, "Parent session short address (e.g., t1), name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("enabled", false, "true to enable, false to disable, or omit to query current setting.", json!({ "type": "boolean" })),
+                    param("quiet_ms", false, "Optional draft inactivity window override in milliseconds for parent notifications.", json!({ "type": "integer", "minimum": 0 }))
+                ]),
+                result_name: "parentNotifyResult",
+                result_desc: "Active parent notification configuration for the resolved session.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "enabled", "quiet_ms"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "enabled": { "type": "boolean" },
+                        "quiet_ms": { "type": "integer", "minimum": 0 }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget")
+                ]),
+            }),
+            rpc_method(MethodSpec {
                 name: method::SESSION_KILL,
                 summary: "Terminate a session process group",
                 description: "Sends SIGTERM to the session's process group, waits for grace_ms, then escalates to SIGKILL.",
@@ -670,6 +773,102 @@ pub fn openrpc_schema() -> Value {
                     "type": "string",
                     "enum": ["sent", "queued", "timed_out", "cancelled", "blocked_refused", "duplicate_ignored"],
                     "description": "Outcome status of a managed session.deliver call."
+                },
+                "SuperviseMode": {
+                    "type": "string",
+                    "enum": ["all", "any"],
+                    "description": "Completion aggregation semantics for session.supervise."
+                },
+                "SuperviseStatus": {
+                    "type": "string",
+                    "enum": ["completed", "failed", "needs_you", "output_matched", "timed_out", "interrupted"],
+                    "description": "Final outcome status returned by session.supervise."
+                },
+                "OutputCondition": {
+                    "type": "object",
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "regex": { "type": "boolean", "default": false },
+                        "raw": { "type": "boolean", "default": false }
+                    }
+                },
+                "OutputMatchResult": {
+                    "type": "object",
+                    "required": ["session_id", "pattern", "regex", "matched_line"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "address": { "type": "string" },
+                        "name": { "type": "string" },
+                        "pattern": { "type": "string" },
+                        "regex": { "type": "boolean" },
+                        "matched_line": { "type": "string" }
+                    }
+                },
+                "ChildJobStatus": {
+                    "type": "object",
+                    "required": ["session_id", "process", "status", "completed", "failed", "needs_you"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "address": { "type": "string" },
+                        "name": { "type": "string" },
+                        "process": { "$ref": "#/components/schemas/ProcessState" },
+                        "status": { "$ref": "#/components/schemas/AgentStatus" },
+                        "exit_code": { "type": "integer" },
+                        "signal": { "type": "string" },
+                        "matched_condition": { "$ref": "#/components/schemas/WaitCondition" },
+                        "completed": { "type": "boolean" },
+                        "failed": { "type": "boolean" },
+                        "needs_you": { "type": "boolean" },
+                        "last_line": { "type": "string" }
+                    }
+                },
+                "SuperviseProgressReport": {
+                    "type": "object",
+                    "required": ["elapsed_ms", "timestamp_ms", "running_count", "completed_count", "failed_count", "blocked_count", "children"],
+                    "properties": {
+                        "elapsed_ms": { "type": "integer", "minimum": 0 },
+                        "timestamp_ms": { "type": "integer", "minimum": 0 },
+                        "running_count": { "type": "integer", "minimum": 0 },
+                        "completed_count": { "type": "integer", "minimum": 0 },
+                        "failed_count": { "type": "integer", "minimum": 0 },
+                        "blocked_count": { "type": "integer", "minimum": 0 },
+                        "children": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/ChildJobStatus" }
+                        }
+                    }
+                },
+                "InterruptAction": {
+                    "type": "string",
+                    "enum": ["already_exited", "signalled_sigterm", "escalated_sigkill", "not_signalled", "failed"]
+                },
+                "ChildInterruptResult": {
+                    "type": "object",
+                    "required": ["session_id", "action", "verified_terminated", "process_group_alive"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "address": { "type": "string" },
+                        "name": { "type": "string" },
+                        "action": { "$ref": "#/components/schemas/InterruptAction" },
+                        "verified_terminated": { "type": "boolean" },
+                        "process_group_alive": { "type": "boolean" },
+                        "exit_code": { "type": "integer" },
+                        "signal": { "type": "string" },
+                        "error": { "type": "string" }
+                    }
+                },
+                "InterruptReport": {
+                    "type": "object",
+                    "required": ["requested", "all_terminated", "children"],
+                    "properties": {
+                        "requested": { "type": "boolean" },
+                        "all_terminated": { "type": "boolean" },
+                        "children": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/ChildInterruptResult" }
+                        }
+                    }
                 },
                 "AttentionInfo": {
                     "type": "object",
@@ -972,5 +1171,102 @@ mod tests {
             .as_array()
             .expect("DeliveryStatus enum");
         assert_eq!(status_enum.len(), 6);
+    }
+
+    #[test]
+    fn openrpc_schema_includes_supervision_and_parent_notify_methods() {
+        let doc = openrpc_schema();
+        let methods = doc["methods"].as_array().expect("methods array");
+
+        let supervise = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_SUPERVISE))
+            .expect("session.supervise must exist in OpenRPC schema");
+        let sup_params: BTreeSet<&str> = supervise["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for expected in [
+            "supervision_id",
+            "targets",
+            "parent",
+            "mode",
+            "states",
+            "output_match",
+            "timeout_ms",
+            "report_interval_ms",
+            "interrupt_on_timeout",
+            "interrupt_grace_ms",
+            "force_interrupt",
+            "notify_parent",
+        ] {
+            assert!(
+                sup_params.contains(expected),
+                "missing param {expected} in session.supervise"
+            );
+        }
+
+        let cancel = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_SUPERVISE_CANCEL))
+            .expect("session.supervise_cancel must exist in OpenRPC schema");
+        let cancel_params: BTreeSet<&str> = cancel["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for expected in ["supervision_id", "interrupt_children", "grace_ms", "force"] {
+            assert!(
+                cancel_params.contains(expected),
+                "missing param {expected} in session.supervise_cancel"
+            );
+        }
+
+        let parent_notify = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_PARENT_NOTIFY))
+            .expect("session.parent_notify must exist in OpenRPC schema");
+        let pn_params: BTreeSet<&str> = parent_notify["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for expected in ["target", "enabled", "quiet_ms"] {
+            assert!(
+                pn_params.contains(expected),
+                "missing param {expected} in session.parent_notify"
+            );
+        }
+
+        let schemas = doc["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas object");
+        for expected_schema in [
+            "SuperviseMode",
+            "SuperviseStatus",
+            "OutputCondition",
+            "OutputMatchResult",
+            "ChildJobStatus",
+            "SuperviseProgressReport",
+            "InterruptAction",
+            "ChildInterruptResult",
+            "InterruptReport",
+        ] {
+            assert!(
+                schemas.contains_key(expected_schema),
+                "missing component schema {expected_schema}"
+            );
+        }
+        assert_eq!(
+            schemas["SuperviseStatus"]["enum"]
+                .as_array()
+                .expect("SuperviseStatus enum")
+                .len(),
+            6
+        );
     }
 }

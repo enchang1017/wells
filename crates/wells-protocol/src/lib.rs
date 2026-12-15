@@ -1,4 +1,5 @@
 //! Wire protocol, DTOs, JSON-RPC 2.0 NDJSON framing, and OpenRPC 1.3.2 schema for `wells`.
+#![recursion_limit = "256"]
 
 pub mod error;
 pub mod events;
@@ -19,22 +20,28 @@ pub use jsonrpc::{
 pub use methods::{
     ALL_METHODS, ALL_NOTIFICATIONS, EventsNotification, EventsSubscribeParams,
     EventsSubscribeResult, METHOD_SESSION_DELIVER, METHOD_SESSION_DELIVER_CANCEL,
-    METHOD_SESSION_LABEL, METHOD_SESSION_QUICK_REPLY, METHOD_SESSION_UPDATE_META, ServerPingParams,
-    ServerPingResult, ServerShutdownParams, ServerShutdownResult, ServerStatusParams,
-    ServerStatusResult, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
-    SessionAttachResult, SessionDeliverCancelParams, SessionDeliverCancelResult,
-    SessionDeliverParams, SessionDeliverResult, SessionGetParams, SessionGetResult,
-    SessionInputNotification, SessionKillParams, SessionKillResult, SessionLabelParams,
-    SessionLabelResult, SessionListParams, SessionListResult, SessionOutputNotification,
+    METHOD_SESSION_LABEL, METHOD_SESSION_PARENT_NOTIFY, METHOD_SESSION_QUICK_REPLY,
+    METHOD_SESSION_SUPERVISE, METHOD_SESSION_SUPERVISE_CANCEL, METHOD_SESSION_UPDATE_META,
+    ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
+    ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAdoptResult,
+    SessionAttachParams, SessionAttachResult, SessionDeliverCancelParams,
+    SessionDeliverCancelResult, SessionDeliverParams, SessionDeliverResult, SessionGetParams,
+    SessionGetResult, SessionInputNotification, SessionKillParams, SessionKillResult,
+    SessionLabelParams, SessionLabelResult, SessionListParams, SessionListResult,
+    SessionOutputNotification, SessionParentNotifyParams, SessionParentNotifyResult,
     SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
     SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
     SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
-    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams,
-    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, method, notification,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
+    SessionSuperviseCancelParams, SessionSuperviseCancelResult, SessionSuperviseParams,
+    SessionSuperviseResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
+    SessionWaitResult, method, notification,
 };
 pub use schema::{OPENRPC_VERSION, openrpc_schema};
 pub use types::{
-    AgentKind, AgentState, AgentStatus, AttentionInfo, DEFAULT_COLS, DEFAULT_ROWS, DeliveryStatus,
-    ParseAgentKindError, ParseAgentStateError, ParseTeamRoleError, ParseWaitConditionError,
-    ProcessState, SessionId, SessionInfo, SessionMeta, TeamRole, TerminalSize, WaitCondition,
+    AgentKind, AgentState, AgentStatus, AttentionInfo, ChildInterruptResult, ChildJobStatus,
+    DEFAULT_COLS, DEFAULT_ROWS, DeliveryStatus, InterruptAction, InterruptReport, OutputCondition,
+    OutputMatchResult, ParseAgentKindError, ParseAgentStateError, ParseSuperviseModeError,
+    ParseTeamRoleError, ParseWaitConditionError, ProcessState, SessionId, SessionInfo, SessionMeta,
+    SuperviseMode, SuperviseProgressReport, SuperviseStatus, TeamRole, TerminalSize, WaitCondition,
 };
