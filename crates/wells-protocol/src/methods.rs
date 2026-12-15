@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::DaemonEvent;
 use crate::types::{
-    AgentKind, AgentState, AgentStatus, SessionId, SessionInfo, TeamRole, WaitCondition,
+    AgentKind, AgentState, AgentStatus, DeliveryStatus, SessionId, SessionInfo, TeamRole,
+    WaitCondition,
 };
 
-/// RPC method name constants for all 19 request/response methods.
+/// RPC method name constants for all 21 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -28,6 +29,10 @@ pub mod method {
     pub const SESSION_READ: &str = "session.read";
     /// Send text and/or named special keys to a session's PTY stdin.
     pub const SESSION_SEND: &str = "session.send";
+    /// Deliver an automated message with draft protection, blocked guard, FIFO queueing, and deduplication.
+    pub const SESSION_DELIVER: &str = "session.deliver";
+    /// Cancel one or all queued managed deliveries for a session.
+    pub const SESSION_DELIVER_CANCEL: &str = "session.deliver_cancel";
     /// Resize a session's PTY and VT100 screen.
     pub const SESSION_RESIZE: &str = "session.resize";
     /// Report out-of-band semantic agent status (used by `wells report` hooks).
@@ -62,8 +67,14 @@ pub const METHOD_SESSION_QUICK_REPLY: &str = method::SESSION_QUICK_REPLY;
 /// Top-level alias for [`method::SESSION_LABEL`].
 pub const METHOD_SESSION_LABEL: &str = method::SESSION_LABEL;
 
-/// Complete list of all 19 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 19] = [
+/// Top-level alias for [`method::SESSION_DELIVER`].
+pub const METHOD_SESSION_DELIVER: &str = method::SESSION_DELIVER;
+
+/// Top-level alias for [`method::SESSION_DELIVER_CANCEL`].
+pub const METHOD_SESSION_DELIVER_CANCEL: &str = method::SESSION_DELIVER_CANCEL;
+
+/// Complete list of all 21 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 21] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -72,6 +83,8 @@ pub const ALL_METHODS: [&str; 19] = [
     method::SESSION_GET,
     method::SESSION_READ,
     method::SESSION_SEND,
+    method::SESSION_DELIVER,
+    method::SESSION_DELIVER_CANCEL,
     method::SESSION_RESIZE,
     method::SESSION_REPORT,
     method::SESSION_QUICK_REPLY,
@@ -323,6 +336,71 @@ pub struct SessionSendResult {
     pub session_id: SessionId,
     /// Total number of bytes written to the PTY master.
     pub bytes_written: usize,
+}
+
+/// Parameters for `session.deliver`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDeliverParams {
+    /// Session short address (e.g., `"t1"`), name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// UTF-8 message text to write to the session's PTY stdin.
+    pub text: String,
+    /// If `true`, suppress appending `\r` after `text`.
+    #[serde(default)]
+    pub no_enter: bool,
+    /// Optional deduplication key preventing duplicate automated deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Maximum time in milliseconds to wait in queue while the user is actively typing (`0` = non-blocking queue).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Draft inactivity window in milliseconds before considering the user done typing (default `1500` ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_ms: Option<u64>,
+    /// If `true`, permit delivery while the session is in `blocked` (`Needs You`) state (default `false`).
+    #[serde(default)]
+    pub allow_while_blocked: bool,
+}
+
+/// Result for `session.deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDeliverResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Unique identifier assigned to this managed delivery attempt.
+    pub delivery_id: String,
+    /// Final or queued delivery status.
+    pub status: DeliveryStatus,
+    /// Total number of bytes written to the PTY master (`0` unless `status == DeliveryStatus::Sent`).
+    pub bytes_written: usize,
+    /// Time in milliseconds spent waiting for draft protection before resolving.
+    #[serde(default)]
+    pub waited_ms: u64,
+    /// Remaining queued deliveries for this session after this operation.
+    #[serde(default)]
+    pub queued_depth: usize,
+    /// Optional human-readable explanation (for refusals, timeouts, cancellations, or deduplication).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Parameters for `session.deliver_cancel`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDeliverCancelParams {
+    /// Session short address (e.g., `"t1"`), name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// Optional specific delivery ID to cancel; `None` cancels all queued deliveries for `target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+}
+
+/// Result for `session.deliver_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDeliverCancelResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Number of queued deliveries cancelled.
+    pub cancelled: usize,
 }
 
 /// Parameters for `session.resize`.
@@ -863,6 +941,44 @@ mod tests {
             },
         );
 
+        // 8a. session.deliver
+        assert_rpc_round_trip(
+            19,
+            METHOD_SESSION_DELIVER,
+            SessionDeliverParams {
+                target: "t1".into(),
+                text: "echo hi".into(),
+                no_enter: false,
+                idempotency_key: Some("evt-001".into()),
+                timeout_ms: Some(2_500),
+                quiet_ms: Some(1_500),
+                allow_while_blocked: false,
+            },
+            SessionDeliverResult {
+                session_id: session.id.clone(),
+                delivery_id: "dlv-1".into(),
+                status: DeliveryStatus::Sent,
+                bytes_written: 8,
+                waited_ms: 120,
+                queued_depth: 0,
+                reason: None,
+            },
+        );
+
+        // 8b. session.deliver_cancel
+        assert_rpc_round_trip(
+            20,
+            METHOD_SESSION_DELIVER_CANCEL,
+            SessionDeliverCancelParams {
+                target: "t1".into(),
+                delivery_id: Some("dlv-1".into()),
+            },
+            SessionDeliverCancelResult {
+                session_id: session.id.clone(),
+                cancelled: 1,
+            },
+        );
+
         // 9. session.resize
         assert_rpc_round_trip(
             9,
@@ -1104,6 +1220,23 @@ mod tests {
         let sub: EventsSubscribeParams =
             serde_json::from_str("{}").expect("default subscribe params");
         assert!(sub.target.is_none());
+
+        let deliver: SessionDeliverParams = serde_json::from_value(serde_json::json!({
+            "target": "t1",
+            "text": "hello"
+        }))
+        .expect("minimal deliver params");
+        assert!(!deliver.no_enter);
+        assert!(deliver.idempotency_key.is_none());
+        assert!(deliver.timeout_ms.is_none());
+        assert!(deliver.quiet_ms.is_none());
+        assert!(!deliver.allow_while_blocked);
+
+        let cancel: SessionDeliverCancelParams = serde_json::from_value(serde_json::json!({
+            "target": "t1"
+        }))
+        .expect("minimal deliver_cancel params");
+        assert!(cancel.delivery_id.is_none());
     }
 
     #[test]

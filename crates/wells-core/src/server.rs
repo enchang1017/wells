@@ -19,11 +19,12 @@ use wells_protocol::{
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
     ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
     ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAttachParams,
-    SessionAttachResult, SessionGetParams, SessionId, SessionInputNotification, SessionKillParams,
-    SessionLabelParams, SessionListParams, SessionOutputNotification, SessionQuickReplyParams,
-    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionResizeParams,
-    SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams,
-    decode_ndjson_line, encode_ndjson_line, method, notification,
+    SessionAttachResult, SessionDeliverCancelParams, SessionDeliverParams, SessionGetParams,
+    SessionId, SessionInputNotification, SessionKillParams, SessionLabelParams, SessionListParams,
+    SessionOutputNotification, SessionQuickReplyParams, SessionReadParams, SessionRemoveParams,
+    SessionReportParams, SessionResizeParams, SessionSendParams, SessionSpawnParams,
+    SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method,
+    notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -290,6 +291,22 @@ impl DaemonState {
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            method::SESSION_DELIVER => match req.parse_params::<SessionDeliverParams>() {
+                Ok(params) => match self.sessions.deliver(params).await {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_DELIVER_CANCEL => {
+                match req.parse_params::<SessionDeliverCancelParams>() {
+                    Ok(params) => match self.sessions.deliver_cancel(params) {
+                        Ok(result) => typed_ok_outcome(req.id, &result, false),
+                        Err(err) => error_outcome(req.id, err),
+                    },
+                    Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+                }
+            }
             method::SESSION_RESIZE => match req.parse_params::<SessionResizeParams>() {
                 Ok(params) => match self.sessions.resize(params) {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),

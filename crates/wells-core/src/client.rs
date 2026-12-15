@@ -18,15 +18,19 @@ use wells_protocol::{
     JsonRpcNotification, JsonRpcRequest, RequestId, ServerPingParams, ServerPingResult,
     ServerShutdownParams, ServerShutdownResult, ServerStatusParams, ServerStatusResult,
     SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
-    SessionGetParams, SessionGetResult, SessionId, SessionInputNotification, SessionKillParams,
-    SessionKillResult, SessionLabelParams, SessionLabelResult, SessionListParams,
-    SessionListResult, SessionOutputNotification, SessionQuickReplyParams, SessionQuickReplyResult,
-    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
-    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
-    SessionSendParams, SessionSendResult, SessionSnapshotNotification, SessionSpawnParams,
-    SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
-    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
+    SessionDeliverCancelParams, SessionDeliverCancelResult, SessionDeliverParams,
+    SessionDeliverResult, SessionGetParams, SessionGetResult, SessionId, SessionInputNotification,
+    SessionKillParams, SessionKillResult, SessionLabelParams, SessionLabelResult,
+    SessionListParams, SessionListResult, SessionOutputNotification, SessionQuickReplyParams,
+    SessionQuickReplyResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
+    SessionRemoveResult, SessionReportParams, SessionReportResult, SessionResizeParams,
+    SessionResizeResult, SessionSendParams, SessionSendResult, SessionSnapshotNotification,
+    SessionSpawnParams, SessionSpawnResult, SessionUpdateMetaParams, SessionUpdateMetaResult,
+    SessionWaitParams, SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method,
+    notification,
 };
+
+use crate::delivery::DEFAULT_DELIVERY_TIMEOUT_MS;
 
 use crate::error::CoreError;
 use crate::paths::{
@@ -230,6 +234,25 @@ impl DaemonClient {
         params: &SessionSendParams,
     ) -> Result<SessionSendResult, CoreError> {
         self.call(method::SESSION_SEND, params).await
+    }
+
+    /// Invokes `session.deliver` with an extended socket read timeout matching `params.timeout_ms`.
+    pub async fn session_deliver(
+        &mut self,
+        params: &SessionDeliverParams,
+    ) -> Result<SessionDeliverResult, CoreError> {
+        let wait_ms = params.timeout_ms.unwrap_or(DEFAULT_DELIVERY_TIMEOUT_MS);
+        let rpc_timeout = Duration::from_millis(wait_ms.saturating_add(5_000));
+        self.call_with_timeout(method::SESSION_DELIVER, params, Some(rpc_timeout))
+            .await
+    }
+
+    /// Invokes `session.deliver_cancel`.
+    pub async fn session_deliver_cancel(
+        &mut self,
+        params: &SessionDeliverCancelParams,
+    ) -> Result<SessionDeliverCancelResult, CoreError> {
+        self.call(method::SESSION_DELIVER_CANCEL, params).await
     }
 
     /// Invokes `session.resize`.

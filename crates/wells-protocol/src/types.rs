@@ -521,6 +521,44 @@ pub struct SessionInfo {
     pub meta: SessionMeta,
 }
 
+/// Outcome status reported by `session.deliver`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    /// Payload was written atomically to the target session's PTY stdin.
+    Sent,
+    /// Payload was accepted into the session's FIFO delivery queue (non-blocking `timeout_ms = 0`).
+    Queued,
+    /// Wait window elapsed while the user was still typing/pasting; zero bytes were written.
+    TimedOut,
+    /// Queued delivery was cancelled explicitly (`session.deliver_cancel`) or because the session exited.
+    Cancelled,
+    /// Refused because the session is in `blocked` (`Needs You`) state and `allow_while_blocked` is `false`.
+    BlockedRefused,
+    /// Ignored because an identical `idempotency_key` is already queued or was already delivered.
+    DuplicateIgnored,
+}
+
+impl DeliveryStatus {
+    /// Canonical lowercase snake_case wire representation of this delivery status.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Queued => "queued",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::BlockedRefused => "blocked_refused",
+            Self::DuplicateIgnored => "duplicate_ignored",
+        }
+    }
+}
+
+impl fmt::Display for DeliveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +833,35 @@ mod tests {
         let decoded: AgentStatus =
             serde_json::from_str(&encoded).expect("deserialize full AgentStatus");
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn delivery_status_serde_round_trip() {
+        let cases = [
+            (DeliveryStatus::Sent, "\"sent\"", "sent"),
+            (DeliveryStatus::Queued, "\"queued\"", "queued"),
+            (DeliveryStatus::TimedOut, "\"timed_out\"", "timed_out"),
+            (DeliveryStatus::Cancelled, "\"cancelled\"", "cancelled"),
+            (
+                DeliveryStatus::BlockedRefused,
+                "\"blocked_refused\"",
+                "blocked_refused",
+            ),
+            (
+                DeliveryStatus::DuplicateIgnored,
+                "\"duplicate_ignored\"",
+                "duplicate_ignored",
+            ),
+        ];
+
+        for (status, expected_json, expected_str) in cases {
+            assert_eq!(status.as_str(), expected_str);
+            assert_eq!(status.to_string(), expected_str);
+            let encoded = serde_json::to_string(&status).expect("serialize DeliveryStatus");
+            assert_eq!(encoded, expected_json);
+            let decoded: DeliveryStatus =
+                serde_json::from_str(&encoded).expect("deserialize DeliveryStatus");
+            assert_eq!(decoded, status);
+        }
     }
 }

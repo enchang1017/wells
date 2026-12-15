@@ -48,7 +48,7 @@
 | **F34** | 設定與外觀 | Phase 7 | F33 | `pending` | [F34-preferences.md](./F34-preferences.md) |
 | **F35** | 終端位址與標籤 | Phase 8 | F23, F24, F25, F26 | `done` | [F35-addresses.md](./F35-addresses.md) |
 | **F36** | 單一工作範本與首次訊息 | Phase 8 | F35 | `done` | [F36-templates.md](./F36-templates.md) |
-| **F37** | 草稿保護與訊息投遞 | Phase 8 | F35 | `pending` | [F37-delivery.md](./F37-delivery.md) |
+| **F37** | 草稿保護與訊息投遞 | Phase 8 | F35 | `done` | [F37-delivery.md](./F37-delivery.md) |
 | **F38** | 父子工作監督 | Phase 8 | F37 | `pending` | [F38-supervision.md](./F38-supervision.md) |
 | **F39** | 保留終端與故障恢復 | Phase 8 | F35 | `pending` | [F39-recovery.md](./F39-recovery.md) |
 | **F40** | 多視窗共享版面 | Phase 8 | F27, F39 | `pending` | [F40-shared-layout.md](./F40-shared-layout.md) |

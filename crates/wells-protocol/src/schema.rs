@@ -49,7 +49,7 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 19 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 21 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     json!({
@@ -265,6 +265,65 @@ pub fn openrpc_schema() -> Value {
                     error_ref("SessionNotFound"),
                     error_ref("AmbiguousTarget"),
                     error_ref("SessionAlreadyExited")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_DELIVER,
+                summary: "Deliver an automated message with draft protection and blocked guard",
+                description: "Safely delivers UTF-8 text to a live session while deferring behind active interactive user drafts or bracketed pastes, refusing blocked sessions by default, serializing concurrent deliveries in FIFO order, and deduplicating by idempotency_key.",
+                params: json!([
+                    param("target", true, "Session short address (e.g., t1), name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("text", true, "UTF-8 message text to deliver to PTY stdin.", json!({ "type": "string" })),
+                    param("no_enter", false, "Suppress appending CR after text (default false).", json!({ "type": "boolean", "default": false })),
+                    param("idempotency_key", false, "Optional deduplication key; duplicate queued or delivered keys return duplicate_ignored.", json!({ "type": "string" })),
+                    param("timeout_ms", false, "Maximum wait duration in ms while user is typing (0 = non-blocking queue).", json!({ "type": "integer", "minimum": 0 })),
+                    param("quiet_ms", false, "Draft inactivity window in ms before flushing (default 1500).", json!({ "type": "integer", "minimum": 0, "default": 1500 })),
+                    param("allow_while_blocked", false, "Permit automated delivery while session is blocked (default false).", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "deliverResult",
+                result_desc: "Structured delivery outcome (sent, queued, timed_out, cancelled, blocked_refused, or duplicate_ignored).",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "delivery_id", "status", "bytes_written"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "delivery_id": { "type": "string" },
+                        "status": { "$ref": "#/components/schemas/DeliveryStatus" },
+                        "bytes_written": { "type": "integer", "minimum": 0 },
+                        "waited_ms": { "type": "integer", "minimum": 0, "default": 0 },
+                        "queued_depth": { "type": "integer", "minimum": 0, "default": 0 },
+                        "reason": { "type": "string" }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("SessionAlreadyExited")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_DELIVER_CANCEL,
+                summary: "Cancel queued managed deliveries for a session",
+                description: "Cancels a specific queued delivery by delivery_id, or all queued deliveries for target when delivery_id is omitted.",
+                params: json!([
+                    param("target", true, "Session short address (e.g., t1), name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("delivery_id", false, "Optional specific queued delivery ID to cancel; omit to cancel all queued deliveries.", json!({ "type": "string" }))
+                ]),
+                result_name: "deliverCancelResult",
+                result_desc: "Number of queued deliveries cancelled.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "cancelled"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "cancelled": { "type": "integer", "minimum": 0 }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget")
                 ]),
             }),
             rpc_method(MethodSpec {
@@ -607,6 +666,11 @@ pub fn openrpc_schema() -> Value {
                     "type": "string",
                     "enum": ["idle", "working", "blocked", "done", "error", "exited"]
                 },
+                "DeliveryStatus": {
+                    "type": "string",
+                    "enum": ["sent", "queued", "timed_out", "cancelled", "blocked_refused", "duplicate_ignored"],
+                    "description": "Outcome status of a managed session.deliver call."
+                },
                 "AttentionInfo": {
                     "type": "object",
                     "required": ["since_ms"],
@@ -860,5 +924,53 @@ mod tests {
         let session_props = &doc["components"]["schemas"]["SessionInfo"]["properties"];
         assert_eq!(session_props["address"]["type"].as_str(), Some("string"));
         assert_eq!(session_props["labels"]["type"].as_str(), Some("object"));
+    }
+
+    #[test]
+    fn openrpc_schema_includes_session_deliver_and_cancel_methods() {
+        let doc = openrpc_schema();
+        let methods = doc["methods"].as_array().expect("methods array");
+        let deliver = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_DELIVER))
+            .expect("session.deliver must exist in OpenRPC schema");
+        let param_names: BTreeSet<&str> = deliver["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for expected in [
+            "target",
+            "text",
+            "no_enter",
+            "idempotency_key",
+            "timeout_ms",
+            "quiet_ms",
+            "allow_while_blocked",
+        ] {
+            assert!(
+                param_names.contains(expected),
+                "missing param {expected} in session.deliver"
+            );
+        }
+
+        let cancel = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_DELIVER_CANCEL))
+            .expect("session.deliver_cancel must exist in OpenRPC schema");
+        let cancel_params: BTreeSet<&str> = cancel["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(cancel_params.contains("target"));
+        assert!(cancel_params.contains("delivery_id"));
+
+        let status_enum = doc["components"]["schemas"]["DeliveryStatus"]["enum"]
+            .as_array()
+            .expect("DeliveryStatus enum");
+        assert_eq!(status_enum.len(), 6);
     }
 }

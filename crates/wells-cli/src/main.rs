@@ -24,11 +24,11 @@ use wells_core::{
     stop_daemon, validate_label_key,
 };
 use wells_protocol::{
-    AgentKind, AgentState, DaemonEvent, EventsNotification, EventsSubscribeParams,
-    PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionId, SessionKillParams,
-    SessionLabelParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
-    SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, SessionWaitParams, TeamRole,
-    WaitCondition, error_code,
+    AgentKind, AgentState, DaemonEvent, DeliveryStatus, EventsNotification, EventsSubscribeParams,
+    PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionDeliverCancelParams,
+    SessionDeliverParams, SessionId, SessionKillParams, SessionLabelParams, SessionReadParams,
+    SessionRemoveParams, SessionReportParams, SessionSendParams, SessionSpawnParams,
+    SessionUpdateMetaParams, SessionWaitParams, TeamRole, WaitCondition, error_code,
 };
 
 /// Standard POSIX exit code returned by `wells wait` when `--timeout` elapses.
@@ -216,6 +216,53 @@ enum Commands {
         /// Named special keys to send (repeatable or comma-separated, e.g. ctrl-c, up,enter).
         #[arg(long = "keys", value_name = "KEY", value_delimiter = ',')]
         keys: Vec<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Deliver an automated message with draft protection, blocked guard, FIFO queueing, and deduplication.
+    Deliver {
+        /// Session short address (e.g., t1), name, exact ID, or unique ID prefix (optionally `<machine>:<target>`).
+        target: String,
+
+        /// UTF-8 message text to deliver to the session's PTY stdin.
+        text: String,
+
+        /// Do not append a carriage return (\r) after TEXT.
+        #[arg(long)]
+        no_enter: bool,
+
+        /// Maximum time in milliseconds to wait while user is actively typing (0 = non-blocking queue).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+
+        /// Draft inactivity window in milliseconds before flushing (default 1500).
+        #[arg(long, value_name = "MS")]
+        quiet_ms: Option<u64>,
+
+        /// Optional deduplication key; duplicate queued or delivered keys return `duplicate_ignored`.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: Option<String>,
+
+        /// Explicitly allow delivery while session is in `blocked` (`Needs You`) state.
+        #[arg(long)]
+        allow_while_blocked: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Cancel one or all queued managed deliveries for a session.
+    DeliverCancel {
+        /// Session short address (e.g., t1), name, exact ID, or unique ID prefix (optionally `<machine>:<target>`).
+        target: String,
+
+        /// Optional specific queued delivery ID to cancel; omit to cancel all queued deliveries.
+        #[arg(long, value_name = "ID")]
+        delivery_id: Option<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -763,6 +810,56 @@ fn main() -> ExitCode {
             target,
             move |resolved| async move {
                 handle_send(resolved.paths, resolved.session, text, no_enter, keys, json).await
+            },
+        ),
+        Some(Commands::Deliver {
+            target,
+            text,
+            no_enter,
+            timeout_ms,
+            quiet_ms,
+            idempotency_key,
+            allow_while_blocked,
+            json,
+        }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                handle_deliver(
+                    resolved.paths,
+                    SessionDeliverParams {
+                        target: resolved.session,
+                        text,
+                        no_enter,
+                        idempotency_key,
+                        timeout_ms,
+                        quiet_ms,
+                        allow_while_blocked,
+                    },
+                    json,
+                )
+                .await
+            },
+        ),
+        Some(Commands::DeliverCancel {
+            target,
+            delivery_id,
+            json,
+        }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                handle_deliver_cancel(
+                    resolved.paths,
+                    SessionDeliverCancelParams {
+                        target: resolved.session,
+                        delivery_id,
+                    },
+                    json,
+                )
+                .await
             },
         ),
         Some(Commands::Report {
@@ -1389,6 +1486,122 @@ async fn handle_send(
         println!(
             "sent {} bytes to session {}",
             result.bytes_written, result.session_id
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn delivery_exit_code(status: DeliveryStatus) -> ExitCode {
+    match status {
+        DeliveryStatus::Sent | DeliveryStatus::Queued | DeliveryStatus::DuplicateIgnored => {
+            ExitCode::SUCCESS
+        }
+        DeliveryStatus::TimedOut => ExitCode::from(EXIT_CODE_TIMEOUT),
+        DeliveryStatus::Cancelled | DeliveryStatus::BlockedRefused => ExitCode::FAILURE,
+    }
+}
+
+async fn handle_deliver(
+    paths: RuntimePaths,
+    params: SessionDeliverParams,
+    as_json: bool,
+) -> ExitCode {
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client.session_deliver(&params).await {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("deliver result JSON serialization")
+        );
+    } else {
+        match result.status {
+            DeliveryStatus::Sent => println!(
+                "delivered {} ({} bytes) to session {} (waited {}ms)",
+                result.delivery_id, result.bytes_written, result.session_id, result.waited_ms
+            ),
+            DeliveryStatus::Queued => println!(
+                "queued {} for session {} (queue depth: {})",
+                result.delivery_id, result.session_id, result.queued_depth
+            ),
+            DeliveryStatus::DuplicateIgnored => println!(
+                "ignored duplicate delivery {} for session {}",
+                result.delivery_id, result.session_id
+            ),
+            DeliveryStatus::TimedOut => eprintln!(
+                "timed out delivering {} to session {}: {}",
+                result.delivery_id,
+                result.session_id,
+                result
+                    .reason
+                    .as_deref()
+                    .unwrap_or("active user draft did not finish in time")
+            ),
+            DeliveryStatus::Cancelled => eprintln!(
+                "cancelled delivery {} for session {}: {}",
+                result.delivery_id,
+                result.session_id,
+                result.reason.as_deref().unwrap_or("cancelled")
+            ),
+            DeliveryStatus::BlockedRefused => eprintln!(
+                "refused delivery {} for session {}: {}",
+                result.delivery_id,
+                result.session_id,
+                result
+                    .reason
+                    .as_deref()
+                    .unwrap_or("session is blocked (Needs You)")
+            ),
+        }
+    }
+
+    delivery_exit_code(result.status)
+}
+
+async fn handle_deliver_cancel(
+    paths: RuntimePaths,
+    params: SessionDeliverCancelParams,
+    as_json: bool,
+) -> ExitCode {
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match client.session_deliver_cancel(&params).await {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result)
+                .expect("deliver_cancel result JSON serialization")
+        );
+    } else {
+        println!(
+            "cancelled {} queued delivery(s) for session {}",
+            result.cancelled, result.session_id
         );
     }
     ExitCode::SUCCESS
@@ -3584,6 +3797,92 @@ mod tests {
         assert!(
             parse_label_command_args(&[], &[], &["bogus".into(), "a=b".into()]).is_err(),
             "unknown positional action must error"
+        );
+    }
+
+    #[test]
+    fn cli_parses_deliver_and_deliver_cancel_flags() {
+        let parsed = Cli::try_parse_from([
+            "wells",
+            "deliver",
+            "local:t1",
+            "echo AUTO",
+            "--no-enter",
+            "--timeout-ms",
+            "2500",
+            "--quiet-ms",
+            "1200",
+            "--idempotency-key",
+            "evt-42",
+            "--allow-while-blocked",
+            "--json",
+        ])
+        .expect("parse deliver");
+        match parsed.command {
+            Some(Commands::Deliver {
+                target,
+                text,
+                no_enter,
+                timeout_ms,
+                quiet_ms,
+                idempotency_key,
+                allow_while_blocked,
+                json,
+            }) => {
+                assert_eq!(target, "local:t1");
+                assert_eq!(text, "echo AUTO");
+                assert!(no_enter);
+                assert_eq!(timeout_ms, Some(2_500));
+                assert_eq!(quiet_ms, Some(1_200));
+                assert_eq!(idempotency_key.as_deref(), Some("evt-42"));
+                assert!(allow_while_blocked);
+                assert!(json);
+            }
+            other => panic!("expected Deliver, got {other:?}"),
+        }
+
+        let cancel = Cli::try_parse_from([
+            "wells",
+            "deliver-cancel",
+            "t1",
+            "--delivery-id",
+            "dlv-9",
+            "--json",
+        ])
+        .expect("parse deliver-cancel");
+        match cancel.command {
+            Some(Commands::DeliverCancel {
+                target,
+                delivery_id,
+                json,
+            }) => {
+                assert_eq!(target, "t1");
+                assert_eq!(delivery_id.as_deref(), Some("dlv-9"));
+                assert!(json);
+            }
+            other => panic!("expected DeliverCancel, got {other:?}"),
+        }
+
+        assert_eq!(delivery_exit_code(DeliveryStatus::Sent), ExitCode::SUCCESS);
+        assert_eq!(
+            delivery_exit_code(DeliveryStatus::Queued),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            delivery_exit_code(DeliveryStatus::DuplicateIgnored),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            delivery_exit_code(DeliveryStatus::TimedOut),
+            ExitCode::from(EXIT_CODE_TIMEOUT)
+        );
+        assert_eq!(
+            delivery_exit_code(DeliveryStatus::BlockedRefused),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            delivery_exit_code(DeliveryStatus::Cancelled),
+            ExitCode::FAILURE
         );
     }
 }
