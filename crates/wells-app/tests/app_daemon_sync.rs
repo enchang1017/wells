@@ -2547,3 +2547,89 @@ async fn f31_font_zoom_triggers_real_pty_resize_and_zero_leaks() {
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero process leaks");
 }
+
+#[test]
+fn f33_keymap_path_env_load_save_conflict_and_invalid_file_preservation() {
+    use wells_app::{
+        ActionRegistry, ENV_WELLS_KEYMAP_PATH, EffectiveKeymap, KeyChord, ShortcutAction,
+        detect_keymap_conflicts, resolve_keymap_path_with_env,
+    };
+
+    let mut sandbox = TestSandbox::new().expect("create sandbox");
+    let keymap_path = sandbox.root_dir().join("keymap.json");
+    let keymap_path_str = keymap_path.to_string_lossy().into_owned();
+
+    // 1. WELLS_KEYMAP_PATH resolves into the isolated sandbox.
+    let resolved = resolve_keymap_path_with_env(|key| match key {
+        ENV_WELLS_KEYMAP_PATH => Some(keymap_path_str.clone()),
+        _ => None,
+    });
+    assert_eq!(resolved.as_deref(), Some(keymap_path.as_path()));
+
+    // Missing file cleanly returns conflict-free defaults with zero warnings.
+    let initial = EffectiveKeymap::load_from_path(&keymap_path);
+    assert!(initial.warning.is_none());
+    assert!(initial.keymap.conflicts().is_empty());
+    assert_eq!(initial.keymap.resolve(true, false, false, false, "f"), None);
+
+    // 2. Write custom bindings including an overlapping-context conflict and verify detection.
+    let mut custom = EffectiveKeymap::defaults();
+    custom
+        .set_binding(
+            "pane.split_right",
+            Some(KeyChord::parse("cmd+shift+r").expect("valid chord")),
+        )
+        .expect("rebind split_right");
+    custom
+        .set_binding(
+            "pane.split_down",
+            Some(KeyChord::parse("cmd+b").expect("valid chord")),
+        )
+        .expect("rebind split_down to conflict with cmd+b");
+    custom
+        .set_binding("terminal.clear", None)
+        .expect("unbind terminal.clear");
+    custom.save_to_path(&keymap_path).expect("save keymap.json");
+
+    let loaded = EffectiveKeymap::load_from_path(&keymap_path);
+    assert!(loaded.warning.is_none());
+    assert_eq!(
+        loaded.keymap.resolve(true, true, false, false, "r"),
+        Some(ShortcutAction::SplitRight)
+    );
+    assert_eq!(loaded.keymap.resolve(true, false, false, false, "k"), None);
+    let conflicts = detect_keymap_conflicts(&loaded.keymap);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].chord, KeyChord::parse("cmd+b").unwrap());
+
+    // ActionRegistry search reflects live custom chord.
+    let hits = ActionRegistry::search(&loaded.keymap, "⌘⇧R");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, "pane.split_right");
+
+    // 3. Resolve conflict, reset to defaults, and confirm disk round-trip.
+    let mut restored = loaded.keymap;
+    restored.reset_to_defaults();
+    restored
+        .save_to_path(&keymap_path)
+        .expect("save reset keymap");
+    let reloaded = EffectiveKeymap::load_from_path(&keymap_path);
+    assert!(reloaded.warning.is_none());
+    assert!(!reloaded.keymap.has_overrides());
+    assert!(reloaded.keymap.conflicts().is_empty());
+
+    // 4. Malformed file falls back to defaults without touching bytes on disk.
+    let broken_path = sandbox.root_dir().join("broken-keymap.json");
+    let broken_bytes = "{ broken: true, missing_quotes";
+    std::fs::write(&broken_path, broken_bytes).expect("write malformed keymap");
+    let broken_report = EffectiveKeymap::load_from_path(&broken_path);
+    assert_eq!(broken_report.keymap, EffectiveKeymap::defaults());
+    let warning = broken_report.warning.expect("malformed warning");
+    assert!(warning.fell_back_to_defaults);
+    assert_eq!(
+        std::fs::read_to_string(&broken_path).expect("read broken file"),
+        broken_bytes
+    );
+
+    sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}

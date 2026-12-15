@@ -44,7 +44,7 @@
 | **F30** | 全域 Agent 導航與未讀狀態 | Phase 7 | F29 | `pending` | [F30-attention.md](./F30-attention.md) |
 | **F31** | 終端搜尋與文字精度 | Phase 7 | F28 | `done` | [F31-terminal.md](./F31-terminal.md) |
 | **F32** | 圖片及檔案貼上 | Phase 7 | F31 | `pending` | [F32-media.md](./F32-media.md) |
-| **F33** | 指令面板與快捷鍵 | Phase 7 | F23, F24, F25, F26 | `pending` | [F33-actions.md](./F33-actions.md) |
+| **F33** | 指令面板與快捷鍵 | Phase 7 | F23, F24, F25, F26 | `done` | [F33-actions.md](./F33-actions.md) |
 | **F34** | 設定與外觀 | Phase 7 | F33 | `pending` | [F34-preferences.md](./F34-preferences.md) |
 | **F35** | 終端位址與標籤 | Phase 8 | F23, F24, F25, F26 | `done` | [F35-addresses.md](./F35-addresses.md) |
 | **F36** | 單一工作範本與首次訊息 | Phase 8 | F35 | `done` | [F36-templates.md](./F36-templates.md) |

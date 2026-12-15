@@ -20,6 +20,10 @@ use wells_protocol::{
 };
 
 use crate::backend::{AppBackend, BackendCommand, BackendEvent};
+use crate::keymap::{
+    ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, KeymapLoadWarning, ShortcutAction,
+    resolve_keymap_path,
+};
 use crate::layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, NavDirection, PaneId, SplitAxis, SplitNode,
     WorkspaceLayout,
@@ -178,6 +182,13 @@ impl Default for PaneRuntime {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    Workspace,
+    Shortcuts,
+}
+
 /// Active mouse drag session resizing a [`SplitNode::Split`] divider.
 #[derive(Debug, Clone)]
 struct ActiveSplitDrag {
@@ -191,6 +202,9 @@ pub struct WellsAppView {
     backend: AppBackend,
     layout_path: Option<PathBuf>,
     persist_layout: bool,
+    keymap: EffectiveKeymap,
+    keymap_path: Option<PathBuf>,
+    keymap_warning: Option<KeymapLoadWarning>,
     panes: HashMap<PaneId, PaneRuntime>,
     spawning_panes: HashSet<PaneId>,
     selecting_pane: Option<PaneId>,
@@ -216,6 +230,10 @@ pub struct WellsAppView {
     recent_destinations: Vec<Destination>,
     skill_open: bool,
     settings_open: bool,
+    settings_tab: SettingsTab,
+    settings_keymap_filter: String,
+    settings_recording_action: Option<&'static str>,
+    settings_keymap_scroll: ScrollHandle,
     space_modal: SpaceModalState,
     tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
@@ -234,7 +252,8 @@ impl WellsAppView {
         cx: &mut Context<Self>,
     ) -> Self {
         let backend = AppBackend::start(paths.clone());
-        Self::new_with_backend(paths, layout_path, backend, window, cx)
+        let keymap_path = resolve_keymap_path();
+        Self::new_with_backend(paths, layout_path, keymap_path, backend, window, cx)
     }
 
     #[cfg(test)]
@@ -244,16 +263,28 @@ impl WellsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_for_ui_test_with_keymap(paths, layout_path, None, window, cx)
+    }
+
+    #[cfg(test)]
+    fn new_for_ui_test_with_keymap(
+        paths: RuntimePaths,
+        layout_path: Option<PathBuf>,
+        keymap_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         use crate::backend::AppBackendConfig;
         let mut config = AppBackendConfig::new(paths.clone());
         config.autostart_daemon = false;
         let backend = AppBackend::start_with_config(config);
-        Self::new_with_backend(paths, layout_path, backend, window, cx)
+        Self::new_with_backend(paths, layout_path, keymap_path, backend, window, cx)
     }
 
     fn new_with_backend(
         paths: RuntimePaths,
         layout_path: Option<PathBuf>,
+        keymap_path: Option<PathBuf>,
         backend: AppBackend,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -262,6 +293,13 @@ impl WellsAppView {
         let (layout, persist_layout) = match loaded {
             Some(loaded) => (loaded.layout, loaded.persist),
             None => (WorkspaceLayout::default(), false),
+        };
+        let (keymap, keymap_warning) = match keymap_path.as_deref() {
+            Some(path) => {
+                let report = EffectiveKeymap::load_from_path(path);
+                (report.keymap, report.warning)
+            }
+            None => (EffectiveKeymap::defaults(), None),
         };
         let state = AppState::new(layout);
         let activity_paths = paths.clone();
@@ -370,6 +408,9 @@ impl WellsAppView {
             backend,
             layout_path,
             persist_layout,
+            keymap,
+            keymap_path,
+            keymap_warning,
             panes,
             spawning_panes: HashSet::new(),
             selecting_pane: None,
@@ -395,6 +436,10 @@ impl WellsAppView {
             recent_destinations: Vec::new(),
             skill_open: false,
             settings_open: false,
+            settings_tab: SettingsTab::Workspace,
+            settings_keymap_filter: String::new(),
+            settings_recording_action: None,
+            settings_keymap_scroll: ScrollHandle::new(),
             space_modal: SpaceModalState::default(),
             tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
@@ -1085,6 +1130,7 @@ impl WellsAppView {
         self.agents_panel.open = false;
         self.skill_open = false;
         self.settings_open = false;
+        self.settings_recording_action = None;
         self.space_modal.close();
         self.tab_rename_modal.close();
         if self.launcher.can_dismiss() {
@@ -1097,6 +1143,114 @@ impl WellsAppView {
     pub(super) fn open_settings(&mut self) {
         self.close_overlays();
         self.settings_open = true;
+        self.settings_recording_action = None;
+    }
+
+    fn save_keymap(&mut self) {
+        let Some(path) = self.keymap_path.as_deref() else {
+            self.keymap_warning = None;
+            return;
+        };
+        match self.keymap.save_to_path(path) {
+            Ok(()) => {
+                self.keymap_warning = None;
+            }
+            Err(err) => {
+                self.state.status_banner = Some(format!("Failed to save keymap.json: {err}"));
+            }
+        }
+    }
+
+    fn set_action_binding(&mut self, action_id: &'static str, chord: Option<KeyChord>) {
+        if let Err(err) = self.keymap.set_binding(action_id, chord) {
+            self.state.status_banner = Some(err);
+            return;
+        }
+        self.settings_recording_action = None;
+        self.save_keymap();
+    }
+
+    fn reset_single_action_binding(&mut self, action_id: &'static str) {
+        self.keymap.reset_action(action_id);
+        self.settings_recording_action = None;
+        self.save_keymap();
+    }
+
+    fn reset_all_keymaps(&mut self) {
+        self.keymap.reset_to_defaults();
+        self.settings_recording_action = None;
+        self.save_keymap();
+    }
+
+    fn handle_settings_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let cmd = ks.modifiers.platform;
+        let ctrl = ks.modifiers.control;
+        let alt = ks.modifiers.alt;
+        let shift = ks.modifiers.shift;
+
+        if let Some(action_id) = self.settings_recording_action {
+            if key == "escape" && !cmd && !ctrl && !alt && !shift {
+                self.settings_recording_action = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if matches!(key, "backspace" | "delete") && !cmd && !ctrl && !alt && !shift {
+                self.set_action_binding(action_id, None);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if let Some(chord) =
+                KeyChord::from_gpui_keystroke(cmd, ctrl, alt, shift, key, ks.key_char.as_deref())
+                && chord.is_valid_rebind_capture()
+            {
+                self.set_action_binding(action_id, Some(chord));
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if key == "escape" || (cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("w")) {
+            self.settings_open = false;
+            self.settings_recording_action = None;
+            self.focus_handle.focus(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.settings_tab == SettingsTab::Shortcuts {
+            if key == "backspace" && !cmd && !ctrl && !alt {
+                self.settings_keymap_filter.pop();
+                self.settings_keymap_scroll
+                    .set_offset(point(px(0.0), px(0.0)));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !cmd && !ctrl && !alt {
+                let text = ks.key_char.as_deref().or((key == "space").then_some(" "));
+                if let Some(text) = text.filter(|t| !t.chars().any(char::is_control)) {
+                    self.settings_keymap_filter.push_str(text);
+                    self.settings_keymap_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        cx.stop_propagation();
     }
 
     fn toggle_inspector(&mut self) {
@@ -1111,76 +1265,493 @@ impl WellsAppView {
         let sidebar = self.state.layout.sidebar_visible;
         let inspector = self.state.layout.inspector_open;
         let compact = self.state.layout.compact_mode;
-        with_hit_target(
-            div()
-                .id("settings-modal")
-                .debug_selector(|| "settings-modal".to_owned())
-                .w(px(480.0))
-                .max_w_full()
-                .m_4()
-                .p_5()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .rounded_lg()
-                .bg(rgb(COLOR_BG_ELEVATED))
-                .border_1()
-                .border_color(rgb(COLOR_BORDER))
-                .shadow_lg()
-                .child(
+        let active_tab = self.settings_tab;
+        let conflicts = self.keymap.conflicts();
+        let conflicting_ids = self.keymap.conflicting_action_ids();
+        let conflict_count = conflicts.len();
+        let has_warning = self.keymap_warning.is_some();
+
+        let shortcuts_tab_label = if conflict_count > 0 {
+            format!("Shortcuts ({conflict_count} conflict)")
+        } else if has_warning {
+            "Shortcuts (!)".to_owned()
+        } else {
+            "Shortcuts".to_owned()
+        };
+
+        let mut modal = div()
+            .id("settings-modal")
+            .debug_selector(|| "settings-modal".to_owned())
+            .w(px(580.0))
+            .max_w_full()
+            .m_4()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded_lg()
+            .bg(rgb(COLOR_BG_ELEVATED))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        button("settings-close", "Close · Esc").on_click(cx.listener(
+                            |view, _, window, cx| {
+                                view.settings_open = false;
+                                view.settings_recording_action = None;
+                                view.focus_handle.focus(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(rgb(COLOR_BORDER_SUBTLE))
+                    .child(
+                        button("settings-tab-workspace", "Workspace")
+                            .when(active_tab == SettingsTab::Workspace, |tab| {
+                                tab.bg(rgb(COLOR_BG_CARD_ACTIVE))
+                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.settings_tab = SettingsTab::Workspace;
+                                view.settings_recording_action = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("settings-tab-shortcuts", shortcuts_tab_label)
+                            .when(active_tab == SettingsTab::Shortcuts, |tab| {
+                                tab.bg(rgb(COLOR_BG_CARD_ACTIVE))
+                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                            })
+                            .when(
+                                active_tab != SettingsTab::Shortcuts
+                                    && (conflict_count > 0 || has_warning),
+                                |tab| tab.text_color(rgb(COLOR_ACCENT_AMBER)),
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.settings_tab = SettingsTab::Shortcuts;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        match active_tab {
+            SettingsTab::Workspace => {
+                modal = modal
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(COLOR_TEXT_MUTED))
+                            .child("Workspace"),
+                    )
+                    .child(team_workspace::setting_row(
+                        "settings-sidebar",
+                        "Show team sidebar",
+                        sidebar,
+                        cx,
+                        |view| {
+                            view.state.layout.sidebar_visible = !view.state.layout.sidebar_visible;
+                        },
+                    ))
+                    .child(team_workspace::setting_row(
+                        "settings-inspector",
+                        "Show agent inspector",
+                        inspector,
+                        cx,
+                        |view| view.toggle_inspector(),
+                    ))
+                    .child(team_workspace::setting_row(
+                        "settings-compact",
+                        "Compact controls",
+                        compact,
+                        cx,
+                        |view| {
+                            view.state.layout.compact_mode = !view.state.layout.compact_mode;
+                        },
+                    ));
+                if let Some(warning) = &self.keymap_warning {
+                    modal = modal.child(with_hit_target(
+                        div()
+                            .id("settings-keymap-warning-summary")
+                            .debug_selector(|| "settings-keymap-warning-summary".to_owned())
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(COLOR_BG_INPUT))
+                            .border_1()
+                            .border_color(rgb(COLOR_ACCENT_AMBER))
+                            .text_xs()
+                            .text_color(rgb(COLOR_ACCENT_AMBER))
+                            .child(warning.summary.clone()),
+                        "settings-keymap-warning-summary",
+                    ));
+                }
+            }
+            SettingsTab::Shortcuts => {
+                if let Some(warning) = &self.keymap_warning {
+                    let detail = warning
+                        .details
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "Defaults remain active.".to_owned());
+                    modal = modal.child(with_hit_target(
+                        div()
+                            .id("settings-keymap-warning")
+                            .debug_selector(|| "settings-keymap-warning".to_owned())
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(COLOR_BG_INPUT))
+                            .border_1()
+                            .border_color(rgb(COLOR_ACCENT_AMBER))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(COLOR_ACCENT_AMBER))
+                                    .child(warning.summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(detail),
+                            ),
+                        "settings-keymap-warning",
+                    ));
+                }
+
+                if !conflicts.is_empty() {
+                    let conflict_summary = conflicts
+                        .iter()
+                        .take(3)
+                        .map(|c| {
+                            let names: Vec<String> = c
+                                .actions
+                                .iter()
+                                .map(|a| format!("{} ({})", a.title, a.context.label()))
+                                .collect();
+                            format!("{}: {}", c.chord.display_badge(), names.join(" vs "))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    modal = modal.child(with_hit_target(
+                        div()
+                            .id("settings-keymap-conflicts")
+                            .debug_selector(|| "settings-keymap-conflicts".to_owned())
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(COLOR_BG_INPUT))
+                            .border_1()
+                            .border_color(rgb(COLOR_ACCENT_RED))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(COLOR_ACCENT_RED))
+                                    .child(format!(
+                                        "Shortcut conflict detected ({} overlapping chord{})",
+                                        conflicts.len(),
+                                        if conflicts.len() == 1 { "" } else { "s" }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(conflict_summary),
+                            ),
+                        "settings-keymap-conflicts",
+                    ));
+                }
+
+                let filter_text = self.settings_keymap_filter.clone();
+                modal = modal.child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .child(
+                        .gap_2()
+                        .child(with_hit_target(
                             div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Settings"),
-                        )
+                                .id("settings-keymap-filter")
+                                .debug_selector(|| "settings-keymap-filter".to_owned())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(COLOR_BG_INPUT))
+                                .border_1()
+                                .border_color(rgb(COLOR_BORDER))
+                                .text_xs()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(rgb(if filter_text.is_empty() {
+                                    COLOR_TEXT_MUTED
+                                } else {
+                                    COLOR_TEXT_PRIMARY
+                                }))
+                                .child(if filter_text.is_empty() {
+                                    "Filter shortcuts by action, context, or key…".to_owned()
+                                } else {
+                                    format!("{filter_text}▏")
+                                }),
+                            "settings-keymap-filter",
+                        ))
                         .child(
-                            button("settings-close", "Close · Esc").on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.settings_open = false;
-                                    view.focus_handle.focus(window, cx);
+                            button("settings-keymap-reset", "Reset Defaults")
+                                .border_1()
+                                .border_color(rgb(COLOR_BORDER))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.reset_all_keymaps();
                                     cx.notify();
-                                },
-                            )),
+                                })),
                         ),
-                )
-                .child(
+                );
+
+                let matching_specs =
+                    ActionRegistry::search(&self.keymap, &self.settings_keymap_filter);
+                let recording_action = self.settings_recording_action;
+                let mut list = div()
+                    .id("settings-keymap-list")
+                    .debug_selector(|| "settings-keymap-list".to_owned())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_keymap_scroll);
+
+                if matching_specs.is_empty() {
+                    list = list.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .child("No shortcuts match this filter."),
+                    );
+                } else {
+                    for spec in matching_specs {
+                        let action_id = spec.id;
+                        let is_recording = recording_action == Some(action_id);
+                        let is_custom = self.keymap.is_customized(action_id);
+                        let is_conflict = conflicting_ids.contains(action_id);
+                        let badge = self.keymap.badge_for_action(spec.action);
+                        let bind_label = if is_recording {
+                            "Press keys…".to_owned()
+                        } else {
+                            badge.clone().unwrap_or_else(|| "Unbound".to_owned())
+                        };
+                        let detail_line = match spec.params_summary() {
+                            Some(params) => {
+                                format!("{} · {} ({params})", spec.id, spec.description)
+                            }
+                            None => format!("{} · {}", spec.id, spec.description),
+                        };
+
+                        let mut controls = div().flex_none().flex().items_center().gap_1().child(
+                            button(format!("settings-shortcut-bind-{action_id}"), bind_label)
+                                .border_1()
+                                .border_color(rgb(if is_recording {
+                                    COLOR_ACCENT_SKY
+                                } else if is_conflict {
+                                    COLOR_ACCENT_RED
+                                } else {
+                                    COLOR_BORDER
+                                }))
+                                .text_color(rgb(if is_recording {
+                                    COLOR_ACCENT_SKY
+                                } else if is_conflict {
+                                    COLOR_ACCENT_RED
+                                } else if badge.is_some() {
+                                    COLOR_TEXT_PRIMARY
+                                } else {
+                                    COLOR_TEXT_MUTED
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.settings_recording_action =
+                                        if view.settings_recording_action == Some(action_id) {
+                                            None
+                                        } else {
+                                            Some(action_id)
+                                        };
+                                    cx.notify();
+                                })),
+                        );
+
+                        if badge.is_some() && !is_recording {
+                            controls = controls.child(
+                                button(format!("settings-shortcut-unbind-{action_id}"), "×")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.set_action_binding(action_id, None);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+
+                        if is_custom && !is_recording {
+                            controls = controls.child(
+                                button(format!("settings-shortcut-reset-{action_id}"), "↺")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.reset_single_action_binding(action_id);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+
+                        let row = with_hit_target(
+                            div()
+                                .id(format!("settings-shortcut-row-{action_id}"))
+                                .debug_selector(move || {
+                                    format!("settings-shortcut-row-{action_id}")
+                                })
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(if is_recording {
+                                    COLOR_BG_CARD_ACTIVE
+                                } else {
+                                    COLOR_BG_INPUT
+                                }))
+                                .border_1()
+                                .border_color(rgb(if is_conflict {
+                                    COLOR_ACCENT_RED
+                                } else {
+                                    COLOR_BORDER_SUBTLE
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(spec.title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px_1()
+                                                        .rounded_sm()
+                                                        .bg(rgb(COLOR_BG_BASE))
+                                                        .text_xs()
+                                                        .text_color(rgb(COLOR_TEXT_MUTED))
+                                                        .child(spec.context.label()),
+                                                )
+                                                .when(is_custom, |title_row| {
+                                                    title_row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_xs()
+                                                            .text_color(rgb(COLOR_ACCENT_SKY))
+                                                            .child("Custom"),
+                                                    )
+                                                })
+                                                .when(is_conflict, |title_row| {
+                                                    title_row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(COLOR_ACCENT_RED))
+                                                            .child("Conflict"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(detail_line),
+                                        ),
+                                )
+                                .child(controls),
+                            format!("settings-shortcut-row-{action_id}"),
+                        );
+                        list = list.child(row);
+                    }
+                }
+
+                let footer = if self.settings_recording_action.is_some() {
+                    "Press new shortcut chord · Backspace to unbind · Esc to cancel"
+                } else {
+                    "Click a shortcut badge to rebind · Type to filter · Esc to close"
+                };
+
+                modal = modal.child(list).child(
                     div()
                         .text_xs()
                         .text_color(rgb(COLOR_TEXT_MUTED))
-                        .child("Workspace"),
-                )
-                .child(team_workspace::setting_row(
-                    "settings-sidebar",
-                    "Show team sidebar",
-                    sidebar,
-                    cx,
-                    |view| {
-                        view.state.layout.sidebar_visible = !view.state.layout.sidebar_visible;
-                    },
-                ))
-                .child(team_workspace::setting_row(
-                    "settings-inspector",
-                    "Show agent inspector",
-                    inspector,
-                    cx,
-                    |view| view.toggle_inspector(),
-                ))
-                .child(team_workspace::setting_row(
-                    "settings-compact",
-                    "Compact controls",
-                    compact,
-                    cx,
-                    |view| {
-                        view.state.layout.compact_mode = !view.state.layout.compact_mode;
-                    },
-                )),
-            "settings-modal",
-        )
+                        .child(footer),
+                );
+            }
+        }
+
+        with_hit_target(modal, "settings-modal")
     }
 
     fn toggle_history_drawer(&mut self) {
@@ -1954,6 +2525,120 @@ impl WellsAppView {
         });
     }
 
+    pub(super) fn dispatch_shortcut_action(
+        &mut self,
+        action: ShortcutAction,
+        from_palette: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let terminal_ready =
+            from_palette || (self.surface.is_terminal() && !self.state.history.open);
+        match action {
+            ShortcutAction::OpenSettings => self.open_settings(),
+            ShortcutAction::Hide => cx.hide(),
+            ShortcutAction::HideOthers => cx.hide_other_apps(),
+            ShortcutAction::OpenPalette => self.toggle_palette(),
+            ShortcutAction::OpenActionPalette => self.toggle_action_palette(),
+            ShortcutAction::ToggleAgents => self.toggle_agents_panel(),
+            ShortcutAction::JumpToNeedsYou => self.jump_to_needs_you(),
+            ShortcutAction::ToggleSidebar => {
+                self.state.layout.sidebar_visible = !self.state.layout.sidebar_visible;
+                self.save_layout();
+            }
+            ShortcutAction::ToggleHistory => self.toggle_history_drawer(),
+            ShortcutAction::ToggleInspector if from_palette || self.surface.is_terminal() => {
+                self.toggle_inspector();
+            }
+            ShortcutAction::Refresh => {
+                self.backend.send(BackendCommand::Refresh);
+                self.backend.send(BackendCommand::RefreshHistory);
+                self.request_inspector_refresh(true);
+                self.state.status_banner = Some("Refreshing sessions & history...".to_owned());
+            }
+            ShortcutAction::NewSpace => self.open_create_space_modal(),
+            ShortcutAction::NewSession => self.open_launcher(None),
+            ShortcutAction::NewTab => self.open_new_tab(),
+            ShortcutAction::NewClaudeTab => self.open_new_tab_command(vec!["claude".to_owned()]),
+            ShortcutAction::SplitRight if from_palette || self.surface.is_terminal() => {
+                if from_palette {
+                    self.show_terminal();
+                }
+                self.split_focused_pane(SplitAxis::Horizontal);
+            }
+            ShortcutAction::SplitDown if from_palette || self.surface.is_terminal() => {
+                if from_palette {
+                    self.show_terminal();
+                }
+                self.split_focused_pane(SplitAxis::Vertical);
+            }
+            ShortcutAction::ToggleZoomPane if from_palette || self.surface.is_terminal() => {
+                self.toggle_zoom_focused_pane();
+            }
+            ShortcutAction::EqualizeSplits if from_palette || self.surface.is_terminal() => {
+                self.equalize_active_splits();
+            }
+            ShortcutAction::GrowSplit if from_palette || self.surface.is_terminal() => {
+                self.adjust_focused_split_ratio(true);
+            }
+            ShortcutAction::ShrinkSplit if from_palette || self.surface.is_terminal() => {
+                self.adjust_focused_split_ratio(false);
+            }
+            ShortcutAction::SwapLeft if from_palette || self.surface.is_terminal() => {
+                self.swap_focused_pane(NavDirection::Left);
+            }
+            ShortcutAction::SwapRight if from_palette || self.surface.is_terminal() => {
+                self.swap_focused_pane(NavDirection::Right);
+            }
+            ShortcutAction::SwapUp if from_palette || self.surface.is_terminal() => {
+                self.swap_focused_pane(NavDirection::Up);
+            }
+            ShortcutAction::SwapDown if from_palette || self.surface.is_terminal() => {
+                self.swap_focused_pane(NavDirection::Down);
+            }
+            ShortcutAction::GoLeft => self.navigate_pane_focus(NavDirection::Left),
+            ShortcutAction::GoRight => self.navigate_pane_focus(NavDirection::Right),
+            ShortcutAction::GoUp => self.navigate_pane_focus(NavDirection::Up),
+            ShortcutAction::GoDown => self.navigate_pane_focus(NavDirection::Down),
+            ShortcutAction::ClosePane if !from_palette && self.state.history.open => {
+                self.state.history.close();
+            }
+            ShortcutAction::ClosePane => self.close_focused_pane(window),
+            ShortcutAction::CloseTab => {
+                self.close_tab_by_index(self.state.layout.active_tab_index(), window);
+            }
+            ShortcutAction::KillPane => self.kill_focused_pane(window),
+            ShortcutAction::NextTab => self.cycle_workspace_tab(1),
+            ShortcutAction::PreviousTab => self.cycle_workspace_tab(-1),
+            ShortcutAction::SelectTab(index) => self.select_workspace_tab(index.saturating_sub(1)),
+            ShortcutAction::RenameTab => self.open_rename_active_tab_modal(),
+            ShortcutAction::TogglePinTab => self.toggle_pin_active_tab(),
+            ShortcutAction::MoveTabLeft => self.move_active_tab(-1),
+            ShortcutAction::MoveTabRight => self.move_active_tab(1),
+            ShortcutAction::ParkTab => self.park_active_tab(),
+            ShortcutAction::RestoreParkedTab => self.restore_latest_parked_tab(),
+            ShortcutAction::NextAgent => self.cycle_agent_focus(1),
+            ShortcutAction::PreviousAgent => self.cycle_agent_focus(-1),
+            ShortcutAction::FindInTerminal => self.open_terminal_search(),
+            ShortcutAction::ClearTerminal if terminal_ready => self.clear_focused_terminal(),
+            ShortcutAction::ZoomIn => {
+                self.zoom_terminal_font_by(TERMINAL_FONT_ZOOM_STEP_PX, window)
+            }
+            ShortcutAction::ZoomOut => {
+                self.zoom_terminal_font_by(-TERMINAL_FONT_ZOOM_STEP_PX, window);
+            }
+            ShortcutAction::ResetFontSize => self.reset_terminal_font_size(window),
+            ShortcutAction::TerminalLineStart => self.send_terminal_edit(b"\x01"),
+            ShortcutAction::TerminalLineEnd => self.send_terminal_edit(b"\x05"),
+            ShortcutAction::TerminalClearLine => self.send_terminal_edit(b"\x15"),
+            ShortcutAction::TerminalWordLeft => self.send_terminal_edit(b"\x1bb"),
+            ShortcutAction::TerminalWordRight => self.send_terminal_edit(b"\x1bf"),
+            ShortcutAction::TerminalDeleteWord => self.send_terminal_edit(b"\x17"),
+            _ => return false,
+        }
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1980,12 +2665,7 @@ impl WellsAppView {
         }
 
         if self.settings_open {
-            if key == "escape" || (cmd && key == "w") {
-                self.settings_open = false;
-                self.focus_handle.focus(window, cx);
-                cx.notify();
-            }
-            cx.stop_propagation();
+            self.handle_settings_key(event, window, cx);
             return;
         }
         if self.handle_space_modal_key(event, cx) {
@@ -1994,7 +2674,13 @@ impl WellsAppView {
         if self.handle_tab_rename_modal_key(event, cx) {
             return;
         }
-        if cmd && !ctrl && !alt && !shift && (key == "," || key_char == Some(",")) {
+
+        let input_chord = KeyChord::from_gpui_keystroke(cmd, ctrl, alt, shift, key, key_char);
+        let global_action = input_chord
+            .as_ref()
+            .and_then(|chord| self.keymap.resolve_chord(chord, &[ActionContext::Global]));
+
+        if global_action == Some(ShortcutAction::OpenSettings) {
             self.open_settings();
             cx.stop_propagation();
             cx.notify();
@@ -2007,32 +2693,14 @@ impl WellsAppView {
             self.handle_agents_panel_key(event, cx);
             return;
         }
-        if cmd && shift && !ctrl && !alt && key.eq_ignore_ascii_case("a") {
-            self.toggle_agents_panel();
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if cmd && shift && !ctrl && !alt && key.eq_ignore_ascii_case("u") {
-            self.jump_to_needs_you();
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if cmd && !ctrl && !alt && matches!(key, "/" | "?") {
-            self.toggle_action_palette();
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if cmd && shift && !ctrl && !alt && key.eq_ignore_ascii_case("p") {
-            self.toggle_action_palette();
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("p") {
-            self.toggle_palette();
+        if let Some(
+            action @ (ShortcutAction::ToggleAgents
+            | ShortcutAction::JumpToNeedsYou
+            | ShortcutAction::OpenActionPalette
+            | ShortcutAction::OpenPalette),
+        ) = global_action
+        {
+            self.dispatch_shortcut_action(action, false, window, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2053,119 +2721,35 @@ impl WellsAppView {
             return;
         }
 
-        let resolved_action = crate::keymap::resolve(cmd, shift, ctrl, alt, key);
-        let is_terminal_edit = matches!(
-            resolved_action,
-            Some(
-                crate::keymap::Action::TerminalLineStart
-                    | crate::keymap::Action::TerminalLineEnd
-                    | crate::keymap::Action::TerminalClearLine
-                    | crate::keymap::Action::TerminalWordLeft
-                    | crate::keymap::Action::TerminalWordRight
-                    | crate::keymap::Action::TerminalDeleteWord
-            )
-        );
-        if let Some(action) =
-            resolved_action.filter(|_| !is_terminal_edit || self.terminal_edit_target_available())
-        {
-            use crate::keymap::Action;
-            match action {
-                Action::Hide => cx.hide(),
-                Action::HideOthers => cx.hide_other_apps(),
-                Action::ClosePane if self.state.history.open => self.state.history.close(),
-                Action::ClosePane => self.close_focused_pane(window),
-                Action::CloseTab => {
-                    self.close_tab_by_index(self.state.layout.active_tab_index(), window)
-                }
-                Action::KillPane => self.kill_focused_pane(window),
-                Action::NewTab => self.open_new_tab(),
-                Action::NewClaudeTab => self.open_new_tab_command(vec!["claude".to_owned()]),
-                Action::SplitRight if self.surface.is_terminal() => {
-                    self.split_focused_pane(SplitAxis::Horizontal)
-                }
-                Action::SplitDown if self.surface.is_terminal() => {
-                    self.split_focused_pane(SplitAxis::Vertical)
-                }
-                Action::ToggleZoomPane if self.surface.is_terminal() => {
-                    self.toggle_zoom_focused_pane()
-                }
-                Action::EqualizeSplits if self.surface.is_terminal() => {
-                    self.equalize_active_splits()
-                }
-                Action::GrowSplit if self.surface.is_terminal() => {
-                    self.adjust_focused_split_ratio(true)
-                }
-                Action::ShrinkSplit if self.surface.is_terminal() => {
-                    self.adjust_focused_split_ratio(false)
-                }
-                Action::SwapLeft if self.surface.is_terminal() => {
-                    self.swap_focused_pane(NavDirection::Left)
-                }
-                Action::SwapRight if self.surface.is_terminal() => {
-                    self.swap_focused_pane(NavDirection::Right)
-                }
-                Action::SwapUp if self.surface.is_terminal() => {
-                    self.swap_focused_pane(NavDirection::Up)
-                }
-                Action::SwapDown if self.surface.is_terminal() => {
-                    self.swap_focused_pane(NavDirection::Down)
-                }
-                Action::NextTab => self.cycle_workspace_tab(1),
-                Action::PreviousTab => self.cycle_workspace_tab(-1),
-                Action::NextAgent => self.cycle_agent_focus(1),
-                Action::PreviousAgent => self.cycle_agent_focus(-1),
-                Action::ToggleSidebar => {
-                    self.state.layout.sidebar_visible = !self.state.layout.sidebar_visible;
-                    self.save_layout();
-                }
-                Action::History => self.toggle_history_drawer(),
-                Action::SelectTab(index) => self.select_workspace_tab(index - 1),
-                Action::GoLeft => self.navigate_pane_focus(NavDirection::Left),
-                Action::GoRight => self.navigate_pane_focus(NavDirection::Right),
-                Action::GoUp => self.navigate_pane_focus(NavDirection::Up),
-                Action::GoDown => self.navigate_pane_focus(NavDirection::Down),
-                Action::TerminalLineStart => self.send_terminal_edit(b"\x01"),
-                Action::TerminalLineEnd => self.send_terminal_edit(b"\x05"),
-                Action::TerminalClearLine => self.send_terminal_edit(b"\x15"),
-                Action::TerminalWordLeft => self.send_terminal_edit(b"\x1bb"),
-                Action::TerminalWordRight => self.send_terminal_edit(b"\x1bf"),
-                Action::TerminalDeleteWord => self.send_terminal_edit(b"\x17"),
-                Action::FindInTerminal => self.open_terminal_search(),
-                Action::ClearTerminal if self.surface.is_terminal() && !self.state.history.open => {
-                    self.clear_focused_terminal();
-                }
-                Action::ZoomIn => self.zoom_terminal_font_by(TERMINAL_FONT_ZOOM_STEP_PX, window),
-                Action::ZoomOut => self.zoom_terminal_font_by(-TERMINAL_FONT_ZOOM_STEP_PX, window),
-                Action::ResetFontSize => self.reset_terminal_font_size(window),
-                _ => return,
+        let resolved_action = input_chord.as_ref().and_then(|chord| {
+            if self.surface.is_terminal() && !self.state.history.open {
+                self.keymap.resolve_chord(
+                    chord,
+                    &[
+                        ActionContext::Terminal,
+                        ActionContext::Workspace,
+                        ActionContext::Global,
+                    ],
+                )
+            } else {
+                self.keymap
+                    .resolve_chord(chord, &[ActionContext::Workspace, ActionContext::Global])
             }
-            cx.stop_propagation();
-            cx.notify();
+        });
+        if let Some(action) = resolved_action
+            .filter(|action| !action.is_terminal_edit() || self.terminal_edit_target_available())
+        {
+            if self.dispatch_shortcut_action(action, false, window, cx) {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
 
-        // macOS Command shortcuts.
+        // Native macOS clipboard / select-all shortcuts (not overridden by custom keymap).
         if cmd && !ctrl && !alt {
             cx.stop_propagation();
             match key.to_ascii_lowercase().as_str() {
-                "n" | "o" if !shift => {
-                    self.open_launcher(None);
-                    cx.notify();
-                    return;
-                }
-                "i" if !shift && self.surface.is_terminal() => {
-                    self.toggle_inspector();
-                    cx.notify();
-                    return;
-                }
-                "r" if !shift => {
-                    self.backend.send(BackendCommand::Refresh);
-                    self.backend.send(BackendCommand::RefreshHistory);
-                    self.request_inspector_refresh(true);
-                    self.state.status_banner = Some("Refreshing sessions & history...".to_owned());
-                    cx.notify();
-                    return;
-                }
                 "c" if !shift && self.surface.is_terminal() && !self.state.history.open => {
                     let pane_id = self.state.layout.focused_pane_id();
                     if self.copy_pane_selection(pane_id, cx) {

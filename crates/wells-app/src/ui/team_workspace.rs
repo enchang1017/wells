@@ -14,7 +14,10 @@ use super::{
     COLOR_BORDER, COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
     WellsAppView, brand, format_wait_duration, now_epoch_ms, titlebar_drag_container,
 };
-use crate::layout::{NavDirection, SpaceId};
+use crate::keymap::{
+    ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, ShortcutAction, action_matches_terms,
+};
+use crate::layout::SpaceId;
 
 const SIDEBAR_WIDTH: f32 = 252.0;
 const CARD_WIDTH: f32 = 226.0;
@@ -50,62 +53,20 @@ enum PaletteMode {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-enum PaletteAction {
-    NewSpace,
-    NewSession,
-    NewTab,
-    NewClaudeTab,
-    SplitRight,
-    SplitDown,
-    ToggleZoomPane,
-    EqualizeSplits,
-    GrowSplit,
-    ShrinkSplit,
-    SwapPaneLeft,
-    SwapPaneRight,
-    SwapPaneUp,
-    SwapPaneDown,
-    RenameTab,
-    TogglePinTab,
-    MoveTabLeft,
-    MoveTabRight,
-    ParkTab,
-    RestoreParkedTab,
-    MoveTabToSpace(SpaceId),
-    ClosePane,
-    CloseTab,
-    KillPane,
-    ToggleInspector,
-    ToggleHistory,
-    ToggleAgents,
-    JumpToNeedsYou,
-    ToggleSidebar,
-    NextTab,
-    PreviousTab,
-    NextAgent,
-    PreviousAgent,
-    FindInTerminal,
-    ClearTerminal,
-    ZoomIn,
-    ZoomOut,
-    ResetFontSize,
-    Refresh,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum PaletteTarget {
     Space(SpaceId),
     Destination(Destination),
     WorkspaceTab(u64),
     ParkedTab(usize),
     History,
-    Action(PaletteAction),
+    Action(ShortcutAction),
+    MoveTabToSpace(SpaceId),
 }
 
-struct PaletteResult {
-    title: String,
-    detail: String,
-    badge: &'static str,
+pub(super) struct PaletteResult {
+    pub(super) title: String,
+    pub(super) detail: String,
+    pub(super) badge: String,
     target: PaletteTarget,
 }
 
@@ -246,10 +207,19 @@ impl WellsAppView {
     ) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
-        if key.eq_ignore_ascii_case("p")
-            && keystroke.modifiers.platform
-            && keystroke.modifiers.shift
-        {
+        let is_action_palette_chord = KeyChord::from_gpui_keystroke(
+            keystroke.modifiers.platform,
+            keystroke.modifiers.control,
+            keystroke.modifiers.alt,
+            keystroke.modifiers.shift,
+            key,
+            keystroke.key_char.as_deref(),
+        )
+        .is_some_and(|chord| {
+            self.keymap.resolve_chord(&chord, &[ActionContext::Global])
+                == Some(ShortcutAction::OpenActionPalette)
+        });
+        if is_action_palette_chord {
             self.palette.mode = PaletteMode::Actions;
             self.palette.query.clear();
             self.palette.reset_selection();
@@ -271,7 +241,7 @@ impl WellsAppView {
                 if let Some(result) =
                     results.get(self.palette.selected.min(results.len().saturating_sub(1)))
                 {
-                    self.execute_palette_target(&result.target, window);
+                    self.execute_palette_target(&result.target, window, cx);
                 }
             }
             ("up" | "down" | "tab", false) => {
@@ -313,7 +283,12 @@ impl WellsAppView {
         cx.notify();
     }
 
-    fn execute_palette_target(&mut self, target: &PaletteTarget, window: &mut Window) {
+    fn execute_palette_target(
+        &mut self,
+        target: &PaletteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             PaletteTarget::Space(space_id) => {
                 self.palette.open = false;
@@ -337,88 +312,25 @@ impl WellsAppView {
                 self.palette.open = false;
                 self.toggle_history_drawer();
             }
+            PaletteTarget::MoveTabToSpace(space_id) => {
+                self.palette.open = false;
+                self.move_active_tab_to_space(space_id);
+            }
             PaletteTarget::Action(action) => {
                 self.palette.open = false;
-                match action {
-                    PaletteAction::NewSpace => self.open_create_space_modal(),
-                    PaletteAction::NewSession => self.open_launcher(None),
-                    PaletteAction::NewTab => self.open_new_tab(),
-                    PaletteAction::NewClaudeTab => {
-                        self.open_new_tab_command(vec!["claude".to_owned()])
-                    }
-                    PaletteAction::SplitRight => {
-                        self.show_terminal();
-                        self.split_focused_pane(crate::layout::SplitAxis::Horizontal);
-                    }
-                    PaletteAction::SplitDown => {
-                        self.show_terminal();
-                        self.split_focused_pane(crate::layout::SplitAxis::Vertical);
-                    }
-                    PaletteAction::ToggleZoomPane => self.toggle_zoom_focused_pane(),
-                    PaletteAction::EqualizeSplits => self.equalize_active_splits(),
-                    PaletteAction::GrowSplit => self.adjust_focused_split_ratio(true),
-                    PaletteAction::ShrinkSplit => self.adjust_focused_split_ratio(false),
-                    PaletteAction::SwapPaneLeft => self.swap_focused_pane(NavDirection::Left),
-                    PaletteAction::SwapPaneRight => self.swap_focused_pane(NavDirection::Right),
-                    PaletteAction::SwapPaneUp => self.swap_focused_pane(NavDirection::Up),
-                    PaletteAction::SwapPaneDown => self.swap_focused_pane(NavDirection::Down),
-                    PaletteAction::RenameTab => self.open_rename_active_tab_modal(),
-                    PaletteAction::TogglePinTab => self.toggle_pin_active_tab(),
-                    PaletteAction::MoveTabLeft => self.move_active_tab(-1),
-                    PaletteAction::MoveTabRight => self.move_active_tab(1),
-                    PaletteAction::ParkTab => self.park_active_tab(),
-                    PaletteAction::RestoreParkedTab => self.restore_latest_parked_tab(),
-                    PaletteAction::MoveTabToSpace(space_id) => {
-                        self.move_active_tab_to_space(space_id)
-                    }
-                    PaletteAction::ClosePane => self.close_focused_pane(window),
-                    PaletteAction::CloseTab => {
-                        self.close_tab_by_index(self.state.layout.active_tab_index(), window)
-                    }
-                    PaletteAction::KillPane => self.kill_focused_pane(window),
-                    PaletteAction::ToggleInspector => self.toggle_inspector(),
-                    PaletteAction::ToggleHistory => self.toggle_history_drawer(),
-                    PaletteAction::ToggleAgents => self.toggle_agents_panel(),
-                    PaletteAction::JumpToNeedsYou => {
-                        self.jump_to_needs_you();
-                    }
-                    PaletteAction::ToggleSidebar => {
-                        self.state.layout.sidebar_visible = !self.state.layout.sidebar_visible;
-                        self.save_layout();
-                    }
-                    PaletteAction::NextTab => self.cycle_workspace_tab(1),
-                    PaletteAction::PreviousTab => self.cycle_workspace_tab(-1),
-                    PaletteAction::NextAgent => self.cycle_agent_focus(1),
-                    PaletteAction::PreviousAgent => self.cycle_agent_focus(-1),
-                    PaletteAction::FindInTerminal => self.open_terminal_search(),
-                    PaletteAction::ClearTerminal => self.clear_focused_terminal(),
-                    PaletteAction::ZoomIn => self
-                        .zoom_terminal_font_by(crate::terminal::TERMINAL_FONT_ZOOM_STEP_PX, window),
-                    PaletteAction::ZoomOut => self.zoom_terminal_font_by(
-                        -crate::terminal::TERMINAL_FONT_ZOOM_STEP_PX,
-                        window,
-                    ),
-                    PaletteAction::ResetFontSize => self.reset_terminal_font_size(window),
-                    PaletteAction::Refresh => {
-                        self.backend.send(crate::backend::BackendCommand::Refresh);
-                        self.backend
-                            .send(crate::backend::BackendCommand::RefreshHistory);
-                        self.request_inspector_refresh(true);
-                        self.state.status_banner =
-                            Some("Refreshing sessions & history...".to_owned());
-                    }
-                }
+                self.dispatch_shortcut_action(*action, true, window, cx);
             }
         }
     }
 
-    fn palette_action_results(&self, query: &str) -> Vec<PaletteResult> {
+    pub(super) fn palette_action_results(&self, query: &str) -> Vec<PaletteResult> {
         let zoomed = self.state.layout.is_active_tab_zoomed();
         let pinned = self.state.layout.active_tab().pinned;
         let parked_count = self.state.layout.parked_tabs.len();
         let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
 
-        let mut results = palette_actions_with_context(query, zoomed, pinned, parked_count);
+        let mut results =
+            palette_actions_with_context(&self.keymap, query, zoomed, pinned, parked_count);
 
         if self.state.layout.spaces.len() > 1 {
             let active_space_id = self.state.layout.active_space_id();
@@ -428,20 +340,33 @@ impl WellsAppView {
                 }
                 let title = format!("Move Tab to Space · {}", space.name);
                 let detail = format!(
-                    "Move active tab into space {} (keep sessions alive)",
+                    "Workspace · Move active tab into space {} (keep sessions alive) · (space_id: string)",
                     space.name
                 );
                 if query_matches(&terms, &title, &detail) {
                     results.push(PaletteResult {
                         title,
                         detail,
-                        badge: "Action",
-                        target: PaletteTarget::Action(PaletteAction::MoveTabToSpace(
-                            space.id.clone(),
-                        )),
+                        badge: "Workspace".to_owned(),
+                        target: PaletteTarget::MoveTabToSpace(space.id.clone()),
                     });
                 }
             }
+        }
+        let query_lower = query.trim().to_lowercase();
+        if !query_lower.is_empty() {
+            results.sort_by_key(|item| {
+                let title_lower = item.title.to_lowercase();
+                if title_lower.starts_with(&query_lower) {
+                    0u8
+                } else if title_lower.contains(&query_lower) {
+                    1u8
+                } else if terms.iter().all(|term| title_lower.contains(term)) {
+                    2u8
+                } else {
+                    3u8
+                }
+            });
         }
         results
     }
@@ -459,7 +384,7 @@ impl WellsAppView {
             if let Some(mut result) =
                 self.destination_result(teams, &Destination::Terminal(item.session_id.clone()))
             {
-                result.badge = "Needs You";
+                result.badge = "Needs You".to_owned();
                 result.detail = format!("{} · {}", result.detail, item.reason);
                 if query_matches(&terms, &result.title, &result.detail) {
                     insert_unique_result(&mut results, &mut seen, result);
@@ -510,7 +435,7 @@ impl WellsAppView {
                     .unwrap_or(PaletteResult {
                         title: hit.title,
                         detail: hit.detail,
-                        badge: hit.badge,
+                        badge: hit.badge.to_owned(),
                         target: PaletteTarget::Destination(hit.destination),
                     });
             insert_unique_result(&mut results, &mut seen, result);
@@ -536,9 +461,9 @@ impl WellsAppView {
                         title: summary.name,
                         detail,
                         badge: if summary.active {
-                            "Active Space"
+                            "Active Space".to_owned()
                         } else {
-                            "Space"
+                            "Space".to_owned()
                         },
                         target: PaletteTarget::Space(summary.id),
                     },
@@ -582,7 +507,7 @@ impl WellsAppView {
                         PaletteResult {
                             title: label,
                             detail,
-                            badge: "Tab",
+                            badge: "Tab".to_owned(),
                             target,
                         },
                     );
@@ -626,7 +551,7 @@ impl WellsAppView {
                     PaletteResult {
                         title: label,
                         detail,
-                        badge: "Parked",
+                        badge: "Parked".to_owned(),
                         target: PaletteTarget::ParkedTab(index),
                     },
                 );
@@ -640,7 +565,7 @@ impl WellsAppView {
                 PaletteResult {
                     title: "History".to_owned(),
                     detail: "Search sessions and revive teams".to_owned(),
-                    badge: "View",
+                    badge: "View".to_owned(),
                     target,
                 },
             );
@@ -693,7 +618,7 @@ impl WellsAppView {
                 Some(PaletteResult {
                     title,
                     detail: format!("{group} · {role} · {}", session.cwd),
-                    badge: member.map_or("Terminal", |member| member.state),
+                    badge: member.map_or("Terminal", |member| member.state).to_owned(),
                     target: PaletteTarget::Destination(destination.clone()),
                 })
             }
@@ -711,7 +636,7 @@ impl WellsAppView {
                         member.role,
                         owner.cwd
                     ),
-                    badge: "Activity",
+                    badge: "Activity".to_owned(),
                     target: PaletteTarget::Destination(destination.clone()),
                 })
             }
@@ -720,7 +645,7 @@ impl WellsAppView {
                 Some(PaletteResult {
                     title: format!("Dashboard · {}", readable_team_label(team, teams)),
                     detail: team.cwd.unwrap_or_default().to_owned(),
-                    badge: "View",
+                    badge: "View".to_owned(),
                     target: PaletteTarget::Destination(destination.clone()),
                 })
             }
@@ -729,7 +654,7 @@ impl WellsAppView {
                 Some(PaletteResult {
                     title: format!("Workflow · {}", readable_team_label(team, teams)),
                     detail: team.cwd.unwrap_or_default().to_owned(),
-                    badge: "View",
+                    badge: "View".to_owned(),
                     target: PaletteTarget::Destination(destination.clone()),
                 })
             }
@@ -1232,7 +1157,7 @@ impl WellsAppView {
                             .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
-                                view.execute_palette_target(&target, window);
+                                view.execute_palette_target(&target, window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -1901,272 +1826,53 @@ pub(super) fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String
 
 #[cfg(test)]
 fn palette_actions(query: &str) -> Vec<PaletteResult> {
-    palette_actions_with_context(query, false, false, 0)
+    palette_actions_with_context(&EffectiveKeymap::defaults(), query, false, false, 0)
 }
 
 fn palette_actions_with_context(
+    keymap: &EffectiveKeymap,
     query: &str,
     zoomed: bool,
     pinned: bool,
     parked_count: usize,
 ) -> Vec<PaletteResult> {
-    let zoom_title = if zoomed { "Unzoom Pane" } else { "Zoom Pane" };
-    let zoom_detail = if zoomed {
-        "Restore split pane layout from zoomed view"
-    } else {
-        "Temporarily zoom focused split pane to full viewport"
-    };
-    let pin_detail = if pinned {
-        "Unpin active tab so it can be moved or closed"
-    } else {
-        "Pin active tab to front and protect from accidental close"
-    };
-    let restore_parked_detail = if parked_count > 0 {
-        "Restore most recently parked tab into active space"
-    } else {
-        "Restore a parked tab into active space"
-    };
-    let actions = [
-        (
-            PaletteAction::NewSpace,
-            "New Space",
-            "Create a project space",
-            "Space",
-        ),
-        (
-            PaletteAction::NewSession,
-            "New Session",
-            "Launch a terminal session",
-            "⌘N",
-        ),
-        (
-            PaletteAction::NewTab,
-            "New Tab",
-            "Open an empty terminal tab",
-            "⌘T",
-        ),
-        (
-            PaletteAction::NewClaudeTab,
-            "New Claude Tab",
-            "Open a terminal tab running Claude Code",
-            "⌘L",
-        ),
-        (
-            PaletteAction::SplitRight,
-            "Split Right",
-            "Open a terminal beside the current pane",
-            "⌘D",
-        ),
-        (
-            PaletteAction::SplitDown,
-            "Split Down",
-            "Open a terminal below the current pane",
-            "⌘⇧D",
-        ),
-        (
-            PaletteAction::ToggleZoomPane,
-            zoom_title,
-            zoom_detail,
-            "⌘⇧↩",
-        ),
-        (
-            PaletteAction::EqualizeSplits,
-            "Equalize Splits",
-            "Reset all split ratios in active tab to 50/50",
-            "⌘⌥=",
-        ),
-        (
-            PaletteAction::GrowSplit,
-            "Grow Focused Split",
-            "Increase focused split pane ratio",
-            "⌘⌥]",
-        ),
-        (
-            PaletteAction::ShrinkSplit,
-            "Shrink Focused Split",
-            "Decrease focused split pane ratio",
-            "⌘⌥[",
-        ),
-        (
-            PaletteAction::SwapPaneLeft,
-            "Swap Pane Left",
-            "Swap focused pane with neighbor to the left",
-            "⌃⌥←",
-        ),
-        (
-            PaletteAction::SwapPaneRight,
-            "Swap Pane Right",
-            "Swap focused pane with neighbor to the right",
-            "⌃⌥→",
-        ),
-        (
-            PaletteAction::SwapPaneUp,
-            "Swap Pane Up",
-            "Swap focused pane with neighbor above",
-            "⌃⌥↑",
-        ),
-        (
-            PaletteAction::SwapPaneDown,
-            "Swap Pane Down",
-            "Swap focused pane with neighbor below",
-            "⌃⌥↓",
-        ),
-        (
-            PaletteAction::RenameTab,
-            "Rename Tab",
-            "Set or clear custom title for active tab",
-            "Tab",
-        ),
-        (
-            PaletteAction::TogglePinTab,
-            "Toggle Pin Tab",
-            pin_detail,
-            "Tab",
-        ),
-        (
-            PaletteAction::MoveTabLeft,
-            "Move Tab Left",
-            "Reorder active tab one slot to the left",
-            "Tab",
-        ),
-        (
-            PaletteAction::MoveTabRight,
-            "Move Tab Right",
-            "Reorder active tab one slot to the right",
-            "Tab",
-        ),
-        (
-            PaletteAction::ParkTab,
-            "Park Tab",
-            "Stash active tab out of tab bar (keep sessions running)",
-            "Tab",
-        ),
-        (
-            PaletteAction::RestoreParkedTab,
-            "Restore Parked Tab",
-            restore_parked_detail,
-            "Tab",
-        ),
-        (
-            PaletteAction::ClosePane,
-            "Close Pane (Detach)",
-            "Detach focused pane while keeping daemon session running",
-            "⌘W",
-        ),
-        (
-            PaletteAction::CloseTab,
-            "Close Tab (Detach)",
-            "Detach active tab while keeping daemon sessions running",
-            "⌘⇧W",
-        ),
-        (
-            PaletteAction::KillPane,
-            "Kill Pane Session (Terminate)",
-            "Terminate PTY process and close focused pane",
-            "⌘⌥W",
-        ),
-        (
-            PaletteAction::ToggleInspector,
-            "Toggle Inspector",
-            "Show or hide session details",
-            "⌘I",
-        ),
-        (
-            PaletteAction::ToggleHistory,
-            "Open History",
-            "Search sessions and revive teams",
-            "⌘Y",
-        ),
-        (
-            PaletteAction::ToggleAgents,
-            "Open Agents",
-            "Browse agents and Needs You",
-            "⌘⇧A",
-        ),
-        (
-            PaletteAction::JumpToNeedsYou,
-            "Jump to Oldest Needs You",
-            "Focus the agent waiting longest",
-            "⌘⇧U",
-        ),
-        (
-            PaletteAction::ToggleSidebar,
-            "Toggle Sidebar",
-            "Show or hide workspace navigation",
-            "⌘B",
-        ),
-        (
-            PaletteAction::NextTab,
-            "Next Tab",
-            "Focus the next workspace tab",
-            "⌘⇧]",
-        ),
-        (
-            PaletteAction::PreviousTab,
-            "Previous Tab",
-            "Focus the previous workspace tab",
-            "⌘⇧[",
-        ),
-        (
-            PaletteAction::NextAgent,
-            "Next Agent",
-            "Focus the next session",
-            "⌘]",
-        ),
-        (
-            PaletteAction::PreviousAgent,
-            "Previous Agent",
-            "Focus the previous session",
-            "⌘[",
-        ),
-        (
-            PaletteAction::FindInTerminal,
-            "Find in Terminal",
-            "Search scrollback and output in focused pane",
-            "⌘⇧F",
-        ),
-        (
-            PaletteAction::ClearTerminal,
-            "Clear Terminal",
-            "Clear screen and scrollback in focused pane",
-            "⌘K",
-        ),
-        (
-            PaletteAction::ZoomIn,
-            "Zoom In",
-            "Increase terminal font size",
-            "⌘+",
-        ),
-        (
-            PaletteAction::ZoomOut,
-            "Zoom Out",
-            "Decrease terminal font size",
-            "⌘-",
-        ),
-        (
-            PaletteAction::ResetFontSize,
-            "Reset Font Size",
-            "Reset terminal font size to default",
-            "⌘0",
-        ),
-        (
-            PaletteAction::Refresh,
-            "Refresh Sessions",
-            "Reload sessions and team history",
-            "⌘R",
-        ),
-    ];
     let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
-    actions
-        .into_iter()
-        .filter(|(_, title, detail, shortcut)| {
-            query_matches(&terms, title, &format!("{detail} {shortcut}"))
-        })
-        .map(|(action, title, detail, shortcut)| PaletteResult {
-            title: title.to_owned(),
-            detail: format!("{detail} · {shortcut}"),
-            badge: "Action",
-            target: PaletteTarget::Action(action),
+    ActionRegistry::all()
+        .iter()
+        .filter_map(|spec| {
+            let (title, description) = match spec.action {
+                ShortcutAction::ToggleZoomPane if zoomed => {
+                    ("Unzoom Pane", "Restore split pane layout from zoomed view")
+                }
+                ShortcutAction::TogglePinTab if pinned => {
+                    (spec.title, "Unpin active tab so it can be moved or closed")
+                }
+                ShortcutAction::RestoreParkedTab if parked_count > 0 => (
+                    spec.title,
+                    "Restore most recently parked tab into active space",
+                ),
+                _ => (spec.title, spec.description),
+            };
+            if !action_matches_terms(spec, keymap, &terms, title, description) {
+                return None;
+            }
+            let badge = keymap
+                .badge_for_action(spec.action)
+                .unwrap_or_else(|| spec.context.label().to_owned());
+            let detail = match spec.params_summary() {
+                Some(params) => format!(
+                    "{} · {description} · ({params}) · {}",
+                    spec.context.label(),
+                    spec.id
+                ),
+                None => format!("{} · {description} · {}", spec.context.label(), spec.id),
+            };
+            Some(PaletteResult {
+                title: title.to_owned(),
+                detail,
+                badge,
+                target: PaletteTarget::Action(spec.action),
+            })
         })
         .collect()
 }
@@ -2497,7 +2203,7 @@ mod tests {
             PaletteResult {
                 title: "Needs You".to_owned(),
                 detail: "oldest".to_owned(),
-                badge: "Needs You",
+                badge: "Needs You".to_owned(),
                 target: target.clone(),
             },
         );
@@ -2507,7 +2213,7 @@ mod tests {
             PaletteResult {
                 title: "Recent terminal".to_owned(),
                 detail: "duplicate".to_owned(),
-                badge: "Terminal",
+                badge: "Terminal".to_owned(),
                 target,
             },
         );
@@ -2554,12 +2260,25 @@ mod tests {
                 "missing expected action `{expected}`"
             );
         }
-        let zoomed_actions = palette_actions_with_context("zoom", true, false, 0);
+        let zoomed_actions =
+            palette_actions_with_context(&EffectiveKeymap::defaults(), "zoom", true, false, 0);
         assert!(
             zoomed_actions
                 .iter()
                 .any(|action| action.title == "Unzoom Pane")
         );
+
+        let mut custom = EffectiveKeymap::defaults();
+        custom
+            .set_binding(
+                "pane.split_right",
+                Some(KeyChord::parse("cmd+shift+r").expect("valid chord")),
+            )
+            .expect("rebind");
+        let rebound = palette_actions_with_context(&custom, "⌘⇧R", false, false, 0);
+        assert_eq!(rebound.len(), 1);
+        assert_eq!(rebound[0].title, "Split Right");
+        assert_eq!(rebound[0].badge, "⌘⇧R");
     }
 
     #[test]
