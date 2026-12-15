@@ -2249,3 +2249,380 @@ fn gui_regression_f33_malformed_keymap_fallback_preserves_file_and_warns(cx: &mu
     drop(view);
     sandbox.assert_no_leaks().expect("zero leaks");
 }
+
+#[gpui::test]
+fn gui_regression_f32_drop_and_clipboard_image_preview_cancel_confirm_and_layout(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{ClipboardItem, ExternalPaths, FileDropEvent, Image, ImageFormat};
+
+    use crate::SplitAxis;
+    use crate::media::format_paths_for_terminal;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+
+    // Split workspace into two panes: pane1 (LEAD_ID, normal paste) and pane2 (WORKER_ID,
+    // bracketed paste + mouse wheel tracking enabled).
+    let (pane1, pane2) = view.update(cx, |v, cx| {
+        let p1 = v.state.layout.focused_pane_id();
+        v.state
+            .layout
+            .assign_session_to_pane(p1, Some(LEAD_ID.to_owned()));
+        v.state.live_panes.insert(p1, LEAD_ID.to_owned());
+
+        let p2 = v.state.layout.split_focused(SplitAxis::Horizontal);
+        v.state
+            .layout
+            .assign_session_to_pane(p2, Some(WORKER_ID.to_owned()));
+        v.state.live_panes.insert(p2, WORKER_ID.to_owned());
+        v.ensure_pane_runtimes();
+        v.panes
+            .get_mut(&p2)
+            .expect("pane2 runtime")
+            .grid
+            .feed(b"\x1b[?2004h\x1b[?1000h\x1b[?1006h");
+        // Focus pane1 so dropping onto pane2 proves pane-targeted drop routing.
+        v.state.layout.focus_pane(p1);
+        cx.notify();
+        (p1, p2)
+    });
+    draw_frame(cx);
+
+    let drop_paths = vec![
+        PathBuf::from("/tmp/My Docs/it's $HOME `id`.txt"),
+        PathBuf::from("/tmp/測試 截圖 (1)*?[a].png"),
+    ];
+    let expected_escaped = format_paths_for_terminal(&drop_paths).expect("escape drop paths");
+
+    // 1. Simulate drag-and-drop onto pane2 (not the currently focused pane1).
+    let pane2_bounds = require_bounds(cx, &format!("term-scroll-{}", pane2.0));
+    cx.simulate_event(FileDropEvent::Entered {
+        position: pane2_bounds.center(),
+        paths: ExternalPaths(drop_paths.clone().into()),
+    });
+    cx.simulate_event(FileDropEvent::Submit {
+        position: pane2_bounds.center(),
+    });
+    draw_frame(cx);
+
+    // Preview must target pane2 (`WORKER_ID`) and send ZERO bytes until confirmed.
+    assert!(view.read_with(cx, |v, _| {
+        v.pending_media_paste
+            .as_ref()
+            .is_some_and(|p| p.target.pane_id == pane2 && p.target.session_id == WORKER_ID)
+    }));
+    assert!(view.read_with(cx, |v, _| v.sent_raw_inputs.borrow().is_empty()));
+
+    // Verify compact non-overlapping preview layout at 1280x820 and 720x520.
+    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(cx, w, h);
+        let preview = require_bounds(cx, "media-paste-preview");
+        let cancel_btn = require_bounds(cx, "media-paste-cancel");
+        let confirm_btn = require_bounds(cx, "media-paste-confirm");
+        assert!(
+            preview.right().as_f32() <= w + 1.0 && preview.bottom().as_f32() <= h + 1.0,
+            "media-paste-preview ({preview:?}) must fit inside {w}x{h}"
+        );
+        assert!(
+            cancel_btn.right() <= confirm_btn.left(),
+            "media-paste-cancel ({cancel_btn:?}) overlapped media-paste-confirm ({confirm_btn:?}) at {w}x{h}"
+        );
+    }
+    resize_window(cx, 1280.0, 820.0);
+
+    // Wheel and raw keystrokes must NOT leak to PTY while media preview is open.
+    let preview_center = require_bounds(cx, "media-paste-preview").center();
+    cx.simulate_event(ScrollEvent {
+        position: preview_center,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+        ..Default::default()
+    });
+    cx.simulate_keystrokes("x");
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| {
+        v.pending_media_paste.is_some()
+            && v.sent_raw_inputs.borrow().is_empty()
+            && v.panes.values().all(|rt| rt.wheel_accum_y == 0.0)
+            && v.state.layout.all_pane_ids().len() == 2
+    }));
+
+    // Click Cancel -> closes preview, sends ZERO bytes.
+    click_target(cx, "media-paste-cancel");
+    assert!(view.read_with(cx, |v, _| v.pending_media_paste.is_none()));
+    assert!(query_bounds("media-paste-preview").is_none());
+    assert!(view.read_with(cx, |v, _| v.sent_raw_inputs.borrow().is_empty()));
+
+    // 2. Re-drop onto pane2 and click Confirm -> sends bracketed-paste escaped paths to pane2!
+    let pane2_bounds = require_bounds(cx, &format!("term-scroll-{}", pane2.0));
+    cx.simulate_event(FileDropEvent::Entered {
+        position: pane2_bounds.center(),
+        paths: ExternalPaths(drop_paths.into()),
+    });
+    cx.simulate_event(FileDropEvent::Submit {
+        position: pane2_bounds.center(),
+    });
+    draw_frame(cx);
+    click_target(cx, "media-paste-confirm");
+
+    let sent = view.read_with(cx, |v, _| v.sent_raw_inputs.borrow().clone());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, pane2);
+    let expected_bracketed = format!("\x1b[200~{expected_escaped}\x1b[201~");
+    assert_eq!(sent[0].1, expected_bracketed.as_bytes());
+
+    // 3. Clipboard PNG image paste on pane1: stage -> Cancel deletes temp file immediately ->
+    // re-paste -> Enter confirms and sends staged PNG path to pane1 -> Drop cleans up temp file!
+    view.update(cx, |v, cx| {
+        v.sent_raw_inputs.borrow_mut().clear();
+        v.state.layout.focus_pane(pane1);
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    let mut png_bytes = Vec::new();
+    png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_bytes.extend_from_slice(&13u32.to_be_bytes());
+    png_bytes.extend_from_slice(b"IHDR");
+    png_bytes.extend_from_slice(&32u32.to_be_bytes());
+    png_bytes.extend_from_slice(&24u32.to_be_bytes());
+    png_bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image {
+            format: ImageFormat::Png,
+            bytes: png_bytes.clone(),
+            id: 42,
+        }));
+    });
+
+    cx.simulate_keystrokes("cmd-v");
+    draw_frame(cx);
+    require_bounds(cx, "media-paste-preview");
+    let cancelled_temp_path = view.read_with(cx, |v, _| {
+        let pending = v
+            .pending_media_paste
+            .as_ref()
+            .expect("image preview must open");
+        assert_eq!(pending.target.pane_id, pane1);
+        assert_eq!(pending.staged_temp_paths().len(), 1);
+        pending.staged_temp_paths()[0].clone()
+    });
+    assert!(
+        cancelled_temp_path.exists(),
+        "staged PNG must exist while preview is open"
+    );
+
+    // Press Escape to cancel -> staged PNG must be deleted immediately and zero bytes sent.
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.pending_media_paste.is_none()));
+    assert!(
+        !cancelled_temp_path.exists(),
+        "cancelling image preview must delete newly staged temp file immediately"
+    );
+    assert!(view.read_with(cx, |v, _| v.sent_raw_inputs.borrow().is_empty()));
+
+    // Re-trigger Cmd+V and press Enter to confirm -> sends staged path to pane1.
+    cx.simulate_keystrokes("cmd-v");
+    draw_frame(cx);
+    let confirmed_temp_path = view.read_with(cx, |v, _| {
+        v.pending_media_paste
+            .as_ref()
+            .expect("re-staged image preview")
+            .staged_temp_paths()[0]
+            .clone()
+    });
+    assert!(confirmed_temp_path.exists());
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+
+    assert!(view.read_with(cx, |v, _| v.pending_media_paste.is_none()));
+    assert!(
+        confirmed_temp_path.exists(),
+        "confirmed staged PNG remains on disk while view is alive so agent can read it"
+    );
+    let img_sent = view.read_with(cx, |v, _| v.sent_raw_inputs.borrow().clone());
+    assert_eq!(img_sent.len(), 1);
+    assert_eq!(img_sent[0].0, pane1);
+    let sent_str = String::from_utf8(img_sent[0].1.clone()).expect("utf8 path");
+    assert!(
+        sent_str.contains(&confirmed_temp_path.to_string_lossy().into_owned()),
+        "PTY payload must contain staged PNG path: {sent_str}"
+    );
+
+    // Explicit shutdown cleanup deletes tracked staged PNG files cleanly.
+    assert_eq!(
+        view.update(cx, |v, _| v.media_staging.cleanup_all_tracked()),
+        1
+    );
+    assert!(
+        !confirmed_temp_path.exists(),
+        "cleanup_all_tracked must remove confirmed staged PNG files"
+    );
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
+fn gui_regression_f32_oversized_image_and_remote_target_rejection(cx: &mut TestAppContext) {
+    use gpui::{ClipboardItem, ExternalPaths, FileDropEvent, Image, ImageFormat};
+
+    use crate::media::MediaPasteError;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+
+    // Configure small test image limit (512 bytes) on local pane.
+    let (local_pane, staging_dir) = view.update(cx, |v, cx| {
+        v.media_max_image_bytes = 512;
+        let pane = v.state.layout.focused_pane_id();
+        v.state
+            .layout
+            .assign_session_to_pane(pane, Some(LEAD_ID.to_owned()));
+        v.state.live_panes.insert(pane, LEAD_ID.to_owned());
+        cx.notify();
+        (pane, v.media_staging.base_dir().to_path_buf())
+    });
+    draw_frame(cx);
+
+    // 1. Oversized clipboard image -> shows dismissible error banner, writes zero files, sends zero bytes.
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image {
+            format: ImageFormat::Png,
+            bytes: vec![0xFF; 1024],
+            id: 99,
+        }));
+    });
+    cx.simulate_keystrokes("cmd-v");
+    draw_frame(cx);
+
+    assert!(view.read_with(cx, |v, _| {
+        v.pending_media_paste.is_none()
+            && v.sent_raw_inputs.borrow().is_empty()
+            && matches!(
+                v.media_paste_notice.as_ref().map(|n| &n.error),
+                Some(MediaPasteError::ImageTooLarge {
+                    bytes: 1024,
+                    max_bytes: 512
+                })
+            )
+    }));
+    assert!(
+        !staging_dir.exists()
+            || std::fs::read_dir(&staging_dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true),
+        "oversized image must never write partial files into staging dir"
+    );
+
+    // Verify error banner fits cleanly without overlap at 1280x820 and 720x520.
+    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(cx, w, h);
+        let err_box = require_bounds(cx, "media-paste-error");
+        let dismiss_btn = require_bounds(cx, "media-paste-error-dismiss");
+        assert!(err_box.right().as_f32() <= w + 1.0 && err_box.bottom().as_f32() <= h + 1.0);
+        assert!(dismiss_btn.right().as_f32() <= err_box.right().as_f32() + 1.0);
+    }
+    resize_window(cx, 1280.0, 820.0);
+    click_target(cx, "media-paste-error-dismiss");
+    assert!(view.read_with(cx, |v, _| v.media_paste_notice.is_none()));
+    assert!(query_bounds("media-paste-error").is_none());
+
+    // 2. Remote Space (`machine = Some("gpu-01")`): both file drop and small valid image paste are blocked.
+    let remote_pane = view.update(cx, |v, cx| {
+        let (_space, r_pane) = v.state.layout.create_space(
+            "Remote GPU".to_owned(),
+            Some("gpu-01".to_owned()),
+            Some("/srv/work".to_owned()),
+        );
+        v.state
+            .layout
+            .assign_session_to_pane(r_pane, Some(WORKER_ID.to_owned()));
+        v.state.live_panes.insert(r_pane, WORKER_ID.to_owned());
+        cx.notify();
+        r_pane
+    });
+    draw_frame(cx);
+
+    let remote_bounds = require_bounds(cx, &format!("term-scroll-{}", remote_pane.0));
+    cx.simulate_event(FileDropEvent::Entered {
+        position: remote_bounds.center(),
+        paths: ExternalPaths(vec![PathBuf::from("/Users/dev/local-secret.png")].into()),
+    });
+    cx.simulate_event(FileDropEvent::Submit {
+        position: remote_bounds.center(),
+    });
+    draw_frame(cx);
+
+    require_bounds(cx, "media-paste-error");
+    assert!(view.read_with(cx, |v, _| {
+        v.pending_media_paste.is_none()
+            && v.sent_raw_inputs.borrow().is_empty()
+            && matches!(
+                v.media_paste_notice.as_ref().map(|n| &n.error),
+                Some(MediaPasteError::RemoteTargetUnsupported { machine }) if machine == "gpu-01"
+            )
+    }));
+
+    // Escape dismisses error notice cleanly.
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.media_paste_notice.is_none()));
+
+    // Small valid PNG pasted via Cmd+V into remote pane is ALSO rejected with zero temp files staged.
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image {
+            format: ImageFormat::Png,
+            bytes: vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3],
+            id: 100,
+        }));
+    });
+    cx.simulate_keystrokes("cmd-v");
+    draw_frame(cx);
+    require_bounds(cx, "media-paste-error");
+    assert!(view.read_with(cx, |v, _| {
+        v.pending_media_paste.is_none()
+            && v.sent_raw_inputs.borrow().is_empty()
+            && v.media_staging.tracked_paths().is_empty()
+            && matches!(
+                v.media_paste_notice.as_ref().map(|n| &n.error),
+                Some(MediaPasteError::RemoteTargetUnsupported { machine }) if machine == "gpu-01"
+            )
+    }));
+
+    // 3. Remote-labeled session inside a local Space is also guarded.
+    view.update(cx, |v, cx| {
+        v.dismiss_media_paste_notice();
+        assert!(v.state.layout.select_space(0));
+        if let Some(session) = v
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id.as_str() == LEAD_ID)
+        {
+            session
+                .labels
+                .insert("machine".to_owned(), "prod-cluster".to_owned());
+        }
+        v.state.layout.focus_pane(local_pane);
+        cx.notify();
+    });
+    draw_frame(cx);
+    cx.simulate_keystrokes("cmd-v");
+    draw_frame(cx);
+    require_bounds(cx, "media-paste-error");
+    assert!(view.read_with(cx, |v, _| {
+        v.pending_media_paste.is_none()
+            && v.sent_raw_inputs.borrow().is_empty()
+            && matches!(
+                v.media_paste_notice.as_ref().map(|n| &n.error),
+                Some(MediaPasteError::RemoteTargetUnsupported { machine }) if machine == "prod-cluster"
+            )
+    }));
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
