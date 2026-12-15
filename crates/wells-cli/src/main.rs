@@ -6,6 +6,7 @@ mod logs;
 mod machine;
 mod skill;
 mod team;
+mod templates;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -406,6 +407,12 @@ enum Commands {
     Team {
         #[command(subcommand)]
         action: team::TeamCommand,
+    },
+
+    /// List, preview, and launch personal or project single-task agent templates.
+    Template {
+        #[command(subcommand)]
+        action: templates::TemplateCommand,
     },
 
     /// Query persisted session history directly from state storage (works offline without daemon).
@@ -968,6 +975,9 @@ fn main() -> ExitCode {
         },
         Some(Commands::Machine { action }) => machine::run_machine_command(cli.socket, action),
         Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
+        Some(Commands::Template { action }) => {
+            templates::run_template_command(cli.socket, autostart, action)
+        }
         Some(Commands::History {
             agent,
             team,

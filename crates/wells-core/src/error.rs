@@ -205,6 +205,31 @@ pub enum CoreError {
         detail: String,
     },
 
+    /// Template name contains characters that are unsafe or could cause path traversal.
+    #[error(
+        "template name {name:?} is not a safe identifier (allowed: A-Z a-z 0-9 . _ -, no leading '.' or '..')"
+    )]
+    UnsafeTemplateName {
+        /// The rejected template name.
+        name: String,
+    },
+
+    /// Requested single-task template could not be found in project or personal directories.
+    #[error("template not found: {name:?}")]
+    TemplateNotFound {
+        /// The unresolved template name.
+        name: String,
+    },
+
+    /// Template file exists but its frontmatter, JSON, or fields are invalid.
+    #[error("invalid template{}: {detail}", format_optional_path(path.as_deref()))]
+    InvalidTemplate {
+        /// Source file path when available.
+        path: Option<PathBuf>,
+        /// Human-readable validation or parse error.
+        detail: String,
+    },
+
     /// Git worktree creation failed or target directory is not a valid git repository.
     #[error("git worktree failed: {detail}")]
     GitWorktreeFailed {
@@ -235,6 +260,13 @@ fn format_exit_code(code: Option<i32>) -> String {
 fn format_optional_pid(pid: Option<u32>) -> String {
     match pid {
         Some(p) => format!(" (pid {p})"),
+        None => String::new(),
+    }
+}
+
+fn format_optional_path(path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) => format!(" {}", p.display()),
         None => String::new(),
     }
 }

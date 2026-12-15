@@ -47,7 +47,7 @@
 | **F33** | 指令面板與快捷鍵 | Phase 7 | F23, F24, F25, F26 | `pending` | [F33-actions.md](./F33-actions.md) |
 | **F34** | 設定與外觀 | Phase 7 | F33 | `pending` | [F34-preferences.md](./F34-preferences.md) |
 | **F35** | 終端位址與標籤 | Phase 8 | F23, F24, F25, F26 | `done` | [F35-addresses.md](./F35-addresses.md) |
-| **F36** | 單一工作範本與首次訊息 | Phase 8 | F35 | `pending` | [F36-templates.md](./F36-templates.md) |
+| **F36** | 單一工作範本與首次訊息 | Phase 8 | F35 | `done` | [F36-templates.md](./F36-templates.md) |
 | **F37** | 草稿保護與訊息投遞 | Phase 8 | F35 | `pending` | [F37-delivery.md](./F37-delivery.md) |
 | **F38** | 父子工作監督 | Phase 8 | F37 | `pending` | [F38-supervision.md](./F38-supervision.md) |
 | **F39** | 保留終端與故障恢復 | Phase 8 | F35 | `pending` | [F39-recovery.md](./F39-recovery.md) |
