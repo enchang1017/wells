@@ -4,7 +4,7 @@
 //! encoding, and daemon synchronization are exported here so they can be verified headlessly.
 
 pub mod backend;
-mod keymap;
+pub mod keymap;
 pub mod launch;
 pub mod layout;
 pub mod state;
@@ -13,6 +13,12 @@ pub mod ui;
 
 pub use backend::{
     AppBackend, AppBackendConfig, BackendCommand, BackendEvent, resolve_wells_cli_binary,
+};
+pub use keymap::{
+    ActionContext, ActionParamSpec, ActionRegistry, ActionSpec, ConflictingAction,
+    ENV_WELLS_KEYMAP_PATH, EffectiveKeymap, KEYMAP_SCHEMA_VERSION, KeyChord, KeyChordParseError,
+    KeymapConflict, KeymapLoadReport, KeymapLoadWarning, ShortcutAction, detect_keymap_conflicts,
+    resolve_keymap_path, resolve_keymap_path_with_env,
 };
 pub use layout::{
     ClosePaneOutcome, CloseSpaceOutcome, DEFAULT_SPLIT_RATIO, LayoutConfig, MAX_SPLIT_RATIO,

@@ -235,8 +235,17 @@ fn open_test_view(
     paths: RuntimePaths,
     layout_path: Option<PathBuf>,
 ) -> (gpui::Entity<WellsAppView>, &mut VisualTestContext) {
+    open_test_view_with_keymap(cx, paths, layout_path, None)
+}
+
+fn open_test_view_with_keymap(
+    cx: &mut TestAppContext,
+    paths: RuntimePaths,
+    layout_path: Option<PathBuf>,
+    keymap_path: Option<PathBuf>,
+) -> (gpui::Entity<WellsAppView>, &mut VisualTestContext) {
     let (view, vcx) = cx.add_window_view(|window, cx| {
-        WellsAppView::new_for_ui_test(paths, layout_path, window, cx)
+        WellsAppView::new_for_ui_test_with_keymap(paths, layout_path, keymap_path, window, cx)
     });
     resize_window(vcx, 1280.0, 820.0);
     (view, vcx)
@@ -1996,4 +2005,247 @@ fn gui_regression_f31_search_isolates_live_pty_and_ime_commits_to_pty(cx: &mut T
     drop(view);
     daemon.shutdown();
     sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[gpui::test]
+fn gui_regression_f33_palette_registry_custom_keymap_conflicts_and_reset(cx: &mut TestAppContext) {
+    use crate::keymap::{ActionRegistry, EffectiveKeymap, KeyChord, ShortcutAction};
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let layout_path = sandbox.state_dir().join("layout-f33.json");
+    let keymap_path = sandbox.state_dir().join("keymap-f33.json");
+    let (view, cx) = open_test_view_with_keymap(
+        cx,
+        sandbox_paths(&sandbox),
+        Some(layout_path),
+        Some(keymap_path.clone()),
+    );
+
+    // 1. Open Command Palette (Cmd+Shift+P) -> verify actions come directly from ActionRegistry
+    //    with context, parameter hints, and live effective shortcut badges.
+    cx.simulate_keystrokes("cmd-shift-p");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.palette.open));
+    require_bounds(cx, "workspace-palette-input");
+
+    let all_palette_actions = view.read_with(cx, |v, _| v.palette_action_results(""));
+    assert_eq!(all_palette_actions.len(), ActionRegistry::all().len());
+    let split_right = all_palette_actions
+        .iter()
+        .find(|item| item.title == "Split Right")
+        .expect("Split Right in palette");
+    assert_eq!(split_right.badge, "⌘D");
+    assert!(split_right.detail.contains("Terminal"));
+    assert!(split_right.detail.contains("pane.split_right"));
+    let find_action = all_palette_actions
+        .iter()
+        .find(|item| item.title == "Find in Terminal")
+        .expect("Find in Terminal in palette");
+    assert!(find_action.detail.contains("query?: string"));
+
+    // Search by stable action ID and execute via Enter -> splits pane!
+    cx.simulate_input("pane.split_right");
+    draw_frame(cx);
+    cx.simulate_keystrokes("enter");
+    draw_frame(cx);
+    assert!(!view.read_with(cx, |v, _| v.palette.open));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.all_pane_ids().len()),
+        2
+    );
+    // Close split back to 1 pane.
+    cx.simulate_keystrokes("cmd-w");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.all_pane_ids().len()),
+        1
+    );
+
+    // 2. Open Settings -> Shortcuts tab -> verify non-overlapping layout at 1280x820 and 720x520.
+    cx.simulate_keystrokes("cmd-,");
+    draw_frame(cx);
+    assert!(view.read_with(cx, |v, _| v.settings_open));
+    click_target(cx, "settings-tab-shortcuts");
+
+    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(cx, w, h);
+        let modal = require_bounds(cx, "settings-modal");
+        let filter = require_bounds(cx, "settings-keymap-filter");
+        let reset = require_bounds(cx, "settings-keymap-reset");
+        let close = require_bounds(cx, "settings-close");
+        assert!(
+            modal.right().as_f32() <= w + 1.0 && modal.bottom().as_f32() <= h + 1.0,
+            "settings-modal ({modal:?}) must fit inside {w}x{h}"
+        );
+        assert!(
+            filter.right() <= reset.left(),
+            "settings-keymap-filter ({filter:?}) overlapped settings-keymap-reset ({reset:?}) at {w}x{h}"
+        );
+        assert!(
+            close.right().as_f32() <= modal.right().as_f32() + 1.0,
+            "settings-close ({close:?}) must stay inside settings-modal ({modal:?}) at {w}x{h}"
+        );
+    }
+    resize_window(cx, 1280.0, 820.0);
+
+    // 3. Filter for `pane.split_right`, click bind badge, record `cmd-shift-r` -> persists & dispatches live!
+    cx.simulate_input("pane.split_right");
+    draw_frame(cx);
+    click_target(cx, "settings-shortcut-bind-pane.split_right");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.settings_recording_action),
+        Some("pane.split_right")
+    );
+    cx.simulate_keystrokes("cmd-shift-r");
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.settings_recording_action), None);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.keymap.primary_chord("pane.split_right")),
+        Some(KeyChord::parse("cmd+shift+r").unwrap())
+    );
+    assert!(view.read_with(cx, |v, _| v.keymap.conflicts().is_empty()));
+
+    // Verify persisted to keymap.json on disk.
+    let reloaded = EffectiveKeymap::load_from_path(&keymap_path);
+    assert!(reloaded.warning.is_none());
+    assert_eq!(
+        reloaded.keymap.resolve(true, true, false, false, "r"),
+        Some(ShortcutAction::SplitRight)
+    );
+
+    // Close Settings: old `cmd-d` no longer splits, new `cmd-shift-r` splits live!
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    assert!(!view.read_with(cx, |v, _| v.settings_open));
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.all_pane_ids().len()),
+        1,
+        "old default Cmd+D must not trigger after rebinding"
+    );
+    cx.simulate_keystrokes("cmd-shift-r");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.all_pane_ids().len()),
+        2,
+        "custom Cmd+Shift+R must dispatch SplitRight live"
+    );
+
+    // Command Palette immediately reflects updated effective shortcut badge `⌘⇧R`!
+    let updated_results = view.read_with(cx, |v, _| v.palette_action_results("⌘⇧R"));
+    assert_eq!(updated_results.len(), 1);
+    assert_eq!(updated_results[0].title, "Split Right");
+    assert_eq!(updated_results[0].badge, "⌘⇧R");
+
+    // 4. Create a deliberate conflict in Settings (`pane.split_down` -> `cmd-b`, colliding with `workspace.toggle_sidebar`).
+    cx.simulate_keystrokes("cmd-w");
+    draw_frame(cx);
+    cx.simulate_keystrokes("cmd-,");
+    draw_frame(cx);
+    click_target(cx, "settings-tab-shortcuts");
+    // Clear existing filter via backspaces or update filter directly, then type `pane.split_down`.
+    view.update(cx, |v, cx| {
+        v.settings_keymap_filter.clear();
+        cx.notify();
+    });
+    draw_frame(cx);
+    cx.simulate_input("pane.split_down");
+    draw_frame(cx);
+    click_target(cx, "settings-shortcut-bind-pane.split_down");
+    cx.simulate_keystrokes("cmd-b");
+    draw_frame(cx);
+
+    assert_eq!(view.read_with(cx, |v, _| v.keymap.conflicts().len()), 1);
+    require_bounds(cx, "settings-keymap-conflicts");
+
+    // 5. Click "Reset Defaults" -> restores all defaults, clears conflicts, updates disk!
+    click_target(cx, "settings-keymap-reset");
+    assert!(view.read_with(cx, |v, _| v.keymap.conflicts().is_empty()));
+    assert!(!view.read_with(cx, |v, _| v.keymap.has_overrides()));
+    assert!(
+        query_bounds("settings-keymap-conflicts").is_none(),
+        "conflict banner must disappear after Reset Defaults"
+    );
+    let after_reset = EffectiveKeymap::load_from_path(&keymap_path);
+    assert!(!after_reset.keymap.has_overrides());
+
+    cx.simulate_keystrokes("escape");
+    draw_frame(cx);
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.all_pane_ids().len()),
+        2,
+        "default Cmd+D must work again after Reset Defaults"
+    );
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
+fn gui_regression_f33_malformed_keymap_fallback_preserves_file_and_warns(cx: &mut TestAppContext) {
+    use crate::keymap::EffectiveKeymap;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let keymap_path = sandbox.state_dir().join("broken-keymap.json");
+    let broken_payload = "{ not valid json ::: keep untouched";
+    std::fs::write(&keymap_path, broken_payload).expect("write broken keymap");
+
+    let (view, cx) =
+        open_test_view_with_keymap(cx, sandbox_paths(&sandbox), None, Some(keymap_path.clone()));
+
+    // App boots cleanly with defaults + non-fatal warning, leaving broken file untouched.
+    assert_eq!(
+        view.read_with(cx, |v, _| v.keymap.clone()),
+        EffectiveKeymap::defaults()
+    );
+    assert!(view.read_with(cx, |v, _| v.keymap_warning.is_some()));
+    assert_eq!(
+        std::fs::read_to_string(&keymap_path).expect("read broken file"),
+        broken_payload
+    );
+
+    // Default shortcuts still work cleanly (Cmd+D splits; bare Cmd+F stays unbound).
+    cx.simulate_keystrokes("cmd-f");
+    draw_frame(cx);
+    assert!(!view.read_with(cx, |v, _| v.term_search.open));
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.all_pane_ids().len()),
+        2
+    );
+
+    // Open Settings -> warning summary visible on Workspace tab, detailed banner on Shortcuts tab.
+    cx.simulate_keystrokes("cmd-,");
+    draw_frame(cx);
+    require_bounds(cx, "settings-keymap-warning-summary");
+    click_target(cx, "settings-tab-shortcuts");
+    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(cx, w, h);
+        require_bounds(cx, "settings-keymap-warning");
+        let modal = require_bounds(cx, "settings-modal");
+        assert!(
+            modal.right().as_f32() <= w + 1.0 && modal.bottom().as_f32() <= h + 1.0,
+            "warning settings modal ({modal:?}) must fit inside {w}x{h}"
+        );
+    }
+
+    // Broken file is STILL untouched until user explicitly clicks Reset Defaults!
+    assert_eq!(
+        std::fs::read_to_string(&keymap_path).expect("still untouched"),
+        broken_payload
+    );
+
+    click_target(cx, "settings-keymap-reset");
+    assert!(view.read_with(cx, |v, _| v.keymap_warning.is_none()));
+    assert!(query_bounds("settings-keymap-warning").is_none());
+    let reloaded = EffectiveKeymap::load_from_path(&keymap_path);
+    assert!(reloaded.warning.is_none());
+    assert!(!reloaded.keymap.has_overrides());
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
 }
