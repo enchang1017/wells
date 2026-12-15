@@ -21,6 +21,7 @@ pub mod session;
 pub mod statefile;
 pub mod stuck;
 pub mod team;
+pub mod templates;
 pub mod vt;
 
 pub use adapters::{
@@ -115,6 +116,15 @@ pub use team::{
     git_status_short, load_team_recipe, load_team_recipe_from_dir, load_team_recipe_from_path,
     now_epoch_ms, query_history, slugify_team_component, team_messages_path, team_record_path,
     teams_dir, validate_team_id,
+};
+pub use templates::{
+    AgentTemplate, DEFAULT_TEMPLATE_READY_TIMEOUT_MS, ENV_WELLS_TEMPLATES_DIR, FirstMessageMode,
+    FirstMessageOutcome, FirstMessageStatus, LABEL_FIRST_MESSAGE_DETAIL, LABEL_FIRST_MESSAGE_MODE,
+    LABEL_FIRST_MESSAGE_STATUS, LABEL_TEMPLATE, TemplateFormat, TemplatePreview, TemplateScope,
+    TemplateSummary, compose_first_message, default_personal_templates_dir, discover_templates,
+    load_template, matches_ready_pattern, parse_json_template, parse_markdown_template,
+    project_templates_dir, render_template_preview, render_template_preview_with_registry,
+    validate_template_name,
 };
 pub use vt::{DEFAULT_SCROLLBACK_LINES, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, TerminalScreen};
 pub use wells_protocol::PROTOCOL_VERSION;
