@@ -2633,3 +2633,165 @@ fn f33_keymap_path_env_load_save_conflict_and_invalid_file_preservation() {
 
     sandbox.assert_no_leaks().expect("zero sandbox leaks");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f32_media_image_and_special_file_paths_deliver_to_live_pty_and_cleanup() {
+    use wells_app::{
+        MediaPasteSource, PastedImageFormat, PendingMediaPaste, StagedMediaTracker,
+        check_media_paste_target,
+    };
+
+    let mut sandbox = TestSandbox::new().expect("create sandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+
+    // Create real special-character files inside sandbox + a staged temp PNG image.
+    let drop_dir = sandbox.root_dir().join("drop space (v1)");
+    fs::create_dir_all(&drop_dir).expect("create drop dir");
+    let file_a = drop_dir.join("it's $HOME.txt");
+    let file_b = drop_dir.join("測試檔案 [1].md");
+    fs::write(&file_a, b"alpha").expect("write file_a");
+    fs::write(&file_b, b"beta").expect("write file_b");
+
+    let staging_dir = sandbox.root_dir().join("media-stage");
+    let mut tracker = StagedMediaTracker::new(staging_dir.clone());
+    let mut png_bytes = Vec::new();
+    png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_bytes.extend_from_slice(&13u32.to_be_bytes());
+    png_bytes.extend_from_slice(b"IHDR");
+    png_bytes.extend_from_slice(&4u32.to_be_bytes());
+    png_bytes.extend_from_slice(&4u32.to_be_bytes());
+    png_bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let staged_img = tracker
+        .stage_image(&png_bytes, PastedImageFormat::Png)
+        .expect("stage png in sandbox");
+    assert!(staged_img.path.exists());
+
+    // Spawn a real interactive shell that reads a line, parses shell-escaped paths with `eval`,
+    // and prints each resolved path + confirms the files exist on disk.
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect DaemonClient");
+    let spawned = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("f32-live-pty".to_owned()),
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "stty -echo; printf 'READY_F32\\n'; while IFS= read -r line; do eval \"set -- $line\"; for p in \"$@\"; do if [ -f \"$p\" ]; then printf 'OK:%s\\n' \"$p\"; else printf 'MISS:%s\\n' \"$p\"; fi; done; printf 'DONE_LINE\\n'; done".to_owned(),
+            ],
+            cwd: Some(sandbox.root_dir().to_string_lossy().into_owned()),
+            cols: Some(180),
+            rows: Some(24),
+            env: std::collections::BTreeMap::new(),
+            agent_kind: Some(AgentKind::Shell),
+            team_id: None,
+            team_name: None,
+            role: None,
+            parent_session_id: None,
+            agent_session_hash: None,
+            worktree_path: None,
+            task_summary: None,
+            labels: std::collections::BTreeMap::new(),
+        })
+        .await
+        .expect("spawn f32 live shell");
+    let session = spawned.session;
+    let session_id = session.id.as_str().to_owned();
+    drop(rpc);
+
+    let mut cfg = AppBackendConfig::new(paths.clone());
+    cfg.autostart_daemon = false;
+    let backend = AppBackend::start_with_config(cfg);
+    let pane_id = PaneId(1);
+    let mut grid = TerminalGrid::new(180, 24);
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id,
+        target: session_id.clone(),
+    }));
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "live f32 PTY prints READY_F32",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::PaneSnapshot {
+                        pane_id: pid,
+                        bytes,
+                        ..
+                    }
+                    | BackendEvent::PaneOutput {
+                        pane_id: pid,
+                        bytes,
+                        ..
+                    } if pid == pane_id => grid.feed(&bytes),
+                    _ => {}
+                }
+            }
+            let ready = grid.plain_text().contains("READY_F32");
+            async move { ready.then_some(()) }
+        },
+    )
+    .await
+    .expect("f32 live PTY ready");
+
+    // 1. Validate local target and deliver staged PNG + multi-file special paths into the live PTY.
+    let target = check_media_paste_target(pane_id, Some(&session), None).expect("local target");
+    let pending = PendingMediaPaste::from_paths(
+        target,
+        &[staged_img.path.clone(), file_a.clone(), file_b.clone()],
+        MediaPasteSource::DroppedFiles,
+    )
+    .expect("build pending paste");
+
+    let mut payload = pending.encode_for_pty(false);
+    payload.push(b'\r');
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id,
+        bytes: payload,
+    }));
+
+    let expect_img = format!("OK:{}", staged_img.path.display());
+    let expect_a = format!("OK:{}", file_a.display());
+    let expect_b = format!("OK:{}", file_b.display());
+
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "live PTY resolves all 3 shell-escaped paths on disk",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput {
+                    pane_id: pid,
+                    bytes,
+                    ..
+                } = ev
+                    && pid == pane_id
+                {
+                    grid.feed(&bytes);
+                }
+            }
+            let text = grid.plain_text();
+            let all_ok =
+                text.contains(&expect_img) && text.contains(&expect_a) && text.contains(&expect_b);
+            async move { all_ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("live PTY received exact shell-escaped paths and verified files exist");
+
+    // 2. Cleanup staged image via tracker drop and verify zero leftover staged files.
+    let staged_path = staged_img.path.clone();
+    drop(tracker);
+    assert!(
+        !staged_path.exists(),
+        "dropping StagedMediaTracker must delete staged PNG file"
+    );
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}

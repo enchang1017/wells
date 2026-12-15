@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Focusable, FontFallbacks, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent, ScrollHandle,
-    SharedString, Task, UTF16Selection, Window, WindowControlArea, canvas, div, font, point,
-    prelude::*, px, rgb, rgba, size,
+    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontFallbacks, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent,
+    ScrollHandle, SharedString, Task, UTF16Selection, Window, WindowControlArea, canvas, div, font,
+    point, prelude::*, px, rgb, rgba, size,
 };
 use wells_core::activity::{NativeActivity, read_activity};
 use wells_core::{RuntimePaths, now_epoch_ms};
@@ -27,6 +27,11 @@ use crate::keymap::{
 use crate::layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, NavDirection, PaneId, SplitAxis, SplitNode,
     WorkspaceLayout,
+};
+use crate::media::{
+    ClipboardPayload, DEFAULT_STAGED_MEDIA_TTL, MAX_PASTED_IMAGE_BYTES, MediaPasteError,
+    MediaPasteNotice, MediaPasteSource, PastedImageFormat, PendingMediaPaste, StagedMediaTracker,
+    check_media_paste_target, extract_clipboard_payload,
 };
 use crate::state::{
     AgentVisual, AppState, HistoryTab, InspectorViewModel, NeedsYouItem, format_wait_duration,
@@ -197,6 +202,9 @@ struct ActiveSplitDrag {
 }
 
 /// Root GPUI desktop view connecting the team workspace and terminal panes to the backend.
+#[cfg(test)]
+type RecordedRawInputs = Rc<RefCell<Vec<(PaneId, Vec<u8>)>>>;
+
 pub struct WellsAppView {
     state: AppState,
     backend: AppBackend,
@@ -219,8 +227,14 @@ pub struct WellsAppView {
     terminal_char_width: f32,
     term_search: TerminalSearchState,
     ime: ImeCompositionState,
+    media_staging: StagedMediaTracker,
+    media_max_image_bytes: usize,
+    pending_media_paste: Option<PendingMediaPaste>,
+    media_paste_notice: Option<MediaPasteNotice>,
     #[cfg(test)]
     opened_links: Rc<RefCell<Vec<String>>>,
+    #[cfg(test)]
+    sent_raw_inputs: RecordedRawInputs,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
     surface: Surface,
@@ -253,7 +267,7 @@ impl WellsAppView {
     ) -> Self {
         let backend = AppBackend::start(paths.clone());
         let keymap_path = resolve_keymap_path();
-        Self::new_with_backend(paths, layout_path, keymap_path, backend, window, cx)
+        Self::new_with_backend(paths, layout_path, keymap_path, None, backend, window, cx)
     }
 
     #[cfg(test)]
@@ -278,13 +292,24 @@ impl WellsAppView {
         let mut config = AppBackendConfig::new(paths.clone());
         config.autostart_daemon = false;
         let backend = AppBackend::start_with_config(config);
-        Self::new_with_backend(paths, layout_path, keymap_path, backend, window, cx)
+        let media_dir = paths.state_dir.join("media-paste");
+        Self::new_with_backend(
+            paths,
+            layout_path,
+            keymap_path,
+            Some(media_dir),
+            backend,
+            window,
+            cx,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_backend(
         paths: RuntimePaths,
         layout_path: Option<PathBuf>,
         keymap_path: Option<PathBuf>,
+        media_staging_dir: Option<PathBuf>,
         backend: AppBackend,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -398,6 +423,15 @@ impl WellsAppView {
             }
         });
 
+        let media_staging = match media_staging_dir {
+            Some(dir) => StagedMediaTracker::new(dir),
+            None => {
+                let tracker = StagedMediaTracker::default_system();
+                tracker.cleanup_stale(DEFAULT_STAGED_MEDIA_TTL);
+                tracker
+            }
+        };
+
         let mut panes = HashMap::new();
         for pane_id in state.layout.all_pane_ids() {
             panes.insert(pane_id, PaneRuntime::default());
@@ -425,8 +459,14 @@ impl WellsAppView {
             terminal_char_width,
             term_search: TerminalSearchState::default(),
             ime: ImeCompositionState::default(),
+            media_staging,
+            media_max_image_bytes: MAX_PASTED_IMAGE_BYTES,
+            pending_media_paste: None,
+            media_paste_notice: None,
             #[cfg(test)]
             opened_links: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(test)]
+            sent_raw_inputs: Rc::new(RefCell::new(Vec::new())),
             last_inspected_id: None,
             focus_handle,
             surface: Surface::Terminal,
@@ -694,6 +734,20 @@ impl WellsAppView {
             if self.selecting_pane == Some(pane_id) {
                 self.selecting_pane = None;
             }
+            if self
+                .pending_media_paste
+                .as_ref()
+                .is_some_and(|pending| pending.target.pane_id == pane_id)
+            {
+                self.discard_pending_media_paste();
+            }
+            if self
+                .media_paste_notice
+                .as_ref()
+                .is_some_and(|notice| notice.pane_id == Some(pane_id))
+            {
+                self.media_paste_notice = None;
+            }
             self.backend.send(BackendCommand::DetachPane { pane_id });
         }
     }
@@ -890,6 +944,7 @@ impl WellsAppView {
 
     fn terminal_edit_target_available(&self) -> bool {
         self.surface.is_terminal()
+            && self.pending_media_paste.is_none()
             && !self.state.history.open
             && !self.space_modal.open
             && !self.tab_rename_modal.open
@@ -1888,6 +1943,10 @@ impl WellsAppView {
         event: &ScrollEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_media_paste.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         let expected = self.state.layout.session_for_pane(pane_id);
         let can_send = expected.is_some()
             && self.state.live_panes.get(&pane_id).map(String::as_str) == expected;
@@ -2329,8 +2388,211 @@ impl WellsAppView {
         }
     }
 
+    fn send_raw_input(&mut self, pane_id: PaneId, bytes: Vec<u8>) {
+        #[cfg(test)]
+        self.sent_raw_inputs
+            .borrow_mut()
+            .push((pane_id, bytes.clone()));
+        self.backend
+            .send(BackendCommand::SendRawInput { pane_id, bytes });
+    }
+
+    fn space_machine_for_pane(&self, pane_id: PaneId) -> Option<&str> {
+        self.state
+            .layout
+            .space_for_pane(pane_id)
+            .and_then(|idx| self.state.layout.spaces.get(idx))
+            .and_then(|space| space.machine.as_deref())
+    }
+
+    fn discard_pending_media_paste(&mut self) {
+        if let Some(pending) = self.pending_media_paste.take() {
+            let staged_paths = pending.staged_temp_paths();
+            if !staged_paths.is_empty() {
+                self.media_staging.remove_staged(&staged_paths);
+            }
+        }
+    }
+
+    fn stage_files_for_pane(
+        &mut self,
+        pane_id: PaneId,
+        paths: &[PathBuf],
+        source: MediaPasteSource,
+    ) {
+        self.discard_pending_media_paste();
+        self.media_paste_notice = None;
+        self.state.clear_text_focus();
+        self.state.layout.focus_pane(pane_id);
+
+        let session = self
+            .state
+            .layout
+            .session_for_pane(pane_id)
+            .and_then(|id| self.state.session_by_id(id));
+        let space_machine = self.space_machine_for_pane(pane_id);
+
+        let target = match check_media_paste_target(pane_id, session, space_machine) {
+            Ok(target) => target,
+            Err(err) => {
+                self.media_paste_notice = Some(MediaPasteNotice::from_error(Some(pane_id), err));
+                return;
+            }
+        };
+
+        match PendingMediaPaste::from_paths(target, paths, source) {
+            Ok(pending) => {
+                self.pending_media_paste = Some(pending);
+            }
+            Err(err) => {
+                self.media_paste_notice = Some(MediaPasteNotice::from_error(Some(pane_id), err));
+            }
+        }
+    }
+
+    fn stage_clipboard_image_for_pane(
+        &mut self,
+        pane_id: PaneId,
+        bytes: &[u8],
+        format: PastedImageFormat,
+    ) {
+        self.discard_pending_media_paste();
+        self.media_paste_notice = None;
+        self.state.clear_text_focus();
+        self.state.layout.focus_pane(pane_id);
+
+        let session = self
+            .state
+            .layout
+            .session_for_pane(pane_id)
+            .and_then(|id| self.state.session_by_id(id));
+        let space_machine = self.space_machine_for_pane(pane_id);
+
+        let target = match check_media_paste_target(pane_id, session, space_machine) {
+            Ok(target) => target,
+            Err(err) => {
+                self.media_paste_notice = Some(MediaPasteNotice::from_error(Some(pane_id), err));
+                return;
+            }
+        };
+
+        let staged = match self.media_staging.stage_image_with_limit(
+            bytes,
+            format,
+            self.media_max_image_bytes,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                self.media_paste_notice = Some(MediaPasteNotice::from_error(Some(pane_id), err));
+                return;
+            }
+        };
+
+        match PendingMediaPaste::from_staged_image(target, &staged) {
+            Ok(pending) => {
+                self.pending_media_paste = Some(pending);
+            }
+            Err(err) => {
+                self.media_staging
+                    .remove_staged(std::slice::from_ref(&staged.path));
+                self.media_paste_notice = Some(MediaPasteNotice::from_error(Some(pane_id), err));
+            }
+        }
+    }
+
+    fn confirm_media_paste(&mut self) {
+        let Some(pending) = self.pending_media_paste.take() else {
+            return;
+        };
+        let pane_id = pending.target.pane_id;
+        let bound_matches =
+            self.state.layout.session_for_pane(pane_id) == Some(pending.target.session_id.as_str());
+        let still_running = self
+            .state
+            .session_by_id(&pending.target.session_id)
+            .is_some_and(|session| !session.process.is_exited());
+        if !bound_matches || !still_running {
+            let staged_paths = pending.staged_temp_paths();
+            if !staged_paths.is_empty() {
+                self.media_staging.remove_staged(&staged_paths);
+            }
+            self.media_paste_notice = Some(MediaPasteNotice::from_error(
+                Some(pane_id),
+                MediaPasteError::NoTargetSession,
+            ));
+            return;
+        }
+
+        if let Some(rt) = self.panes.get_mut(&pane_id) {
+            rt.selection = None;
+        }
+        self.snap_pane_to_bottom(pane_id);
+        let bracketed = self
+            .panes
+            .get(&pane_id)
+            .is_some_and(|rt| rt.grid.bracketed_paste());
+        let bytes = pending.encode_for_pty(bracketed);
+        self.send_raw_input(pane_id, bytes);
+        self.state.status_banner = Some(pending.confirmed_status_message());
+    }
+
+    fn cancel_media_paste(&mut self) {
+        if self.pending_media_paste.is_some() {
+            self.discard_pending_media_paste();
+            self.state.status_banner = Some("Cancelled media paste".to_owned());
+        }
+    }
+
+    fn dismiss_media_paste_notice(&mut self) {
+        self.media_paste_notice = None;
+    }
+
+    fn handle_media_paste_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let cmd = ks.modifiers.platform;
+        let ctrl = ks.modifiers.control;
+        let alt = ks.modifiers.alt;
+
+        if self.pending_media_paste.is_some() {
+            if !cmd && !ctrl && !alt {
+                match key.to_ascii_lowercase().as_str() {
+                    "enter" | "return" => {
+                        self.confirm_media_paste();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return true;
+                    }
+                    "escape" => {
+                        self.cancel_media_paste();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            cx.stop_propagation();
+            return true;
+        }
+
+        if self.media_paste_notice.is_some()
+            && !cmd
+            && !ctrl
+            && !alt
+            && key.eq_ignore_ascii_case("escape")
+        {
+            self.dismiss_media_paste_notice();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+
+        false
+    }
+
     fn commit_ime_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.pending_media_paste.is_some() {
             return;
         }
         let single_line = text.replace(['\r', '\n'], " ");
@@ -2717,6 +2979,9 @@ impl WellsAppView {
             cx.stop_propagation();
             return;
         }
+        if self.handle_media_paste_key(event, cx) {
+            return;
+        }
         if self.handle_terminal_search_key(event, window, cx) {
             return;
         }
@@ -2771,33 +3036,62 @@ impl WellsAppView {
                     return;
                 }
                 "v" if !shift => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        let single_line = text.replace(['\r', '\n'], " ");
-                        if self.state.history.open {
-                            if self.state.history.search_focused {
-                                self.state.history.push_str(&single_line);
+                    if self.state.history.open
+                        || self.state.banner_reply_focused
+                        || self.state.quick_reply_focused
+                    {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            let single_line = text.replace(['\r', '\n'], " ");
+                            if self.state.history.open {
+                                if self.state.history.search_focused {
+                                    self.state.history.push_str(&single_line);
+                                }
+                            } else if self.state.banner_reply_focused {
+                                self.state.banner_reply_draft.push_str(&single_line);
+                            } else if self.state.quick_reply_focused {
+                                self.state.quick_reply.push_str(&single_line);
                             }
-                        } else if self.state.banner_reply_focused {
-                            self.state.banner_reply_draft.push_str(&single_line);
-                        } else if self.state.quick_reply_focused {
-                            self.state.quick_reply.push_str(&single_line);
-                        } else if let Some(pane_id) =
-                            terminal_input_target(&self.state, &self.surface)
-                        {
-                            if let Some(rt) = self.panes.get_mut(&pane_id) {
-                                rt.selection = None;
-                            }
-                            self.snap_pane_to_bottom(pane_id);
-                            let bracketed = self
-                                .panes
-                                .get(&pane_id)
-                                .is_some_and(|rt| rt.grid.bracketed_paste());
-                            self.backend.send(BackendCommand::SendRawInput {
-                                pane_id,
-                                bytes: encode_paste_for_mode(&text, bracketed),
-                            });
+                            cx.notify();
                         }
-                        cx.notify();
+                    } else if self.surface.is_terminal()
+                        && let Some(item) = cx.read_from_clipboard()
+                    {
+                        match extract_clipboard_payload(&item) {
+                            ClipboardPayload::Files(paths) => {
+                                let pane_id = self.state.layout.focused_pane_id();
+                                self.stage_files_for_pane(
+                                    pane_id,
+                                    &paths,
+                                    MediaPasteSource::ClipboardFiles,
+                                );
+                                cx.notify();
+                            }
+                            ClipboardPayload::Image { format, bytes } => {
+                                let pane_id = self.state.layout.focused_pane_id();
+                                self.stage_clipboard_image_for_pane(pane_id, &bytes, format);
+                                cx.notify();
+                            }
+                            ClipboardPayload::Text(text) => {
+                                if let Some(pane_id) =
+                                    terminal_input_target(&self.state, &self.surface)
+                                {
+                                    if let Some(rt) = self.panes.get_mut(&pane_id) {
+                                        rt.selection = None;
+                                    }
+                                    self.snap_pane_to_bottom(pane_id);
+                                    let bracketed = self
+                                        .panes
+                                        .get(&pane_id)
+                                        .is_some_and(|rt| rt.grid.bracketed_paste());
+                                    self.send_raw_input(
+                                        pane_id,
+                                        encode_paste_for_mode(&text, bracketed),
+                                    );
+                                    cx.notify();
+                                }
+                            }
+                            ClipboardPayload::Empty => {}
+                        }
                     }
                     return;
                 }
@@ -3719,6 +4013,304 @@ impl WellsAppView {
         )
     }
 
+    fn render_media_paste_preview(
+        &self,
+        pending: &PendingMediaPaste,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let badge = pending.source_badge();
+        let summary = pending.summary_title();
+        let target_label = format!("→ {}", pending.target.display_label);
+        let items_summary = pending.item_list_summary();
+        let payload_preview = {
+            let max_chars = 140;
+            if pending.escaped_payload.chars().count() > max_chars {
+                let truncated: String = pending.escaped_payload.chars().take(max_chars).collect();
+                format!("{truncated}…")
+            } else {
+                pending.escaped_payload.clone()
+            }
+        };
+
+        with_hit_target(
+            div()
+                .id("media-paste-preview")
+                .debug_selector(|| "media-paste-preview".to_owned())
+                .absolute()
+                .bottom(px(8.0))
+                .left(px(10.0))
+                .right(px(10.0))
+                .max_w(px(560.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(COLOR_BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(COLOR_ACCENT_SKY))
+                .shadow_md()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_sm()
+                                        .bg(rgba(0x66D6FF26))
+                                        .border_1()
+                                        .border_color(rgb(COLOR_ACCENT_SKY))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(180.0))
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(target_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(items_summary),
+                )
+                .child(
+                    self.apply_mono_font(div())
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded_sm()
+                        .bg(rgb(COLOR_BG_INPUT))
+                        .border_1()
+                        .border_color(rgb(COLOR_BORDER))
+                        .text_xs()
+                        .text_color(rgb(COLOR_ACCENT_SKY))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(payload_preview),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child("Enter to paste · Esc to cancel"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(with_hit_target(
+                                    div()
+                                        .id("media-paste-cancel")
+                                        .debug_selector(|| "media-paste-cancel".to_owned())
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(rgb(COLOR_BORDER))
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            cx.stop_propagation();
+                                            view.focus_handle.focus(window, cx);
+                                            view.cancel_media_paste();
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                    "media-paste-cancel",
+                                ))
+                                .child(with_hit_target(
+                                    div()
+                                        .id("media-paste-confirm")
+                                        .debug_selector(|| "media-paste-confirm".to_owned())
+                                        .px_3()
+                                        .py(px(3.0))
+                                        .rounded_sm()
+                                        .bg(rgba(0x66D6FF26))
+                                        .border_1()
+                                        .border_color(rgb(COLOR_ACCENT_SKY))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0x66D6FF3D)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            cx.stop_propagation();
+                                            view.focus_handle.focus(window, cx);
+                                            view.confirm_media_paste();
+                                            cx.notify();
+                                        }))
+                                        .child("Paste"),
+                                    "media-paste-confirm",
+                                )),
+                        ),
+                ),
+            "media-paste-preview",
+        )
+    }
+
+    fn render_media_paste_error(
+        &self,
+        notice: &MediaPasteNotice,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let title = notice.title.clone();
+        let detail = notice.detail.clone();
+
+        with_hit_target(
+            div()
+                .id("media-paste-error")
+                .debug_selector(|| "media-paste-error".to_owned())
+                .absolute()
+                .bottom(px(8.0))
+                .left(px(10.0))
+                .right(px(10.0))
+                .max_w(px(560.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(COLOR_BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(COLOR_ACCENT_RED))
+                .shadow_md()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(COLOR_ACCENT_RED))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(detail),
+                        ),
+                )
+                .child(with_hit_target(
+                    div()
+                        .id("media-paste-error-dismiss")
+                        .debug_selector(|| "media-paste-error-dismiss".to_owned())
+                        .flex_none()
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(COLOR_BORDER))
+                        .text_xs()
+                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(COLOR_BG_CARD_HOVER))
+                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.focus_handle.focus(window, cx);
+                            view.dismiss_media_paste_notice();
+                            cx.notify();
+                        }))
+                        .child("Dismiss"),
+                    "media-paste-error-dismiss",
+                )),
+            "media-paste-error",
+        )
+    }
+
     fn render_terminal_pane(
         &self,
         pane_id: PaneId,
@@ -3741,6 +4333,18 @@ impl WellsAppView {
         let show_search_bar = self.term_search.open
             && self.surface.is_terminal()
             && self.state.layout.focused_pane_id() == pane_id;
+        let media_preview = self
+            .pending_media_paste
+            .as_ref()
+            .filter(|pending| self.surface.is_terminal() && pending.target.pane_id == pane_id);
+        let media_error = if media_preview.is_none() && self.surface.is_terminal() {
+            self.media_paste_notice.as_ref().filter(|notice| {
+                notice.pane_id == Some(pane_id)
+                    || (notice.pane_id.is_none() && self.state.layout.focused_pane_id() == pane_id)
+            })
+        } else {
+            None
+        };
         let bound_id = self.state.layout.session_for_pane(pane_id);
         let session = bound_id.and_then(|id| self.state.session_by_id(id));
         let is_attached = bound_id.is_some()
@@ -4276,6 +4880,12 @@ impl WellsAppView {
                 .when(show_search_bar, |wrap| {
                     wrap.child(self.render_terminal_search_bar(cx))
                 })
+                .when_some(media_preview, |wrap, pending| {
+                    wrap.child(self.render_media_paste_preview(pending, cx))
+                })
+                .when_some(media_error, |wrap, notice| {
+                    wrap.child(self.render_media_paste_error(notice, cx))
+                })
         } else {
             div()
                 .relative()
@@ -4317,6 +4927,12 @@ impl WellsAppView {
                 .when(show_search_bar, |wrap| {
                     wrap.child(self.render_terminal_search_bar(cx))
                 })
+                .when_some(media_preview, |wrap, pending| {
+                    wrap.child(self.render_media_paste_preview(pending, cx))
+                })
+                .when_some(media_error, |wrap, notice| {
+                    wrap.child(self.render_media_paste_error(notice, cx))
+                })
         };
 
         let view = cx.entity();
@@ -4355,6 +4971,23 @@ impl WellsAppView {
             })
             .rounded_md()
             .overflow_hidden()
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .border_color(rgb(COLOR_ACCENT_SKY))
+                    .bg(rgba(0x66D6FF14))
+            })
+            .on_drop::<ExternalPaths>(cx.listener(
+                move |view, paths: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    view.focus_handle.focus(window, cx);
+                    view.stage_files_for_pane(
+                        pane_id,
+                        paths.paths(),
+                        MediaPasteSource::DroppedFiles,
+                    );
+                    cx.notify();
+                },
+            ))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus_handle.focus(window, cx);
                 view.state.clear_text_focus();
@@ -5853,6 +6486,9 @@ impl Focusable for WellsAppView {
 
 impl EntityInputHandler for WellsAppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        if self.pending_media_paste.is_some() {
+            return false;
+        }
         self.term_search.open
             || self.palette.open
             || self.space_modal.open
