@@ -1609,6 +1609,13 @@ pub enum LinkKind {
         /// Optional 1-based column number.
         col: Option<u32>,
     },
+    /// Wells session short address (`t1`, `t42`, `local:t3`, `<machine>:t4`).
+    SessionAddress {
+        /// Optional machine qualifier (`None` for bare `t1`, `Some("local")`, `Some("prod")`).
+        machine: Option<String>,
+        /// Canonical short session address (`t1`, `t2`, ...).
+        address: String,
+    },
 }
 
 /// A clickable URL or `file:line` link detected on a terminal row.
@@ -1740,6 +1747,19 @@ fn parse_link_token(raw_token: &str, token_start_col: usize) -> Option<DetectedL
         });
     }
 
+    // Match wells session short addresses (`t1`, `t42`, `local:t7`, `prod:t2`).
+    if let Some((machine, address)) = crate::peek::parse_session_address_token(candidate) {
+        return Some(DetectedLink {
+            text: candidate.to_owned(),
+            start_col,
+            end_col,
+            kind: LinkKind::SessionAddress {
+                machine: machine.map(str::to_owned),
+                address: address.to_owned(),
+            },
+        });
+    }
+
     None
 }
 
@@ -1797,10 +1817,10 @@ pub fn link_at_column(line: &RenderedLine, col: usize) -> Option<DetectedLink> {
         .find(|link| col >= link.start_col && col < link.end_col)
 }
 
-/// Resolves a [`DetectedLink`] into a launchable URL or filesystem path for macOS `open`.
+/// Resolves a [`DetectedLink`] into a launchable URL, filesystem path, or session address.
 pub fn resolve_link_target(link: &DetectedLink, session_cwd: Option<&str>) -> String {
     match &link.kind {
-        LinkKind::Url => link.text.clone(),
+        LinkKind::Url | LinkKind::SessionAddress { .. } => link.text.clone(),
         LinkKind::FilePath { path, .. } => {
             if path.starts_with('/') || path.starts_with('~') {
                 path.clone()
@@ -3059,6 +3079,70 @@ mod tests {
 
         // Non-links (timestamps, bare scheme, plain words) are ignored.
         assert!(detect_links_in_line("12:34:56 https:// foo:bar plain_word").is_empty());
+    }
+
+    #[test]
+    fn f29_detect_links_in_line_matches_session_addresses_and_rejects_false_positives() {
+        let line = "Spawned worker t1, (t42), [local:t7], and `prod:t2`! Done.";
+        let links = detect_links_in_line(line);
+        assert_eq!(links.len(), 4, "links={links:?}");
+
+        assert_eq!(links[0].text, "t1");
+        assert_eq!(
+            links[0].kind,
+            LinkKind::SessionAddress {
+                machine: None,
+                address: "t1".to_owned(),
+            }
+        );
+
+        assert_eq!(links[1].text, "t42");
+        assert_eq!(
+            links[1].kind,
+            LinkKind::SessionAddress {
+                machine: None,
+                address: "t42".to_owned(),
+            }
+        );
+
+        assert_eq!(links[2].text, "local:t7");
+        assert_eq!(
+            links[2].kind,
+            LinkKind::SessionAddress {
+                machine: Some("local".to_owned()),
+                address: "t7".to_owned(),
+            }
+        );
+
+        assert_eq!(links[3].text, "prod:t2");
+        assert_eq!(
+            links[3].kind,
+            LinkKind::SessionAddress {
+                machine: Some("prod".to_owned()),
+                address: "t2".to_owned(),
+            }
+        );
+
+        // False positives must NOT produce SessionAddress links.
+        let noise = "test1 utf8 t0 t01 0xt1 a_t1 foo/t1 t1a http://host/t1";
+        let noise_links = detect_links_in_line(noise);
+        assert_eq!(
+            noise_links.len(),
+            1,
+            "only URL should match: {noise_links:?}"
+        );
+        assert_eq!(noise_links[0].kind, LinkKind::Url);
+        assert_eq!(noise_links[0].text, "http://host/t1");
+
+        // Column hit-testing with wide CJK characters.
+        let cjk = plain_rendered_line("背景工作 t3 已就緒");
+        // '背'(0..2) '景'(2..4) '工'(4..6) '作'(6..8) ' '(8..9) 't3'(9..11)
+        let hit = link_at_column(&cjk, 9).expect("session address at col 9");
+        assert_eq!(hit.text, "t3");
+        assert_eq!(hit.start_col, 9);
+        assert_eq!(hit.end_col, 11);
+        assert!(link_at_column(&cjk, 8).is_none());
+        assert!(link_at_column(&cjk, 11).is_none());
     }
 
     #[test]

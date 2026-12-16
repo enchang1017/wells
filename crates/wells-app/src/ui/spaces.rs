@@ -134,6 +134,7 @@ impl WellsAppView {
     }
 
     pub(super) fn select_workspace_space(&mut self, index: usize) {
+        self.peek.dismiss_if_unpinned();
         if self.state.layout.select_space(index) {
             self.show_terminal();
             self.dragging_split = None;

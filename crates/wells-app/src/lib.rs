@@ -8,6 +8,7 @@ pub mod keymap;
 pub mod launch;
 pub mod layout;
 pub mod media;
+pub mod peek;
 pub mod preferences;
 pub mod state;
 pub mod terminal;
@@ -36,6 +37,11 @@ pub use media::{
     default_staged_media_dir, detect_image_dimensions, detect_remote_machine, encode_paths_for_pty,
     extract_clipboard_payload, format_byte_size, format_paths_for_terminal, shell_escape_path,
     shell_escape_str, stage_clipboard_image, stage_clipboard_image_in,
+};
+pub use peek::{
+    AddressJumpOutcome, BackgroundJobEntry, MAX_PEEK_LINES, PEEK_READ_LINES, PeekState,
+    collect_background_jobs, is_valid_short_address, parse_session_address_token,
+    resolve_address_target,
 };
 pub use preferences::{
     AppPreferences, AttentionDispatchDecision, CELL_WIDTH_STEP, DEFAULT_CELL_WIDTH_SCALE,

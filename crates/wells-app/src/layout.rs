@@ -327,6 +327,10 @@ pub struct WorkspaceLayout {
     /// Stashed workspace tabs parked out of the active strip while keeping daemon sessions alive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked_tabs: Vec<ParkedTab>,
+    /// Session IDs explicitly parked (shelved) out of active panes while keeping their daemon
+    /// processes alive and peekable.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub parked_session_ids: HashSet<String>,
     /// Optional custom terminal monospace font size in logical pixels (`[10.0, 24.0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_font_size: Option<f32>,
@@ -372,6 +376,7 @@ impl Default for WorkspaceLayout {
             sidebar_visible: true,
             compact_mode: false,
             parked_tabs: Vec::new(),
+            parked_session_ids: HashSet::new(),
             terminal_font_size: None,
             extra: BTreeMap::new(),
         }
@@ -416,6 +421,8 @@ struct RawWorkspaceLayout {
     #[serde(default)]
     parked_tabs: Vec<ParkedTab>,
     #[serde(default)]
+    parked_session_ids: HashSet<String>,
+    #[serde(default)]
     terminal_font_size: Option<f32>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -444,6 +451,7 @@ impl Default for RawWorkspaceLayout {
             sidebar_visible: true,
             compact_mode: false,
             parked_tabs: Vec::new(),
+            parked_session_ids: HashSet::new(),
             terminal_font_size: None,
             extra: BTreeMap::new(),
         }
@@ -507,6 +515,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             sidebar_visible: raw.sidebar_visible,
             compact_mode: raw.compact_mode,
             parked_tabs: raw.parked_tabs,
+            parked_session_ids: raw.parked_session_ids,
             terminal_font_size: raw.terminal_font_size,
             extra: raw.extra,
         };
@@ -1543,6 +1552,11 @@ impl WorkspaceLayout {
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty())
             .collect();
+        self.parked_session_ids = std::mem::take(&mut self.parked_session_ids)
+            .into_iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
 
         for key in [
             "spaces",
@@ -1565,6 +1579,7 @@ impl WorkspaceLayout {
             "sidebar_visible",
             "compact_mode",
             "parked_tabs",
+            "parked_session_ids",
         ] {
             self.extra.remove(key);
         }
@@ -1856,15 +1871,98 @@ impl WorkspaceLayout {
     }
 
     /// Assigns `session_id` to a specific `pane_id` in whichever Space & tab owns it.
+    ///
+    /// Mounting a session into a pane automatically removes it from [`Self::parked_session_ids`].
     pub fn assign_session_to_pane(&mut self, pane_id: PaneId, session_id: Option<String>) -> bool {
+        let bound_id = session_id.clone();
         for space in &mut self.spaces {
             for tab in &mut space.tabs {
                 if tab.root.set_session_for_pane(pane_id, session_id.clone()) {
+                    if let Some(ref sid) = bound_id {
+                        self.parked_session_ids.remove(sid.as_str());
+                    }
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Collects all session IDs currently mounted in any pane across all Spaces and tabs.
+    pub fn mounted_session_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for space in &self.spaces {
+            for sid in space.session_ids() {
+                ids.insert(sid);
+            }
+        }
+        ids
+    }
+
+    /// Returns `true` when `session_id` is explicitly shelved in [`Self::parked_session_ids`].
+    pub fn is_session_parked(&self, session_id: &str) -> bool {
+        self.parked_session_ids.contains(session_id)
+    }
+
+    /// Parks (shelves) `session_id` out of any active panes WITHOUT terminating its OS process.
+    ///
+    /// Returns every [`PaneId`] that was detached from `session_id` (caller must detach from
+    /// `AppBackend` without sending `Kill`):
+    /// - If a bound pane is part of a multi-pane split tab, that split leaf is removed and its
+    ///   sibling is promoted.
+    /// - Else if its tab is unpinned and its Space has `> 1` tabs, that tab is closed.
+    /// - Else (sole pane of sole tab, or pinned tab), the pane's `session_id` is cleared in place
+    ///   so the Space keeps its `>= 1` tab invariant without closing the window.
+    pub fn park_session(&mut self, session_id: &str) -> Vec<PaneId> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        self.parked_session_ids.insert(trimmed.to_owned());
+        self.dismissed_sidebar_sessions.remove(trimmed);
+
+        let mut detached = Vec::new();
+        while let Some(pane_id) = self.find_pane_by_session(trimmed) {
+            match self.close_pane_inner(pane_id, false) {
+                ClosePaneOutcome::ClosedPane { detached: d, .. }
+                | ClosePaneOutcome::ClosedTab { detached: d, .. } => {
+                    detached.extend(d);
+                }
+                ClosePaneOutcome::CloseWindow | ClosePaneOutcome::PinnedTabProtected => {
+                    // Preserve the window / pinned tab while detaching the session from the pane.
+                    self.assign_session_to_pane(pane_id, None);
+                    detached.push(pane_id);
+                    break;
+                }
+            }
+        }
+        detached
+    }
+
+    /// Removes `session_id` from [`Self::parked_session_ids`], returning `true` if it was parked.
+    pub fn unpark_session(&mut self, session_id: &str) -> bool {
+        self.parked_session_ids.remove(session_id)
+    }
+
+    /// Promotes a background/parked `session_id` into a newly opened tab in the active Space,
+    /// focuses it, and returns `(tab_id, pane_id)`.
+    pub fn promote_session_to_tab(&mut self, session_id: &str) -> (u64, PaneId) {
+        self.parked_session_ids.remove(session_id);
+        self.dismissed_sidebar_sessions.remove(session_id);
+        let (tab_id, pane_id) = self.new_tab(None);
+        self.assign_session_to_pane(pane_id, Some(session_id.to_owned()));
+        (tab_id, pane_id)
+    }
+
+    /// Promotes a background/parked `session_id` into a new split pane beside/below the currently
+    /// focused pane along `axis` WITHOUT destroying the focused pane, focuses the new pane, and
+    /// returns its [`PaneId`].
+    pub fn promote_session_to_split(&mut self, session_id: &str, axis: SplitAxis) -> PaneId {
+        self.parked_session_ids.remove(session_id);
+        self.dismissed_sidebar_sessions.remove(session_id);
+        let new_pane = self.split_focused(axis);
+        self.assign_session_to_pane(new_pane, Some(session_id.to_owned()));
+        new_pane
     }
 
     /// Focuses `pane_id`, automatically switching `active_space` and `active_tab` if `pane_id`
@@ -2369,6 +2467,7 @@ impl WorkspaceLayout {
         for parked in &mut self.parked_tabs {
             parked.tab.root.retain_sessions(&keep, &mut parked_cleared);
         }
+        self.parked_session_ids.retain(|id| keep(id));
         cleared
     }
 
@@ -3643,5 +3742,70 @@ mod tests {
         assert_eq!(clamped.layout.terminal_font_size, Some(24.0));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f29_park_unpark_promote_and_layout_persistence_roundtrip() {
+        let mut layout = WorkspaceLayout::default();
+        let pane1 = layout.focused_pane_id();
+        layout.assign_session_to_pane(pane1, Some("s-main".to_owned()));
+        let pane2 = layout.split_focused(SplitAxis::Horizontal);
+        layout.assign_session_to_pane(pane2, Some("s-worker".to_owned()));
+        assert_eq!(layout.mounted_session_ids().len(), 2);
+
+        // 1. Park a session from a split pane: collapses split cleanly, detaches pane2, marks parked.
+        let detached = layout.park_session("s-worker");
+        assert_eq!(detached, vec![pane2]);
+        assert!(layout.is_session_parked("s-worker"));
+        assert!(layout.find_pane_by_session("s-worker").is_none());
+        assert_eq!(layout.active_tab().pane_count(), 1);
+        assert_eq!(layout.session_for_pane(pane1), Some("s-main"));
+
+        // 2. Park the sole session of the sole tab: clears binding in place without losing the tab.
+        let detached_main = layout.park_session("s-main");
+        assert_eq!(detached_main, vec![pane1]);
+        assert!(layout.is_session_parked("s-main"));
+        assert_eq!(layout.tabs().len(), 1);
+        assert_eq!(layout.session_for_pane(pane1), None);
+
+        // 3. Persistence round-trip + backwards-compatibility without `parked_session_ids`.
+        let serialized = serde_json::to_string(&layout).expect("serialize layout");
+        assert!(serialized.contains("parked_session_ids"));
+        let deserialized: WorkspaceLayout =
+            serde_json::from_str(&serialized).expect("deserialize layout with parked_session_ids");
+        assert!(deserialized.is_session_parked("s-worker"));
+        assert!(deserialized.is_session_parked("s-main"));
+
+        let legacy_json = serde_json::json!({
+            "sidebar_width": 280.0,
+            "filter": "all",
+            "sidebar_visible": true
+        });
+        let legacy: WorkspaceLayout =
+            serde_json::from_value(legacy_json).expect("legacy layout without parked_session_ids");
+        assert!(legacy.parked_session_ids.is_empty());
+
+        // 4. Promote to Tab unparks and opens a focused new tab.
+        layout.assign_session_to_pane(pane1, Some("s-main".to_owned()));
+        assert!(!layout.is_session_parked("s-main"));
+        let (_, promoted_tab_pane) = layout.promote_session_to_tab("s-worker");
+        assert!(!layout.is_session_parked("s-worker"));
+        assert_eq!(layout.tabs().len(), 2);
+        assert_eq!(layout.focused_pane_id(), promoted_tab_pane);
+        assert_eq!(layout.active_session_id(), Some("s-worker"));
+
+        // 5. Promote to Split splits focused pane without destroying existing pane.
+        let split_pane = layout.promote_session_to_split("s-bg-3", SplitAxis::Horizontal);
+        assert_eq!(layout.active_tab().pane_count(), 2);
+        assert_eq!(layout.session_for_pane(promoted_tab_pane), Some("s-worker"));
+        assert_eq!(layout.session_for_pane(split_pane), Some("s-bg-3"));
+        assert_eq!(layout.focused_pane_id(), split_pane);
+
+        // 6. Parking blank string is a no-op; retain_sessions prunes vanished parked sessions.
+        assert!(layout.park_session("   ").is_empty());
+        layout.park_session("s-gone");
+        assert!(layout.is_session_parked("s-gone"));
+        layout.retain_sessions(|id| id != "s-gone");
+        assert!(!layout.is_session_parked("s-gone"));
     }
 }

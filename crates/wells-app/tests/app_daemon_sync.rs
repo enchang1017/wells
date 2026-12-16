@@ -2988,3 +2988,204 @@ async fn f34_preferences_persistence_corrupt_recovery_and_live_pty_typography_re
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero sandbox leaks");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f29_background_job_peek_read_park_and_close_keeps_os_process_running() {
+    use wells_app::{
+        AddressJumpOutcome, PEEK_READ_LINES, PeekState, collect_background_jobs,
+        resolve_address_target,
+    };
+
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+
+    let mut cfg = AppBackendConfig::new(paths.clone());
+    cfg.autostart_daemon = false;
+    let backend = AppBackend::start_with_config(cfg);
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen_snapshot = false;
+
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "initial daemon connection",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
+
+    // 1. Spawn 2 real OS sessions on the live daemon: one mounted in PaneId(1), one pure
+    //    background (unpaned) session printing a unique marker and staying alive.
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let main_spawn = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("f29-main".to_owned()),
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "printf 'MAIN_READY\\n'; sleep 60".to_owned(),
+            ],
+            cwd: Some(sandbox.root_dir().to_string_lossy().into_owned()),
+            cols: Some(80),
+            rows: Some(24),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn main session");
+    let bg_spawn = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("f29-bg-worker".to_owned()),
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "printf 'BG_PEEK_MARKER_7501\\n'; sleep 60".to_owned(),
+            ],
+            cwd: Some(sandbox.root_dir().to_string_lossy().into_owned()),
+            cols: Some(80),
+            rows: Some(24),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn background session");
+    let main_id = main_spawn.session.id.as_str().to_owned();
+    let bg_id = bg_spawn.session.id.as_str().to_owned();
+    let main_addr = main_spawn
+        .session
+        .address
+        .clone()
+        .expect("main short address");
+    let bg_addr = bg_spawn.session.address.clone().expect("bg short address");
+    drop(rpc);
+
+    assert!(backend.send(BackendCommand::Refresh));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "both real sessions synced to AppState",
+        |state, _, _| {
+            state.session_by_id(&main_id).is_some() && state.session_by_id(&bg_id).is_some()
+        },
+    )
+    .await;
+
+    // Mount ONLY `main_id` into PaneId(1); leave `bg_id` unpaned in background.
+    state
+        .layout
+        .assign_session_to_pane(PaneId(1), Some(main_id.clone()));
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id: PaneId(1),
+        target: main_id.clone(),
+    }));
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "main pane receives MAIN_READY",
+        |_, grid, seen| seen && grid.plain_text().contains("MAIN_READY"),
+    )
+    .await;
+
+    // 2. Verify background classification & address resolution distinguish mounted vs unpaned.
+    let bg_jobs = collect_background_jobs(&state);
+    assert_eq!(bg_jobs.len(), 1);
+    assert_eq!(bg_jobs[0].session_id, bg_id);
+    assert_eq!(bg_jobs[0].address.as_deref(), Some(bg_addr.as_str()));
+    assert_eq!(
+        resolve_address_target(&bg_addr, &state.sessions, &state.layout),
+        AddressJumpOutcome::OpenPeek {
+            session_id: bg_id.clone(),
+        }
+    );
+    assert_eq!(
+        resolve_address_target(&main_addr, &state.sessions, &state.layout),
+        AddressJumpOutcome::FocusPane {
+            pane_id: PaneId(1),
+            session_id: main_id.clone(),
+        }
+    );
+
+    // 3. Issue read-only `ReadPeek` for the unpaned background session and verify live output!
+    let mut peek = PeekState::default();
+    peek.open_session(bg_id.clone());
+    let mut peek_content = String::new();
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        "ReadPeek returns background worker marker output",
+        || {
+            backend.send(BackendCommand::ReadPeek {
+                session_id: bg_id.clone(),
+                lines: PEEK_READ_LINES,
+            });
+            let mut got = false;
+            for ev in drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot) {
+                if let BackendEvent::PeekLoaded {
+                    session_id,
+                    content,
+                } = ev
+                    && session_id == bg_id
+                    && content.contains("BG_PEEK_MARKER_7501")
+                {
+                    peek.apply_snapshot(&session_id, &content, 1_000);
+                    peek_content = content;
+                    got = true;
+                }
+            }
+            async move { got.then_some(()) }
+        },
+    )
+    .await
+    .expect("received real background output in PeekLoaded");
+    assert!(peek_content.contains("BG_PEEK_MARKER_7501"));
+    assert!(
+        peek.lines
+            .iter()
+            .any(|line| line.contains("BG_PEEK_MARKER_7501"))
+    );
+
+    // 4. Park `main_id` (detach PaneId(1), NEVER kill) and close Peek -> verify BOTH real OS
+    //    processes remain `ProcessState::Running` on the live daemon!
+    let detached = state.layout.park_session(&main_id);
+    assert_eq!(detached, vec![PaneId(1)]);
+    for pid in detached {
+        assert!(backend.send(BackendCommand::DetachPane { pane_id: pid }));
+    }
+    peek.close();
+    assert!(!peek.open);
+
+    // Verify via fresh RPC connection that neither session was terminated.
+    let mut verify_rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect verify rpc");
+    let listed = verify_rpc
+        .session_list(&SessionListParams {
+            include_exited: true,
+        })
+        .await
+        .expect("list sessions after park & peek close");
+    for (label, sid) in [("main", &main_id), ("bg-worker", &bg_id)] {
+        let info = listed
+            .sessions
+            .iter()
+            .find(|s| s.id.as_str() == sid)
+            .unwrap_or_else(|| panic!("{label} session must still exist on daemon"));
+        assert!(
+            info.process.is_running(),
+            "{label} OS process must still be Running after park & peek close, got {:?}",
+            info.process
+        );
+    }
+    drop(verify_rpc);
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}
