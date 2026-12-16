@@ -1,5 +1,5 @@
-//! CLI handlers for `wells machine` (add / ls / rm / connect), federated `wells ls`,
-//! and `machine:session` routing (F14).
+//! CLI handlers for `wells machine` (discover / add / ls / rm / rename / login / check /
+//! upgrade / connect), federated `wells ls`, and `machine:session` routing (F14, F43).
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,26 +9,53 @@ use std::time::Duration;
 use clap::Subcommand;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use wells_core::{
-    AgentRegistry, DEFAULT_TUNNEL_ENSURE_TIMEOUT, FederatedSession, MachineConfig, MachineHealth,
-    MachineRegistry, MachineStatus, MachineTunnelHandle, PidStatus, ResolvedMachineTarget,
-    RuntimePaths, SshForwardSpec, default_local_socket_for_alias, ensure_machine_tunnel,
-    ensure_running, inspect_pid_file, labels_match_filters, list_federated_sessions,
-    machines_registry_path, parse_label_filter, probe_machine_status, remove_pid_file_if_matches,
-    resolve_socket_for_target, stop_machine_tunnel, tunnel_backoff_from_env,
-    tunnel_connect_timeout_from_env, tunnel_health_interval_from_env, tunnel_pid_path,
-    validate_local_socket_not_reserved, write_pid_file,
+    AgentRegistry, CompatibilityReport, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+    DEFAULT_TUNNEL_ENSURE_TIMEOUT, FederatedSession, LoginOptions, LoginOutcome, MachineConfig,
+    MachineHealth, MachineRegistry, MachineStatus, MachineTunnelHandle, PidStatus,
+    ResolvedMachineTarget, RuntimePaths, SshConfigHost, SshForwardSpec, UpgradeOptions,
+    check_machine_compatibility, default_local_socket_for_alias, default_ssh_config_path,
+    discover_ssh_hosts, ensure_machine_tunnel, ensure_running, inspect_pid_file,
+    labels_match_filters, list_federated_sessions, login_machine, machines_registry_path,
+    parse_label_filter, probe_machine_status, remove_pid_file_if_matches,
+    resolve_socket_for_target, safe_remove_stale_socket, stop_machine_tunnel,
+    tunnel_backoff_from_env, tunnel_connect_timeout_from_env, tunnel_health_interval_from_env,
+    tunnel_pid_path, upgrade_machine, validate_local_socket_not_reserved, write_pid_file,
 };
 use wells_protocol::{ProcessState, SessionMeta, TeamRole};
 
+/// Standard POSIX exit code returned when a command is cancelled via SIGINT.
+const EXIT_CODE_CANCELLED: u8 = 130;
+
 #[derive(Debug, Subcommand)]
 pub enum MachineCommand {
+    /// Discover concrete SSH host entries from `~/.ssh/config` (and its `Include` files).
+    Discover {
+        /// Override SSH config path (defaults to `$WELLS_SSH_CONFIG` or `~/.ssh/config`).
+        #[arg(long = "ssh-config", value_name = "PATH")]
+        ssh_config: Option<PathBuf>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Register a remote machine over SSH Unix socket forwarding (`ssh -N -L`).
     Add {
-        /// SSH target (`<user@host>` or `<host>`).
-        host: String,
+        /// SSH target (`<user@host>` or `<host>`). Omit when using `--from-ssh`.
+        #[arg(required_unless_present = "from_ssh", conflicts_with = "from_ssh")]
+        host: Option<String>,
 
-        /// Short alias for this machine (defaults to hostname prefix; `local` is reserved).
+        /// Import host settings directly from an alias in `~/.ssh/config`.
+        #[arg(long = "from-ssh", value_name = "SSH_ALIAS")]
+        from_ssh: Option<String>,
+
+        /// Override SSH config path used with `--from-ssh` (defaults to `$WELLS_SSH_CONFIG` or `~/.ssh/config`).
+        #[arg(long = "ssh-config", value_name = "PATH")]
+        ssh_config: Option<PathBuf>,
+
+        /// Short alias for this machine (defaults to hostname prefix or SSH alias; `local` is reserved).
         #[arg(long, value_name = "ALIAS")]
         name: Option<String>,
 
@@ -50,16 +77,93 @@ pub enum MachineCommand {
     },
 
     /// List registered remote machines and their live health status.
+    #[command(alias = "list")]
     Ls {
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
 
-    /// Remove a registered remote machine by alias.
+    /// Remove a registered remote machine locally without terminating remote sessions.
+    #[command(alias = "remove")]
     Rm {
         /// Machine alias to remove.
         alias: String,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Rename a registered remote machine alias without interrupting remote sessions.
+    Rename {
+        /// Existing machine alias.
+        old_alias: String,
+
+        /// New machine alias (`local` is reserved).
+        new_alias: String,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Probe SSH authentication/connectivity and establish a tunnel (cancellable via Ctrl+C).
+    Login {
+        /// Machine alias to log into.
+        alias: String,
+
+        /// Allow interactive SSH authentication prompts (omits `BatchMode=yes`).
+        #[arg(long)]
+        interactive: bool,
+
+        /// Verify SSH connectivity/auth only without launching a background tunnel.
+        #[arg(long)]
+        no_tunnel: bool,
+
+        /// SSH connect/login timeout in seconds (default 10).
+        #[arg(long, value_name = "SECS", default_value_t = DEFAULT_SSH_CONNECT_TIMEOUT_SECS)]
+        timeout: u64,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Check protocol and binary compatibility with a remote machine's `wells` daemon.
+    Check {
+        /// Machine alias to check.
+        alias: String,
+
+        /// Probe timeout in seconds (default 10).
+        #[arg(long, value_name = "SECS", default_value_t = DEFAULT_SSH_CONNECT_TIMEOUT_SECS)]
+        timeout: u64,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview or run a safe remote `wells` upgrade and re-verify compatibility.
+    Upgrade {
+        /// Machine alias to upgrade.
+        alias: String,
+
+        /// Print the validated upgrade plan without executing any remote command.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Custom validated remote upgrade command (defaults to restarting remote daemon).
+        #[arg(long = "upgrade-cmd", value_name = "CMD")]
+        upgrade_cmd: Option<String>,
+
+        /// Execute the upgrade even when the remote daemon is already compatible.
+        #[arg(long)]
+        force: bool,
+
+        /// Command timeout in seconds (default 30).
+        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        timeout: u64,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -102,8 +206,14 @@ pub fn run_machine_command(socket_override: Option<PathBuf>, action: MachineComm
 
 async fn handle_machine_command(paths: RuntimePaths, action: MachineCommand) -> ExitCode {
     match action {
+        MachineCommand::Discover {
+            ssh_config,
+            json: as_json,
+        } => handle_machine_discover(paths, ssh_config, as_json),
         MachineCommand::Add {
             host,
+            from_ssh,
+            ssh_config,
             name,
             port,
             remote_socket,
@@ -112,6 +222,8 @@ async fn handle_machine_command(paths: RuntimePaths, action: MachineCommand) -> 
         } => handle_machine_add(
             paths,
             host,
+            from_ssh,
+            ssh_config,
             name,
             port,
             remote_socket,
@@ -123,15 +235,139 @@ async fn handle_machine_command(paths: RuntimePaths, action: MachineCommand) -> 
             alias,
             json: as_json,
         } => handle_machine_rm(paths, alias, as_json).await,
+        MachineCommand::Rename {
+            old_alias,
+            new_alias,
+            json: as_json,
+        } => handle_machine_rename(paths, old_alias, new_alias, as_json).await,
+        MachineCommand::Login {
+            alias,
+            interactive,
+            no_tunnel,
+            timeout,
+            json: as_json,
+        } => handle_machine_login(paths, alias, interactive, no_tunnel, timeout, as_json).await,
+        MachineCommand::Check {
+            alias,
+            timeout,
+            json: as_json,
+        } => handle_machine_check(paths, alias, timeout, as_json).await,
+        MachineCommand::Upgrade {
+            alias,
+            dry_run,
+            upgrade_cmd,
+            force,
+            timeout,
+            json: as_json,
+        } => {
+            handle_machine_upgrade(paths, alias, dry_run, upgrade_cmd, force, timeout, as_json)
+                .await
+        }
         MachineCommand::Connect { alias, daemonized } => {
             handle_machine_connect(paths, alias, daemonized).await
         }
     }
 }
 
+fn spawn_signal_cancel_channel() -> watch::Receiver<bool> {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let _ = cancel_tx.send(true);
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = cancel_tx.send(true);
+            }
+        }
+    });
+    cancel_rx
+}
+
+fn handle_machine_discover(
+    paths: RuntimePaths,
+    ssh_config_override: Option<PathBuf>,
+    as_json: bool,
+) -> ExitCode {
+    let ssh_config_path = ssh_config_override.unwrap_or_else(default_ssh_config_path);
+    let hosts = match discover_ssh_hosts(&ssh_config_path) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let reg_path = machines_registry_path(&paths);
+    let registry = MachineRegistry::load(&reg_path).unwrap_or_default();
+    let registered_list = registry.list();
+
+    let annotated: Vec<(&SshConfigHost, Option<String>)> = hosts
+        .iter()
+        .map(|entry| {
+            let dest = entry.ssh_destination().ok();
+            let matched = registry
+                .get(&entry.alias)
+                .map(|m| m.alias.clone())
+                .or_else(|| {
+                    dest.as_deref().and_then(|d| {
+                        registered_list
+                            .iter()
+                            .find(|m| m.host.eq_ignore_ascii_case(d))
+                            .map(|m| m.alias.clone())
+                    })
+                });
+            (entry, matched)
+        })
+        .collect();
+
+    if as_json {
+        let items: Vec<serde_json::Value> = annotated
+            .iter()
+            .map(|(entry, reg_alias)| {
+                let mut value = serde_json::to_value(entry).expect("SshConfigHost JSON");
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("registered".to_owned(), json!(reg_alias.is_some()));
+                    if let Some(alias) = reg_alias {
+                        obj.insert("registered_alias".to_owned(), json!(alias));
+                    }
+                    if let Ok(dest) = entry.ssh_destination() {
+                        obj.insert("destination".to_owned(), json!(dest));
+                    }
+                }
+                value
+            })
+            .collect();
+        let payload = json!({
+            "ssh_config": ssh_config_path,
+            "hosts": items,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("machine discover JSON serialization")
+        );
+    } else if hosts.is_empty() {
+        println!("No SSH hosts discovered in {}.", ssh_config_path.display());
+    } else {
+        print!("{}", format_discovered_hosts_table(&annotated));
+    }
+
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_machine_add(
     paths: RuntimePaths,
-    host: String,
+    host: Option<String>,
+    from_ssh: Option<String>,
+    ssh_config_override: Option<PathBuf>,
     name: Option<String>,
     port: Option<u16>,
     remote_socket: Option<String>,
@@ -147,45 +383,84 @@ fn handle_machine_add(
         }
     };
 
-    let candidate_alias = match name.as_deref() {
-        Some(explicit) => match wells_core::validate_machine_alias(explicit) {
-            Ok(a) => a,
+    let config = if let Some(ssh_alias) = from_ssh {
+        let ssh_config_path = ssh_config_override.unwrap_or_else(default_ssh_config_path);
+        let hosts = match discover_ssh_hosts(&ssh_config_path) {
+            Ok(list) => list,
             Err(err) => {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
-        },
-        None => match wells_core::derive_default_alias(&host) {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-    };
-
-    let resolved_local_socket = match local_socket {
-        Some(explicit) => explicit,
-        None => match default_local_socket_for_alias(&paths, &candidate_alias) {
-            Ok(sock) => sock,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-    };
-
-    let config = match MachineConfig::new(
-        &host,
-        Some(&candidate_alias),
-        port,
-        remote_socket.as_deref(),
-        resolved_local_socket,
-    ) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            eprintln!("error: {err}");
+        };
+        let Some(entry) = hosts.iter().find(|h| h.alias == ssh_alias).or_else(|| {
+            hosts
+                .iter()
+                .find(|h| h.alias.eq_ignore_ascii_case(&ssh_alias))
+        }) else {
+            eprintln!(
+                "error: SSH host {ssh_alias:?} not found in {}",
+                ssh_config_path.display()
+            );
             return ExitCode::FAILURE;
+        };
+        match entry.to_machine_config(
+            &paths,
+            name.as_deref(),
+            port,
+            remote_socket.as_deref(),
+            local_socket,
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let Some(host) = host else {
+            eprintln!("error: either <HOST> or --from-ssh <SSH_ALIAS> is required");
+            return ExitCode::FAILURE;
+        };
+        let candidate_alias = match name.as_deref() {
+            Some(explicit) => match wells_core::validate_machine_alias(explicit) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => match wells_core::derive_default_alias(&host) {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+        };
+
+        let resolved_local_socket = match local_socket {
+            Some(explicit) => explicit,
+            None => match default_local_socket_for_alias(&paths, &candidate_alias) {
+                Ok(sock) => sock,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+        };
+
+        match MachineConfig::new(
+            &host,
+            Some(&candidate_alias),
+            port,
+            remote_socket.as_deref(),
+            resolved_local_socket,
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -299,6 +574,387 @@ async fn handle_machine_rm(paths: RuntimePaths, alias: String, as_json: bool) ->
         println!("removed machine {} ({})", removed.alias, removed.host);
     }
     ExitCode::SUCCESS
+}
+
+async fn handle_machine_rename(
+    paths: RuntimePaths,
+    old_alias: String,
+    new_alias: String,
+    as_json: bool,
+) -> ExitCode {
+    let reg_path = machines_registry_path(&paths);
+    let mut registry = match MachineRegistry::load(&reg_path) {
+        Ok(reg) => reg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let renamed = match registry.rename(&old_alias, &new_alias, Some(&paths)) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Stop only the local tunnel supervisor for the old alias; never send kill/stop to remote.
+    let stopped_tunnel = match stop_machine_tunnel(
+        &paths,
+        &renamed.old_config.alias,
+        Duration::from_secs(3),
+    )
+    .await
+    {
+        Ok(stopped) => stopped,
+        Err(err) => {
+            eprintln!(
+                "warning: failed to stop background tunnel for {}: {err}",
+                renamed.old_config.alias
+            );
+            false
+        }
+    };
+
+    if stopped_tunnel && renamed.local_socket_changed {
+        let _ =
+            safe_remove_stale_socket(&renamed.old_config.local_socket, Some(&paths.socket_path));
+    }
+
+    if let Err(err) = registry.save_atomic(&reg_path) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if as_json {
+        let payload = json!({
+            "old_alias": renamed.old_config.alias,
+            "new_alias": renamed.new_config.alias,
+            "local_socket_changed": renamed.local_socket_changed,
+            "machine": renamed.new_config,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("machine rename JSON serialization")
+        );
+    } else {
+        println!(
+            "renamed machine {} -> {} ({})",
+            renamed.old_config.alias, renamed.new_config.alias, renamed.new_config.host
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+async fn handle_machine_login(
+    paths: RuntimePaths,
+    alias: String,
+    interactive: bool,
+    no_tunnel: bool,
+    timeout_secs: u64,
+    as_json: bool,
+) -> ExitCode {
+    let reg_path = machines_registry_path(&paths);
+    let registry = match MachineRegistry::load(&reg_path) {
+        Ok(reg) => reg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(config) = registry.get(&alias).cloned() else {
+        eprintln!("error: machine {alias:?} not found (register it with `wells machine add`)");
+        return ExitCode::FAILURE;
+    };
+
+    let exe_path = std::env::current_exe().ok();
+    let cancel_rx = spawn_signal_cancel_channel();
+    let options = LoginOptions {
+        interactive,
+        establish_tunnel: !no_tunnel,
+        timeout: Duration::from_secs(timeout_secs.max(1)),
+    };
+
+    let report = match login_machine(exe_path.as_deref(), &paths, &config, options, cancel_rx).await
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("machine login JSON serialization")
+        );
+    } else {
+        match &report.outcome {
+            LoginOutcome::Connected { message, .. } => {
+                println!(
+                    "login {} ({}): connected — {}",
+                    report.alias, report.host, message
+                );
+            }
+            LoginOutcome::HostKeyChanged {
+                fingerprint_hint,
+                message,
+            } => {
+                eprintln!(
+                    "error: login {} ({}) refused [host_key_changed]: {}",
+                    report.alias, report.host, message
+                );
+                if let Some(fp) = fingerprint_hint {
+                    eprintln!("fingerprint: {fp}");
+                }
+            }
+            LoginOutcome::Cancelled { message } => {
+                eprintln!("login {} cancelled: {message}", report.alias);
+            }
+            LoginOutcome::Offline { message }
+            | LoginOutcome::AuthRequired { message }
+            | LoginOutcome::Timeout { message } => {
+                eprintln!(
+                    "error: login {} ({}) [{}]: {}",
+                    report.alias,
+                    report.host,
+                    report.outcome.label(),
+                    message
+                );
+            }
+        }
+    }
+
+    if report.outcome.is_connected() {
+        ExitCode::SUCCESS
+    } else if report.outcome.is_cancelled() {
+        ExitCode::from(EXIT_CODE_CANCELLED)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn handle_machine_check(
+    paths: RuntimePaths,
+    alias: String,
+    timeout_secs: u64,
+    as_json: bool,
+) -> ExitCode {
+    let reg_path = machines_registry_path(&paths);
+    let registry = match MachineRegistry::load(&reg_path) {
+        Ok(reg) => reg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(config) = registry.get(&alias).cloned() else {
+        eprintln!("error: machine {alias:?} not found (register it with `wells machine add`)");
+        return ExitCode::FAILURE;
+    };
+
+    let exe_path = std::env::current_exe().ok();
+    let cancel_rx = spawn_signal_cancel_channel();
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+
+    let report =
+        match check_machine_compatibility(exe_path.as_deref(), &paths, &config, timeout, cancel_rx)
+            .await
+        {
+            Ok(rep) => rep,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("machine check JSON serialization")
+        );
+    } else {
+        print_compatibility_report(&report);
+    }
+
+    if report.status.is_compatible() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_machine_upgrade(
+    paths: RuntimePaths,
+    alias: String,
+    dry_run: bool,
+    upgrade_cmd: Option<String>,
+    force: bool,
+    timeout_secs: u64,
+    as_json: bool,
+) -> ExitCode {
+    let reg_path = machines_registry_path(&paths);
+    let registry = match MachineRegistry::load(&reg_path) {
+        Ok(reg) => reg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(config) = registry.get(&alias).cloned() else {
+        eprintln!("error: machine {alias:?} not found (register it with `wells machine add`)");
+        return ExitCode::FAILURE;
+    };
+
+    let exe_path = std::env::current_exe().ok();
+    let cancel_rx = spawn_signal_cancel_channel();
+    let options = UpgradeOptions {
+        dry_run,
+        force,
+        upgrade_cmd,
+        timeout: Duration::from_secs(timeout_secs.max(1)),
+    };
+
+    let report =
+        match upgrade_machine(exe_path.as_deref(), &paths, &config, options, cancel_rx).await {
+            Ok(rep) => rep,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("machine upgrade JSON serialization")
+        );
+    } else {
+        println!(
+            "upgrade {} ({}) [{}]: {}",
+            report.alias,
+            report.host,
+            report.outcome.label(),
+            report.message
+        );
+        if let Some(ref plan) = report.plan
+            && plan.dry_run
+        {
+            println!("command: {} {}", plan.ssh_program, plan.ssh_args.join(" "));
+        }
+    }
+
+    if report.outcome.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn print_compatibility_report(report: &CompatibilityReport) {
+    println!(
+        "{} ({}): {} — {}",
+        report.alias,
+        report.host,
+        report.status.label(),
+        report.message
+    );
+    println!(
+        "  local:  protocol={} binary={}",
+        report.local_protocol_version, report.local_binary_version
+    );
+    if report.remote_protocol_version.is_some() || report.remote_binary_version.is_some() {
+        println!(
+            "  remote: protocol={} binary={}",
+            report.remote_protocol_version.as_deref().unwrap_or("-"),
+            report.remote_binary_version.as_deref().unwrap_or("-")
+        );
+    }
+    if let Some(ref fp) = report.fingerprint_hint {
+        println!("  fingerprint: {fp}");
+    }
+    if let Some(ref action) = report.recommended_action {
+        println!("  next: {action}");
+    }
+}
+
+/// Formats `wells machine discover` SSH config entries as an aligned table.
+pub fn format_discovered_hosts_table(hosts: &[(&SshConfigHost, Option<String>)]) -> String {
+    let headers = [
+        "ALIAS",
+        "HOSTNAME",
+        "USER",
+        "PORT",
+        "PROXYJUMP",
+        "REGISTERED",
+    ];
+    let mut rows: Vec<[String; 6]> = Vec::with_capacity(hosts.len());
+    let mut widths = headers.map(str::len);
+
+    for (entry, reg_alias) in hosts {
+        let row = [
+            entry.alias.clone(),
+            entry
+                .host_name
+                .clone()
+                .unwrap_or_else(|| entry.alias.clone()),
+            entry.user.clone().unwrap_or_else(|| "-".to_owned()),
+            entry
+                .port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            entry.proxy_jump.clone().unwrap_or_else(|| "-".to_owned()),
+            reg_alias
+                .as_deref()
+                .map(|a| format!("yes ({a})"))
+                .unwrap_or_else(|| "no".to_owned()),
+        ];
+        for (i, cell) in row.iter().enumerate() {
+            if cell.len() > widths[i] {
+                widths[i] = cell.len();
+            }
+        }
+        rows.push(row);
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {}\n",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+        w4 = widths[4],
+    ));
+    for row in rows {
+        out.push_str(&format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {}\n",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+        ));
+    }
+    out
 }
 
 async fn handle_machine_connect(paths: RuntimePaths, alias: String, daemonized: bool) -> ExitCode {
@@ -859,5 +1515,40 @@ mod tests {
         assert!(lines[1].contains("online"));
         assert!(lines[1].contains("3"));
         assert!(lines[2].contains("offline"));
+    }
+
+    #[test]
+    fn formats_discovered_ssh_hosts_table_with_registration_markers() {
+        let h1 = SshConfigHost {
+            alias: "gpu-01".to_owned(),
+            host_name: Some("10.0.0.5".to_owned()),
+            user: Some("alice".to_owned()),
+            port: Some(2222),
+            identity_files: vec!["~/.ssh/id_gpu".to_owned()],
+            proxy_jump: Some("bastion".to_owned()),
+            source_file: None,
+        };
+        let h2 = SshConfigHost {
+            alias: "devbox".to_owned(),
+            host_name: None,
+            user: None,
+            port: None,
+            identity_files: Vec::new(),
+            proxy_jump: None,
+            source_file: None,
+        };
+        let rows = vec![(&h1, Some("gpu-01".to_owned())), (&h2, None)];
+        let rendered = format_discovered_hosts_table(&rows);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("ALIAS"));
+        assert!(lines[0].contains("PROXYJUMP"));
+        assert!(lines[0].contains("REGISTERED"));
+        assert!(lines[1].contains("10.0.0.5"));
+        assert!(lines[1].contains("2222"));
+        assert!(lines[1].contains("bastion"));
+        assert!(lines[1].contains("yes (gpu-01)"));
+        assert!(lines[2].contains("devbox"));
+        assert!(lines[2].contains("no"));
     }
 }

@@ -3869,7 +3869,9 @@ mod tests {
             add.command,
             Some(Commands::Machine {
                 action: machine::MachineCommand::Add {
-                    host,
+                    host: Some(host),
+                    from_ssh: None,
+                    ssh_config: None,
                     name: Some(alias),
                     port: Some(2222),
                     remote_socket: Some(remote),
@@ -3880,6 +3882,134 @@ mod tests {
                 && alias == "gpu01"
                 && remote == "/tmp/wells-501/daemon.sock"
                 && local == std::path::Path::new("/tmp/w-test/m-gpu01.sock")
+        ));
+
+        let discover = Cli::try_parse_from([
+            "wells",
+            "machine",
+            "discover",
+            "--ssh-config",
+            "/tmp/fake_ssh_config",
+            "--json",
+        ])
+        .expect("parse machine discover");
+        assert!(matches!(
+            discover.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Discover {
+                    ssh_config: Some(cfg),
+                    json: true,
+                }
+            }) if cfg == std::path::Path::new("/tmp/fake_ssh_config")
+        ));
+
+        let add_from_ssh = Cli::try_parse_from([
+            "wells",
+            "machine",
+            "add",
+            "--from-ssh",
+            "gpu-box",
+            "--name",
+            "gpu",
+            "--json",
+        ])
+        .expect("parse machine add --from-ssh");
+        assert!(matches!(
+            add_from_ssh.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Add {
+                    host: None,
+                    from_ssh: Some(ssh_alias),
+                    name: Some(alias),
+                    json: true,
+                    ..
+                }
+            }) if ssh_alias == "gpu-box" && alias == "gpu"
+        ));
+
+        let rename =
+            Cli::try_parse_from(["wells", "machine", "rename", "gpu01", "gpu-prod", "--json"])
+                .expect("parse machine rename");
+        assert!(matches!(
+            rename.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Rename {
+                    old_alias,
+                    new_alias,
+                    json: true,
+                }
+            }) if old_alias == "gpu01" && new_alias == "gpu-prod"
+        ));
+
+        let login = Cli::try_parse_from([
+            "wells",
+            "machine",
+            "login",
+            "gpu01",
+            "--no-tunnel",
+            "--timeout",
+            "5",
+            "--json",
+        ])
+        .expect("parse machine login");
+        assert!(matches!(
+            login.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Login {
+                    alias,
+                    interactive: false,
+                    no_tunnel: true,
+                    timeout: 5,
+                    json: true,
+                }
+            }) if alias == "gpu01"
+        ));
+
+        let check = Cli::try_parse_from(["wells", "machine", "check", "gpu01", "--json"])
+            .expect("parse machine check");
+        assert!(matches!(
+            check.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Check {
+                    alias,
+                    json: true,
+                    ..
+                }
+            }) if alias == "gpu01"
+        ));
+
+        let upgrade = Cli::try_parse_from([
+            "wells",
+            "machine",
+            "upgrade",
+            "gpu01",
+            "--dry-run",
+            "--upgrade-cmd",
+            "wells server stop && wells server start",
+            "--json",
+        ])
+        .expect("parse machine upgrade");
+        assert!(matches!(
+            upgrade.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Upgrade {
+                    alias,
+                    dry_run: true,
+                    upgrade_cmd: Some(cmd),
+                    force: false,
+                    json: true,
+                    ..
+                }
+            }) if alias == "gpu01" && cmd == "wells server stop && wells server start"
+        ));
+
+        let remove_alias = Cli::try_parse_from(["wells", "machine", "remove", "gpu01", "--json"])
+            .expect("parse machine remove alias");
+        assert!(matches!(
+            remove_alias.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Rm { alias, json: true }
+            }) if alias == "gpu01"
         ));
 
         let ls =
