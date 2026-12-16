@@ -36,3 +36,4 @@
 | [ADR-0022](./ADR-0022-parent-child-supervision.md) | 父子工作監督、可驗證中斷與草稿安全父工作通知（F38） | Accepted | 2026-12-15 |
 | [ADR-0023](./ADR-0023-preserved-terminals-and-recovery.md) | 保留終端、故障恢復與 OSC 7577 相容策略（F39） | Accepted | 2026-12-15 |
 | [ADR-0024](./ADR-0024-remote-machine-management.md) | 遠端機器管理介面：SSH 設定探索、可驗證登入、重新命名、相容性檢查與安全升級（F43） | Accepted | 2026-12-16 |
+| [ADR-0025](./ADR-0025-stdio-transport-and-noninteractive-exec.md) | 受信任標準輸入輸出傳輸與非互動命令執行（F45） | Accepted | 2026-12-16 |

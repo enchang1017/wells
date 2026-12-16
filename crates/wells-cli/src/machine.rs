@@ -18,10 +18,11 @@ use wells_core::{
     check_machine_compatibility, default_local_socket_for_alias, default_ssh_config_path,
     discover_ssh_hosts, ensure_machine_tunnel, ensure_running, inspect_pid_file,
     labels_match_filters, list_federated_sessions, login_machine, machines_registry_path,
-    parse_label_filter, probe_machine_status, remove_pid_file_if_matches,
-    resolve_socket_for_target, safe_remove_stale_socket, stop_machine_tunnel,
-    tunnel_backoff_from_env, tunnel_connect_timeout_from_env, tunnel_health_interval_from_env,
-    tunnel_pid_path, upgrade_machine, validate_local_socket_not_reserved, write_pid_file,
+    parse_label_filter, parse_transport_command_args, probe_machine_status,
+    remove_pid_file_if_matches, resolve_socket_for_target, safe_remove_stale_socket,
+    stop_machine_tunnel, tunnel_backoff_from_env, tunnel_connect_timeout_from_env,
+    tunnel_health_interval_from_env, tunnel_pid_path, upgrade_machine,
+    validate_local_socket_not_reserved, write_pid_file,
 };
 use wells_protocol::{ProcessState, SessionMeta, TeamRole};
 
@@ -70,6 +71,10 @@ pub enum MachineCommand {
         /// Local forwarded Unix Domain Socket path (default: <socket_dir>/m-<alias>.sock).
         #[arg(long, value_name = "PATH")]
         local_socket: Option<PathBuf>,
+
+        /// Optional trusted stdio transport command for `wells exec --machine` (repeatable argv tokens, or a single quoted command string).
+        #[arg(long = "transport-cmd", value_name = "ARG", allow_hyphen_values = true)]
+        transport_cmd: Vec<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -218,6 +223,7 @@ async fn handle_machine_command(paths: RuntimePaths, action: MachineCommand) -> 
             port,
             remote_socket,
             local_socket,
+            transport_cmd,
             json: as_json,
         } => handle_machine_add(
             paths,
@@ -228,6 +234,7 @@ async fn handle_machine_command(paths: RuntimePaths, action: MachineCommand) -> 
             port,
             remote_socket,
             local_socket,
+            transport_cmd,
             as_json,
         ),
         MachineCommand::Ls { json: as_json } => handle_machine_ls(paths, as_json).await,
@@ -372,6 +379,7 @@ fn handle_machine_add(
     port: Option<u16>,
     remote_socket: Option<String>,
     local_socket: Option<PathBuf>,
+    transport_cmd: Vec<String>,
     as_json: bool,
 ) -> ExitCode {
     let reg_path = machines_registry_path(&paths);
@@ -383,7 +391,7 @@ fn handle_machine_add(
         }
     };
 
-    let config = if let Some(ssh_alias) = from_ssh {
+    let mut config = if let Some(ssh_alias) = from_ssh {
         let ssh_config_path = ssh_config_override.unwrap_or_else(default_ssh_config_path);
         let hosts = match discover_ssh_hosts(&ssh_config_path) {
             Ok(list) => list,
@@ -463,6 +471,23 @@ fn handle_machine_add(
             }
         }
     };
+
+    if !transport_cmd.is_empty() {
+        let parsed = match parse_transport_command_args(&transport_cmd) {
+            Ok(argv) => argv,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        config = match config.with_transport_command(parsed) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+    }
 
     let ssh_spec = match SshForwardSpec::from_machine(&config) {
         Ok(spec) => spec,
