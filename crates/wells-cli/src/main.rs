@@ -9,6 +9,7 @@ mod skill;
 mod supervision;
 mod team;
 mod templates;
+mod transport;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -627,6 +628,48 @@ enum Commands {
     Machine {
         #[command(subcommand)]
         action: machine::MachineCommand,
+    },
+
+    /// Framed stdio transport endpoints used by trusted remote connection commands.
+    Transport {
+        #[command(subcommand)]
+        action: transport::TransportCommand,
+    },
+
+    /// Execute a non-interactive (no-PTY) command locally or over a trusted stdio transport, preserving stdin, stdout, stderr, and exit code.
+    Exec {
+        /// Execute on a registered remote machine (or `local`) via its trusted transport command or SSH `-T`.
+        #[arg(long, value_name = "ALIAS", conflicts_with = "transport_cmd")]
+        machine: Option<String>,
+
+        /// Trusted stdio transport command (repeatable argv tokens, or a single quoted command string).
+        #[arg(
+            long = "transport-cmd",
+            value_name = "ARG",
+            allow_hyphen_values = true,
+            conflicts_with = "machine"
+        )]
+        transport_cmd: Vec<String>,
+
+        /// Working directory for the executed command.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+
+        /// Extra environment variables in KEY=VALUE format (repeatable).
+        #[arg(long = "env", short = 'e', value_name = "K=V")]
+        env: Vec<String>,
+
+        /// Abort the command after MS milliseconds (exits with code 124).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+
+        /// Output a structured JSON execution report instead of streaming raw stdout/stderr.
+        #[arg(long)]
+        json: bool,
+
+        /// Command and arguments to execute (precede with `--` when passing flags).
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
 
     /// Orchestrate cross-agent teams (create, spawn, status, msg, broadcast, handoff, promote, revive, up).
@@ -1423,6 +1466,27 @@ fn main() -> ExitCode {
             AgentsCommand::Ls { json } => handle_agents_ls(json),
         },
         Some(Commands::Machine { action }) => machine::run_machine_command(cli.socket, action),
+        Some(Commands::Transport { action }) => transport::run_transport_command(action),
+        Some(Commands::Exec {
+            machine,
+            transport_cmd,
+            cwd,
+            env,
+            timeout_ms,
+            json,
+            command,
+        }) => transport::run_exec_command(
+            cli.socket,
+            transport::ExecCommandArgs {
+                machine,
+                transport_cmd,
+                cwd,
+                env,
+                timeout_ms,
+                json,
+                command,
+            },
+        ),
         Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
         Some(Commands::Template { action }) => {
             templates::run_template_command(cli.socket, autostart, action)
@@ -3876,12 +3940,91 @@ mod tests {
                     port: Some(2222),
                     remote_socket: Some(remote),
                     local_socket: Some(local),
+                    transport_cmd,
                     json: true,
                 }
             }) if host == "alice@gpu-01.internal"
                 && alias == "gpu01"
                 && remote == "/tmp/wells-501/daemon.sock"
                 && local == std::path::Path::new("/tmp/w-test/m-gpu01.sock")
+                && transport_cmd.is_empty()
+        ));
+
+        let add_with_transport = Cli::try_parse_from([
+            "wells",
+            "machine",
+            "add",
+            "dev@ctr.internal",
+            "--name",
+            "ctr",
+            "--transport-cmd",
+            "docker",
+            "--transport-cmd",
+            "exec",
+            "--transport-cmd",
+            "-i",
+            "--transport-cmd",
+            "dev-ctr",
+            "--transport-cmd",
+            "wells",
+            "--transport-cmd",
+            "transport",
+            "--transport-cmd",
+            "stdio",
+        ])
+        .expect("parse machine add --transport-cmd");
+        assert!(matches!(
+            add_with_transport.command,
+            Some(Commands::Machine {
+                action: machine::MachineCommand::Add {
+                    transport_cmd,
+                    ..
+                }
+            }) if transport_cmd == vec!["docker", "exec", "-i", "dev-ctr", "wells", "transport", "stdio"]
+        ));
+
+        let transport_stdio =
+            Cli::try_parse_from(["wells", "transport", "stdio"]).expect("parse transport stdio");
+        assert!(matches!(
+            transport_stdio.command,
+            Some(Commands::Transport {
+                action: transport::TransportCommand::Stdio
+            })
+        ));
+
+        let exec_cmd = Cli::try_parse_from([
+            "wells",
+            "exec",
+            "--machine",
+            "ctr",
+            "--cwd",
+            "/tmp",
+            "--env",
+            "A=1",
+            "--timeout-ms",
+            "2500",
+            "--json",
+            "--",
+            "/bin/echo",
+            "-n",
+            "hi",
+        ])
+        .expect("parse wells exec");
+        assert!(matches!(
+            exec_cmd.command,
+            Some(Commands::Exec {
+                machine: Some(m),
+                transport_cmd,
+                cwd: Some(dir),
+                env,
+                timeout_ms: Some(2500),
+                json: true,
+                command,
+            }) if m == "ctr"
+                && transport_cmd.is_empty()
+                && dir == std::path::Path::new("/tmp")
+                && env == vec!["A=1"]
+                && command == vec!["/bin/echo", "-n", "hi"]
         ));
 
         let discover = Cli::try_parse_from([

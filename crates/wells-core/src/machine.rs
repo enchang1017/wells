@@ -127,6 +127,9 @@ pub enum MachineError {
     #[error("invalid remote upgrade command: {reason}")]
     InvalidUpgradeCommand { reason: String },
 
+    #[error("invalid trusted transport command: {reason}")]
+    InvalidTransportCommand { reason: String },
+
     #[error(transparent)]
     Core(#[from] CoreError),
 
@@ -471,6 +474,9 @@ pub struct MachineConfig {
     /// Optional extra SSH flags appended before `-- <host>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_ssh_args: Vec<String>,
+    /// Optional trusted user-configured stdio transport command (`argv` vector, never via shell).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_command: Option<Vec<String>>,
 }
 
 impl MachineConfig {
@@ -503,7 +509,19 @@ impl MachineConfig {
             local_socket,
             ssh_bin: None,
             extra_ssh_args: Vec::new(),
+            transport_command: None,
         })
+    }
+
+    /// Attaches a validated trusted stdio transport command to this machine configuration.
+    pub fn with_transport_command(mut self, argv: Vec<String>) -> Result<Self, MachineError> {
+        let validated = crate::transport::validate_transport_command(&argv).map_err(|err| {
+            MachineError::InvalidTransportCommand {
+                reason: err.to_string(),
+            }
+        })?;
+        self.transport_command = Some(validated);
+        Ok(self)
     }
 }
 
@@ -800,6 +818,13 @@ impl MachineRegistry {
         validate_ssh_host(&config.host)?;
         validate_remote_socket(&config.remote_socket)?;
         validate_local_socket_path(&config.local_socket)?;
+        if let Some(ref cmd) = config.transport_command {
+            crate::transport::validate_transport_command(cmd).map_err(|err| {
+                MachineError::InvalidTransportCommand {
+                    reason: err.to_string(),
+                }
+            })?;
+        }
         if self.machines.contains_key(&alias) {
             return Err(MachineError::DuplicateAlias { alias });
         }
@@ -2372,5 +2397,54 @@ mod tests {
                 session: "unregistered:t1".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn machine_config_transport_command_is_backward_compatible_and_validated() {
+        let legacy_json = r#"{
+            "alias": "legacy",
+            "host": "dev@legacy.example",
+            "remote_socket": "/tmp/wells/daemon.sock",
+            "local_socket": "/tmp/w-legacy/m-legacy.sock"
+        }"#;
+        let legacy: MachineConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy MachineConfig");
+        assert_eq!(legacy.transport_command, None);
+
+        let cfg = MachineConfig::new(
+            "dev@ctr.example",
+            Some("ctr"),
+            None,
+            None,
+            PathBuf::from("/tmp/w-ctr/m-ctr.sock"),
+        )
+        .unwrap()
+        .with_transport_command(vec![
+            "docker".to_owned(),
+            "exec".to_owned(),
+            "-i".to_owned(),
+            "dev-ctr".to_owned(),
+            "wells".to_owned(),
+            "transport".to_owned(),
+            "stdio".to_owned(),
+        ])
+        .unwrap();
+
+        let serialized = serde_json::to_string(&cfg).expect("serialize MachineConfig");
+        let roundtrip: MachineConfig =
+            serde_json::from_str(&serialized).expect("roundtrip MachineConfig");
+        assert_eq!(roundtrip, cfg);
+
+        let mut reg = MachineRegistry::new();
+        reg.add(cfg).expect("valid transport_command accepted");
+
+        let mut bad = legacy;
+        bad.alias = "bad".to_owned();
+        bad.local_socket = PathBuf::from("/tmp/w-bad/m-bad.sock");
+        bad.transport_command = Some(vec!["".to_owned()]);
+        assert!(matches!(
+            reg.add(bad),
+            Err(MachineError::InvalidTransportCommand { .. })
+        ));
     }
 }

@@ -27,6 +27,7 @@ pub mod stuck;
 pub mod supervision;
 pub mod team;
 pub mod templates;
+pub mod transport;
 pub mod vt;
 
 pub use adapters::{
@@ -170,6 +171,23 @@ pub use templates::{
     load_template, matches_ready_pattern, parse_json_template, parse_markdown_template,
     project_templates_dir, render_template_preview, render_template_preview_with_registry,
     validate_template_name,
+};
+pub use transport::{
+    CancelRequest, DEFAULT_CANCEL_GRACE_MS, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_STREAM_CHUNK_BYTES,
+    EXIT_CODE_CANCELLED as TRANSPORT_EXIT_CODE_CANCELLED,
+    EXIT_CODE_DISCONNECTED as TRANSPORT_EXIT_CODE_DISCONNECTED,
+    EXIT_CODE_INVALID_COMMAND as TRANSPORT_EXIT_CODE_INVALID_COMMAND,
+    EXIT_CODE_PROTOCOL_ERROR as TRANSPORT_EXIT_CODE_PROTOCOL_ERROR,
+    EXIT_CODE_TIMEOUT as TRANSPORT_EXIT_CODE_TIMEOUT,
+    EXIT_CODE_VERSION_MISMATCH as TRANSPORT_EXIT_CODE_VERSION_MISMATCH, ExecExitStatus,
+    ExecOutcome, ExecRequest, FRAME_HEADER_LEN, Frame, FrameTag, MAX_FRAME_PAYLOAD_BYTES,
+    MAX_TRANSPORT_ARG_BYTES, MAX_TRANSPORT_ARGV_LEN, StdioTransportClient, TRANSPORT_MAGIC,
+    TRANSPORT_PROTOCOL_VERSION, TransportError, TransportHello, TransportHelloAck,
+    TransportRemoteError, TransportVersionCheck, build_machine_transport_command,
+    check_transport_version_compatibility, decode_frame_from_slice, encode_frame,
+    exec_local_noninteractive, parse_transport_command_args, read_frame, serve_stdio_transport,
+    serve_stdio_transport_with_version, validate_exec_argv, validate_transport_command,
+    write_frame,
 };
 pub use vt::{DEFAULT_SCROLLBACK_LINES, RAW_RING_BUFFER_CAPACITY, RawRingBuffer, TerminalScreen};
 pub use wells_protocol::PROTOCOL_VERSION;
