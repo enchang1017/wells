@@ -12,18 +12,20 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use wells_protocol::{
     AgentKind, AgentState, AgentStatus, AttentionInfo, ChildInterruptResult, ChildJobStatus,
     DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, DeliveryStatus, InterruptAction, InterruptReport,
-    JsonRpcError, OutputMatchResult, ProcessState, SessionAdoptParams, SessionAdoptResult,
-    SessionAttachParams, SessionDeliverCancelParams, SessionDeliverCancelResult,
-    SessionDeliverParams, SessionDeliverResult, SessionGetResult, SessionId, SessionInfo,
-    SessionKillParams, SessionKillResult, SessionLabelParams, SessionLabelResult,
-    SessionListParams, SessionListResult, SessionMeta, SessionParentNotifyParams,
-    SessionParentNotifyResult, SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams,
-    SessionReadResult, SessionRemoveParams, SessionRemoveResult, SessionReportParams,
-    SessionReportResult, SessionResizeParams, SessionResizeResult, SessionSendParams,
-    SessionSendResult, SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
+    JsonRpcError, OutputMatchResult, ProcessState, RecoveredSessionInfo, RecoverySkipReason,
+    RecoverySource, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
+    SessionDeliverCancelParams, SessionDeliverCancelResult, SessionDeliverParams,
+    SessionDeliverResult, SessionGetResult, SessionId, SessionInfo, SessionKillParams,
+    SessionKillResult, SessionLabelParams, SessionLabelResult, SessionListParams,
+    SessionListResult, SessionMeta, SessionParentNotifyParams, SessionParentNotifyResult,
+    SessionPreserveParams, SessionPreserveResult, SessionQuickReplyParams, SessionQuickReplyResult,
+    SessionReadParams, SessionReadResult, SessionRecoverParams, SessionRecoverResult,
+    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
+    SessionResizeParams, SessionResizeResult, SessionSendParams, SessionSendResult,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
     SessionSuperviseCancelParams, SessionSuperviseCancelResult, SessionSuperviseParams,
     SessionSuperviseResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
-    SessionWaitResult, SuperviseStatus, TeamRole, WaitCondition,
+    SessionWaitResult, SkippedRecoveryInfo, SuperviseStatus, TeamRole, WaitCondition,
 };
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
@@ -34,8 +36,17 @@ use crate::delivery::{
 };
 use crate::error::CoreError;
 use crate::keys::encode_send_payload;
+use crate::osc_recovery::{
+    ENV_OSC7577_TOKEN, OscRecoveryEvent, OscRecoveryScanner, generate_osc7577_token,
+    verify_osc7577_mac,
+};
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
 use crate::persist::SessionStore;
+use crate::recovery::{
+    Osc7577Hint, RecoveryDecision, RecoveryRecord, RecoveryStore, RecoveryValidationContext,
+    auto_recovery_disabled_from_env, is_valid_recovery_hash, parse_command_tokens,
+    resolve_executable_in_path, resolve_recovery_record, validate_recovery_plan,
+};
 use crate::stuck::{STUCK_TRAILING_LINES, should_infer_needs_you};
 use crate::supervision::{
     CompiledOutputCondition, DEFAULT_PARENT_NOTIFY_ENABLED, DEFAULT_SUPERVISE_CONDITIONS,
@@ -323,6 +334,13 @@ struct SessionMutableState {
     last_output_at: Instant,
     parent_notify_enabled: bool,
     parent_notify_quiet_ms: u64,
+    last_cwd: String,
+    preserved: bool,
+    recovery_command: Option<String>,
+    recovery_source: Option<RecoverySource>,
+    osc7577_hint: Option<Osc7577Hint>,
+    manual_terminated: bool,
+    interrupted_by_daemon: bool,
 }
 
 struct AttachClientGuard {
@@ -380,6 +398,8 @@ struct SessionEntry {
     created_at_ms: u64,
     created_seq: u64,
     pgid: u32,
+    osc7577_token: String,
+    recovered_from_session_id: Option<SessionId>,
     state: Mutex<SessionMutableState>,
     pty: Mutex<Option<PtyHandles>>,
     screen: Arc<Mutex<TerminalScreen>>,
@@ -636,10 +656,28 @@ impl SessionEntry {
 struct EventSink {
     tx: broadcast::Sender<DaemonEvent>,
     store: Option<Arc<SessionStore>>,
+    recovery_store: Option<Arc<RecoveryStore>>,
 }
 
 impl EventSink {
     fn persist_only(&self, event: &DaemonEvent) -> Result<(), CoreError> {
+        if let Some(ref recovery) = self.recovery_store
+            && let DaemonEvent::SessionMetaUpdated {
+                session_id,
+                meta,
+                labels,
+                timestamp_ms,
+                ..
+            } = event
+        {
+            let _ = recovery.update_live(session_id, |rec| {
+                rec.meta = meta.clone();
+                if let Some(lbls) = labels {
+                    rec.labels = lbls.clone();
+                }
+                rec.updated_at_ms = *timestamp_ms;
+            });
+        }
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -673,6 +711,8 @@ pub struct SessionManager {
     supervisions: Arc<Mutex<HashMap<String, ActiveSupervision>>>,
     next_address: AtomicU64,
     adoption_lock: Mutex<()>,
+    recovery_lock: Mutex<()>,
+    recovery_store: Option<Arc<RecoveryStore>>,
     sink: EventSink,
 }
 
@@ -694,13 +734,31 @@ impl SessionManager {
             .map(|s| s.max_short_address().saturating_add(1))
             .unwrap_or(1)
             .max(1);
+        let recovery_store = store.as_ref().and_then(|s| {
+            match RecoveryStore::open(s.state_dir(), current_unix_ms()) {
+                Ok((rstore, _reconciled)) => Some(Arc::new(rstore)),
+                Err(err) => {
+                    eprintln!(
+                        "wells: recovery store disabled; cannot open {:?}: {err}",
+                        s.state_dir()
+                    );
+                    None
+                }
+            }
+        });
         Self {
             socket_path,
             sessions: Mutex::new(HashMap::new()),
             supervisions: Arc::new(Mutex::new(HashMap::new())),
             next_address: AtomicU64::new(initial_next_address),
             adoption_lock: Mutex::new(()),
-            sink: EventSink { tx, store },
+            recovery_lock: Mutex::new(()),
+            recovery_store: recovery_store.clone(),
+            sink: EventSink {
+                tx,
+                store,
+                recovery_store,
+            },
         }
     }
 
@@ -765,6 +823,17 @@ impl SessionManager {
     /// Duplicate session names are rejected across all stored sessions (running or exited)
     /// until the prior session is removed via `session.remove`, keeping name lookup unambiguous.
     pub fn spawn(&self, params: SessionSpawnParams) -> Result<SessionSpawnResult, JsonRpcError> {
+        self.spawn_with_recovery(params, None, false, None, None)
+    }
+
+    fn spawn_with_recovery(
+        &self,
+        params: SessionSpawnParams,
+        recovered_from_session_id: Option<SessionId>,
+        initial_preserved: bool,
+        initial_recovery_command: Option<String>,
+        initial_recovery_source: Option<RecoverySource>,
+    ) -> Result<SessionSpawnResult, JsonRpcError> {
         let cols = params.cols.unwrap_or(DEFAULT_COLS);
         let rows = params.rows.unwrap_or(DEFAULT_ROWS);
         if cols == 0 || rows == 0 {
@@ -869,6 +938,8 @@ impl SessionManager {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        let osc7577_token = generate_osc7577_token();
+        cmd.env(ENV_OSC7577_TOKEN, &osc7577_token);
 
         // User-supplied environment overrides take precedence.
         for (k, v) in &params.env {
@@ -911,10 +982,12 @@ impl SessionManager {
             address: Some(address),
             name: name.clone(),
             command,
-            cwd,
+            cwd: cwd.clone(),
             created_at_ms: now_ms,
             created_seq,
             pgid: pid,
+            osc7577_token,
+            recovered_from_session_id: recovered_from_session_id.clone(),
             state: Mutex::new(SessionMutableState {
                 cols,
                 rows,
@@ -931,6 +1004,13 @@ impl SessionManager {
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
                 parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                last_cwd: cwd,
+                preserved: initial_preserved,
+                recovery_command: initial_recovery_command.clone(),
+                recovery_source: initial_recovery_source,
+                osc7577_hint: None,
+                manual_terminated: false,
+                interrupted_by_daemon: false,
             }),
             pty: Mutex::new(Some(PtyHandles {
                 master: Some(pair.master),
@@ -963,6 +1043,23 @@ impl SessionManager {
         // Emit `SessionSpawned` BEFORE launching reader/waiter threads so subscribers always
         // observe `SessionSpawned` strictly prior to any status transition or exit for this session.
         let spawned_info = entry.snapshot_info();
+        if let Some(ref rstore) = self.recovery_store {
+            let mut rec = RecoveryRecord::from_spawn(
+                &spawned_info,
+                Some(rstore.daemon_pid()),
+                recovered_from_session_id,
+                now_ms,
+            );
+            rec.preserved = initial_preserved;
+            rec.recovery_command = initial_recovery_command;
+            rec.recovery_source = initial_recovery_source;
+            if let Err(err) = rstore.register_spawn(rec) {
+                eprintln!(
+                    "wells: failed to register recovery state for session {}: {err}",
+                    spawned_info.id
+                );
+            }
+        }
         self.emit_event(DaemonEvent::SessionSpawned {
             session: spawned_info.clone(),
             timestamp_ms: now_ms,
@@ -975,11 +1072,13 @@ impl SessionManager {
         let reader_entry = Arc::clone(&entry);
         let reader_done_signal = Arc::clone(&reader_done);
         let reader_sink = self.sink.clone();
+        let reader_recovery = self.recovery_store.clone();
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-read-{}", id.as_str()))
             .spawn(move || {
                 const MAX_LINE_SCAN_BYTES: usize = 4096;
                 let mut scanner = Osc7501Scanner::new();
+                let mut osc_recovery = OscRecoveryScanner::new();
                 let mut line_buf: Vec<u8> = Vec::with_capacity(256);
                 let mut chunk = [0u8; 4096];
                 loop {
@@ -1007,10 +1106,92 @@ impl SessionManager {
                         Ok(n) => {
                             let bytes = &chunk[..n];
                             let events = scanner.feed(bytes);
+                            let recovery_events = osc_recovery.feed(bytes);
                             let has_osc_status = events
                                 .iter()
                                 .any(|ev| matches!(ev, Osc7501Event::Status(_)));
                             reader_entry.process_output_chunk(bytes);
+                            for rec_ev in recovery_events {
+                                let now_ms = current_unix_ms();
+                                match rec_ev {
+                                    OscRecoveryEvent::Cwd(new_cwd) => {
+                                        if let Ok(mut st) = reader_entry.state.lock() {
+                                            st.last_cwd = new_cwd.clone();
+                                        }
+                                        if let Some(ref rstore) = reader_recovery {
+                                            let _ = rstore.update_live(&reader_entry.id, |rec| {
+                                                rec.last_cwd = Some(new_cwd.clone());
+                                                rec.updated_at_ms = now_ms;
+                                            });
+                                        }
+                                    }
+                                    OscRecoveryEvent::Resume(update) => {
+                                        let authenticated =
+                                            update.mac.as_deref().is_some_and(|m| {
+                                                verify_osc7577_mac(
+                                                    &reader_entry.osc7577_token,
+                                                    &update.body_without_mac,
+                                                    m,
+                                                )
+                                            });
+                                        let osc_cwd = update.cwd.clone();
+                                        let osc_hash = update
+                                            .session_hash
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|h| is_valid_recovery_hash(h))
+                                            .map(str::to_owned);
+                                        let hint = Osc7577Hint {
+                                            cwd: update.cwd,
+                                            argv: update.argv,
+                                            resume_cmd: update.resume_cmd,
+                                            agent: update.agent,
+                                            session_hash: update.session_hash,
+                                            preserve_hint: update.preserve_hint,
+                                            authenticated,
+                                            received_at_ms: now_ms,
+                                        };
+                                        if let Ok(mut st) = reader_entry.state.lock() {
+                                            if let Some(ref c) = osc_cwd {
+                                                st.last_cwd = c.clone();
+                                            }
+                                            st.osc7577_hint = Some(hint.clone());
+                                        }
+                                        if let Some(ref rstore) = reader_recovery {
+                                            let _ = rstore.update_live(&reader_entry.id, |rec| {
+                                                if let Some(ref c) = osc_cwd {
+                                                    rec.last_cwd = Some(c.clone());
+                                                }
+                                                rec.osc7577_hint = Some(hint.clone());
+                                                rec.updated_at_ms = now_ms;
+                                            });
+                                        }
+                                        if let Some(valid_hash) = osc_hash
+                                            && let Some(updated_meta) =
+                                                reader_entry.bind_detected_hash_if_unset(valid_hash)
+                                        {
+                                            reader_sink.emit(DaemonEvent::SessionMetaUpdated {
+                                                session_id: reader_entry.id.clone(),
+                                                name: reader_entry.name.clone(),
+                                                meta: updated_meta,
+                                                labels: None,
+                                                timestamp_ms: now_ms,
+                                            });
+                                        }
+                                    }
+                                    OscRecoveryEvent::Clear => {
+                                        if let Ok(mut st) = reader_entry.state.lock() {
+                                            st.osc7577_hint = None;
+                                        }
+                                        if let Some(ref rstore) = reader_recovery {
+                                            let _ = rstore.update_live(&reader_entry.id, |rec| {
+                                                rec.osc7577_hint = None;
+                                                rec.updated_at_ms = now_ms;
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                             if let Some((previous, current)) =
                                 reader_entry.record_pty_output(!has_osc_status)
                             {
@@ -1112,6 +1293,7 @@ impl SessionManager {
         let waiter_entry = Arc::clone(&entry);
         let waiter_reader_done = Arc::clone(&reader_done);
         let waiter_sink = self.sink.clone();
+        let waiter_recovery = self.recovery_store.clone();
         let _ = std::thread::Builder::new()
             .name(format!("wells-pty-wait-{}", id.as_str()))
             .spawn(move || {
@@ -1141,6 +1323,23 @@ impl SessionManager {
                 // Release PTY master/writer FDs now that the child has exited and output drained.
                 if let Ok(mut pty_guard) = waiter_entry.pty.lock() {
                     *pty_guard = None;
+                }
+                if let Some(ref rstore) = waiter_recovery {
+                    let (manual, interrupted) = waiter_entry
+                        .state
+                        .lock()
+                        .map(|st| (st.manual_terminated, st.interrupted_by_daemon))
+                        .unwrap_or((false, false));
+                    let _ = rstore.update_live(&waiter_entry.id, |rec| {
+                        if manual {
+                            rec.manual_terminated = true;
+                        } else if interrupted {
+                            rec.interrupted_by_daemon = true;
+                        } else {
+                            rec.exited_cleanly = true;
+                        }
+                        rec.updated_at_ms = exited_at_ms;
+                    });
                 }
                 let exit_event = DaemonEvent::SessionExited {
                     session_id: waiter_entry.id.clone(),
@@ -1622,6 +1821,14 @@ impl SessionManager {
             let mut state = entry.state.lock().expect("session state mutex poisoned");
             state.cols = params.cols;
             state.rows = params.rows;
+        }
+        if let Some(ref rstore) = self.recovery_store {
+            let now_ms = current_unix_ms();
+            let _ = rstore.update_live(&entry.id, |rec| {
+                rec.cols = params.cols;
+                rec.rows = params.rows;
+                rec.updated_at_ms = now_ms;
+            });
         }
 
         Ok(SessionResizeResult {
@@ -2363,6 +2570,404 @@ impl SessionManager {
         })
     }
 
+    /// Queries or updates explicit crash/restart preservation opt-in and user-configured
+    /// recovery command for a session (F39, ADR-0023).
+    pub fn preserve(
+        &self,
+        params: SessionPreserveParams,
+    ) -> Result<SessionPreserveResult, JsonRpcError> {
+        let mut warnings = Vec::new();
+        let validated_resume_cmd: Option<String> = match params.resume_cmd {
+            Some(raw) => {
+                let tokens = parse_command_tokens(&raw).map_err(JsonRpcError::invalid_params)?;
+                let path_env = std::env::var("PATH").ok();
+                if !resolve_executable_in_path(&tokens[0], path_env.as_deref()) {
+                    warnings.push(format!(
+                        "configured resume command executable {:?} was not found on PATH",
+                        tokens[0]
+                    ));
+                }
+                Some(raw.trim().to_owned())
+            }
+            None => None,
+        };
+
+        let effective_preserve_opt = match (params.preserved, validated_resume_cmd.is_some()) {
+            (Some(flag), _) => Some(flag),
+            (None, true) => Some(true),
+            (None, false) => None,
+        };
+
+        // 1. Live session lookup first.
+        if let Ok(entry) = self.lookup_entry(&params.target) {
+            let now_ms = current_unix_ms();
+            let (preserved, last_cwd, recovery_command, recovery_source, manual_terminated) = {
+                let mut st = entry.state.lock().expect("session state mutex poisoned");
+                if let Some(flag) = effective_preserve_opt {
+                    st.preserved = flag;
+                }
+                if params.clear_resume_cmd {
+                    st.recovery_command = None;
+                    if st.recovery_source == Some(RecoverySource::UserExplicit) {
+                        st.recovery_source = None;
+                    }
+                } else if let Some(ref cmd) = validated_resume_cmd {
+                    st.recovery_command = Some(cmd.clone());
+                    st.recovery_source = Some(RecoverySource::UserExplicit);
+                }
+                (
+                    st.preserved,
+                    st.last_cwd.clone(),
+                    st.recovery_command.clone(),
+                    st.recovery_source,
+                    st.manual_terminated,
+                )
+            };
+
+            if let Some(ref rstore) = self.recovery_store {
+                rstore
+                    .update_live(&entry.id, |rec| {
+                        rec.preserved = preserved;
+                        rec.last_cwd = Some(last_cwd.clone());
+                        rec.recovery_command = recovery_command.clone();
+                        rec.recovery_source = recovery_source;
+                        rec.updated_at_ms = now_ms;
+                    })
+                    .map_err(|err| {
+                        JsonRpcError::internal_error(format!(
+                            "failed to persist preservation record: {err}"
+                        ))
+                    })?;
+            }
+
+            return Ok(SessionPreserveResult {
+                session_id: entry.id.clone(),
+                address: entry.address.clone(),
+                name: entry.name.clone(),
+                preserved,
+                last_cwd,
+                recovery_command,
+                recovery_source,
+                manual_terminated,
+                recovered_from_session_id: entry.recovered_from_session_id.clone(),
+                warnings,
+            });
+        }
+
+        // 2. Fallback to persisted historical recovery records (allows inspecting or opting out
+        //    a preserved session that already exited or survived a restart).
+        let Some(ref rstore) = self.recovery_store else {
+            return Err(JsonRpcError::session_not_found(&params.target));
+        };
+        let scan = rstore.scan().map_err(|err| {
+            JsonRpcError::internal_error(format!("failed to scan recovery records: {err}"))
+        })?;
+        let found = resolve_recovery_record(&scan.records, &params.target)?;
+        let target_id = found.session_id.clone();
+        let now_ms = current_unix_ms();
+
+        let updated = if effective_preserve_opt.is_some()
+            || params.clear_resume_cmd
+            || validated_resume_cmd.is_some()
+        {
+            rstore
+                .update_persisted(&target_id, |rec| {
+                    if let Some(flag) = effective_preserve_opt {
+                        rec.preserved = flag;
+                    }
+                    if params.clear_resume_cmd {
+                        rec.recovery_command = None;
+                        if rec.recovery_source == Some(RecoverySource::UserExplicit) {
+                            rec.recovery_source = None;
+                        }
+                    } else if let Some(ref cmd) = validated_resume_cmd {
+                        rec.recovery_command = Some(cmd.clone());
+                        rec.recovery_source = Some(RecoverySource::UserExplicit);
+                    }
+                    rec.updated_at_ms = now_ms;
+                })
+                .map_err(|err| {
+                    JsonRpcError::internal_error(format!(
+                        "failed to update persisted preservation record: {err}"
+                    ))
+                })?
+                .unwrap_or_else(|| found.clone())
+        } else {
+            found.clone()
+        };
+
+        Ok(SessionPreserveResult {
+            session_id: updated.session_id.clone(),
+            address: updated.address.clone(),
+            name: updated.name.clone(),
+            preserved: updated.preserved,
+            last_cwd: updated.effective_last_cwd().to_owned(),
+            recovery_command: updated.recovery_command.clone(),
+            recovery_source: updated.recovery_source,
+            manual_terminated: updated.manual_terminated,
+            recovered_from_session_id: updated.recovered_from_session_id.clone(),
+            warnings,
+        })
+    }
+
+    /// Evaluates persisted preserved sessions through trust validation and stale-directory
+    /// fallback, enforces idempotent duplicate-start protection via `recovery_lock`, and rebuilds
+    /// eligible sessions (or returns a plan when `params.dry_run == true`) (F39, ADR-0023).
+    pub fn recover(
+        &self,
+        params: SessionRecoverParams,
+    ) -> Result<SessionRecoverResult, JsonRpcError> {
+        let _guard = self
+            .recovery_lock
+            .lock()
+            .expect("recovery lock mutex poisoned");
+
+        let mut result = SessionRecoverResult {
+            dry_run: params.dry_run,
+            recovered: Vec::new(),
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let Some(ref rstore) = self.recovery_store else {
+            return Ok(result);
+        };
+
+        let scan = rstore.scan().map_err(|err| {
+            JsonRpcError::internal_error(format!("failed to scan recovery records: {err}"))
+        })?;
+        for (path, err) in scan.invalid {
+            result.warnings.push(format!(
+                "skipped unreadable recovery record {}: {err}",
+                path.display()
+            ));
+        }
+
+        let candidates: Vec<RecoveryRecord> = match params.target.as_deref() {
+            Some(target) => {
+                // If target matches an already-running live session that isn't in recovery_store,
+                // report a clean structured skip rather than a confusing not-found error.
+                if let Ok(entry) = self.lookup_entry(target) {
+                    if let Some(rec) = scan.records.iter().find(|r| r.session_id == entry.id) {
+                        vec![rec.clone()]
+                    } else {
+                        let is_live = !entry.is_exited();
+                        let reason = if is_live {
+                            RecoverySkipReason::AlreadyRunning
+                        } else {
+                            RecoverySkipReason::NotPreserved
+                        };
+                        let detail = if is_live {
+                            format!("session {} is already running", entry.id)
+                        } else {
+                            "session was not explicitly marked preserved".to_owned()
+                        };
+                        result.skipped.push(SkippedRecoveryInfo {
+                            session_id: entry.id.clone(),
+                            name: entry.name.clone(),
+                            reason,
+                            detail,
+                        });
+                        return Ok(result);
+                    }
+                } else {
+                    vec![resolve_recovery_record(&scan.records, target)?.clone()]
+                }
+            }
+            None => scan.records,
+        };
+
+        // Snapshot currently active session IDs and active recovered source IDs to guarantee
+        // idempotent duplicate-start protection across concurrent or repeated recovery calls.
+        let (mut active_session_ids, mut active_recovered_sources) = {
+            let guard = self.sessions.lock().expect("sessions mutex poisoned");
+            let mut active = HashSet::new();
+            let mut sources = HashSet::new();
+            for entry in guard.values() {
+                if !entry.is_exited() {
+                    active.insert(entry.id.clone());
+                    if let Some(ref src) = entry.recovered_from_session_id {
+                        sources.insert(src.clone());
+                    }
+                }
+            }
+            (active, sources)
+        };
+
+        let mut ctx = RecoveryValidationContext::from_env(
+            active_session_ids.clone(),
+            active_recovered_sources.clone(),
+            rstore.daemon_pid(),
+            params.include_exited,
+        );
+
+        for record in &candidates {
+            ctx.active_session_ids = active_session_ids.clone();
+            ctx.active_recovered_sources = active_recovered_sources.clone();
+
+            match validate_recovery_plan(record, &ctx) {
+                RecoveryDecision::Skip {
+                    reason,
+                    detail,
+                    warnings,
+                } => {
+                    result.warnings.extend(warnings);
+                    result.skipped.push(SkippedRecoveryInfo {
+                        session_id: record.session_id.clone(),
+                        name: record.name.clone(),
+                        reason,
+                        detail,
+                    });
+                }
+                RecoveryDecision::Recover(mut plan) => {
+                    if params.dry_run {
+                        result.warnings.extend(plan.warnings.iter().cloned());
+                        result.recovered.push(RecoveredSessionInfo {
+                            source_session_id: plan.source_session_id,
+                            new_session_id: None,
+                            address: None,
+                            name: plan.name,
+                            cwd: plan.cwd,
+                            original_cwd: plan.original_cwd,
+                            command: plan.command,
+                            source: plan.source,
+                            warnings: plan.warnings,
+                        });
+                        continue;
+                    }
+
+                    let resolved_name =
+                        self.resolve_recovered_name(plan.name.as_deref(), &mut plan.warnings);
+                    let spawn_params = SessionSpawnParams {
+                        name: resolved_name.clone(),
+                        command: plan.command.clone(),
+                        cwd: Some(plan.cwd.clone()),
+                        env: BTreeMap::new(),
+                        cols: Some(record.cols),
+                        rows: Some(record.rows),
+                        agent_kind: record.meta.agent_kind.clone(),
+                        team_id: record.meta.team_id.clone(),
+                        team_name: record.meta.team_name.clone(),
+                        role: Some(record.meta.role),
+                        parent_session_id: record.meta.parent_session_id.clone(),
+                        agent_session_hash: record.meta.agent_session_hash.clone(),
+                        task_summary: record.meta.task_summary.clone(),
+                        worktree_path: record.meta.worktree_path.clone(),
+                        labels: record.labels.clone(),
+                    };
+
+                    match self.spawn_with_recovery(
+                        spawn_params,
+                        Some(record.session_id.clone()),
+                        true,
+                        record.recovery_command.clone(),
+                        Some(plan.source),
+                    ) {
+                        Ok(spawned) => {
+                            let new_id = spawned.session.id.clone();
+                            let now_ms = current_unix_ms();
+                            let _ = rstore.update_persisted(&record.session_id, |rec| {
+                                rec.recovered_into_session_id = Some(new_id.clone());
+                                rec.updated_at_ms = now_ms;
+                            });
+                            active_session_ids.insert(new_id.clone());
+                            active_recovered_sources.insert(record.session_id.clone());
+
+                            result.warnings.extend(plan.warnings.iter().cloned());
+                            result.recovered.push(RecoveredSessionInfo {
+                                source_session_id: plan.source_session_id,
+                                new_session_id: Some(new_id),
+                                address: spawned.session.address,
+                                name: spawned.session.name,
+                                cwd: plan.cwd,
+                                original_cwd: plan.original_cwd,
+                                command: plan.command,
+                                source: plan.source,
+                                warnings: plan.warnings,
+                            });
+                        }
+                        Err(err) => {
+                            let detail =
+                                format!("failed to spawn recovered session: {}", err.message);
+                            result.warnings.push(detail.clone());
+                            result.skipped.push(SkippedRecoveryInfo {
+                                session_id: record.session_id.clone(),
+                                name: record.name.clone(),
+                                reason: RecoverySkipReason::InvalidCommand,
+                                detail,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Performs automatic crash/restart recovery for explicitly preserved sessions on daemon
+    /// startup unless `WELLS_DISABLE_AUTO_RECOVERY=1` is set (F39, ADR-0023).
+    pub fn recover_on_startup(&self) -> Option<SessionRecoverResult> {
+        if auto_recovery_disabled_from_env() {
+            return None;
+        }
+        match self.recover(SessionRecoverParams::default()) {
+            Ok(res) => {
+                if !res.recovered.is_empty() {
+                    eprintln!(
+                        "wells: automatically recovered {} preserved session(s) on startup",
+                        res.recovered.len()
+                    );
+                }
+                for warn in &res.warnings {
+                    eprintln!("wells: recovery warning: {warn}");
+                }
+                Some(res)
+            }
+            Err(err) => {
+                eprintln!("wells: startup recovery failed: {}", err.message);
+                None
+            }
+        }
+    }
+
+    fn resolve_recovered_name(
+        &self,
+        preferred: Option<&str>,
+        warnings: &mut Vec<String>,
+    ) -> Option<String> {
+        let base = preferred?;
+        let guard = self.sessions.lock().expect("sessions mutex poisoned");
+        let name_taken = |cand: &str| {
+            guard
+                .values()
+                .any(|entry| entry.name.as_deref() == Some(cand))
+        };
+        if !name_taken(base) {
+            return Some(base.to_owned());
+        }
+        let first_fallback = format!("{base}-recovered");
+        if !name_taken(&first_fallback) {
+            warnings.push(format!(
+                "session name {base:?} is already in use; recovered as {first_fallback:?}"
+            ));
+            return Some(first_fallback);
+        }
+        for idx in 2..=64 {
+            let cand = format!("{base}-recovered-{idx}");
+            if !name_taken(&cand) {
+                warnings.push(format!(
+                    "session name {base:?} is already in use; recovered as {cand:?}"
+                ));
+                return Some(cand);
+            }
+        }
+        warnings.push(format!(
+            "session name {base:?} is already in use; recovered without a name"
+        ));
+        None
+    }
+
     /// Resolves parent notification eligibility for a child session event.
     ///
     /// Returns `Some(ParentNotifyTarget)` only when `child_id` has a `parent_session_id`,
@@ -2975,6 +3580,20 @@ impl SessionManager {
             return Err(JsonRpcError::session_already_exited(&params.target));
         }
 
+        // Mark manually terminated BEFORE sending SIGTERM so the waiter thread and future
+        // daemon restarts never resurrect an explicitly killed preserved session (F39).
+        {
+            let mut st = entry.state.lock().expect("session state mutex poisoned");
+            st.manual_terminated = true;
+        }
+        if let Some(ref rstore) = self.recovery_store {
+            let now_ms = current_unix_ms();
+            let _ = rstore.update_live(&entry.id, |rec| {
+                rec.manual_terminated = true;
+                rec.updated_at_ms = now_ms;
+            });
+        }
+
         let grace_ms = params.grace_ms.unwrap_or(DEFAULT_KILL_GRACE_MS);
         let escalated_sigkill = terminate_entry(&entry, grace_ms, params.force).await;
 
@@ -2996,6 +3615,17 @@ impl SessionManager {
                     "cannot remove running session {}; kill it first or pass force=true",
                     entry.id
                 )));
+            }
+            {
+                let mut st = entry.state.lock().expect("session state mutex poisoned");
+                st.manual_terminated = true;
+            }
+            if let Some(ref rstore) = self.recovery_store {
+                let now_ms = current_unix_ms();
+                let _ = rstore.update_live(&entry.id, |rec| {
+                    rec.manual_terminated = true;
+                    rec.updated_at_ms = now_ms;
+                });
             }
             let _ = terminate_entry(&entry, DEFAULT_KILL_GRACE_MS, false).await;
         }
@@ -3036,6 +3666,29 @@ impl SessionManager {
 
         if active.is_empty() {
             return Ok(());
+        }
+
+        // Tag still-running sessions as interrupted by daemon shutdown BEFORE signalling them
+        // so explicitly preserved sessions are eligible for recovery after restart (F39).
+        let shutdown_ms = current_unix_ms();
+        for entry in &active {
+            let mark_interrupted = {
+                let mut st = entry.state.lock().expect("session state mutex poisoned");
+                if !st.manual_terminated {
+                    st.interrupted_by_daemon = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if mark_interrupted && let Some(ref rstore) = self.recovery_store {
+                let _ = rstore.update_live(&entry.id, |rec| {
+                    if !rec.manual_terminated {
+                        rec.interrupted_by_daemon = true;
+                        rec.updated_at_ms = shutdown_ms;
+                    }
+                });
+            }
         }
 
         if any_exit_persist_failed(&active) {
@@ -3154,6 +3807,8 @@ impl SessionManager {
             created_at_ms: now_ms,
             created_seq: SESSION_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed),
             pgid: 0,
+            osc7577_token: String::new(),
+            recovered_from_session_id: None,
             state: Mutex::new(SessionMutableState {
                 cols: DEFAULT_COLS,
                 rows: DEFAULT_ROWS,
@@ -3170,6 +3825,13 @@ impl SessionManager {
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
                 parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                last_cwd: "/tmp".to_owned(),
+                preserved: false,
+                recovery_command: None,
+                recovery_source: None,
+                osc7577_hint: None,
+                manual_terminated: false,
+                interrupted_by_daemon: false,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -4210,6 +4872,8 @@ mod tests {
             created_at_ms: now_ms,
             created_seq: 1,
             pgid: 0,
+            osc7577_token: String::new(),
+            recovered_from_session_id: None,
             state: Mutex::new(SessionMutableState {
                 cols: DEFAULT_COLS,
                 rows: DEFAULT_ROWS,
@@ -4224,6 +4888,13 @@ mod tests {
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
                 parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                last_cwd: "/tmp".to_owned(),
+                preserved: false,
+                recovery_command: None,
+                recovery_source: None,
+                osc7577_hint: None,
+                manual_terminated: false,
+                interrupted_by_daemon: false,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -4292,6 +4963,8 @@ mod tests {
             created_at_ms: now_ms,
             created_seq: 1,
             pgid: 0,
+            osc7577_token: String::new(),
+            recovered_from_session_id: None,
             state: Mutex::new(SessionMutableState {
                 cols: DEFAULT_COLS,
                 rows: DEFAULT_ROWS,
@@ -4306,6 +4979,13 @@ mod tests {
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
                 parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                last_cwd: "/tmp".to_owned(),
+                preserved: false,
+                recovery_command: None,
+                recovery_source: None,
+                osc7577_hint: None,
+                manual_terminated: false,
+                interrupted_by_daemon: false,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -4412,6 +5092,8 @@ mod tests {
                 created_at_ms: now_ms,
                 created_seq: seq,
                 pgid: 0,
+                osc7577_token: String::new(),
+                recovered_from_session_id: None,
                 state: Mutex::new(SessionMutableState {
                     cols: DEFAULT_COLS,
                     rows: DEFAULT_ROWS,
@@ -4430,6 +5112,13 @@ mod tests {
                     last_output_at: Instant::now(),
                     parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
                     parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                    last_cwd: "/tmp".to_owned(),
+                    preserved: false,
+                    recovery_command: None,
+                    recovery_source: None,
+                    osc7577_hint: None,
+                    manual_terminated: false,
+                    interrupted_by_daemon: false,
                 }),
                 pty: Mutex::new(None),
                 screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -4552,6 +5241,8 @@ mod tests {
             created_at_ms: now_ms,
             created_seq: SESSION_SEQ_COUNTER.fetch_add(1, Ordering::Relaxed),
             pgid: 0,
+            osc7577_token: String::new(),
+            recovered_from_session_id: None,
             state: Mutex::new(SessionMutableState {
                 cols: DEFAULT_COLS,
                 rows: DEFAULT_ROWS,
@@ -4568,6 +5259,13 @@ mod tests {
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
                 parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                last_cwd: "/tmp".to_owned(),
+                preserved: false,
+                recovery_command: None,
+                recovery_source: None,
+                osc7577_hint: None,
+                manual_terminated: false,
+                interrupted_by_daemon: false,
             }),
             pty: Mutex::new(None),
             screen: Arc::new(Mutex::new(TerminalScreen::new(DEFAULT_COLS, DEFAULT_ROWS))),
@@ -5080,6 +5778,7 @@ mod tests {
         let sink = EventSink {
             tx: broadcast::channel(4).0,
             store: Some(Arc::new(store)),
+            recovery_store: None,
         };
         let exit_event = DaemonEvent::SessionExited {
             session_id: id.clone(),

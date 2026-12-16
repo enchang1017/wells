@@ -14,9 +14,11 @@ pub mod logrotate;
 pub mod machine;
 pub mod notify;
 pub mod osc7501;
+pub mod osc_recovery;
 pub mod paths;
 pub mod persist;
 pub mod pid;
+pub mod recovery;
 pub mod server;
 pub mod session;
 pub mod statefile;
@@ -82,6 +84,12 @@ pub use notify::{
     NotificationDispatcher, NotificationFilter, NotificationPayload, Notifier,
     escape_applescript_string, format_osascript_command, spawn_notification_listener,
 };
+pub use osc_recovery::{
+    ENV_OSC7577_TOKEN, MAX_OSC_RECOVERY_PAYLOAD_LEN, Osc7577Update, OscRecoveryEvent,
+    OscRecoveryScanner, compute_osc7577_mac, decode_base64, decode_osc7577_argv, encode_base64,
+    generate_osc7577_token, parse_osc7_payload, parse_osc7577_payload, percent_decode_path, sha256,
+    sha256_hex, verify_osc7577_mac,
+};
 pub use osc7501::{
     MAX_OSC7501_PAYLOAD_LEN, OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner, Osc7501Update,
     parse_osc7501_payload,
@@ -98,6 +106,15 @@ pub use persist::{
 pub use pid::{
     PidStatus, classify_pid_content, inspect_pid_file, is_process_alive, read_pid_file,
     remove_pid_file, remove_pid_file_if_matches, write_pid_file,
+};
+pub use recovery::{
+    ENV_WELLS_DISABLE_AUTO_RECOVERY, Osc7577Hint, RECOVERY_DIR_NAME,
+    RECOVERY_RECORD_SCHEMA_VERSION, RecoveryDecision, RecoveryPlan, RecoveryRecord, RecoveryScan,
+    RecoveryStore, RecoveryValidationContext, auto_recovery_disabled_from_env,
+    contains_shell_metachar, is_shell_interpreter_wrapper, is_valid_recovery_hash,
+    parse_command_tokens, recovery_dir, recovery_record_path, resolve_executable_in_path,
+    resolve_recovery_record, scan_recovery_records, validate_builtin_agent_resume_argv,
+    validate_recovery_plan, validate_recovery_plan_with,
 };
 pub use server::{DaemonServer, DaemonState, DispatchOutcome, ShutdownHandle};
 pub use session::{

@@ -812,6 +812,124 @@ pub struct InterruptReport {
     pub children: Vec<ChildInterruptResult>,
 }
 
+/// Trust source describing how a preserved session's recovery command was chosen (F39, ADR-0023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverySource {
+    /// Explicitly configured by the user via `session.preserve` (`--resume-cmd`).
+    UserExplicit,
+    /// Synthesized from a built-in coding-agent adapter and a validated native session hash.
+    AgentAdapter,
+    /// Validated OSC 7577 Program Resume Protocol metadata emitted inside the PTY.
+    Osc7577,
+    /// Re-running the session's original spawn command.
+    OriginalCommand,
+    /// Safe fallback to an interactive shell (`$SHELL` or `/bin/sh`).
+    ShellFallback,
+}
+
+impl RecoverySource {
+    /// Canonical lowercase snake_case wire representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UserExplicit => "user_explicit",
+            Self::AgentAdapter => "agent_adapter",
+            Self::Osc7577 => "osc7577",
+            Self::OriginalCommand => "original_command",
+            Self::ShellFallback => "shell_fallback",
+        }
+    }
+}
+
+impl fmt::Display for RecoverySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured reason why a persisted session record was skipped during `session.recover` (F39).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverySkipReason {
+    /// Duplicate-start protection: the session or its recovered successor is already running.
+    AlreadyRunning,
+    /// Session was explicitly terminated by the user (`wells kill` / `session.kill`).
+    ManuallyTerminated,
+    /// Session was never explicitly opted into preservation (`preserved == false`).
+    NotPreserved,
+    /// Session exited cleanly on its own before daemon shutdown/crash.
+    ExitedCleanly,
+    /// Configured recovery command failed trust or executable validation.
+    InvalidCommand,
+    /// Record still belongs to a different live daemon process sharing `state_dir`.
+    OwnerAlive,
+    /// Session was already recovered into a newer successor record in an earlier restart.
+    AlreadyRecovered,
+}
+
+impl RecoverySkipReason {
+    /// Canonical lowercase snake_case wire representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AlreadyRunning => "already_running",
+            Self::ManuallyTerminated => "manually_terminated",
+            Self::NotPreserved => "not_preserved",
+            Self::ExitedCleanly => "exited_cleanly",
+            Self::InvalidCommand => "invalid_command",
+            Self::OwnerAlive => "owner_alive",
+            Self::AlreadyRecovered => "already_recovered",
+        }
+    }
+}
+
+impl fmt::Display for RecoverySkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Details of one preserved session recovered (or planned during `--dry-run`) by `session.recover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredSessionInfo {
+    /// Persisted session ID that was recovered.
+    pub source_session_id: SessionId,
+    /// Newly spawned live session ID (`None` when `dry_run == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_id: Option<SessionId>,
+    /// Assigned monotonic short terminal address (`None` when `dry_run == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Effective human-readable session name assigned to the recovered session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Effective working directory used for the recovered session.
+    pub cwd: String,
+    /// Original recorded `last_cwd` / `cwd` when directory fallback occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_cwd: Option<String>,
+    /// Validated command vector launched (or planned) for recovery.
+    pub command: Vec<String>,
+    /// Trust source of the validated recovery command.
+    pub source: RecoverySource,
+    /// Structured warnings encountered while validating or spawning this recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Details of one persisted session skipped during `session.recover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedRecoveryInfo {
+    /// Persisted session identifier.
+    pub session_id: SessionId,
+    /// Optional human-readable session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Structured skip reason.
+    pub reason: RecoverySkipReason,
+    /// Human-readable explanation.
+    pub detail: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
