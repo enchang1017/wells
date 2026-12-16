@@ -118,6 +118,15 @@ pub enum MachineError {
     #[error("invalid machine registry at {path:?}: {reason}")]
     CorruptRegistry { path: PathBuf, reason: String },
 
+    #[error("invalid SSH config at {path:?}: {reason}")]
+    InvalidSshConfig { path: PathBuf, reason: String },
+
+    #[error("SSH host {alias:?} not found in {path:?}")]
+    SshHostNotFound { alias: String, path: PathBuf },
+
+    #[error("invalid remote upgrade command: {reason}")]
+    InvalidUpgradeCommand { reason: String },
+
     #[error(transparent)]
     Core(#[from] CoreError),
 
@@ -831,6 +840,71 @@ impl MachineRegistry {
             })
     }
 
+    /// Renames a registered machine atomically in memory, preserving all SSH settings.
+    ///
+    /// When `local_paths` is provided and the machine was using its default forwarded socket
+    /// (`<socket_dir>/m-<old>.sock`), the local socket path is updated to
+    /// `<socket_dir>/m-<new>.sock` (subject to macOS's 104-byte limit and collision checks).
+    /// Custom `--local-socket` overrides are preserved verbatim.
+    pub fn rename(
+        &mut self,
+        old_alias: &str,
+        new_alias: &str,
+        local_paths: Option<&RuntimePaths>,
+    ) -> Result<MachineRenameResult, MachineError> {
+        let new_key = validate_machine_alias(new_alias)?;
+        let old_key = old_alias.trim().to_ascii_lowercase();
+        let Some(existing) = self.machines.get(&old_key) else {
+            return Err(MachineError::MachineNotFound {
+                alias: old_alias.to_owned(),
+            });
+        };
+        if new_key == old_key {
+            return Err(MachineError::InvalidAlias {
+                alias: new_alias.to_owned(),
+                reason: "new alias must differ from current alias".to_owned(),
+            });
+        }
+        if self.machines.contains_key(&new_key) {
+            return Err(MachineError::DuplicateAlias { alias: new_key });
+        }
+
+        let old_config = existing.clone();
+        let mut new_config = old_config.clone();
+        new_config.alias = new_key.clone();
+        let mut local_socket_changed = false;
+
+        if let Some(paths) = local_paths
+            && let Ok(old_default) = default_local_socket_for_alias(paths, &old_key)
+            && normalize_path_for_compare(&old_config.local_socket)
+                == normalize_path_for_compare(&old_default)
+        {
+            let new_default = default_local_socket_for_alias(paths, &new_key)?;
+            validate_local_socket_not_reserved(&new_default, paths)?;
+            let candidate = normalize_path_for_compare(&new_default);
+            if let Some((existing_alias, _)) = self.machines.iter().find(|(k, m)| {
+                k.as_str() != old_key.as_str()
+                    && normalize_path_for_compare(&m.local_socket) == candidate
+            }) {
+                return Err(MachineError::DuplicateLocalSocket {
+                    alias: new_key,
+                    existing_alias: existing_alias.clone(),
+                    path: new_default,
+                });
+            }
+            new_config.local_socket = new_default;
+            local_socket_changed = true;
+        }
+
+        self.machines.remove(&old_key);
+        self.machines.insert(new_key, new_config.clone());
+        Ok(MachineRenameResult {
+            old_config,
+            new_config,
+            local_socket_changed,
+        })
+    }
+
     /// Looks up a machine by alias (case-insensitive).
     pub fn get(&self, alias: &str) -> Option<&MachineConfig> {
         self.machines.get(&alias.trim().to_ascii_lowercase())
@@ -845,6 +919,33 @@ impl MachineRegistry {
     pub fn is_empty(&self) -> bool {
         self.machines.is_empty()
     }
+}
+
+/// Outcome of renaming a registered remote machine via [`MachineRegistry::rename`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineRenameResult {
+    pub old_config: MachineConfig,
+    pub new_config: MachineConfig,
+    pub local_socket_changed: bool,
+}
+
+/// Resolves the SSH executable path honoring `WELLS_SSH_BIN`, `config.ssh_bin`, and `"ssh"`.
+pub fn resolve_ssh_bin(config: &MachineConfig) -> String {
+    let env_ssh_bin = std::env::var(ENV_WELLS_SSH_BIN)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    env_ssh_bin
+        .or_else(|| {
+            config
+                .ssh_bin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| DEFAULT_SSH_BIN.to_owned())
 }
 
 /// Pure, testable OpenSSH Unix socket forwarding command specification (`ssh -N -L`).
@@ -873,21 +974,7 @@ impl SshForwardSpec {
                     reason: "local socket path must be valid UTF-8 for ssh -L".to_owned(),
                 })?;
 
-        let env_ssh_bin = std::env::var(ENV_WELLS_SSH_BIN)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
-        let program = env_ssh_bin
-            .or_else(|| {
-                config
-                    .ssh_bin
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| DEFAULT_SSH_BIN.to_owned());
+        let program = resolve_ssh_bin(config);
 
         let mut args = vec![
             "-N".to_owned(),

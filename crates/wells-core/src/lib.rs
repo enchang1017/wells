@@ -12,6 +12,7 @@ pub mod keys;
 pub mod launchd;
 pub mod logrotate;
 pub mod machine;
+pub mod machine_mgmt;
 pub mod notify;
 pub mod osc7501;
 pub mod osc_recovery;
@@ -68,15 +69,26 @@ pub use machine::{
     ENV_WELLS_TUNNEL_BACKOFF_INITIAL_MS, ENV_WELLS_TUNNEL_BACKOFF_MAX_MS,
     ENV_WELLS_TUNNEL_CONNECT_TIMEOUT_MS, ENV_WELLS_TUNNEL_HEALTH_MS, FederatedSession,
     FederatedSessionList, LOCAL_MACHINE_ALIAS, MACHINES_FILE_NAME, MachineConfig, MachineError,
-    MachineHealth, MachineQueryWarning, MachineRegistry, MachineStatus, MachineTarget,
-    MachineTunnelHandle, ReconnectBackoff, ResolvedMachineTarget, SshForwardSpec,
+    MachineHealth, MachineQueryWarning, MachineRegistry, MachineRenameResult, MachineStatus,
+    MachineTarget, MachineTunnelHandle, ReconnectBackoff, ResolvedMachineTarget, SshForwardSpec,
     default_local_socket_for_alias, derive_default_alias, ensure_machine_tunnel,
     list_federated_sessions, list_federated_sessions_with_exe, machines_registry_path,
-    normalize_path_for_compare, probe_machine_status, resolve_socket_for_target,
+    normalize_path_for_compare, probe_machine_status, resolve_socket_for_target, resolve_ssh_bin,
     safe_remove_stale_socket, stop_machine_tunnel, tunnel_backoff_from_env,
     tunnel_connect_timeout_from_env, tunnel_health_interval_from_env, tunnel_log_path,
     tunnel_pid_path, validate_local_socket_not_reserved, validate_local_socket_path,
     validate_machine_alias, validate_remote_socket, validate_ssh_host,
+};
+pub use machine_mgmt::{
+    CompatibilityReport, CompatibilityStatus, DEFAULT_REMOTE_UPGRADE_CMD,
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, ENV_WELLS_SSH_CONFIG, LoginOptions, LoginOutcome,
+    LoginReport, MAX_SSH_INCLUDE_DEPTH, MAX_UPGRADE_CMD_LEN, SshConfigHost, SshExecOutput,
+    SshExecSpec, SshFailureKind, UpgradeOptions, UpgradeOutcome, UpgradePlan, UpgradeReport,
+    build_ssh_exec_spec, build_upgrade_plan, check_machine_compatibility, classify_ssh_failure,
+    default_ssh_config_path, discover_ssh_hosts, evaluate_remote_compatibility,
+    extract_host_key_fingerprint, login_machine, parse_semver_triple, parse_ssh_config,
+    parse_wells_version_output, run_ssh_command_cancellable, upgrade_machine,
+    validate_upgrade_command,
 };
 pub use notify::{
     DEFAULT_NOTIFICATION_COOLDOWN, ENV_WELLS_DISABLE_NOTIFICATIONS, ENV_WELLS_NOTIFY_COOLDOWN_MS,
