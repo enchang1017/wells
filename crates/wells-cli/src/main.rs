@@ -4,6 +4,7 @@ mod hooks;
 mod launchd;
 mod logs;
 mod machine;
+mod recovery;
 mod skill;
 mod supervision;
 mod team;
@@ -21,16 +22,17 @@ use tokio::signal::unix::{SignalKind, signal};
 use wells_core::{
     AgentAdapter, AgentRegistry, CoreError, DEFAULT_KILL_GRACE_MS, DEFAULT_RPC_TIMEOUT,
     DEFAULT_STOP_TIMEOUT, DEFAULT_WAIT_CONDITIONS, DaemonClient, DaemonServer, RuntimePaths,
-    check_daemon_version, ensure_running, format_version_warning, parse_label_kv, probe_daemon,
-    stop_daemon, validate_label_key,
+    check_daemon_version, ensure_running, format_version_warning, parse_command_tokens,
+    parse_label_kv, probe_daemon, stop_daemon, validate_label_key,
 };
 use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, DeliveryStatus, EventsNotification, EventsSubscribeParams,
     PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionDeliverCancelParams,
     SessionDeliverParams, SessionId, SessionKillParams, SessionLabelParams,
-    SessionParentNotifyParams, SessionReadParams, SessionRemoveParams, SessionReportParams,
-    SessionSendParams, SessionSpawnParams, SessionSuperviseCancelParams, SessionUpdateMetaParams,
-    SessionWaitParams, TeamRole, WaitCondition, error_code,
+    SessionParentNotifyParams, SessionPreserveParams, SessionReadParams, SessionRecoverParams,
+    SessionRemoveParams, SessionReportParams, SessionSendParams, SessionSpawnParams,
+    SessionSuperviseCancelParams, SessionUpdateMetaParams, SessionWaitParams, TeamRole,
+    WaitCondition, error_code,
 };
 
 /// Standard POSIX exit code returned by `wells wait` when `--timeout` elapses.
@@ -138,6 +140,14 @@ enum Commands {
         /// Attach `KEY=VALUE` labels to the session (repeatable).
         #[arg(long = "label", short = 'l', value_name = "K=V")]
         labels: Vec<String>,
+
+        /// Opt this session into explicit preservation across daemon restarts and crashes (F39).
+        #[arg(long)]
+        preserve: bool,
+
+        /// Explicit trusted resume command for crash/restart recovery (implies --preserve).
+        #[arg(long, value_name = "CMD")]
+        resume_cmd: Option<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -479,6 +489,51 @@ enum Commands {
         /// Override draft inactivity window in milliseconds for parent notifications.
         #[arg(long, value_name = "MS")]
         quiet_ms: Option<u64>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Mark or query explicit preservation opt-in and trusted recovery command for a session (F39).
+    Preserve {
+        /// Session short address (e.g., t1), name, exact ID, or unique ID prefix (optionally `<machine>:<target>`).
+        target: String,
+
+        /// Enable explicit preservation for crash/restart recovery.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+
+        /// Disable preservation for this session.
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+
+        /// Explicit user-configured recovery command (implies --on unless --off is specified).
+        #[arg(long, value_name = "CMD", conflicts_with = "clear_resume_cmd")]
+        resume_cmd: Option<String>,
+
+        /// Clear any previously configured explicit recovery command.
+        #[arg(long)]
+        clear_resume_cmd: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Recover explicitly preserved sessions after daemon crash or restart (F39).
+    Recover {
+        /// Evaluate recovery plans, trust checks, and stale-directory fallbacks without spawning.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Recover only a specific persisted session (name, exact ID, or unique prefix).
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
+
+        /// Allow recovering preserved sessions that exited cleanly before shutdown (manually killed sessions remain excluded).
+        #[arg(long)]
+        include_exited: bool,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -848,6 +903,8 @@ fn main() -> ExitCode {
             task,
             session_hash,
             labels,
+            preserve,
+            resume_cmd,
             json,
             command,
         }) => {
@@ -872,6 +929,8 @@ fn main() -> ExitCode {
                         agent_session_hash: session_hash,
                         task_summary: task,
                         label_args: labels,
+                        preserve: preserve || resume_cmd.is_some(),
+                        resume_cmd,
                         as_json: json,
                         command,
                     },
@@ -1197,6 +1256,51 @@ fn main() -> ExitCode {
                 },
             )
         }
+        Some(Commands::Preserve {
+            target,
+            on,
+            off,
+            resume_cmd,
+            clear_resume_cmd,
+            json,
+        }) => {
+            let preserved = recovery::resolve_preserve_flag(on, off, resume_cmd.is_some());
+            machine::run_routed_client_command(
+                cli.socket,
+                autostart,
+                target,
+                move |resolved| async move {
+                    recovery::handle_preserve(
+                        resolved.paths,
+                        SessionPreserveParams {
+                            target: resolved.session,
+                            preserved,
+                            resume_cmd,
+                            clear_resume_cmd,
+                        },
+                        json,
+                    )
+                    .await
+                },
+            )
+        }
+        Some(Commands::Recover {
+            dry_run,
+            target,
+            include_exited,
+            json,
+        }) => run_client_command(cli.socket, autostart, move |paths| async move {
+            recovery::handle_recover(
+                paths,
+                SessionRecoverParams {
+                    target,
+                    dry_run,
+                    include_exited,
+                },
+                json,
+            )
+            .await
+        }),
         Some(Commands::Attach { target, detach_key }) => {
             let detach_byte = match attach::parse_detach_key(&detach_key) {
                 Ok(byte) => byte,
@@ -1474,6 +1578,8 @@ struct RunOptions {
     agent_session_hash: Option<String>,
     task_summary: Option<String>,
     label_args: Vec<String>,
+    preserve: bool,
+    resume_cmd: Option<String>,
     as_json: bool,
     command: Vec<String>,
 }
@@ -1493,9 +1599,17 @@ async fn handle_run(paths: RuntimePaths, bg: bool, opts: RunOptions) -> ExitCode
         agent_session_hash,
         task_summary,
         label_args,
+        preserve,
+        resume_cmd,
         as_json,
         command,
     } = opts;
+    if let Some(ref raw_resume) = resume_cmd
+        && let Err(err) = parse_command_tokens(raw_resume)
+    {
+        eprintln!("error: invalid --resume-cmd: {err}");
+        return ExitCode::FAILURE;
+    }
     let mut env = BTreeMap::new();
     for raw in &env_args {
         match parse_env_arg(raw) {
@@ -1566,6 +1680,31 @@ async fn handle_run(paths: RuntimePaths, bg: bool, opts: RunOptions) -> ExitCode
             return ExitCode::FAILURE;
         }
     };
+
+    if preserve {
+        match client
+            .session_preserve(&SessionPreserveParams {
+                target: spawned.session.id.as_str().to_owned(),
+                preserved: Some(true),
+                resume_cmd,
+                clear_resume_cmd: false,
+            })
+            .await
+        {
+            Ok(pres) => {
+                for warn in &pres.warnings {
+                    eprintln!("warning: {warn}");
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "error: failed to preserve session {}: {err}",
+                    spawned.session.id
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     if bg {
         if as_json {

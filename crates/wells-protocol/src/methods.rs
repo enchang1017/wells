@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use crate::events::DaemonEvent;
 use crate::types::{
     AgentKind, AgentState, AgentStatus, ChildJobStatus, DeliveryStatus, InterruptReport,
-    OutputCondition, OutputMatchResult, SessionId, SessionInfo, SuperviseMode,
-    SuperviseProgressReport, SuperviseStatus, TeamRole, WaitCondition,
+    OutputCondition, OutputMatchResult, RecoveredSessionInfo, RecoverySource, SessionId,
+    SessionInfo, SkippedRecoveryInfo, SuperviseMode, SuperviseProgressReport, SuperviseStatus,
+    TeamRole, WaitCondition,
 };
 
-/// RPC method name constants for all 24 request/response methods.
+/// RPC method name constants for all 26 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -54,6 +55,10 @@ pub mod method {
     pub const SESSION_SUPERVISE_CANCEL: &str = "session.supervise_cancel";
     /// Query or toggle draft-safe parent session notifications for child exit / Needs You events.
     pub const SESSION_PARENT_NOTIFY: &str = "session.parent_notify";
+    /// Query or update explicit preservation opt-in and recovery command for a session (F39).
+    pub const SESSION_PRESERVE: &str = "session.preserve";
+    /// Recover preserved sessions interrupted by daemon crash or restart (F39).
+    pub const SESSION_RECOVER: &str = "session.recover";
     /// Terminate a session's process group (`SIGTERM` -> grace -> `SIGKILL`).
     pub const SESSION_KILL: &str = "session.kill";
     /// Remove an exited (or force-killed) session from the daemon registry.
@@ -89,8 +94,14 @@ pub const METHOD_SESSION_SUPERVISE_CANCEL: &str = method::SESSION_SUPERVISE_CANC
 /// Top-level alias for [`method::SESSION_PARENT_NOTIFY`].
 pub const METHOD_SESSION_PARENT_NOTIFY: &str = method::SESSION_PARENT_NOTIFY;
 
-/// Complete list of all 24 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 24] = [
+/// Top-level alias for [`method::SESSION_PRESERVE`].
+pub const METHOD_SESSION_PRESERVE: &str = method::SESSION_PRESERVE;
+
+/// Top-level alias for [`method::SESSION_RECOVER`].
+pub const METHOD_SESSION_RECOVER: &str = method::SESSION_RECOVER;
+
+/// Complete list of all 26 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 26] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -111,6 +122,8 @@ pub const ALL_METHODS: [&str; 24] = [
     method::SESSION_SUPERVISE,
     method::SESSION_SUPERVISE_CANCEL,
     method::SESSION_PARENT_NOTIFY,
+    method::SESSION_PRESERVE,
+    method::SESSION_RECOVER,
     method::SESSION_KILL,
     method::SESSION_REMOVE,
     method::SESSION_ATTACH,
@@ -729,6 +742,85 @@ pub struct SessionParentNotifyResult {
     pub enabled: bool,
     /// Active draft inactivity window (milliseconds) used when delivering child notifications.
     pub quiet_ms: u64,
+}
+
+/// Parameters for `session.preserve` (F39, ADR-0023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPreserveParams {
+    /// Target session short address, name, exact ID, or unique ID prefix.
+    pub target: String,
+    /// `Some(true)` enables preservation, `Some(false)` disables it, `None` queries current state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved: Option<bool>,
+    /// Optional explicit user-configured resume command string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_cmd: Option<String>,
+    /// If `true`, clears any previously configured explicit user resume command.
+    #[serde(default)]
+    pub clear_resume_cmd: bool,
+}
+
+/// Result for `session.preserve` (F39, ADR-0023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPreserveResult {
+    /// Resolved session ID.
+    pub session_id: SessionId,
+    /// Optional monotonic short terminal address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Optional human-readable session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether this session is explicitly opted into crash/restart preservation.
+    pub preserved: bool,
+    /// Latest known working directory (updated live via OSC 7 / OSC 7577).
+    pub last_cwd: String,
+    /// Effective explicit or validated recovery command display string, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_command: Option<String>,
+    /// Trust source associated with the current recovery plan, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_source: Option<RecoverySource>,
+    /// Whether the session was manually terminated (`wells kill`).
+    #[serde(default)]
+    pub manual_terminated: bool,
+    /// Prior session ID this session was recovered from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_from_session_id: Option<SessionId>,
+    /// Non-fatal validation warnings (e.g., resume binary not currently found on PATH).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Parameters for `session.recover` (F39, ADR-0023).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecoverParams {
+    /// Optional specific persisted session ID, name, or unique prefix; `None` scans all preserved records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// If `true`, evaluate trust and directory plans without spawning any new PTY sessions.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// If `true`, also allow recovering preserved sessions that exited cleanly before shutdown
+    /// (manually terminated sessions are STILL never recovered).
+    #[serde(default)]
+    pub include_exited: bool,
+}
+
+/// Result for `session.recover` (F39, ADR-0023).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecoverResult {
+    /// Mirrors `params.dry_run`.
+    pub dry_run: bool,
+    /// Sessions recovered (or planned when `dry_run == true`).
+    #[serde(default)]
+    pub recovered: Vec<RecoveredSessionInfo>,
+    /// Persisted sessions skipped, with structured reasons.
+    #[serde(default)]
+    pub skipped: Vec<SkippedRecoveryInfo>,
+    /// Aggregate warnings across all evaluated records (stale directory fallback, rejected OSC 7577, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for `session.kill`.
@@ -1393,6 +1485,62 @@ mod tests {
                 quiet_ms: 2_000,
             },
         );
+
+        // 19. session.preserve
+        assert_rpc_round_trip(
+            19,
+            method::SESSION_PRESERVE,
+            SessionPreserveParams {
+                target: "t1".into(),
+                preserved: Some(true),
+                resume_cmd: Some("claude --resume sess_01234567".into()),
+                clear_resume_cmd: false,
+            },
+            SessionPreserveResult {
+                session_id: SessionId::new("01sess01"),
+                address: Some("t1".into()),
+                name: Some("worker-1".into()),
+                preserved: true,
+                last_cwd: "/tmp/repo/sub".into(),
+                recovery_command: Some("claude --resume sess_01234567".into()),
+                recovery_source: Some(RecoverySource::UserExplicit),
+                manual_terminated: false,
+                recovered_from_session_id: None,
+                warnings: vec![],
+            },
+        );
+
+        // 20. session.recover
+        assert_rpc_round_trip(
+            20,
+            method::SESSION_RECOVER,
+            SessionRecoverParams {
+                target: Some("worker-1".into()),
+                dry_run: true,
+                include_exited: false,
+            },
+            SessionRecoverResult {
+                dry_run: true,
+                recovered: vec![RecoveredSessionInfo {
+                    source_session_id: SessionId::new("01sess01"),
+                    new_session_id: None,
+                    address: None,
+                    name: Some("worker-1".into()),
+                    cwd: "/tmp/repo".into(),
+                    original_cwd: Some("/tmp/repo/deleted".into()),
+                    command: vec!["/bin/sh".into()],
+                    source: RecoverySource::ShellFallback,
+                    warnings: vec!["stale last_cwd fell back to /tmp/repo".into()],
+                }],
+                skipped: vec![SkippedRecoveryInfo {
+                    session_id: SessionId::new("01sess02"),
+                    name: Some("killed".into()),
+                    reason: crate::types::RecoverySkipReason::ManuallyTerminated,
+                    detail: "session was manually terminated via session.kill".into(),
+                }],
+                warnings: vec!["stale last_cwd fell back to /tmp/repo".into()],
+            },
+        );
     }
 
     #[test]
@@ -1492,6 +1640,20 @@ mod tests {
         .expect("minimal parent_notify params");
         assert!(parent_notify.enabled.is_none());
         assert!(parent_notify.quiet_ms.is_none());
+
+        let preserve: SessionPreserveParams = serde_json::from_value(serde_json::json!({
+            "target": "t1"
+        }))
+        .expect("minimal preserve params");
+        assert!(preserve.preserved.is_none());
+        assert!(preserve.resume_cmd.is_none());
+        assert!(!preserve.clear_resume_cmd);
+
+        let recover: SessionRecoverParams =
+            serde_json::from_str("{}").expect("default recover params");
+        assert!(recover.target.is_none());
+        assert!(!recover.dry_run);
+        assert!(!recover.include_exited);
     }
 
     #[test]

@@ -22,13 +22,15 @@ use wells_protocol::{
     SessionDeliverResult, SessionGetParams, SessionGetResult, SessionId, SessionInputNotification,
     SessionKillParams, SessionKillResult, SessionLabelParams, SessionLabelResult,
     SessionListParams, SessionListResult, SessionOutputNotification, SessionParentNotifyParams,
-    SessionParentNotifyResult, SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams,
-    SessionReadResult, SessionRemoveParams, SessionRemoveResult, SessionReportParams,
-    SessionReportResult, SessionResizeParams, SessionResizeResult, SessionSendParams,
-    SessionSendResult, SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
-    SessionSuperviseCancelParams, SessionSuperviseCancelResult, SessionSuperviseParams,
-    SessionSuperviseResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
-    SessionWaitResult, decode_ndjson_line, encode_ndjson_line, method, notification,
+    SessionParentNotifyResult, SessionPreserveParams, SessionPreserveResult,
+    SessionQuickReplyParams, SessionQuickReplyResult, SessionReadParams, SessionReadResult,
+    SessionRecoverParams, SessionRecoverResult, SessionRemoveParams, SessionRemoveResult,
+    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
+    SessionSendParams, SessionSendResult, SessionSnapshotNotification, SessionSpawnParams,
+    SessionSpawnResult, SessionSuperviseCancelParams, SessionSuperviseCancelResult,
+    SessionSuperviseParams, SessionSuperviseResult, SessionUpdateMetaParams,
+    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, decode_ndjson_line,
+    encode_ndjson_line, method, notification,
 };
 
 use crate::delivery::DEFAULT_DELIVERY_TIMEOUT_MS;
@@ -364,6 +366,22 @@ impl DaemonClient {
         params: &SessionParentNotifyParams,
     ) -> Result<SessionParentNotifyResult, CoreError> {
         self.call(method::SESSION_PARENT_NOTIFY, params).await
+    }
+
+    /// Invokes `session.preserve`.
+    pub async fn session_preserve(
+        &mut self,
+        params: &SessionPreserveParams,
+    ) -> Result<SessionPreserveResult, CoreError> {
+        self.call(method::SESSION_PRESERVE, params).await
+    }
+
+    /// Invokes `session.recover`.
+    pub async fn session_recover(
+        &mut self,
+        params: &SessionRecoverParams,
+    ) -> Result<SessionRecoverResult, CoreError> {
+        self.call(method::SESSION_RECOVER, params).await
     }
 
     /// Invokes `session.kill`.

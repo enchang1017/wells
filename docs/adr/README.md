@@ -34,3 +34,4 @@
 | [ADR-0020](./ADR-0020-single-task-templates-and-first-message.md) | 單一工作範本（個人與專案）與首次訊息投遞策略（F36） | Accepted | 2026-12-14 |
 | [ADR-0021](./ADR-0021-draft-protection-and-message-delivery.md) | 草稿保護與受控訊息投遞（F37） | Accepted | 2026-12-15 |
 | [ADR-0022](./ADR-0022-parent-child-supervision.md) | 父子工作監督、可驗證中斷與草稿安全父工作通知（F38） | Accepted | 2026-12-15 |
+| [ADR-0023](./ADR-0023-preserved-terminals-and-recovery.md) | 保留終端、故障恢復與 OSC 7577 相容策略（F39） | Accepted | 2026-12-15 |

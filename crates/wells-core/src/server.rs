@@ -21,11 +21,11 @@ use wells_protocol::{
     ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAttachParams,
     SessionAttachResult, SessionDeliverCancelParams, SessionDeliverParams, SessionGetParams,
     SessionId, SessionInputNotification, SessionKillParams, SessionLabelParams, SessionListParams,
-    SessionOutputNotification, SessionParentNotifyParams, SessionQuickReplyParams,
-    SessionReadParams, SessionRemoveParams, SessionReportParams, SessionResizeParams,
-    SessionSendParams, SessionSpawnParams, SessionSuperviseCancelParams, SessionSuperviseParams,
-    SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method,
-    notification,
+    SessionOutputNotification, SessionParentNotifyParams, SessionPreserveParams,
+    SessionQuickReplyParams, SessionReadParams, SessionRecoverParams, SessionRemoveParams,
+    SessionReportParams, SessionResizeParams, SessionSendParams, SessionSpawnParams,
+    SessionSuperviseCancelParams, SessionSuperviseParams, SessionUpdateMetaParams,
+    SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method, notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
@@ -389,6 +389,20 @@ impl DaemonState {
                     Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
                 }
             }
+            method::SESSION_PRESERVE => match req.parse_params::<SessionPreserveParams>() {
+                Ok(params) => match self.sessions.preserve(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::SESSION_RECOVER => match req.parse_params::<SessionRecoverParams>() {
+                Ok(params) => match self.sessions.recover(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
             method::SESSION_KILL => match req.parse_params::<SessionKillParams>() {
                 Ok(params) => match self.sessions.kill(params).await {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
@@ -613,6 +627,10 @@ impl DaemonServer {
     /// Runs the accept loop until graceful shutdown is triggered via `server.shutdown`
     /// or [`ShutdownHandle::trigger`].
     pub async fn run(mut self) -> Result<(), CoreError> {
+        // Automatically recover explicitly preserved sessions interrupted by a previous daemon
+        // crash or restart before accepting client connections (F39, ADR-0023).
+        self.state.sessions().recover_on_startup();
+
         let mut active_tasks: JoinSet<()> = JoinSet::new();
         let mut notification_task = self
             .notifications

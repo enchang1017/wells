@@ -49,7 +49,7 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 24 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 26 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     json!({
@@ -618,6 +618,69 @@ pub fn openrpc_schema() -> Value {
                 ]),
             }),
             rpc_method(MethodSpec {
+                name: method::SESSION_PRESERVE,
+                summary: "Query or configure explicit crash/restart preservation for a session",
+                description: "Marks a session as explicitly preserved across daemon restarts or crashes, optionally configuring a user-specified resume command, or queries its current preservation and last_cwd metadata.",
+                params: json!([
+                    param("target", true, "Session short address (e.g., t1), name, exact ID, or unique ID prefix.", json!({ "type": "string" })),
+                    param("preserved", false, "true to opt in to preservation, false to opt out, or omit to query current state.", json!({ "type": "boolean" })),
+                    param("resume_cmd", false, "Optional explicit user-configured resume command string.", json!({ "type": "string" })),
+                    param("clear_resume_cmd", false, "If true, clears any previously configured explicit resume command.", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "preserveResult",
+                result_desc: "Current preservation opt-in state, last_cwd, and recovery metadata.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["session_id", "preserved", "last_cwd", "manual_terminated"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "address": { "type": "string" },
+                        "name": { "type": "string" },
+                        "preserved": { "type": "boolean" },
+                        "last_cwd": { "type": "string" },
+                        "recovery_command": { "type": "string" },
+                        "recovery_source": { "$ref": "#/components/schemas/RecoverySource" },
+                        "manual_terminated": { "type": "boolean" },
+                        "recovered_from_session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "warnings": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("InternalError")
+                ]),
+            }),
+            rpc_method(MethodSpec {
+                name: method::SESSION_RECOVER,
+                summary: "Recover preserved sessions after daemon crash or restart",
+                description: "Evaluates persisted preserved session records through trust validation and stale-directory fallback, skips manually terminated and already-running sessions with idempotent duplicate-start protection, and rebuilds eligible sessions (or returns a dry-run plan).",
+                params: json!([
+                    param("target", false, "Optional specific persisted session ID, name, or unique prefix; omit to evaluate all preserved records.", json!({ "type": "string" })),
+                    param("dry_run", false, "If true, compute and return recovery plans and warnings without spawning sessions.", json!({ "type": "boolean", "default": false })),
+                    param("include_exited", false, "If true, allow recovering preserved sessions that exited cleanly before shutdown (manually terminated sessions remain excluded).", json!({ "type": "boolean", "default": false }))
+                ]),
+                result_name: "recoverResult",
+                result_desc: "Structured summary of recovered sessions, skipped sessions with reasons, and warnings.",
+                result_schema: json!({
+                    "type": "object",
+                    "required": ["dry_run", "recovered", "skipped"],
+                    "properties": {
+                        "dry_run": { "type": "boolean" },
+                        "recovered": { "type": "array", "items": { "$ref": "#/components/schemas/RecoveredSessionInfo" } },
+                        "skipped": { "type": "array", "items": { "$ref": "#/components/schemas/SkippedRecoveryInfo" } },
+                        "warnings": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                errors: json!([
+                    error_ref("InvalidParams"),
+                    error_ref("SessionNotFound"),
+                    error_ref("AmbiguousTarget"),
+                    error_ref("InternalError")
+                ]),
+            }),
+            rpc_method(MethodSpec {
                 name: method::SESSION_KILL,
                 summary: "Terminate a session process group",
                 description: "Sends SIGTERM to the session's process group, waits for grace_ms, then escalates to SIGKILL.",
@@ -994,6 +1057,49 @@ pub fn openrpc_schema() -> Value {
                             }
                         }
                     ]
+                },
+                "RecoverySource": {
+                    "type": "string",
+                    "enum": ["user_explicit", "agent_adapter", "osc7577", "original_command", "shell_fallback"],
+                    "description": "Trust source describing how a preserved session's recovery command was chosen."
+                },
+                "RecoverySkipReason": {
+                    "type": "string",
+                    "enum": [
+                        "already_running",
+                        "manually_terminated",
+                        "not_preserved",
+                        "exited_cleanly",
+                        "invalid_command",
+                        "owner_alive",
+                        "already_recovered"
+                    ],
+                    "description": "Reason why a persisted session record was skipped during recovery."
+                },
+                "RecoveredSessionInfo": {
+                    "type": "object",
+                    "required": ["source_session_id", "cwd", "command", "source"],
+                    "properties": {
+                        "source_session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "new_session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "address": { "type": "string" },
+                        "name": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "original_cwd": { "type": "string" },
+                        "command": { "type": "array", "items": { "type": "string" } },
+                        "source": { "$ref": "#/components/schemas/RecoverySource" },
+                        "warnings": { "type": "array", "items": { "type": "string" } }
+                    }
+                },
+                "SkippedRecoveryInfo": {
+                    "type": "object",
+                    "required": ["session_id", "reason", "detail"],
+                    "properties": {
+                        "session_id": { "$ref": "#/components/schemas/SessionId" },
+                        "name": { "type": "string" },
+                        "reason": { "$ref": "#/components/schemas/RecoverySkipReason" },
+                        "detail": { "type": "string" }
+                    }
                 }
             }
         },
@@ -1267,6 +1373,75 @@ mod tests {
                 .expect("SuperviseStatus enum")
                 .len(),
             6
+        );
+    }
+
+    #[test]
+    fn openrpc_schema_includes_preserve_and_recover_methods() {
+        let doc = openrpc_schema();
+        let methods = doc["methods"].as_array().expect("methods array");
+
+        let preserve = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_PRESERVE))
+            .expect("session.preserve must exist in OpenRPC schema");
+        let preserve_params: BTreeSet<&str> = preserve["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for expected in ["target", "preserved", "resume_cmd", "clear_resume_cmd"] {
+            assert!(
+                preserve_params.contains(expected),
+                "missing param {expected} in session.preserve"
+            );
+        }
+
+        let recover = methods
+            .iter()
+            .find(|m| m["name"].as_str() == Some(method::SESSION_RECOVER))
+            .expect("session.recover must exist in OpenRPC schema");
+        let recover_params: BTreeSet<&str> = recover["params"]
+            .as_array()
+            .expect("params array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for expected in ["target", "dry_run", "include_exited"] {
+            assert!(
+                recover_params.contains(expected),
+                "missing param {expected} in session.recover"
+            );
+        }
+
+        let schemas = doc["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas object");
+        for expected_schema in [
+            "RecoverySource",
+            "RecoverySkipReason",
+            "RecoveredSessionInfo",
+            "SkippedRecoveryInfo",
+        ] {
+            assert!(
+                schemas.contains_key(expected_schema),
+                "missing component schema {expected_schema}"
+            );
+        }
+        assert_eq!(
+            schemas["RecoverySource"]["enum"]
+                .as_array()
+                .expect("RecoverySource enum")
+                .len(),
+            5
+        );
+        assert_eq!(
+            schemas["RecoverySkipReason"]["enum"]
+                .as_array()
+                .expect("RecoverySkipReason enum")
+                .len(),
+            7
         );
     }
 }
