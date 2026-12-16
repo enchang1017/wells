@@ -672,6 +672,26 @@ pub fn terminal_metrics_for_font_size(font_size_px: f32) -> (f32, f32) {
     (cell_w, line_h)
 }
 
+/// Computes fallback `(cell_width_px, line_height_px)` incorporating `font_size_px`,
+/// `line_height_multiplier`, and `cell_width_scale`.
+///
+/// At default preferences (`line_height_multiplier = 1.35`, `cell_width_scale = 1.0`),
+/// this returns the exact same metrics as [`terminal_metrics_for_font_size`] so default
+/// rendering stays pixel-identical.
+pub fn terminal_metrics_for_preferences(
+    font_size_px: f32,
+    line_height_multiplier: f32,
+    cell_width_scale: f32,
+) -> (f32, f32) {
+    let (base_w, base_h) = terminal_metrics_for_font_size(font_size_px);
+    let clamped_lh = crate::preferences::clamp_line_height_multiplier(line_height_multiplier);
+    let clamped_cw = crate::preferences::clamp_cell_width_scale(cell_width_scale);
+    let lh_ratio = clamped_lh / crate::preferences::DEFAULT_LINE_HEIGHT_MULTIPLIER;
+    let cell_w = (base_w * clamped_cw).clamp(4.0, 48.0);
+    let line_h = (base_h * lh_ratio).round().max(12.0);
+    (cell_w, line_h)
+}
+
 /// Columns and rows that fit in a terminal viewport of `width_px` by `height_px` using explicit
 /// `cell_width_px` and `line_height_px`.
 ///
@@ -3084,6 +3104,35 @@ mod tests {
         grid.clear_scrollback_and_screen();
         assert_eq!(grid.rendered_lines().len(), 3);
         assert!(grid.plain_text().trim().is_empty());
+    }
+
+    #[test]
+    fn f34_terminal_metrics_for_preferences_scales_line_height_and_cell_width() {
+        let default_m = terminal_metrics_for_preferences(
+            TERMINAL_FONT_PX,
+            crate::preferences::DEFAULT_LINE_HEIGHT_MULTIPLIER,
+            crate::preferences::DEFAULT_CELL_WIDTH_SCALE,
+        );
+        assert_eq!(default_m, terminal_metrics_for_font_size(TERMINAL_FONT_PX));
+
+        let (base_w, base_h) = default_m;
+        let (tall_w, tall_h) = terminal_metrics_for_preferences(TERMINAL_FONT_PX, 1.8, 1.0);
+        assert!((tall_w - base_w).abs() < 0.001);
+        assert!(tall_h > base_h);
+
+        let (compact_w, compact_h) = terminal_metrics_for_preferences(TERMINAL_FONT_PX, 1.0, 0.85);
+        assert!(compact_w < base_w);
+        assert!(compact_h < base_h);
+
+        let (wide_w, wide_h) = terminal_metrics_for_preferences(16.0, 1.5, 1.35);
+        assert!(wide_w > base_w);
+        assert!(wide_h > base_h);
+
+        // Non-finite inputs recover safely to default metrics.
+        assert_eq!(
+            terminal_metrics_for_preferences(f32::NAN, f32::INFINITY, f32::NEG_INFINITY),
+            default_m
+        );
     }
 
     fn line_text(grid: &TerminalGrid) -> Vec<String> {

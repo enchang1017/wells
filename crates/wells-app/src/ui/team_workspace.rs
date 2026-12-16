@@ -668,14 +668,15 @@ impl WellsAppView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let palette = self.theme();
         div()
             .w(px(if compact { 220.0 } else { SIDEBAR_WIDTH }))
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(COLOR_BG_SIDEBAR))
+            .bg(rgb(palette.bg_surface))
             .border_r_1()
-            .border_color(rgb(COLOR_BORDER))
+            .border_color(rgb(palette.border))
             .child(super::with_hit_target(
                 titlebar_drag_container()
                     .id("workspace-titlebar")
@@ -688,7 +689,7 @@ impl WellsAppView {
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(palette.border))
                     .child(img(APP_ICON.clone()).size(px(20.0)))
                     .child(
                         div()
@@ -746,7 +747,7 @@ impl WellsAppView {
                             .min_w(px(0.0))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .child("Teams"),
                     )
                     .child(self.render_agents_button(cx))
@@ -779,7 +780,7 @@ impl WellsAppView {
                                 .flex_col()
                                 .gap_2()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(palette.text_secondary))
                                 .child("Open a folder to launch a session.")
                                 .child(
                                     button("workspace-empty-open-folder", "Open Folder").on_click(
@@ -800,7 +801,7 @@ impl WellsAppView {
                     .gap_1()
                     .p_2()
                     .border_t_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(palette.border))
                     .child(
                         button("workspace-skill", "Wells Skill").on_click(cx.listener(
                             |view, _, window, cx| {

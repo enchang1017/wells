@@ -8,8 +8,10 @@ pub mod keymap;
 pub mod launch;
 pub mod layout;
 pub mod media;
+pub mod preferences;
 pub mod state;
 pub mod terminal;
+pub mod theme;
 pub mod ui;
 
 pub use backend::{
@@ -35,6 +37,19 @@ pub use media::{
     extract_clipboard_payload, format_byte_size, format_paths_for_terminal, shell_escape_path,
     shell_escape_str, stage_clipboard_image, stage_clipboard_image_in,
 };
+pub use preferences::{
+    AppPreferences, AttentionDispatchDecision, CELL_WIDTH_STEP, DEFAULT_CELL_WIDTH_SCALE,
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, DEFAULT_LINE_HEIGHT_MULTIPLIER,
+    DEFAULT_SCROLL_LINES_PER_TICK, ENV_WELLS_PREFERENCES_PATH, FONT_FAMILY_PRESETS,
+    LINE_HEIGHT_STEP, MAX_CELL_WIDTH_SCALE, MAX_FONT_SIZE_PX, MAX_LINE_HEIGHT_MULTIPLIER,
+    MAX_SCROLL_LINES_PER_TICK, MIN_CELL_WIDTH_SCALE, MIN_FONT_SIZE_PX, MIN_LINE_HEIGHT_MULTIPLIER,
+    MIN_SCROLL_LINES_PER_TICK, NotificationSound, PREFERENCES_SCHEMA_VERSION,
+    PreferencesLoadReport, PreferencesLoadWarning, PreferencesSession, adjust_scroll_delta_y,
+    clamp_cell_width_scale, clamp_line_height_multiplier, clamp_scroll_lines_per_tick,
+    dispatch_desktop_attention, env_notifications_disabled, evaluate_attention_dispatch,
+    format_desktop_notification_script, normalize_font_family, resolve_preferences_path,
+    resolve_preferences_path_with_env,
+};
 pub use state::{
     AgentVisual, AppState, AttentionCounts, GitSummary, HistoryDrawerState, HistoryTab,
     InspectorData, InspectorViewModel, NeedsYouItem, NewSessionDraft, SidebarMemberRow,
@@ -53,5 +68,11 @@ pub use terminal::{
     fit_terminal_cells_with_metrics, is_box_drawing_char, line_needs_cell_grid_alignment,
     line_plain_text, link_at_column, pixel_to_cell, resolve_link_target,
     segment_line_for_cell_grid, select_terminal_fonts, terminal_metrics_for_font_size,
+    terminal_metrics_for_preferences,
+};
+pub use theme::{
+    MIDNIGHT_ANSI_16, MIDNIGHT_PALETTE, NORD_PALETTE, PAPER_LIGHT_PALETTE, SOLARIZED_DARK_PALETTE,
+    ThemePalette, ThemePreset, contrast_ratio, relative_luminance, remap_rendered_line,
+    remap_terminal_color,
 };
 pub use ui::WellsAppView;
