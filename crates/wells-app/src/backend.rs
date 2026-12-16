@@ -168,6 +168,14 @@ pub enum BackendCommand {
         /// Effective working directory (`worktree_path` if set, else `cwd`).
         cwd: String,
     },
+    /// Read-only preview snapshot of a background/unpaned session via `session.read`.
+    /// Never resizes, injects input into, or terminates the target session.
+    ReadPeek {
+        /// Target session ID to preview.
+        session_id: String,
+        /// Maximum number of recent rendered lines to read.
+        lines: usize,
+    },
     /// Forward raw terminal keystroke bytes to an attached pane via `session.input`.
     SendRawInput {
         /// Target pane identifier.
@@ -230,6 +238,20 @@ pub enum BackendEvent {
     },
     /// Off-UI-thread Inspector details (git summary & audit timeline) for one session.
     InspectorLoaded(InspectorData),
+    /// Read-only preview output fetched via [`BackendCommand::ReadPeek`].
+    PeekLoaded {
+        /// Target session ID.
+        session_id: String,
+        /// Rendered plain-text screen/scrollback lines joined with `\n`.
+        content: String,
+    },
+    /// Read-only preview fetch failed for `session_id`.
+    PeekFailed {
+        /// Target session ID.
+        session_id: String,
+        /// Human-readable error message.
+        message: String,
+    },
     /// Result of off-thread folder validation and team discovery.
     LaunchFolderInspected {
         request_id: u64,
@@ -987,6 +1009,36 @@ async fn dispatch_command(
         BackendCommand::RefreshInspector { session_id, cwd } => {
             spawn_refresh_inspector(config.paths.clone(), session_id, cwd, event_tx.clone());
             Dispatch::Done
+        }
+        BackendCommand::ReadPeek { session_id, lines } => {
+            let line_limit = lines.max(1);
+            match with_shutdown(
+                shutdown_rx,
+                conn.rpc_client.session_read(&SessionReadParams {
+                    target: session_id.clone(),
+                    lines: Some(line_limit),
+                    raw: false,
+                }),
+            )
+            .await
+            {
+                Err(()) => Dispatch::Shutdown,
+                Ok(Ok(res)) => {
+                    let _ = event_tx.send(BackendEvent::PeekLoaded {
+                        session_id,
+                        content: res.content,
+                    });
+                    Dispatch::Done
+                }
+                Ok(Err(err)) if is_connection_broken(&err) => Dispatch::Disconnected(None),
+                Ok(Err(err)) => {
+                    let _ = event_tx.send(BackendEvent::PeekFailed {
+                        session_id,
+                        message: format!("Peek read failed: {err}"),
+                    });
+                    Dispatch::Done
+                }
+            }
         }
         BackendCommand::InspectLaunchFolder {
             request_id,
@@ -2449,6 +2501,12 @@ async fn wait_offline(
                     Some(BackendCommand::LaunchIntoPane { pane_id, .. }) => {
                         pane_spawn_failed(event_tx, pane_id, "Wells is offline. Try again when the daemon connects.".into());
                     }
+                    Some(BackendCommand::ReadPeek { session_id, .. }) => {
+                        let _ = event_tx.send(BackendEvent::PeekFailed {
+                            session_id,
+                            message: "Wells daemon is offline.".to_owned(),
+                        });
+                    }
                     Some(cmd) => accept_offline(cmd, desired_panes, pane_sizes, queued),
                 }
             }
@@ -2490,6 +2548,7 @@ fn accept_offline(
         | BackendCommand::Remove { .. } => queued.push_back(cmd),
         BackendCommand::RefreshHistory
         | BackendCommand::RefreshInspector { .. }
+        | BackendCommand::ReadPeek { .. }
         | BackendCommand::InspectLaunchFolder { .. }
         | BackendCommand::LaunchIntoPane { .. }
         | BackendCommand::SendRawInput { .. }

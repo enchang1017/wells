@@ -18,6 +18,7 @@ use crate::keymap::{
     ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, ShortcutAction, action_matches_terms,
 };
 use crate::layout::SpaceId;
+use crate::peek::{BackgroundJobEntry, collect_background_jobs};
 
 const SIDEBAR_WIDTH: f32 = 252.0;
 const CARD_WIDTH: f32 = 226.0;
@@ -771,6 +772,9 @@ impl WellsAppView {
                     .overflow_y_scroll()
                     .px_2()
                     .children(teams.iter().map(|team| self.render_team_group(team, cx)))
+                    .when_some(self.render_sidebar_background_jobs(cx), |tree, bg| {
+                        tree.child(bg)
+                    })
                     .when(teams.is_empty(), |tree| {
                         tree.child(
                             div()
@@ -822,6 +826,126 @@ impl WellsAppView {
                         )),
                     ),
             )
+    }
+
+    fn render_sidebar_background_jobs(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let jobs = collect_background_jobs(&self.state);
+        if jobs.is_empty() {
+            return None;
+        }
+        let peeked_id = self
+            .peek
+            .open
+            .then_some(self.peek.session_id.as_deref())
+            .flatten();
+
+        let rows = jobs.into_iter().map(|job: BackgroundJobEntry| {
+            let sid = job.session_id.clone();
+            let selector = format!("sidebar-bg-job-{sid}");
+            let active = peeked_id == Some(sid.as_str());
+            let status_color = if !job.running {
+                COLOR_TEXT_MUTED
+            } else {
+                match job.status {
+                    wells_protocol::AgentState::Blocked => COLOR_ACCENT_AMBER,
+                    wells_protocol::AgentState::Error => 0xF87171,
+                    wells_protocol::AgentState::Working => COLOR_ACCENT_SKY,
+                    wells_protocol::AgentState::Done => COLOR_ACCENT_EMERALD,
+                    wells_protocol::AgentState::Idle => COLOR_TEXT_SECONDARY,
+                }
+            };
+            super::with_hit_target(
+                div()
+                    .id(format!("sidebar-bg-job-{sid}"))
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_l_1()
+                    .border_color(rgb(if active {
+                        COLOR_ACCENT_SKY
+                    } else {
+                        COLOR_BG_SIDEBAR
+                    }))
+                    .when(active, |row| row.bg(rgb(COLOR_BG_CARD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.focus_handle.focus(window, cx);
+                        view.open_peek_session(sid.clone());
+                        cx.notify();
+                    }))
+                    .child(brand::icon(&job.agent.kind, 16.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(ellipsis(job.display_name).text_xs())
+                            .when(job.parked || job.address.is_some(), |col| {
+                                let meta = match (job.address.as_deref(), job.parked) {
+                                    (Some(addr), true) => format!("{addr} · Parked"),
+                                    (Some(addr), false) => format!("{addr} · Background"),
+                                    (None, true) => "Parked".to_owned(),
+                                    (None, false) => "Background".to_owned(),
+                                };
+                                col.child(ellipsis(meta).text_xs().text_color(rgb(if job.parked {
+                                    COLOR_ACCENT_AMBER
+                                } else {
+                                    COLOR_TEXT_MUTED
+                                })))
+                            }),
+                    )
+                    .child(status_dot(status_color)),
+                selector,
+            )
+        });
+
+        Some(super::with_hit_target(
+            div()
+                .debug_selector(|| "sidebar-bg-section".to_owned())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt_1()
+                .pb_2()
+                .mb_2()
+                .border_t_1()
+                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .child("Background & Parked"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .child("Peek"),
+                        ),
+                )
+                .children(rows),
+            "sidebar-bg-section",
+        ))
     }
 
     fn render_team_group(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {

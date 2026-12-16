@@ -410,9 +410,7 @@ impl WellsAppView {
                 .session_by_id(sid)
                 .is_some_and(|s| !s.process.is_exited());
             if running {
-                self.backend.send(BackendCommand::Kill {
-                    target: sid.clone(),
-                });
+                self.send_kill_session(sid.clone());
             }
             self.state.layout.remove_session(sid);
         }
