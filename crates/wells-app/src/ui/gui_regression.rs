@@ -244,8 +244,25 @@ fn open_test_view_with_keymap(
     layout_path: Option<PathBuf>,
     keymap_path: Option<PathBuf>,
 ) -> (gpui::Entity<WellsAppView>, &mut VisualTestContext) {
+    open_test_view_with_preferences(cx, paths, layout_path, keymap_path, None)
+}
+
+fn open_test_view_with_preferences(
+    cx: &mut TestAppContext,
+    paths: RuntimePaths,
+    layout_path: Option<PathBuf>,
+    keymap_path: Option<PathBuf>,
+    preferences_path: Option<PathBuf>,
+) -> (gpui::Entity<WellsAppView>, &mut VisualTestContext) {
     let (view, vcx) = cx.add_window_view(|window, cx| {
-        WellsAppView::new_for_ui_test_with_keymap(paths, layout_path, keymap_path, window, cx)
+        WellsAppView::new_for_ui_test_with_preferences(
+            paths,
+            layout_path,
+            keymap_path,
+            preferences_path,
+            window,
+            cx,
+        )
     });
     resize_window(vcx, 1280.0, 820.0);
     (view, vcx)
@@ -2622,6 +2639,280 @@ fn gui_regression_f32_oversized_image_and_remote_target_rejection(cx: &mut TestA
                 Some(MediaPasteError::RemoteTargetUnsupported { machine }) if machine == "prod-cluster"
             )
     }));
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
+fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
+    cx: &mut TestAppContext,
+) {
+    use crate::preferences::{AppPreferences, NotificationSound};
+    use crate::theme::ThemePreset;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let layout_path = sandbox.state_dir().join("layout-f34.json");
+    let prefs_path = sandbox.state_dir().join("preferences-f34.json");
+    let (view, vcx) = open_test_view_with_preferences(
+        cx,
+        sandbox_paths(&sandbox),
+        Some(layout_path.clone()),
+        None,
+        Some(prefs_path.clone()),
+    );
+    seed_populated_view(&view, vcx);
+
+    let (base_font_size, base_line_h, base_char_w) = view.read_with(vcx, |v, _| {
+        assert_eq!(v.theme(), ThemePreset::Midnight.palette());
+        (
+            v.terminal_font_size,
+            v.terminal_line_height,
+            v.terminal_char_width,
+        )
+    });
+
+    // 1. Open Settings -> Appearance tab -> check non-overlapping bounds at 1280x820 and 720x520.
+    vcx.simulate_keystrokes("cmd-,");
+    draw_frame(vcx);
+    assert!(view.read_with(vcx, |v, _| v.settings_open));
+    click_target(vcx, "settings-tab-appearance");
+
+    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(vcx, w, h);
+        let modal = require_bounds(vcx, "settings-modal");
+        let reset = require_bounds(vcx, "settings-prefs-reset");
+        let cancel = require_bounds(vcx, "settings-prefs-cancel");
+        let save = require_bounds(vcx, "settings-prefs-save");
+        let close = require_bounds(vcx, "settings-close");
+        assert!(
+            modal.right().as_f32() <= w + 1.0 && modal.bottom().as_f32() <= h + 1.0,
+            "Appearance settings-modal ({modal:?}) must fit inside {w}x{h}"
+        );
+        assert!(
+            reset.right() <= cancel.left() && cancel.right() <= save.left(),
+            "Footer buttons overlapped at {w}x{h}: reset={reset:?}, cancel={cancel:?}, save={save:?}"
+        );
+        assert!(
+            close.right().as_f32() <= modal.right().as_f32() + 1.0,
+            "settings-close must stay inside modal at {w}x{h}"
+        );
+    }
+    resize_window(vcx, 1280.0, 820.0);
+
+    // 2. Edit theme, typography, scroll, sound, and notifications -> instant live preview!
+    click_target(vcx, "settings-theme-paper_light");
+    click_target(vcx, "settings-font-preset-3"); // Menlo
+    click_target(vcx, "settings-font-size-inc");
+    click_target(vcx, "settings-font-size-inc");
+    click_target(vcx, "settings-line-height-inc");
+    click_target(vcx, "settings-line-height-inc");
+    click_target(vcx, "settings-cell-width-inc");
+    click_target(vcx, "settings-cell-width-inc");
+    // Scroll Appearance body to reach Scroll & Notification controls cleanly.
+    view.update(vcx, |v, cx| {
+        v.settings_appearance_scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    draw_frame(vcx);
+    click_target(vcx, "settings-scroll-lines-inc");
+    click_target(vcx, "settings-scroll-lines-inc");
+    click_target(vcx, "settings-natural-scroll");
+    click_target(vcx, "settings-sound-glass");
+    click_target(vcx, "settings-notify-complete");
+    click_target(vcx, "settings-notify-focused");
+
+    view.read_with(vcx, |v, _| {
+        let active = v.prefs_session.active();
+        assert!(v.prefs_session.is_dirty());
+        assert_eq!(active.theme_id, ThemePreset::PaperLight);
+        assert_eq!(v.theme(), ThemePreset::PaperLight.palette());
+        assert_eq!(active.font_family, "Menlo");
+        assert_eq!(v.terminal_font_family.as_ref(), "Menlo");
+        assert_eq!(v.terminal_font_size, base_font_size + 2.0);
+        assert!(v.terminal_line_height > base_line_h);
+        assert!(v.terminal_char_width > base_char_w);
+        assert_eq!(active.scroll_lines_per_tick, 5);
+        assert!(!active.natural_scroll);
+        assert_eq!(active.sound_preset, NotificationSound::Glass);
+        assert!(active.notify_on_complete);
+        assert!(active.notify_when_focused);
+    });
+    assert!(
+        !prefs_path.exists(),
+        "live preview must NEVER write preferences.json before Save"
+    );
+
+    // 3. Click Cancel -> closes Settings, reverts live UI cleanly, writes NOTHING to disk!
+    click_target(vcx, "settings-prefs-cancel");
+    view.read_with(vcx, |v, _| {
+        assert!(!v.settings_open);
+        assert!(!v.prefs_session.is_dirty());
+        assert_eq!(v.prefs_session.active(), &AppPreferences::default());
+        assert_eq!(v.theme(), ThemePreset::Midnight.palette());
+        assert_eq!(v.terminal_font_size, base_font_size);
+        assert_eq!(v.terminal_line_height, base_line_h);
+        assert!((v.terminal_char_width - base_char_w).abs() < 0.05);
+    });
+    assert!(
+        !prefs_path.exists(),
+        "Cancel must not create or mutate preferences.json on disk"
+    );
+
+    // 4. Re-open Settings -> Reset Defaults preview test -> edit -> Save -> persists & reloads!
+    vcx.simulate_keystrokes("cmd-,");
+    draw_frame(vcx);
+    click_target(vcx, "settings-tab-appearance");
+    view.update(vcx, |v, cx| {
+        v.settings_appearance_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    });
+    draw_frame(vcx);
+    click_target(vcx, "settings-theme-nord");
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.prefs_session.active().theme_id),
+        ThemePreset::Nord
+    );
+    click_target(vcx, "settings-prefs-reset");
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.prefs_session.active().theme_id),
+        ThemePreset::Midnight
+    );
+
+    click_target(vcx, "settings-theme-solarized_dark");
+    click_target(vcx, "settings-font-preset-3"); // Menlo
+    click_target(vcx, "settings-font-size-inc");
+    click_target(vcx, "settings-font-size-inc");
+    click_target(vcx, "settings-font-size-inc"); // 16px
+    click_target(vcx, "settings-line-height-inc");
+    click_target(vcx, "settings-line-height-inc");
+    click_target(vcx, "settings-line-height-inc"); // 1.50x
+    click_target(vcx, "settings-cell-width-inc");
+    click_target(vcx, "settings-cell-width-inc"); // 1.10x
+    view.update(vcx, |v, cx| {
+        v.settings_appearance_scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    draw_frame(vcx);
+    click_target(vcx, "settings-scroll-lines-inc"); // 4
+    click_target(vcx, "settings-sound-ping");
+    click_target(vcx, "settings-notify-complete");
+
+    click_target(vcx, "settings-prefs-save");
+    assert!(!view.read_with(vcx, |v, _| v.settings_open));
+    assert!(prefs_path.exists(), "Save must persist preferences.json");
+
+    let on_disk = AppPreferences::load_from_path(&prefs_path);
+    assert!(on_disk.warning.is_none());
+    assert_eq!(on_disk.preferences.theme_id, ThemePreset::SolarizedDark);
+    assert_eq!(on_disk.preferences.font_family, "Menlo");
+    assert_eq!(on_disk.preferences.font_size_px, 16.0);
+    assert_eq!(on_disk.preferences.line_height_multiplier, 1.50);
+    assert_eq!(on_disk.preferences.cell_width_scale, 1.10);
+    assert_eq!(on_disk.preferences.scroll_lines_per_tick, 4);
+    assert_eq!(on_disk.preferences.sound_preset, NotificationSound::Ping);
+    assert!(on_disk.preferences.notify_on_complete);
+
+    drop(view);
+
+    // 5. Simulate fresh app restart -> preferences reload cleanly on new view initialization!
+    let (restarted, vcx2) = open_test_view_with_preferences(
+        cx,
+        sandbox_paths(&sandbox),
+        Some(layout_path),
+        None,
+        Some(prefs_path),
+    );
+    restarted.read_with(vcx2, |v, _| {
+        assert!(v.preferences_warning.is_none());
+        assert_eq!(v.theme(), ThemePreset::SolarizedDark.palette());
+        assert_eq!(v.terminal_font_family.as_ref(), "Menlo");
+        assert_eq!(v.terminal_font_size, 16.0);
+        assert!(v.terminal_line_height > base_line_h);
+        assert!(v.terminal_char_width > base_char_w);
+        assert_eq!(v.prefs_session.saved(), &on_disk.preferences);
+    });
+
+    drop(restarted);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
+fn gui_regression_f34_corrupt_preferences_recovers_warns_and_preserves_file_until_save(
+    cx: &mut TestAppContext,
+) {
+    use crate::preferences::AppPreferences;
+    use crate::theme::ThemePreset;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let prefs_path = sandbox.state_dir().join("corrupt-preferences.json");
+    let broken_payload = "{ not valid json ::: keep untouched until explicit Save";
+    std::fs::write(&prefs_path, broken_payload).expect("write broken preferences");
+
+    let (view, vcx) = open_test_view_with_preferences(
+        cx,
+        sandbox_paths(&sandbox),
+        None,
+        None,
+        Some(prefs_path.clone()),
+    );
+
+    // 1. Boots safely with defaults + non-fatal warning, leaving corrupt file untouched on disk.
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.prefs_session.active(), &AppPreferences::default());
+        assert_eq!(v.theme(), ThemePreset::Midnight.palette());
+        assert!(v.preferences_warning.is_some());
+    });
+    assert_eq!(
+        std::fs::read_to_string(&prefs_path).expect("read corrupt file"),
+        broken_payload
+    );
+
+    // 2. Keyboard zoom while corrupt warning is active must NOT overwrite broken preferences.json.
+    vcx.simulate_keystrokes("cmd-=");
+    draw_frame(vcx);
+    assert_eq!(
+        std::fs::read_to_string(&prefs_path).expect("still untouched after zoom"),
+        broken_payload
+    );
+
+    // 3. Open Settings -> summary warning on Workspace tab, detailed warning on Appearance tab,
+    //    both fitting cleanly inside 1280x820 and 720x520 without overlapping footer buttons.
+    vcx.simulate_keystrokes("cmd-,");
+    draw_frame(vcx);
+    require_bounds(vcx, "settings-prefs-warning-summary");
+    click_target(vcx, "settings-tab-appearance");
+
+    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(vcx, w, h);
+        let modal = require_bounds(vcx, "settings-modal");
+        let warning = require_bounds(vcx, "settings-prefs-warning");
+        let save = require_bounds(vcx, "settings-prefs-save");
+        assert!(
+            modal.right().as_f32() <= w + 1.0 && modal.bottom().as_f32() <= h + 1.0,
+            "corrupt-warning settings modal ({modal:?}) must fit inside {w}x{h}"
+        );
+        assert!(
+            warning.bottom() <= save.top(),
+            "warning banner ({warning:?}) must not overlap save button ({save:?}) at {w}x{h}"
+        );
+    }
+    resize_window(vcx, 1280.0, 820.0);
+
+    // 4. Reset Defaults previews clean defaults while STILL keeping corrupt file untouched on disk!
+    click_target(vcx, "settings-prefs-reset");
+    assert_eq!(
+        std::fs::read_to_string(&prefs_path).expect("still untouched after reset preview"),
+        broken_payload
+    );
+
+    // 5. Explicit Save repairs preferences.json atomically and clears the warning banner!
+    click_target(vcx, "settings-prefs-save");
+    assert!(view.read_with(vcx, |v, _| v.preferences_warning.is_none()));
+    let repaired = AppPreferences::load_from_path(&prefs_path);
+    assert!(repaired.warning.is_none());
+    assert_eq!(repaired.preferences, AppPreferences::default());
 
     drop(view);
     sandbox.assert_no_leaks().expect("zero leaks");

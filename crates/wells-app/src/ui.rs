@@ -33,19 +33,26 @@ use crate::media::{
     MediaPasteNotice, MediaPasteSource, PastedImageFormat, PendingMediaPaste, StagedMediaTracker,
     check_media_paste_target, extract_clipboard_payload,
 };
+use crate::preferences::{
+    AppPreferences, CELL_WIDTH_STEP, DEFAULT_FONT_SIZE_PX, FONT_FAMILY_PRESETS, LINE_HEIGHT_STEP,
+    NotificationSound, PreferencesLoadWarning, PreferencesSession, adjust_scroll_delta_y,
+    dispatch_desktop_attention, env_notifications_disabled, evaluate_attention_dispatch,
+    resolve_preferences_path,
+};
 use crate::state::{
     AgentVisual, AppState, HistoryTab, InspectorViewModel, NeedsYouItem, format_wait_duration,
     note_live_pane,
 };
 use crate::terminal::{
     DEFAULT_BG_RGB, DEFAULT_FG_RGB, DetectedLink, ENV_WELLS_FONT_FAMILY, ImeCompositionState,
-    SELECTION_BG_RGB, SelectionMode, TERMINAL_FONT_ZOOM_STEP_PX, TERMINAL_PADDING_PX, TermCellPos,
-    TermSelection, TerminalGrid, TerminalSearchState, apply_search_highlights,
-    apply_selection_to_line, compute_scroll_offset_for_line, compute_scrollbar_thumb,
+    SelectionMode, TERMINAL_FONT_ZOOM_STEP_PX, TERMINAL_PADDING_PX, TermCellPos, TermSelection,
+    TerminalGrid, TerminalSearchState, apply_search_highlights, apply_selection_to_line,
+    clamp_terminal_font_size, compute_scroll_offset_for_line, compute_scrollbar_thumb,
     encode_keystroke_with_shift, encode_mouse_wheel, encode_paste_for_mode, extract_selected_text,
     fit_terminal_cells_with_metrics, link_at_column, pixel_to_cell, resolve_link_target,
-    segment_line_for_cell_grid, select_terminal_fonts, terminal_metrics_for_font_size,
+    segment_line_for_cell_grid, select_terminal_fonts, terminal_metrics_for_preferences,
 };
+use crate::theme::{ThemePalette, ThemePreset, remap_rendered_line};
 
 mod agents_panel;
 mod brand;
@@ -191,6 +198,7 @@ impl Default for PaneRuntime {
 enum SettingsTab {
     #[default]
     Workspace,
+    Appearance,
     Shortcuts,
 }
 
@@ -213,6 +221,15 @@ pub struct WellsAppView {
     keymap: EffectiveKeymap,
     keymap_path: Option<PathBuf>,
     keymap_warning: Option<KeymapLoadWarning>,
+    prefs_session: PreferencesSession,
+    preferences_path: Option<PathBuf>,
+    preferences_warning: Option<PreferencesLoadWarning>,
+    preferences_metrics_dirty: bool,
+    available_fonts: Vec<String>,
+    window_is_focused: bool,
+    #[cfg(test)]
+    recorded_attention_dispatches:
+        Rc<RefCell<Vec<(AgentState, crate::preferences::AttentionDispatchDecision)>>>,
     panes: HashMap<PaneId, PaneRuntime>,
     spawning_panes: HashSet<PaneId>,
     selecting_pane: Option<PaneId>,
@@ -248,6 +265,7 @@ pub struct WellsAppView {
     settings_keymap_filter: String,
     settings_recording_action: Option<&'static str>,
     settings_keymap_scroll: ScrollHandle,
+    settings_appearance_scroll: ScrollHandle,
     space_modal: SpaceModalState,
     tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
@@ -267,7 +285,17 @@ impl WellsAppView {
     ) -> Self {
         let backend = AppBackend::start(paths.clone());
         let keymap_path = resolve_keymap_path();
-        Self::new_with_backend(paths, layout_path, keymap_path, None, backend, window, cx)
+        let preferences_path = resolve_preferences_path();
+        Self::new_with_backend(
+            paths,
+            layout_path,
+            keymap_path,
+            preferences_path,
+            None,
+            backend,
+            window,
+            cx,
+        )
     }
 
     #[cfg(test)]
@@ -288,6 +316,18 @@ impl WellsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_for_ui_test_with_preferences(paths, layout_path, keymap_path, None, window, cx)
+    }
+
+    #[cfg(test)]
+    fn new_for_ui_test_with_preferences(
+        paths: RuntimePaths,
+        layout_path: Option<PathBuf>,
+        keymap_path: Option<PathBuf>,
+        preferences_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         use crate::backend::AppBackendConfig;
         let mut config = AppBackendConfig::new(paths.clone());
         config.autostart_daemon = false;
@@ -297,6 +337,7 @@ impl WellsAppView {
             paths,
             layout_path,
             keymap_path,
+            preferences_path,
             Some(media_dir),
             backend,
             window,
@@ -309,6 +350,7 @@ impl WellsAppView {
         paths: RuntimePaths,
         layout_path: Option<PathBuf>,
         keymap_path: Option<PathBuf>,
+        preferences_path: Option<PathBuf>,
         media_staging_dir: Option<PathBuf>,
         backend: AppBackend,
         window: &mut Window,
@@ -326,6 +368,19 @@ impl WellsAppView {
             }
             None => (EffectiveKeymap::defaults(), None),
         };
+        let (mut preferences, preferences_warning, had_pref_file) =
+            match preferences_path.as_deref() {
+                Some(path) => {
+                    let existed = path.exists();
+                    let report = AppPreferences::load_from_path(path);
+                    (report.preferences, report.warning, existed)
+                }
+                None => (AppPreferences::default(), None, false),
+            };
+        if !had_pref_file && let Some(legacy_font_size) = layout.terminal_font_size {
+            preferences.font_size_px = clamp_terminal_font_size(legacy_font_size);
+        }
+        let prefs_session = PreferencesSession::new(preferences);
         let state = AppState::new(layout);
         let activity_paths = paths.clone();
         backend.send(BackendCommand::RefreshHistory);
@@ -333,12 +388,17 @@ impl WellsAppView {
         focus_handle.focus(window, cx);
 
         let available_fonts = cx.text_system().all_font_names();
+        let active_prefs = prefs_session.active();
         let env_font_override = std::env::var(ENV_WELLS_FONT_FAMILY).ok();
+        let effective_font = active_prefs.effective_font_override(env_font_override.as_deref());
         let (primary_font, fallback_fonts) =
-            select_terminal_fonts(&available_fonts, env_font_override.as_deref());
-        let terminal_font_size = state.layout.effective_terminal_font_size();
-        let (fallback_char_width, terminal_line_height) =
-            terminal_metrics_for_font_size(terminal_font_size);
+            select_terminal_fonts(&available_fonts, effective_font);
+        let terminal_font_size = active_prefs.font_size_px;
+        let (fallback_char_width, terminal_line_height) = terminal_metrics_for_preferences(
+            terminal_font_size,
+            active_prefs.line_height_multiplier,
+            active_prefs.cell_width_scale,
+        );
         let terminal_font_family = SharedString::from(primary_font);
         let terminal_font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
         let mut mono_font = font(terminal_font_family.clone());
@@ -350,7 +410,9 @@ impl WellsAppView {
             .ok()
             .map(|width| width.as_f32())
             .filter(|width| width.is_finite() && (4.0..=32.0).contains(width))
+            .map(|base| (base * active_prefs.cell_width_scale).clamp(4.0, 48.0))
             .unwrap_or(fallback_char_width);
+        let window_is_focused = window.is_window_active();
 
         let poll_task = cx.spawn(async move |this, cx| {
             let mut last_session_refresh = std::time::Instant::now();
@@ -445,6 +507,14 @@ impl WellsAppView {
             keymap,
             keymap_path,
             keymap_warning,
+            prefs_session,
+            preferences_path,
+            preferences_warning,
+            preferences_metrics_dirty: false,
+            available_fonts,
+            window_is_focused,
+            #[cfg(test)]
+            recorded_attention_dispatches: Rc::new(RefCell::new(Vec::new())),
             panes,
             spawning_panes: HashSet::new(),
             selecting_pane: None,
@@ -480,6 +550,7 @@ impl WellsAppView {
             settings_keymap_filter: String::new(),
             settings_recording_action: None,
             settings_keymap_scroll: ScrollHandle::new(),
+            settings_appearance_scroll: ScrollHandle::new(),
             space_modal: SpaceModalState::default(),
             tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
@@ -536,6 +607,10 @@ impl WellsAppView {
     #[cfg(any(test, feature = "gui-visual"))]
     pub fn poll_backend_now(&mut self) -> bool {
         self.drain_backend_events()
+    }
+
+    pub(super) fn theme(&self) -> ThemePalette {
+        self.prefs_session.active().theme_id.palette()
     }
 
     fn apply_mono_font<E: Styled>(&self, mut el: E) -> E {
@@ -993,6 +1068,35 @@ impl WellsAppView {
                     self.sync_pane_attachments();
                 }
                 BackendEvent::DaemonEvent(daemon_event) => {
+                    let status_transition = match daemon_event.as_ref() {
+                        DaemonEvent::SessionStatusChanged {
+                            session_id,
+                            name,
+                            previous,
+                            current,
+                            ..
+                        } if previous.state != current.state => {
+                            let label = name
+                                .clone()
+                                .or_else(|| {
+                                    self.state
+                                        .session_by_id(session_id.as_str())
+                                        .and_then(|s| s.name.clone())
+                                })
+                                .unwrap_or_else(|| short_session_id(session_id.as_str()));
+                            let body = current
+                                .message
+                                .clone()
+                                .or_else(|| {
+                                    current.attention.as_ref().and_then(|a| a.reason.clone())
+                                })
+                                .unwrap_or_else(|| {
+                                    format!("Status changed to {:?}", current.state)
+                                });
+                            Some((label, current.state, body))
+                        }
+                        _ => None,
+                    };
                     let newly_spawned_id = match daemon_event.as_ref() {
                         DaemonEvent::SessionSpawned { session, .. } => {
                             Some(session.id.as_str().to_owned())
@@ -1013,6 +1117,29 @@ impl WellsAppView {
                         self.clear_pane_interaction(pane_id);
                         self.state.live_panes.remove(&pane_id);
                         self.backend.send(BackendCommand::DetachPane { pane_id });
+                    }
+                    if let Some((session_name, new_state, body)) = status_transition {
+                        let decision = evaluate_attention_dispatch(
+                            self.prefs_session.active(),
+                            new_state,
+                            self.window_is_focused,
+                            env_notifications_disabled(),
+                        );
+                        #[cfg(test)]
+                        {
+                            self.recorded_attention_dispatches
+                                .borrow_mut()
+                                .push((new_state, decision));
+                        }
+                        let title = format!("wells: {session_name}");
+                        let subtitle = match new_state {
+                            AgentState::Blocked => "Needs You",
+                            AgentState::Error => "Error",
+                            AgentState::Done => "Done",
+                            AgentState::Working => "Working",
+                            AgentState::Idle => "Idle",
+                        };
+                        dispatch_desktop_attention(decision, &title, subtitle, &body);
                     }
                     if let Some(id) = newly_spawned_id {
                         let focused = self.state.layout.focused_pane_id();
@@ -1184,6 +1311,9 @@ impl WellsAppView {
         self.palette.open = false;
         self.agents_panel.open = false;
         self.skill_open = false;
+        if self.settings_open && self.prefs_session.cancel() {
+            self.preferences_metrics_dirty = true;
+        }
         self.settings_open = false;
         self.settings_recording_action = None;
         self.space_modal.close();
@@ -1198,6 +1328,72 @@ impl WellsAppView {
     pub(super) fn open_settings(&mut self) {
         self.close_overlays();
         self.settings_open = true;
+        self.settings_recording_action = None;
+        self.prefs_session.begin_edit();
+    }
+
+    fn save_saved_preferences_to_disk(&mut self) {
+        let Some(path) = self.preferences_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = self.prefs_session.saved().save_to_path(path) {
+            self.state.status_banner = Some(format!("Failed to save preferences.json: {err}"));
+        }
+    }
+
+    fn apply_active_preferences(&mut self, window: &mut Window) {
+        self.preferences_metrics_dirty = false;
+        self.recompute_terminal_font_metrics(window);
+        self.remeasure_all_panes_after_font_change();
+    }
+
+    fn preview_preference_change(
+        &mut self,
+        window: &mut Window,
+        mutate: impl FnOnce(&mut AppPreferences),
+    ) {
+        self.prefs_session.update_draft(mutate);
+        self.apply_active_preferences(window);
+    }
+
+    fn reset_preferences_draft(&mut self, window: &mut Window) {
+        self.prefs_session.reset_draft_to_defaults();
+        self.apply_active_preferences(window);
+    }
+
+    fn cancel_preferences_and_close(&mut self, window: &mut Window) {
+        let _ = self.prefs_session.cancel();
+        self.apply_active_preferences(window);
+        self.settings_open = false;
+        self.settings_recording_action = None;
+    }
+
+    fn save_preferences_and_close(&mut self, window: &mut Window) {
+        let committed = self.prefs_session.commit();
+        if let Some(path) = self.preferences_path.as_deref() {
+            match committed.save_to_path(path) {
+                Ok(()) => {
+                    self.preferences_warning = None;
+                    self.state.status_banner = Some("Preferences saved".to_owned());
+                }
+                Err(err) => {
+                    self.state.status_banner =
+                        Some(format!("Failed to save preferences.json: {err}"));
+                }
+            }
+        } else {
+            self.preferences_warning = None;
+        }
+        if (committed.font_size_px - DEFAULT_FONT_SIZE_PX).abs() > 0.01 {
+            self.state
+                .layout
+                .set_terminal_font_size(Some(committed.font_size_px));
+        } else {
+            self.state.layout.set_terminal_font_size(None);
+        }
+        self.save_layout();
+        self.apply_active_preferences(window);
+        self.settings_open = false;
         self.settings_recording_action = None;
     }
 
@@ -1275,8 +1471,7 @@ impl WellsAppView {
         }
 
         if key == "escape" || (cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("w")) {
-            self.settings_open = false;
-            self.settings_recording_action = None;
+            self.cancel_preferences_and_close(window);
             self.focus_handle.focus(window, cx);
             cx.stop_propagation();
             cx.notify();
@@ -1317,6 +1512,7 @@ impl WellsAppView {
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let palette = self.theme();
         let sidebar = self.state.layout.sidebar_visible;
         let inspector = self.state.layout.inspector_open;
         let compact = self.state.layout.compact_mode;
@@ -1324,11 +1520,21 @@ impl WellsAppView {
         let conflicts = self.keymap.conflicts();
         let conflicting_ids = self.keymap.conflicting_action_ids();
         let conflict_count = conflicts.len();
-        let has_warning = self.keymap_warning.is_some();
+        let has_keymap_warning = self.keymap_warning.is_some();
+        let has_prefs_warning = self.preferences_warning.is_some();
+        let prefs_dirty = self.prefs_session.is_dirty();
+
+        let appearance_tab_label = if has_prefs_warning {
+            "Appearance (!)".to_owned()
+        } else if prefs_dirty {
+            "Appearance ·".to_owned()
+        } else {
+            "Appearance".to_owned()
+        };
 
         let shortcuts_tab_label = if conflict_count > 0 {
             format!("Shortcuts ({conflict_count} conflict)")
-        } else if has_warning {
+        } else if has_keymap_warning {
             "Shortcuts (!)".to_owned()
         } else {
             "Shortcuts".to_owned()
@@ -1337,7 +1543,7 @@ impl WellsAppView {
         let mut modal = div()
             .id("settings-modal")
             .debug_selector(|| "settings-modal".to_owned())
-            .w(px(580.0))
+            .w(px(620.0))
             .max_w_full()
             .m_4()
             .p_4()
@@ -1345,9 +1551,10 @@ impl WellsAppView {
             .flex_col()
             .gap_3()
             .rounded_lg()
-            .bg(rgb(COLOR_BG_ELEVATED))
+            .bg(rgb(palette.bg_elevated))
             .border_1()
-            .border_color(rgb(COLOR_BORDER))
+            .border_color(rgb(palette.border))
+            .text_color(rgb(palette.text_primary))
             .shadow_lg()
             .child(
                 div()
@@ -1359,17 +1566,17 @@ impl WellsAppView {
                         div()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
                             .child("Settings"),
                     )
                     .child(
-                        button("settings-close", "Close · Esc").on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.settings_open = false;
-                                view.settings_recording_action = None;
+                        button("settings-close", "Close · Esc")
+                            .text_color(rgb(palette.text_secondary))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.cancel_preferences_and_close(window);
                                 view.focus_handle.focus(window, cx);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             )
             .child(
@@ -1379,12 +1586,16 @@ impl WellsAppView {
                     .gap_2()
                     .pb_2()
                     .border_b_1()
-                    .border_color(rgb(COLOR_BORDER_SUBTLE))
+                    .border_color(rgb(palette.border_subtle))
                     .child(
                         button("settings-tab-workspace", "Workspace")
+                            .text_color(rgb(if active_tab == SettingsTab::Workspace {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            }))
                             .when(active_tab == SettingsTab::Workspace, |tab| {
-                                tab.bg(rgb(COLOR_BG_CARD_ACTIVE))
-                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                tab.bg(rgb(palette.bg_active))
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -1394,16 +1605,36 @@ impl WellsAppView {
                             })),
                     )
                     .child(
-                        button("settings-tab-shortcuts", shortcuts_tab_label)
-                            .when(active_tab == SettingsTab::Shortcuts, |tab| {
-                                tab.bg(rgb(COLOR_BG_CARD_ACTIVE))
-                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                        button("settings-tab-appearance", appearance_tab_label)
+                            .text_color(rgb(if active_tab == SettingsTab::Appearance {
+                                palette.accent
+                            } else if has_prefs_warning {
+                                palette.accent_amber
+                            } else {
+                                palette.text_secondary
+                            }))
+                            .when(active_tab == SettingsTab::Appearance, |tab| {
+                                tab.bg(rgb(palette.bg_active))
                             })
-                            .when(
-                                active_tab != SettingsTab::Shortcuts
-                                    && (conflict_count > 0 || has_warning),
-                                |tab| tab.text_color(rgb(COLOR_ACCENT_AMBER)),
-                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.settings_tab = SettingsTab::Appearance;
+                                view.settings_recording_action = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("settings-tab-shortcuts", shortcuts_tab_label)
+                            .text_color(rgb(if active_tab == SettingsTab::Shortcuts {
+                                palette.accent
+                            } else if conflict_count > 0 || has_keymap_warning {
+                                palette.accent_amber
+                            } else {
+                                palette.text_secondary
+                            }))
+                            .when(active_tab == SettingsTab::Shortcuts, |tab| {
+                                tab.bg(rgb(palette.bg_active))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.settings_tab = SettingsTab::Shortcuts;
@@ -1418,7 +1649,7 @@ impl WellsAppView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .child("Workspace"),
                     )
                     .child(team_workspace::setting_row(
@@ -1446,6 +1677,23 @@ impl WellsAppView {
                             view.state.layout.compact_mode = !view.state.layout.compact_mode;
                         },
                     ));
+                if let Some(warning) = &self.preferences_warning {
+                    modal = modal.child(with_hit_target(
+                        div()
+                            .id("settings-prefs-warning-summary")
+                            .debug_selector(|| "settings-prefs-warning-summary".to_owned())
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(palette.bg_input))
+                            .border_1()
+                            .border_color(rgb(palette.accent_amber))
+                            .text_xs()
+                            .text_color(rgb(palette.accent_amber))
+                            .child(warning.summary.clone()),
+                        "settings-prefs-warning-summary",
+                    ));
+                }
                 if let Some(warning) = &self.keymap_warning {
                     modal = modal.child(with_hit_target(
                         div()
@@ -1454,15 +1702,537 @@ impl WellsAppView {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(palette.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_AMBER))
+                            .border_color(rgb(palette.accent_amber))
                             .text_xs()
-                            .text_color(rgb(COLOR_ACCENT_AMBER))
+                            .text_color(rgb(palette.accent_amber))
                             .child(warning.summary.clone()),
                         "settings-keymap-warning-summary",
                     ));
                 }
+            }
+            SettingsTab::Appearance => {
+                let draft = self.prefs_session.active().clone();
+                let resolved_font = self.terminal_font_family.clone();
+
+                if let Some(warning) = &self.preferences_warning {
+                    let detail = warning.details.first().cloned().unwrap_or_else(|| {
+                        "Safe defaults remain active until you save.".to_owned()
+                    });
+                    modal = modal.child(with_hit_target(
+                        div()
+                            .id("settings-prefs-warning")
+                            .debug_selector(|| "settings-prefs-warning".to_owned())
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(palette.bg_input))
+                            .border_1()
+                            .border_color(rgb(palette.accent_amber))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.accent_amber))
+                                    .child(warning.summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text_secondary))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(detail),
+                            ),
+                        "settings-prefs-warning",
+                    ));
+                }
+
+                // Theme selector row
+                let mut theme_row = div().flex().flex_wrap().items_center().gap_2();
+                for preset in ThemePreset::ALL {
+                    let selected = draft.theme_id == preset;
+                    let swatch = preset.palette();
+                    let btn_id = format!("settings-theme-{}", preset.id());
+                    theme_row = theme_row.child(
+                        button(
+                            btn_id,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .size(px(10.0))
+                                        .rounded_full()
+                                        .bg(rgb(swatch.terminal_bg))
+                                        .border_1()
+                                        .border_color(rgb(swatch.accent)),
+                                )
+                                .child(preset.label()),
+                        )
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            palette.accent
+                        } else {
+                            palette.border
+                        }))
+                        .bg(rgb(if selected {
+                            palette.bg_active
+                        } else {
+                            palette.bg_input
+                        }))
+                        .text_color(rgb(if selected {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.preview_preference_change(window, |p| p.theme_id = preset);
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+
+                // Font family presets row
+                let mut font_row = div().flex().flex_wrap().items_center().gap_1();
+                for (idx, &preset) in FONT_FAMILY_PRESETS.iter().enumerate() {
+                    let selected = draft.font_family.eq_ignore_ascii_case(preset);
+                    let short_label = match preset {
+                        "JetBrainsMono Nerd Font Mono" => "JetBrainsMono NF",
+                        other => other,
+                    };
+                    let target_family = preset.to_owned();
+                    font_row = font_row.child(
+                        button(format!("settings-font-preset-{idx}"), short_label)
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                palette.accent
+                            } else {
+                                palette.border
+                            }))
+                            .bg(rgb(if selected {
+                                palette.bg_active
+                            } else {
+                                palette.bg_input
+                            }))
+                            .text_color(rgb(if selected {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                let family = target_family.clone();
+                                view.preview_preference_change(window, |p| p.font_family = family);
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                let stepper_row = |label: &'static str,
+                                   value_text: String,
+                                   dec_id: &'static str,
+                                   inc_id: &'static str,
+                                   on_dec: fn(&mut AppPreferences),
+                                   on_inc: fn(&mut AppPreferences),
+                                   cx: &mut Context<Self>| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(palette.bg_input))
+                        .border_1()
+                        .border_color(rgb(palette.border_subtle))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.text_secondary))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    button(dec_id, "−")
+                                        .border_1()
+                                        .border_color(rgb(palette.border))
+                                        .text_color(rgb(palette.text_primary))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.preview_preference_change(window, on_dec);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(66.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.text_primary))
+                                        .child(value_text),
+                                )
+                                .child(
+                                    button(inc_id, "+")
+                                        .border_1()
+                                        .border_color(rgb(palette.border))
+                                        .text_color(rgb(palette.text_primary))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.preview_preference_change(window, on_inc);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                };
+
+                let toggle_chip = |id: &'static str,
+                                   label: &'static str,
+                                   checked: bool,
+                                   mutate: fn(&mut AppPreferences),
+                                   cx: &mut Context<Self>| {
+                    button(
+                        id,
+                        format!("{}  {}", if checked { "✓" } else { "○" }, label),
+                    )
+                    .border_1()
+                    .border_color(rgb(if checked {
+                        palette.accent
+                    } else {
+                        palette.border
+                    }))
+                    .bg(rgb(if checked {
+                        palette.bg_active
+                    } else {
+                        palette.bg_input
+                    }))
+                    .text_color(rgb(if checked {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.preview_preference_change(window, mutate);
+                        cx.notify();
+                    }))
+                };
+
+                // Sound preset chips
+                let mut sound_presets = div().flex().flex_wrap().items_center().gap_1();
+                for preset in NotificationSound::ALL {
+                    let selected = draft.sound_preset == preset;
+                    let btn_id = format!("settings-sound-{}", preset.id());
+                    sound_presets = sound_presets.child(
+                        button(btn_id, preset.label())
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                palette.accent
+                            } else {
+                                palette.border
+                            }))
+                            .bg(rgb(if selected {
+                                palette.bg_active
+                            } else {
+                                palette.bg_input
+                            }))
+                            .text_color(rgb(if selected {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.preview_preference_change(window, |p| {
+                                    p.sound_preset = preset;
+                                    p.sound_enabled = preset != NotificationSound::Off;
+                                });
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                let body_max_h = if has_prefs_warning { 200.0 } else { 245.0 };
+                let body = div()
+                    .id("settings-appearance-body")
+                    .debug_selector(|| "settings-appearance-body".to_owned())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .max_h(px(body_max_h))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_appearance_scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_muted))
+                                    .child("Theme"),
+                            )
+                            .child(theme_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.text_muted))
+                                            .child("Typography & Terminal Grid"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(palette.text_muted))
+                                            .child(format!("Active font: {resolved_font}")),
+                                    ),
+                            )
+                            .child(font_row)
+                            .child(stepper_row(
+                                "Font size (⌘+ / ⌘- / ⌘0)",
+                                format!("{:.0} px", draft.font_size_px),
+                                "settings-font-size-dec",
+                                "settings-font-size-inc",
+                                |p| p.font_size_px -= TERMINAL_FONT_ZOOM_STEP_PX,
+                                |p| p.font_size_px += TERMINAL_FONT_ZOOM_STEP_PX,
+                                cx,
+                            ))
+                            .child(stepper_row(
+                                "Line height",
+                                format!("{:.2}×", draft.line_height_multiplier),
+                                "settings-line-height-dec",
+                                "settings-line-height-inc",
+                                |p| p.line_height_multiplier -= LINE_HEIGHT_STEP,
+                                |p| p.line_height_multiplier += LINE_HEIGHT_STEP,
+                                cx,
+                            ))
+                            .child(stepper_row(
+                                "Character width scale",
+                                format!("{:.2}×", draft.cell_width_scale),
+                                "settings-cell-width-dec",
+                                "settings-cell-width-inc",
+                                |p| p.cell_width_scale -= CELL_WIDTH_STEP,
+                                |p| p.cell_width_scale += CELL_WIDTH_STEP,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_muted))
+                                    .child("Scroll & Input"),
+                            )
+                            .child(stepper_row(
+                                "Scroll lines per wheel tick",
+                                format!("{} lines", draft.scroll_lines_per_tick),
+                                "settings-scroll-lines-dec",
+                                "settings-scroll-lines-inc",
+                                |p| {
+                                    p.scroll_lines_per_tick =
+                                        p.scroll_lines_per_tick.saturating_sub(1)
+                                },
+                                |p| {
+                                    p.scroll_lines_per_tick =
+                                        p.scroll_lines_per_tick.saturating_add(1)
+                                },
+                                cx,
+                            ))
+                            .child(div().flex().flex_wrap().gap_2().child(toggle_chip(
+                                "settings-natural-scroll",
+                                "Natural scroll direction",
+                                draft.natural_scroll,
+                                |p| p.natural_scroll = !p.natural_scroll,
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_muted))
+                                    .child("Sound & Notifications"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(toggle_chip(
+                                        "settings-sound-enabled",
+                                        "Alert sound",
+                                        draft.sound_enabled,
+                                        |p| p.sound_enabled = !p.sound_enabled,
+                                        cx,
+                                    ))
+                                    .child(sound_presets),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(toggle_chip(
+                                        "settings-notify-enabled",
+                                        "Desktop notifications",
+                                        draft.notifications_enabled,
+                                        |p| p.notifications_enabled = !p.notifications_enabled,
+                                        cx,
+                                    ))
+                                    .child(toggle_chip(
+                                        "settings-notify-needs-you",
+                                        "On Needs You",
+                                        draft.notify_on_needs_you,
+                                        |p| p.notify_on_needs_you = !p.notify_on_needs_you,
+                                        cx,
+                                    ))
+                                    .child(toggle_chip(
+                                        "settings-notify-complete",
+                                        "On Complete",
+                                        draft.notify_on_complete,
+                                        |p| p.notify_on_complete = !p.notify_on_complete,
+                                        cx,
+                                    ))
+                                    .child(toggle_chip(
+                                        "settings-notify-focused",
+                                        "When focused",
+                                        draft.notify_when_focused,
+                                        |p| p.notify_when_focused = !p.notify_when_focused,
+                                        cx,
+                                    )),
+                            ),
+                    );
+
+                let status_label = if prefs_dirty {
+                    "Live preview active · unsaved"
+                } else if has_prefs_warning {
+                    "Save to repair preferences.json"
+                } else {
+                    "Live preview · saved"
+                };
+
+                let footer_bar = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(palette.border_subtle))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w(px(0.0))
+                            .child(
+                                button("settings-prefs-reset", "Reset Defaults")
+                                    .border_1()
+                                    .border_color(rgb(palette.border))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.reset_preferences_draft(window);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_color(rgb(if prefs_dirty || has_prefs_warning {
+                                        palette.accent_amber
+                                    } else {
+                                        palette.text_muted
+                                    }))
+                                    .child(status_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button("settings-prefs-cancel", "Cancel")
+                                    .border_1()
+                                    .border_color(rgb(palette.border))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.cancel_preferences_and_close(window);
+                                        view.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("settings-prefs-save", "Save")
+                                    .bg(rgb(palette.accent))
+                                    .text_color(rgb(palette.cursor_fg))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.save_preferences_and_close(window);
+                                        view.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+
+                modal = modal.child(body).child(footer_bar);
             }
             SettingsTab::Shortcuts => {
                 if let Some(warning) = &self.keymap_warning {
@@ -1950,6 +2720,9 @@ impl WellsAppView {
         let expected = self.state.layout.session_for_pane(pane_id);
         let can_send = expected.is_some()
             && self.state.live_panes.get(&pane_id).map(String::as_str) == expected;
+        let prefs = self.prefs_session.active();
+        let scroll_lines = prefs.scroll_lines_per_tick;
+        let natural_scroll = prefs.natural_scroll;
         let line_h = self.terminal_line_height;
         let char_w = self.terminal_char_width;
         let Some(rt) = self.panes.get_mut(&pane_id) else {
@@ -1958,7 +2731,8 @@ impl WellsAppView {
         // In GPUI 0.3.0 (`div.rs`), `scroll_offset.y += delta_y` where `0.0` is the top
         // (earlier lines) and `-max_y` is the bottom (latest lines), so `dy > 0.0` scrolls UP
         // and `dy < 0.0` scrolls DOWN.
-        let dy = event.delta.pixel_delta(px(line_h)).y.as_f32();
+        let raw_dy = event.delta.pixel_delta(px(line_h)).y.as_f32();
+        let dy = adjust_scroll_delta_y(raw_dy, scroll_lines, natural_scroll);
 
         if can_send && rt.grid.wants_pty_wheel() {
             if (dy > 0.0 && rt.wheel_accum_y < 0.0) || (dy < 0.0 && rt.wheel_accum_y > 0.0) {
@@ -1976,7 +2750,7 @@ impl WellsAppView {
                 } else {
                     rt.wheel_accum_y += consumed;
                 }
-                let ticks = raw_ticks.min(6);
+                let ticks = raw_ticks.min(usize::from(scroll_lines).max(6));
                 let bounds = rt.scroll_handle.bounds();
                 let local_x = (event.position.x - bounds.origin.x).as_f32();
                 let local_y = (event.position.y - bounds.origin.y).as_f32();
@@ -2003,8 +2777,14 @@ impl WellsAppView {
             return;
         }
 
+        let max_y = rt.scroll_handle.max_offset().y.as_f32().max(0.0);
+        let extra_dy = dy - raw_dy;
+        if extra_dy.abs() > 0.01 && max_y > 0.5 {
+            let cur = rt.scroll_handle.offset();
+            let next_y = (cur.y.as_f32() + extra_dy).clamp(-max_y, 0.0);
+            rt.scroll_handle.set_offset(point(cur.x, px(next_y)));
+        }
         let offset_y = rt.scroll_handle.offset().y.as_f32();
-        let max_y = rt.scroll_handle.max_offset().y.as_f32();
         let at_bottom = if dy > 0.0 && max_y > 0.5 && offset_y > -max_y + 0.5 {
             false
         } else {
@@ -2270,8 +3050,20 @@ impl WellsAppView {
     }
 
     fn recompute_terminal_font_metrics(&mut self, window: &mut Window) {
-        let font_size = self.state.layout.effective_terminal_font_size();
-        let (fallback_char_width, line_height) = terminal_metrics_for_font_size(font_size);
+        let active = self.prefs_session.active().clone();
+        let env_font_override = std::env::var(ENV_WELLS_FONT_FAMILY).ok();
+        let effective_font = active.effective_font_override(env_font_override.as_deref());
+        let (primary_font, fallback_fonts) =
+            select_terminal_fonts(&self.available_fonts, effective_font);
+        self.terminal_font_family = SharedString::from(primary_font);
+        self.terminal_font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
+
+        let font_size = clamp_terminal_font_size(active.font_size_px);
+        let (fallback_char_width, line_height) = terminal_metrics_for_preferences(
+            font_size,
+            active.line_height_multiplier,
+            active.cell_width_scale,
+        );
         let mut mono_font = font(self.terminal_font_family.clone());
         mono_font.fallbacks = Some(self.terminal_font_fallbacks.clone());
         let mono_font_id = window.text_system().resolve_font(&mono_font);
@@ -2281,6 +3073,7 @@ impl WellsAppView {
             .ok()
             .map(|width| width.as_f32())
             .filter(|width| width.is_finite() && (4.0..=32.0).contains(width))
+            .map(|base| (base * active.cell_width_scale).clamp(4.0, 48.0))
             .unwrap_or(fallback_char_width);
         self.terminal_font_size = font_size;
         self.terminal_char_width = measured_w;
@@ -2302,18 +3095,25 @@ impl WellsAppView {
     }
 
     pub(super) fn zoom_terminal_font_by(&mut self, delta_px: f32, window: &mut Window) {
-        let next = self.state.layout.zoom_terminal_font(delta_px);
+        let next = clamp_terminal_font_size(self.prefs_session.saved().font_size_px + delta_px);
+        self.state.layout.set_terminal_font_size(Some(next));
+        self.prefs_session.update_saved(|p| p.font_size_px = next);
         self.save_layout();
-        self.recompute_terminal_font_metrics(window);
-        self.remeasure_all_panes_after_font_change();
+        if self.preferences_warning.is_none() {
+            self.save_saved_preferences_to_disk();
+        }
+        self.apply_active_preferences(window);
         self.state.status_banner = Some(format!("Font size: {next:.0}px"));
     }
 
     pub(super) fn reset_terminal_font_size(&mut self, window: &mut Window) {
         let reset = self.state.layout.reset_terminal_font_size();
+        self.prefs_session.update_saved(|p| p.font_size_px = reset);
         self.save_layout();
-        self.recompute_terminal_font_metrics(window);
-        self.remeasure_all_panes_after_font_change();
+        if self.preferences_warning.is_none() {
+            self.save_saved_preferences_to_disk();
+        }
+        self.apply_active_preferences(window);
         self.state.status_banner = Some(format!("Font size reset: {reset:.0}px"));
     }
 
@@ -3238,6 +4038,7 @@ impl WellsAppView {
     }
 
     fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.theme();
         let active_tab_idx = self.state.layout.active_tab_index();
         let tab_count = self.state.layout.tabs().len();
         let parked_count = self.state.layout.parked_tabs.len();
@@ -3292,16 +4093,16 @@ impl WellsAppView {
                     .rounded_md()
                     .border_1()
                     .border_color(if selected {
-                        rgb(COLOR_ACCENT_SKY)
+                        rgb(palette.accent)
                     } else if tab_needs_you {
                         rgba(0xF59E0B66)
                     } else {
-                        rgb(COLOR_BORDER_SUBTLE)
+                        rgb(palette.border_subtle)
                     })
                     .bg(if selected {
-                        rgb(COLOR_BG_CARD_ACTIVE)
+                        rgb(palette.bg_active)
                     } else {
-                        rgb(COLOR_BG_ELEVATED)
+                        rgb(palette.bg_elevated)
                     })
                     .text_xs()
                     .font_weight(if selected {
@@ -3310,12 +4111,12 @@ impl WellsAppView {
                         FontWeight::MEDIUM
                     })
                     .text_color(if selected {
-                        rgb(COLOR_TEXT_PRIMARY)
+                        rgb(palette.text_primary)
                     } else {
-                        rgb(COLOR_TEXT_SECONDARY)
+                        rgb(palette.text_secondary)
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -3448,9 +4249,9 @@ impl WellsAppView {
                 72.0
             }))
             .pr_2()
-            .bg(rgb(COLOR_BG_SIDEBAR))
+            .bg(rgb(palette.bg_surface))
             .border_b_1()
-            .border_color(rgb(COLOR_BORDER))
+            .border_color(rgb(palette.border))
             .when(!self.state.layout.sidebar_visible, |bar| {
                 bar.child(
                     button("workspace-show-sidebar", "Teams")
@@ -4319,6 +5120,7 @@ impl WellsAppView {
         is_zoomed: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let palette = self.theme();
         let is_focused = self.state.layout.focused_pane_id() == pane_id
             && !self.state.quick_reply_focused
             && !self.state.banner_reply_focused
@@ -4524,9 +5326,9 @@ impl WellsAppView {
                     .justify_between()
                     .h(px(32.0))
                     .px_3()
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .bg(rgb(palette.bg_elevated))
                     .border_b_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(palette.border))
                     .child(
                         div()
                             .flex()
@@ -4771,7 +5573,7 @@ impl WellsAppView {
                             }),
                         )
                         .p(px(TERMINAL_PADDING_PX))
-                        .bg(rgb(COLOR_BG_BASE))
+                        .bg(rgb(palette.terminal_bg))
                         .text_size(px(font_px))
                         .line_height(line_h)
                         .flex()
@@ -4782,6 +5584,7 @@ impl WellsAppView {
                                     .into_iter()
                                     .enumerate()
                                     .map(move |(line_idx, line)| {
+                                        let line = remap_rendered_line(line, &palette);
                                         let line = apply_search_highlights(
                                             &line,
                                             line_idx,
@@ -4792,7 +5595,7 @@ impl WellsAppView {
                                             &line,
                                             line_idx,
                                             selection_range,
-                                            SELECTION_BG_RGB,
+                                            palette.selection_bg,
                                         );
                                         if line.runs.is_empty() {
                                             div().h(line_h).flex_shrink_0().child(" ")
@@ -4904,19 +5707,19 @@ impl WellsAppView {
                         .items_center()
                         .justify_center()
                         .gap_2()
-                        .bg(rgb(COLOR_BG_BASE))
+                        .bg(rgb(palette.terminal_bg))
                         .child(
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(palette.text_secondary))
                                 .child(if is_spawning {
                                     "Starting Shell..."
                                 } else {
                                     "No Session Attached"
                                 }),
                         )
-                        .child(div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
+                        .child(div().text_xs().text_color(rgb(palette.text_muted)).child(
                             if is_spawning {
                                 "Spawning terminal session in wells daemon..."
                             } else {
@@ -4965,9 +5768,9 @@ impl WellsAppView {
             .flex_col()
             .border_1()
             .border_color(if is_focused {
-                rgb(COLOR_ACCENT_SKY)
+                rgb(palette.accent)
             } else {
-                rgb(COLOR_BORDER)
+                rgb(palette.border)
             })
             .rounded_md()
             .overflow_hidden()
@@ -6625,11 +7428,16 @@ impl EntityInputHandler for WellsAppView {
 
 impl Render for WellsAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_is_focused = window.is_window_active();
+        if self.preferences_metrics_dirty {
+            self.apply_active_preferences(window);
+        }
         self.ensure_pane_runtimes();
         self.split_bounds.borrow_mut().clear();
         self.tab_bounds.borrow_mut().clear();
         clear_hit_targets();
 
+        let palette = self.theme();
         let compact = self.state.layout.compact_mode || window.bounds().size.width.as_f32() < 720.0;
         let settings_modal = self.settings_open.then(|| self.render_settings(cx));
         let teams = team_model::teams(&self.state, &self.native_activity);
@@ -6679,8 +7487,8 @@ impl Render for WellsAppView {
             .relative()
             .size_full()
             .flex()
-            .bg(rgb(COLOR_BG_BASE))
-            .text_color(rgb(COLOR_TEXT_PRIMARY))
+            .bg(rgb(palette.bg_canvas))
+            .text_color(rgb(palette.text_primary))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))

@@ -2795,3 +2795,196 @@ async fn f32_media_image_and_special_file_paths_deliver_to_live_pty_and_cleanup(
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero sandbox leaks");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f34_preferences_persistence_corrupt_recovery_and_live_pty_typography_resize() {
+    use wells_app::{
+        AppPreferences, ENV_WELLS_PREFERENCES_PATH, NotificationSound, ThemePreset,
+        resolve_preferences_path_with_env, terminal_metrics_for_preferences,
+    };
+
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+
+    // 1. Verify WELLS_PREFERENCES_PATH env resolution + save/restart round-trip + corrupt recovery.
+    let prefs_file = sandbox.state_dir().join("f34-preferences.json");
+    let resolved = resolve_preferences_path_with_env(|key| {
+        (key == ENV_WELLS_PREFERENCES_PATH).then(|| prefs_file.to_string_lossy().into_owned())
+    })
+    .expect("resolve WELLS_PREFERENCES_PATH");
+    assert_eq!(resolved, prefs_file);
+
+    let saved_prefs = AppPreferences {
+        font_family: "Menlo".to_owned(),
+        font_size_px: 18.0,
+        line_height_multiplier: 1.75,
+        cell_width_scale: 1.25,
+        scroll_lines_per_tick: 8,
+        natural_scroll: false,
+        theme_id: ThemePreset::Nord,
+        sound_enabled: true,
+        sound_preset: NotificationSound::Glass,
+        notifications_enabled: true,
+        notify_on_needs_you: true,
+        notify_on_complete: true,
+        notify_when_focused: false,
+    };
+    saved_prefs
+        .save_to_path(&resolved)
+        .expect("atomically save preferences.json");
+    let reloaded = AppPreferences::load_from_path(&resolved);
+    assert!(reloaded.warning.is_none());
+    assert_eq!(reloaded.preferences, saved_prefs);
+
+    let corrupt_file = sandbox.state_dir().join("f34-corrupt.json");
+    let corrupt_payload = "{ not valid json ::: preserve me";
+    fs::write(&corrupt_file, corrupt_payload).expect("write corrupt preferences");
+    let corrupt_report = AppPreferences::load_from_path(&corrupt_file);
+    assert_eq!(corrupt_report.preferences, AppPreferences::default());
+    assert!(
+        corrupt_report
+            .warning
+            .as_ref()
+            .is_some_and(|w| w.fell_back_to_defaults)
+    );
+    assert_eq!(
+        fs::read_to_string(&corrupt_file).expect("corrupt file preserved"),
+        corrupt_payload
+    );
+
+    // 2. Start real daemon + PTY child reporting TIOCSWINSZ `stty size` on typography changes.
+    let server_task = start_sandbox_daemon(&paths).await;
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect DaemonClient");
+
+    let default_prefs = AppPreferences::default();
+    let (w_def, h_def) = terminal_metrics_for_preferences(
+        default_prefs.font_size_px,
+        default_prefs.line_height_multiplier,
+        default_prefs.cell_width_scale,
+    );
+    let (cols_def, rows_def) =
+        fit_terminal_cells_with_metrics(1000.0, 600.0, w_def, h_def).expect("default cells");
+
+    let (w_big, h_big) = terminal_metrics_for_preferences(
+        saved_prefs.font_size_px,
+        saved_prefs.line_height_multiplier,
+        saved_prefs.cell_width_scale,
+    );
+    let (cols_big, rows_big) =
+        fit_terminal_cells_with_metrics(1000.0, 600.0, w_big, h_big).expect("scaled cells");
+    assert!(
+        cols_big < cols_def && rows_big < rows_def,
+        "larger font/line-height/cell-width must shrink PTY cell grid: def=({cols_def},{rows_def}) big=({cols_big},{rows_big})"
+    );
+
+    let spawned = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("f34-pty-resize".to_owned()),
+            command: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "stty -echo; trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH; printf 'READY:%s\\n' \"$(stty size)\"; while IFS= read -r _; do printf 'SIZE:%s\\n' \"$(stty size)\"; done".to_owned(),
+            ],
+            cwd: Some(sandbox.root_dir().to_string_lossy().into_owned()),
+            cols: Some(cols_def),
+            rows: Some(rows_def),
+            env: std::collections::BTreeMap::new(),
+            agent_kind: Some(AgentKind::Shell),
+            team_id: None,
+            team_name: None,
+            role: None,
+            parent_session_id: None,
+            agent_session_hash: None,
+            worktree_path: None,
+            task_summary: None,
+            labels: std::collections::BTreeMap::new(),
+        })
+        .await
+        .expect("spawn f34 PTY resize shell");
+    let session_id = spawned.session.id.as_str().to_owned();
+    drop(rpc);
+
+    let mut cfg = AppBackendConfig::new(paths.clone());
+    cfg.autostart_daemon = false;
+    let backend = AppBackend::start_with_config(cfg);
+    let pane_id = PaneId(1);
+    let mut grid = TerminalGrid::new(cols_def, rows_def);
+
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id,
+        target: session_id.clone(),
+    }));
+
+    let expected_initial = format!("READY:{rows_def} {cols_def}");
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "initial PTY reports default typography size",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::PaneSnapshot {
+                        pane_id: pid,
+                        bytes,
+                        ..
+                    }
+                    | BackendEvent::PaneOutput {
+                        pane_id: pid,
+                        bytes,
+                        ..
+                    } if pid == pane_id => grid.feed(&bytes),
+                    _ => {}
+                }
+            }
+            let ok = grid.plain_text().contains(&expected_initial);
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("initial PTY size reported");
+
+    // Apply live typography preference resize (font_size + line_height + cell_width_scale).
+    grid.resize(cols_big, rows_big);
+    assert!(backend.send(BackendCommand::Resize {
+        pane_id,
+        cols: cols_big,
+        rows: rows_big,
+    }));
+    // Trigger an explicit read-line echo in case SIGWINCH arrived while shell was in read.
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id,
+        bytes: b"\r".to_vec(),
+    }));
+
+    let expected_winch = format!("WINCH:{rows_big} {cols_big}");
+    let expected_size = format!("SIZE:{rows_big} {cols_big}");
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "live PTY reports updated TIOCSWINSZ after typography preference change",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                if let BackendEvent::PaneOutput {
+                    pane_id: pid,
+                    bytes,
+                    ..
+                } = ev
+                    && pid == pane_id
+                {
+                    grid.feed(&bytes);
+                }
+            }
+            let text = grid.plain_text();
+            let ok = text.contains(&expected_winch) || text.contains(&expected_size);
+            async move { ok.then_some(()) }
+        },
+    )
+    .await
+    .expect("PTY received TIOCSWINSZ with updated typography cell grid");
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}
