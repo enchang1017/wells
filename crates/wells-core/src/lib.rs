@@ -7,6 +7,7 @@ pub mod adapters;
 pub mod client;
 pub mod delivery;
 pub mod error;
+pub mod files;
 pub mod handshake;
 pub mod keys;
 pub mod launchd;
@@ -47,6 +48,21 @@ pub use delivery::{
     MAX_DELIVERY_IDEMPOTENCY_KEYS, draft_remaining_wait, is_user_typing_draft, next_delivery_id,
 };
 pub use error::CoreError;
+pub use files::{
+    ATTACHMENTS_DIR_NAME, AtomicTempFile, DEFAULT_ATTACHMENT_MAX_BYTES, ExactReplaceOutcome,
+    FILE_EXIT_CODE_AMBIGUOUS_MATCH, FILE_EXIT_CODE_AMBIGUOUS_PATH,
+    FILE_EXIT_CODE_ATTACHMENT_TOO_LARGE, FILE_EXIT_CODE_CHECKSUM_MISMATCH,
+    FILE_EXIT_CODE_INTERRUPTED, FILE_EXIT_CODE_NOT_FOUND, FILE_EXIT_CODE_SOURCE_CHANGED,
+    FILE_EXIT_CODE_TARGET_EXISTS, FileOpRequest, FileOpResponse, FileReadMeta, FileReadResult,
+    FileRemoteError, FileReplaceResult, FileWorkflowError, FileWriteResult, MAX_DIFF_LINES,
+    MAX_PREVIEW_TEXT_BYTES, OverwritePreview, ReplaceOrPreview, StagedAttachment, WELLS_TMP_PREFIX,
+    WriteOptions, WriteOrPreview, apply_exact_replace, build_overwrite_preview,
+    check_remote_supports_file_ops, generate_unified_diff, hash_file_sha256, is_wells_temp_file,
+    local_read_file, local_replace_file, local_stage_attachment_from_reader,
+    local_write_file_bytes, local_write_file_from_reader, resolve_attachment_staging_dir,
+    sanitize_attachment_filename, shell_escape_path, shell_escape_str, validate_expected_sha256,
+    validate_file_path,
+};
 pub use handshake::{
     BINARY_VERSION, DAEMON_RESTART_HINT, VersionCheck, VersionInfo, check_daemon_version,
     compare_versions, format_version_warning,
@@ -99,9 +115,9 @@ pub use notify::{
 };
 pub use osc_recovery::{
     ENV_OSC7577_TOKEN, MAX_OSC_RECOVERY_PAYLOAD_LEN, Osc7577Update, OscRecoveryEvent,
-    OscRecoveryScanner, compute_osc7577_mac, decode_base64, decode_osc7577_argv, encode_base64,
-    generate_osc7577_token, parse_osc7_payload, parse_osc7577_payload, percent_decode_path, sha256,
-    sha256_hex, verify_osc7577_mac,
+    OscRecoveryScanner, Sha256Hasher, compute_osc7577_mac, decode_base64, decode_osc7577_argv,
+    encode_base64, generate_osc7577_token, parse_osc7_payload, parse_osc7577_payload,
+    percent_decode_path, sha256, sha256_hex, verify_osc7577_mac,
 };
 pub use osc7501::{
     MAX_OSC7501_PAYLOAD_LEN, OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner, Osc7501Update,
