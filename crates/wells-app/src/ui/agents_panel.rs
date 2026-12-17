@@ -1,29 +1,26 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::team_model::{self, Destination, Member, Surface, Team};
 use super::team_workspace::readable_team_label;
 use super::{
-    COLOR_ACCENT_AMBER, COLOR_ACCENT_SKY, COLOR_BG_CARD_ACTIVE, COLOR_BG_CARD_HOVER,
-    COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR, COLOR_BORDER, COLOR_BORDER_SUBTLE,
-    COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, WellsAppView, format_wait_duration,
-    now_epoch_ms, workspace_overlay,
+    COLOR_ACCENT_AMBER, COLOR_ACCENT_EMERALD, COLOR_ACCENT_SKY, COLOR_BG_CARD_ACTIVE,
+    COLOR_BG_CARD_HOVER, COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR, COLOR_BORDER,
+    COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, WellsAppView,
+    format_wait_duration, now_epoch_ms, workspace_overlay,
+};
+use crate::attention::{
+    AgentLocation, AgentStatusFilter, UnreadReason, collect_global_agents, count_matching_agents,
 };
 use gpui::{
     Context, Div, ElementId, FontWeight, KeyDownEvent, MouseButton, ScrollEvent, SharedString, div,
     prelude::*, px, rgb, rgba,
 };
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum AgentsFilter {
-    #[default]
-    All,
-    NeedsYou,
-}
+use wells_protocol::AgentState;
 
 #[derive(Default)]
 pub(super) struct AgentsPanelState {
     pub(super) open: bool,
-    filter: AgentsFilter,
+    pub(super) filter: AgentStatusFilter,
     selected: usize,
 }
 
@@ -35,6 +32,9 @@ struct AgentEntry {
     color: u32,
     reason: Option<String>,
     wait_since_ms: Option<u64>,
+    is_subagent: bool,
+    unread: Option<UnreadReason>,
+    location_label: Option<String>,
     destination: Destination,
 }
 
@@ -49,7 +49,7 @@ impl WellsAppView {
         if opening {
             self.close_overlays();
             self.agents_panel.open = true;
-            self.agents_panel.filter = AgentsFilter::All;
+            self.agents_panel.filter = AgentStatusFilter::All;
             self.agents_panel.selected = 0;
         } else {
             self.agents_panel.open = false;
@@ -69,9 +69,10 @@ impl WellsAppView {
         } else if !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
             match key.to_ascii_lowercase().as_str() {
                 "tab" => {
-                    self.agents_panel.filter = match self.agents_panel.filter {
-                        AgentsFilter::All => AgentsFilter::NeedsYou,
-                        AgentsFilter::NeedsYou => AgentsFilter::All,
+                    self.agents_panel.filter = if ks.modifiers.shift {
+                        self.agents_panel.filter.prev()
+                    } else {
+                        self.agents_panel.filter.next()
                     };
                     self.agents_panel.selected = 0;
                 }
@@ -103,7 +104,7 @@ impl WellsAppView {
                         .nth(self.agents_panel.selected)
                         .map(|entry| entry.destination.clone());
                     if let Some(destination) = destination {
-                        self.select_destination(&destination);
+                        self.activate_agents_panel_destination(&destination);
                         self.agents_panel.open = false;
                     }
                 }
@@ -115,8 +116,53 @@ impl WellsAppView {
         cx.notify();
     }
 
+    fn activate_agents_panel_destination(&mut self, destination: &Destination) {
+        match destination {
+            Destination::Terminal(session_id) => {
+                self.palette.open = false;
+                self.skill_open = false;
+                self.state.history.close();
+                self.jump_to_session(session_id);
+            }
+            Destination::Surface(_) => {
+                self.select_destination(destination);
+            }
+        }
+    }
+
     pub(super) fn render_agents_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let count = self.state.needs_you_queue().len();
+        let needs_reply = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| {
+                !s.process.is_exited()
+                    && matches!(s.status.state, AgentState::Blocked | AgentState::Error)
+            })
+            .count();
+        let unread_done = self.state.attention.unread_done_count();
+        let count = needs_reply + unread_done;
+        let accent = if needs_reply > 0 {
+            COLOR_ACCENT_AMBER
+        } else if unread_done > 0 {
+            COLOR_ACCENT_EMERALD
+        } else {
+            COLOR_TEXT_SECONDARY
+        };
+        let badge_bg = if needs_reply > 0 {
+            rgba(0xF59E0B2A)
+        } else if unread_done > 0 {
+            rgba(0x10B9812A)
+        } else {
+            rgb(COLOR_BG_INPUT)
+        };
+        let badge_text = if needs_reply > 0 {
+            COLOR_ACCENT_AMBER
+        } else if unread_done > 0 {
+            COLOR_ACCENT_EMERALD
+        } else {
+            COLOR_TEXT_MUTED
+        };
         super::with_hit_target(
             div()
                 .id("workspace-agents-open")
@@ -130,11 +176,7 @@ impl WellsAppView {
                 .rounded_md()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(if count > 0 {
-                    COLOR_ACCENT_AMBER
-                } else {
-                    COLOR_TEXT_SECONDARY
-                }))
+                .text_color(rgb(accent))
                 .cursor_pointer()
                 .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -147,17 +189,9 @@ impl WellsAppView {
                     div()
                         .px_1()
                         .rounded_full()
-                        .bg(if count > 0 {
-                            rgba(0xF59E0B2A)
-                        } else {
-                            rgb(COLOR_BG_INPUT)
-                        })
+                        .bg(badge_bg)
                         .text_xs()
-                        .text_color(rgb(if count > 0 {
-                            COLOR_ACCENT_AMBER
-                        } else {
-                            COLOR_TEXT_MUTED
-                        }))
+                        .text_color(rgb(badge_text))
                         .child(count.to_string()),
                 ),
             "workspace-agents-open",
@@ -170,13 +204,27 @@ impl WellsAppView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let queue = self.state.needs_you_queue();
+        let roster = collect_global_agents(&self.state, &self.state.attention);
+        let native_subagent_count = teams
+            .iter()
+            .flat_map(|t| &t.members)
+            .filter(|m| m.is_native())
+            .count();
+        let native_working_count = teams
+            .iter()
+            .flat_map(|t| &t.members)
+            .filter(|m| m.is_native() && m.state == "Running")
+            .count();
+
         let sections = build_sections(&self.state, teams, &queue, self.agents_panel.filter);
-        let selected_index = self.agents_panel.selected.min(
-            sections
-                .iter()
-                .map(|section| section.entries.len())
-                .sum::<usize>(),
-        );
+        let total_entries = sections
+            .iter()
+            .map(|section| section.entries.len())
+            .sum::<usize>();
+        let selected_index = self
+            .agents_panel
+            .selected
+            .min(total_entries.saturating_sub(1));
         let mut offset = 0usize;
         let rendered_sections = sections
             .iter()
@@ -187,7 +235,22 @@ impl WellsAppView {
             })
             .collect::<Vec<_>>();
         let total = teams.iter().map(|team| team.members.len()).sum::<usize>();
-        let needs_filter = self.agents_panel.filter == AgentsFilter::NeedsYou;
+        let current_filter = self.agents_panel.filter;
+
+        let filter_count = |filter: AgentStatusFilter| -> usize {
+            match filter {
+                AgentStatusFilter::All => total,
+                AgentStatusFilter::NeedsReply => count_matching_agents(&roster, filter),
+                AgentStatusFilter::Working => {
+                    count_matching_agents(&roster, filter) + native_working_count
+                }
+                AgentStatusFilter::UnreadDone => count_matching_agents(&roster, filter),
+                AgentStatusFilter::SubagentsOnly => {
+                    count_matching_agents(&roster, filter) + native_subagent_count
+                }
+            }
+        };
+
         workspace_overlay("agents-panel-overlay")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
@@ -195,7 +258,7 @@ impl WellsAppView {
                 div()
                     .id("agents-panel-dialog")
                     .debug_selector(|| "agents-panel-dialog".to_owned())
-                    .w(px(650.0))
+                    .w(px(680.0))
                     .max_w_full()
                     .max_h_full()
                     .mx_4()
@@ -212,9 +275,8 @@ impl WellsAppView {
                         div()
                             .flex_none()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
+                            .flex_col()
+                            .gap_2()
                             .px_4()
                             .py_3()
                             .border_b_1()
@@ -222,66 +284,111 @@ impl WellsAppView {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .text_lg()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Agents"),
+                                            .min_w(px(0.0))
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Agents"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_xs()
+                                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                                    .child(format!(
+                                                        "{total} agents · {} · ⌘] Next · ⌘[ Prev · ⌘⇧J Attention",
+                                                        if self.state.daemon_connected {
+                                                            "Live"
+                                                        } else {
+                                                            "Offline · last known"
+                                                        }
+                                                    )),
+                                            ),
                                     )
-                                    .child(
+                                    .child(super::with_hit_target(
                                         div()
-                                            .text_xs()
+                                            .id("agents-panel-close")
+                                            .debug_selector(|| "agents-panel-close".to_owned())
+                                            .flex_none()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .text_sm()
                                             .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                            .child(format!(
-                                            "{total} agents · {} · ⌘⇧A to toggle · ⌘⇧U oldest Needs You",
-                                                if self.state.daemon_connected {
-                                                    "Live"
-                                                } else {
-                                                    "Offline · last known"
-                                                }
-                                            )),
-                                    ),
+                                            .cursor_pointer()
+                                            .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.agents_panel.open = false;
+                                                view.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child("Close  Esc"),
+                                        "agents-panel-close",
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .child(self.filter_button(
-                                        "agents-filter-all",
-                                        "All Agents",
-                                        !needs_filter,
-                                        AgentsFilter::All,
-                                        cx,
-                                    ))
-                                    .child(self.filter_button(
-                                        "agents-filter-needs-you",
-                                        format!("Needs You ({})", queue.len()),
-                                        needs_filter,
-                                        AgentsFilter::NeedsYou,
-                                        cx,
-                                    )),
-                            )
-                            .child(super::with_hit_target(
-                                div()
-                                    .id("agents-panel-close")
-                                    .debug_selector(|| "agents-panel-close".to_owned())
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .text_sm()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                    .cursor_pointer()
-                                    .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.agents_panel.open = false;
-                                        view.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    }))
-                                    .child("Close  Esc"),
-                                "agents-panel-close",
-                            )),
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .flex_1()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(AgentStatusFilter::ALL.into_iter().map(
+                                                |filter| {
+                                                    let count = filter_count(filter);
+                                                    let label = if filter == AgentStatusFilter::All {
+                                                        format!("All ({count})")
+                                                    } else {
+                                                        format!("{} ({count})", filter.label())
+                                                    };
+                                                    self.filter_button(
+                                                        filter.selector_id(),
+                                                        label,
+                                                        current_filter == filter,
+                                                        filter,
+                                                        cx,
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(self.nav_button(
+                                                "agents-nav-prev",
+                                                "← Prev",
+                                                -1,
+                                                cx,
+                                            ))
+                                            .child(self.nav_button(
+                                                "agents-nav-next",
+                                                "Next →",
+                                                1,
+                                                cx,
+                                            )),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -299,10 +406,22 @@ impl WellsAppView {
                                         .p_5()
                                         .text_sm()
                                         .text_color(rgb(COLOR_TEXT_SECONDARY))
-                                        .child(if needs_filter {
-                                            "No agents need your input right now."
-                                        } else {
-                                            "No agents are available."
+                                        .child(match current_filter {
+                                            AgentStatusFilter::All => {
+                                                "No agents are available."
+                                            }
+                                            AgentStatusFilter::NeedsReply => {
+                                                "No agents need your input right now."
+                                            }
+                                            AgentStatusFilter::Working => {
+                                                "No agents are currently working."
+                                            }
+                                            AgentStatusFilter::UnreadDone => {
+                                                "No unread completed background agents."
+                                            }
+                                            AgentStatusFilter::SubagentsOnly => {
+                                                "No subagents are currently active."
+                                            }
                                         }),
                                 )
                             })
@@ -317,15 +436,16 @@ impl WellsAppView {
         id: &'static str,
         label: impl Into<SharedString>,
         selected: bool,
-        filter: AgentsFilter,
+        filter: AgentStatusFilter,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         super::with_hit_target(
             div()
                 .id(id)
                 .debug_selector(move || id.to_owned())
+                .flex_none()
                 .px_2()
-                .py_1()
+                .py(px(3.0))
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(if selected {
@@ -351,6 +471,40 @@ impl WellsAppView {
                     cx.notify();
                 }))
                 .child(label.into()),
+            id,
+        )
+    }
+
+    fn nav_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        super::with_hit_target(
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .flex_none()
+                .px_2()
+                .py(px(3.0))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(COLOR_BORDER))
+                .bg(rgb(COLOR_BG_INPUT))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                .cursor_pointer()
+                .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.focus_handle.focus(window, cx);
+                    let filter = view.agents_panel.filter;
+                    view.cycle_agent_focus_filtered(delta, filter);
+                    cx.notify();
+                }))
+                .child(label),
             id,
         )
     }
@@ -402,7 +556,7 @@ impl WellsAppView {
                         .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
-                            view.select_destination(&destination);
+                            view.activate_agents_panel_destination(&destination);
                             view.agents_panel.open = false;
                             cx.notify();
                         }))
@@ -437,6 +591,46 @@ impl WellsAppView {
                                                 .text_color(rgb(COLOR_TEXT_PRIMARY))
                                                 .child(entry.title.clone()),
                                         )
+                                        .when(entry.is_subagent, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(rgb(COLOR_BG_INPUT))
+                                                    .border_1()
+                                                    .border_color(rgb(COLOR_BORDER))
+                                                    .text_xs()
+                                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                                    .child("Subagent"),
+                                            )
+                                        })
+                                        .when(
+                                            entry.unread == Some(UnreadReason::BackgroundDone),
+                                            |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(rgba(0x10B9812A))
+                                                        .text_xs()
+                                                        .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                                        .child("Unread"),
+                                                )
+                                            },
+                                        )
+                                        .when_some(entry.location_label.clone(), |row, loc| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_xs()
+                                                    .text_color(rgb(COLOR_TEXT_MUTED))
+                                                    .child(loc),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex_none()
@@ -480,48 +674,114 @@ fn build_sections(
     state: &super::AppState,
     teams: &[Team<'_>],
     queue: &[super::NeedsYouItem],
-    filter: AgentsFilter,
+    filter: AgentStatusFilter,
 ) -> Vec<AgentSection> {
+    let roster = collect_global_agents(state, &state.attention);
+    let locations: HashMap<&str, &AgentLocation> = roster
+        .iter()
+        .map(|entry| (entry.session_id.as_str(), &entry.location))
+        .collect();
+
     let pending: HashSet<&str> = queue.iter().map(|item| item.session_id.as_str()).collect();
     let mut sections = Vec::new();
-    if !queue.is_empty() {
-        sections.push(AgentSection {
-            title: "Needs You".to_owned(),
-            entries: queue
-                .iter()
-                .map(|item| {
-                    let session = state.session_by_id(&item.session_id);
-                    let title = session.map_or_else(
-                        || item.display_name.clone(),
-                        |session| session_title(state, session),
-                    );
-                    let detail = attention_team_title(item, teams);
-                    AgentEntry {
-                        key: item.session_id.clone(),
-                        title,
-                        detail: format!("{} · {}", item.agent.display_name, detail),
-                        state: "Needs You".to_owned(),
-                        color: COLOR_ACCENT_AMBER,
-                        reason: Some(item.reason.clone()),
-                        wait_since_ms: Some(item.since_ms),
-                        destination: Destination::Terminal(item.session_id.clone()),
-                    }
-                })
-                .collect(),
-        });
-    }
-    if filter == AgentsFilter::NeedsYou {
-        return sections;
+
+    if matches!(
+        filter,
+        AgentStatusFilter::All | AgentStatusFilter::NeedsReply
+    ) {
+        let mut needs_entries: Vec<AgentEntry> = queue
+            .iter()
+            .map(|item| {
+                let session = state.session_by_id(&item.session_id);
+                let title = session.map_or_else(
+                    || item.display_name.clone(),
+                    |session| session_title(state, session),
+                );
+                let detail = attention_team_title(item, teams);
+                let is_subagent = session.is_some_and(|s| s.meta.parent_session_id.is_some());
+                let location_label = locations
+                    .get(item.session_id.as_str())
+                    .map(|loc| loc.display_label());
+                AgentEntry {
+                    key: item.session_id.clone(),
+                    title,
+                    detail: format!("{} · {}", item.agent.display_name, detail),
+                    state: "Needs You".to_owned(),
+                    color: COLOR_ACCENT_AMBER,
+                    reason: Some(item.reason.clone()),
+                    wait_since_ms: Some(item.since_ms),
+                    is_subagent,
+                    unread: state.attention.unread_reason(&item.session_id),
+                    location_label,
+                    destination: Destination::Terminal(item.session_id.clone()),
+                }
+            })
+            .collect();
+
+        // Also include running Error sessions in NeedsReply when not already in Blocked queue.
+        if filter == AgentStatusFilter::NeedsReply {
+            for entry in roster.iter().filter(|e| {
+                e.running
+                    && e.state == AgentState::Error
+                    && !pending.contains(e.session_id.as_str())
+            }) {
+                let Some(session) = state.session_by_id(&entry.session_id) else {
+                    continue;
+                };
+                let agent = state.agent_visual_for(session);
+                needs_entries.push(AgentEntry {
+                    key: entry.session_id.clone(),
+                    title: session_title(state, session),
+                    detail: format!(
+                        "{} · {}",
+                        agent.display_name,
+                        entry.team_name.as_deref().unwrap_or("Standalone")
+                    ),
+                    state: "Error".to_owned(),
+                    color: super::COLOR_ACCENT_RED,
+                    reason: entry.reason.clone(),
+                    wait_since_ms: entry.wait_since_ms,
+                    is_subagent: entry.is_subagent,
+                    unread: entry.unread,
+                    location_label: Some(entry.location.display_label()),
+                    destination: Destination::Terminal(entry.session_id.clone()),
+                });
+            }
+        }
+
+        if !needs_entries.is_empty() {
+            sections.push(AgentSection {
+                title: "Needs You".to_owned(),
+                entries: needs_entries,
+            });
+        }
+        if filter == AgentStatusFilter::NeedsReply {
+            return sections;
+        }
     }
 
+    let empty_pending: HashSet<&str> = HashSet::new();
     let mut seen = HashSet::new();
     for team in teams {
         let mut entries = Vec::new();
         for branch in team_model::branches(&team.members) {
             let member = &team.members[branch.member];
-            if let Some(entry) =
-                member_entry(state, team, member, branch.depth, &pending, &mut seen)
-            {
+            if !member_matches_filter(state, member, filter) {
+                continue;
+            }
+            if let Some(entry) = member_entry(
+                state,
+                team,
+                member,
+                branch.depth,
+                if filter == AgentStatusFilter::All {
+                    &pending
+                } else {
+                    &empty_pending
+                },
+                &locations,
+                &mut seen,
+            ) {
                 entries.push(entry);
             }
         }
@@ -535,6 +795,44 @@ fn build_sections(
     sections
 }
 
+fn member_matches_filter(
+    state: &super::AppState,
+    member: &Member<'_>,
+    filter: AgentStatusFilter,
+) -> bool {
+    match filter {
+        AgentStatusFilter::All => true,
+        AgentStatusFilter::NeedsReply => match &member.destination {
+            Destination::Terminal(id) => state.session_by_id(id).is_some_and(|s| {
+                (!s.process.is_exited()
+                    && matches!(s.status.state, AgentState::Blocked | AgentState::Error))
+                    || state.attention.unread_reason(id) == Some(UnreadReason::NeedsReply)
+            }),
+            Destination::Surface(_) => false,
+        },
+        AgentStatusFilter::Working => match &member.destination {
+            Destination::Terminal(id) => state
+                .session_by_id(id)
+                .is_some_and(|s| !s.process.is_exited() && s.status.state == AgentState::Working),
+            Destination::Surface(Surface::Activity { .. }) => member.state == "Running",
+            Destination::Surface(_) => false,
+        },
+        AgentStatusFilter::UnreadDone => match &member.destination {
+            Destination::Terminal(id) => {
+                state.attention.unread_reason(id) == Some(UnreadReason::BackgroundDone)
+            }
+            Destination::Surface(_) => false,
+        },
+        AgentStatusFilter::SubagentsOnly => match &member.destination {
+            Destination::Terminal(id) => state
+                .session_by_id(id)
+                .is_some_and(|s| s.meta.parent_session_id.is_some()),
+            Destination::Surface(Surface::Activity { .. }) => true,
+            Destination::Surface(_) => false,
+        },
+    }
+}
+
 fn attention_team_title(item: &super::NeedsYouItem, teams: &[Team<'_>]) -> String {
     item.team_id
         .as_deref()
@@ -544,43 +842,52 @@ fn attention_team_title(item: &super::NeedsYouItem, teams: &[Team<'_>]) -> Strin
         .unwrap_or_else(|| "Standalone".to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn member_entry(
     state: &super::AppState,
     team: &Team<'_>,
     member: &Member<'_>,
     depth: usize,
     pending: &HashSet<&str>,
+    locations: &HashMap<&str, &AgentLocation>,
     seen: &mut HashSet<String>,
 ) -> Option<AgentEntry> {
-    let (key, destination, title, state_label, color) = match &member.destination {
-        Destination::Terminal(id) => {
-            if pending.contains(id.as_str()) || !seen.insert(id.clone()) {
-                return None;
+    let (key, destination, title, state_label, color, is_subagent, unread, location_label) =
+        match &member.destination {
+            Destination::Terminal(id) => {
+                if pending.contains(id.as_str()) || !seen.insert(id.clone()) {
+                    return None;
+                }
+                let session = state.session_by_id(id)?;
+                (
+                    id.clone(),
+                    Destination::Terminal(id.clone()),
+                    session_title(state, session),
+                    member.state.to_owned(),
+                    member.color,
+                    session.meta.parent_session_id.is_some(),
+                    state.attention.unread_reason(id),
+                    locations.get(id.as_str()).map(|loc| loc.display_label()),
+                )
             }
-            let session = state.session_by_id(id)?;
-            (
-                id.clone(),
-                Destination::Terminal(id.clone()),
-                session_title(state, session),
-                member.state.to_owned(),
-                member.color,
-            )
-        }
-        Destination::Surface(Surface::Activity { owner, item }) => {
-            let key = format!("native:{owner}:{item:?}");
-            if !seen.insert(key.clone()) {
-                return None;
+            Destination::Surface(Surface::Activity { owner, item }) => {
+                let key = format!("native:{owner}:{item:?}");
+                if !seen.insert(key.clone()) {
+                    return None;
+                }
+                (
+                    key,
+                    Destination::Terminal(owner.clone()),
+                    member.title.clone(),
+                    member.state.to_owned(),
+                    member.color,
+                    true,
+                    None,
+                    locations.get(owner.as_str()).map(|loc| loc.display_label()),
+                )
             }
-            (
-                key,
-                Destination::Terminal(owner.clone()),
-                member.title.clone(),
-                member.state.to_owned(),
-                member.color,
-            )
-        }
-        Destination::Surface(_) => return None,
-    };
+            Destination::Surface(_) => return None,
+        };
     let role = if let Destination::Surface(Surface::Activity { owner, .. }) = &member.destination {
         let owner_name = state
             .session_by_id(owner)
@@ -606,6 +913,9 @@ fn member_entry(
         color,
         reason: None,
         wait_since_ms: None,
+        is_subagent,
+        unread,
+        location_label,
         destination,
     })
 }
@@ -706,7 +1016,7 @@ mod tests {
         let activities = HashMap::new();
         let teams = team_model::teams(&state, &activities);
 
-        let all = build_sections(&state, &teams, &queue, AgentsFilter::All);
+        let all = build_sections(&state, &teams, &queue, AgentStatusFilter::All);
         assert_eq!(all[0].title, "Needs You");
         assert_eq!(all[0].entries.len(), 2);
         assert_eq!(all[1].title, "Standalone");
@@ -721,7 +1031,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(terminal_ids, ["waiting-old", "waiting-new", "working"]);
 
-        let needs = build_sections(&state, &teams, &queue, AgentsFilter::NeedsYou);
+        let needs = build_sections(&state, &teams, &queue, AgentStatusFilter::NeedsReply);
         assert_eq!(needs.len(), 1);
         assert_eq!(
             needs[0]
@@ -739,8 +1049,79 @@ mod tests {
         let activities = HashMap::new();
         let teams = team_model::teams(&state, &activities);
         let queue = state.needs_you_queue();
-        assert!(build_sections(&state, &teams, &queue, AgentsFilter::All).is_empty());
-        assert!(build_sections(&state, &teams, &queue, AgentsFilter::NeedsYou).is_empty());
+        for filter in AgentStatusFilter::ALL {
+            assert!(build_sections(&state, &teams, &queue, filter).is_empty());
+        }
+    }
+
+    #[test]
+    fn status_filters_include_managed_and_native_subagents() {
+        let mut state = super::super::AppState::default();
+        let lead = session("lead", AgentState::Working, 10);
+        let mut sub_blocked = session("sub-blocked", AgentState::Blocked, 20);
+        sub_blocked.meta.parent_session_id = Some(SessionId::new("lead"));
+        let mut sub_done = session("sub-done", AgentState::Working, 30);
+        sub_done.meta.parent_session_id = Some(SessionId::new("lead"));
+        state.apply_sessions(vec![lead, sub_blocked, sub_done.clone()]);
+
+        sub_done.status.state = AgentState::Done;
+        sub_done.status.updated_at_ms = 80;
+        let _ = state
+            .attention
+            .on_status_changed(&sub_done, AgentState::Working, Some("lead"));
+        state.upsert_session(sub_done);
+
+        let mut activities = HashMap::new();
+        activities.insert(
+            "lead".to_owned(),
+            vec![NativeActivity {
+                kind: ActivityKind::Subagent,
+                id: "native-working".to_owned(),
+                provider_session_id: Some("p-1".to_owned()),
+                role: Some("Explore".to_owned()),
+                model: None,
+                state: ActivityState::Running,
+                started_at_ms: Some(40),
+                updated_at_ms: 50,
+            }],
+        );
+        let teams = team_model::teams(&state, &activities);
+        let queue = state.needs_you_queue();
+
+        let needs_keys: Vec<String> =
+            build_sections(&state, &teams, &queue, AgentStatusFilter::NeedsReply)
+                .into_iter()
+                .flat_map(|s| s.entries)
+                .map(|e| e.key)
+                .collect();
+        assert_eq!(needs_keys, vec!["sub-blocked"]);
+
+        let working_titles: Vec<String> =
+            build_sections(&state, &teams, &queue, AgentStatusFilter::Working)
+                .into_iter()
+                .flat_map(|s| s.entries)
+                .map(|e| e.title)
+                .collect();
+        assert!(working_titles.iter().any(|t| t == "native-working"));
+        assert_eq!(working_titles.len(), 2);
+
+        let unread_keys: Vec<String> =
+            build_sections(&state, &teams, &queue, AgentStatusFilter::UnreadDone)
+                .into_iter()
+                .flat_map(|s| s.entries)
+                .map(|e| e.key)
+                .collect();
+        assert_eq!(unread_keys, vec!["sub-done"]);
+
+        let subagent_keys: Vec<String> =
+            build_sections(&state, &teams, &queue, AgentStatusFilter::SubagentsOnly)
+                .into_iter()
+                .flat_map(|s| s.entries)
+                .map(|e| e.key)
+                .collect();
+        assert_eq!(subagent_keys.len(), 3);
+        assert!(subagent_keys.contains(&"sub-blocked".to_owned()));
+        assert!(subagent_keys.contains(&"sub-done".to_owned()));
     }
 
     #[test]
@@ -764,7 +1145,7 @@ mod tests {
             }],
         );
         let teams = team_model::teams(&state, &activities);
-        let sections = build_sections(&state, &teams, &[], AgentsFilter::All);
+        let sections = build_sections(&state, &teams, &[], AgentStatusFilter::All);
         let native = sections
             .iter()
             .flat_map(|section| &section.entries)

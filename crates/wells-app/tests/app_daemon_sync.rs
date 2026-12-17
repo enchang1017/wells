@@ -3189,3 +3189,199 @@ async fn f29_background_job_peek_read_park_and_close_keeps_os_process_running() 
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero sandbox leaks");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f30_real_daemon_subagent_unread_and_reconnect_deduplication() {
+    use wells_app::{
+        AgentJumpTarget, AgentStatusFilter, UnreadReason, collect_global_agents, resolve_agent_jump,
+    };
+
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+
+    // 1. Start a focused parent session + unfocused child subagents emitting real OSC 7501
+    //    `working -> done` and `working -> blocked` transitions on the live daemon.
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let parent = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("f30-parent".into()),
+            command: vec!["/bin/sleep".into(), "30".into()],
+            cwd: Some(cwd.clone()),
+            agent_kind: Some(AgentKind::Claude),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn parent")
+        .session;
+    let parent_id = parent.id.as_str().to_owned();
+
+    let sub_done_script = [
+        r#"printf '\033]7501;state=working:app=mock-sub:message=Compiling\033\\'"#,
+        r#"sleep 0.2"#,
+        r#"printf '\033]7501;state=done:app=mock-sub:message=Tests passed\033\\'"#,
+        r#"sleep 30"#,
+    ]
+    .join("; ");
+    let sub_done = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("f30-sub-done".into()),
+            command: vec!["/bin/sh".into(), "-c".into(), sub_done_script],
+            cwd: Some(cwd.clone()),
+            agent_kind: Some(AgentKind::Codex),
+            parent_session_id: Some(parent.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn sub-done")
+        .session;
+    let sub_done_id = sub_done.id.as_str().to_owned();
+
+    let sub_blocked_script = [
+        r#"printf '\033]7501;state=working:app=mock-sub:message=Checking\033\\'"#,
+        r#"sleep 0.2"#,
+        r#"printf '\033]7501;state=blocked:app=mock-sub:message=Approve schema?\033\\'"#,
+        r#"sleep 30"#,
+    ]
+    .join("; ");
+    let sub_blocked = rpc
+        .session_spawn(&SessionSpawnParams {
+            name: Some("f30-sub-blocked".into()),
+            command: vec!["/bin/sh".into(), "-c".into(), sub_blocked_script],
+            cwd: Some(cwd.clone()),
+            agent_kind: Some(AgentKind::Codex),
+            parent_session_id: Some(parent.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn sub-blocked")
+        .session;
+    let sub_blocked_id = sub_blocked.id.as_str().to_owned();
+    drop(rpc);
+
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+    });
+    let mut state = AppState::default();
+    let pane1 = state.layout.focused_pane_id();
+    state
+        .layout
+        .assign_session_to_pane(pane1, Some(parent_id.clone()));
+
+    let mut emitted_alerts = Vec::new();
+    wait_until(
+        Duration::from_secs(6),
+        Duration::from_millis(15),
+        "subagents reach Done and Blocked on live daemon",
+        || {
+            while let Some(ev) = backend.try_recv() {
+                match ev {
+                    BackendEvent::Connected(connected) => {
+                        if connected {
+                            state.daemon_connected = true;
+                        } else {
+                            state.on_daemon_disconnected();
+                        }
+                    }
+                    BackendEvent::SessionsReplaced(sessions) => {
+                        let (_, alerts) = state.reconcile_sessions_with_alerts(sessions);
+                        emitted_alerts.extend(alerts);
+                    }
+                    BackendEvent::DaemonEvent(daemon_ev) => {
+                        let (_, alert) = state.apply_event_with_alert(&daemon_ev);
+                        if let Some(alert) = alert {
+                            emitted_alerts.push(alert);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let done_ready = state
+                .session_by_id(&sub_done_id)
+                .is_some_and(|s| s.status.state == AgentState::Done);
+            let blocked_ready = state
+                .session_by_id(&sub_blocked_id)
+                .is_some_and(|s| s.status.state == AgentState::Blocked);
+            async move { (state.daemon_connected && done_ready && blocked_ready).then_some(()) }
+        },
+    )
+    .await
+    .expect("subagents transitioned via real OSC 7501");
+
+    // 2. Verify global roster includes both background subagents under Space 1's parent,
+    //    status filters match them, and jump resolves background subagents to OpenPeek!
+    let roster = collect_global_agents(&state, &state.attention);
+    assert_eq!(roster.len(), 3);
+    assert!(roster.iter().any(|e| {
+        e.session_id == sub_blocked_id
+            && e.is_subagent
+            && e.matches_filter(AgentStatusFilter::NeedsReply)
+    }));
+    assert_eq!(
+        resolve_agent_jump(&sub_done_id, &state),
+        Some(AgentJumpTarget::OpenPeek {
+            session_id: sub_done_id.clone()
+        })
+    );
+    assert_eq!(
+        resolve_agent_jump(&parent_id, &state),
+        Some(AgentJumpTarget::FocusPane {
+            space_id: state.layout.spaces[0].id.clone(),
+            space_index: 0,
+            tab_index: 0,
+            pane_id: pane1,
+            session_id: parent_id.clone(),
+        })
+    );
+    assert_eq!(
+        state.attention.unread_reason(&sub_blocked_id),
+        Some(UnreadReason::NeedsReply)
+    );
+
+    // 3. Mark sub-done read, then simulate disconnect + reconnect with a fresh live `session.list`
+    //    snapshot from the real daemon -> MUST produce 0 duplicate alerts and MUST keep sub-done read!
+    state.mark_session_read(&sub_done_id);
+    assert!(!state.attention.is_unread(&sub_done_id));
+
+    let mut verify_rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc for reconnect replay");
+    let fresh_snapshot = verify_rpc
+        .session_list(&SessionListParams {
+            include_exited: true,
+        })
+        .await
+        .expect("live session.list")
+        .sessions;
+    drop(verify_rpc);
+
+    let alerts_before_reconnect = emitted_alerts.len();
+    state.on_daemon_disconnected();
+    state.daemon_connected = true;
+    let (_cleared, replay_alerts) = state.reconcile_sessions_with_alerts(fresh_snapshot);
+    emitted_alerts.extend(replay_alerts);
+
+    assert_eq!(
+        emitted_alerts.len(),
+        alerts_before_reconnect,
+        "reconnect replay of live daemon session.list must emit 0 duplicate alerts"
+    );
+    assert!(
+        !state.attention.is_unread(&sub_done_id),
+        "read subagent must stay read after reconnect snapshot"
+    );
+    assert_eq!(
+        state.attention.unread_reason(&sub_blocked_id),
+        Some(UnreadReason::NeedsReply)
+    );
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}

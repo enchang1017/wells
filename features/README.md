@@ -41,7 +41,7 @@
 | **F27** | 專案空間與團隊分離 | Phase 7 | F23, F24, F25, F26 | `done` | [F27-spaces.md](./F27-spaces.md) |
 | **F28** | 分頁與窗格管理 | Phase 7 | F27 | `done` | [F28-tabs.md](./F28-tabs.md) |
 | **F29** | 背景工作預覽與收納 | Phase 7 | F27 | `done` | [F29-peek.md](./F29-peek.md) |
-| **F30** | 全域 Agent 導航與未讀狀態 | Phase 7 | F29 | `pending` | [F30-attention.md](./F30-attention.md) |
+| **F30** | 全域 Agent 導航與未讀狀態 | Phase 7 | F29 | `done` | [F30-attention.md](./F30-attention.md) |
 | **F31** | 終端搜尋與文字精度 | Phase 7 | F28 | `done` | [F31-terminal.md](./F31-terminal.md) |
 | **F32** | 圖片及檔案貼上 | Phase 7 | F31 | `done` | [F32-media.md](./F32-media.md) |
 | **F33** | 指令面板與快捷鍵 | Phase 7 | F23, F24, F25, F26 | `done` | [F33-actions.md](./F33-actions.md) |

@@ -41,6 +41,7 @@ impl WellsAppView {
             .unwrap_or_else(|| session_id.chars().take(8).collect());
 
         self.peek.open_session(session_id.clone());
+        self.state.mark_session_read(&session_id);
 
         // If any mounted pane already holds rendered VT100 lines for this session, seed them
         // immediately so preview feels instant while awaiting a fresh daemon read.
@@ -86,6 +87,7 @@ impl WellsAppView {
 
     /// Closes the Peek drawer WITHOUT emitting `Kill` and WITHOUT disturbing terminal focus.
     pub(super) fn close_peek(&mut self) {
+        self.last_jumped_peek_session = None;
         if self.peek.open {
             self.peek.close();
         }
@@ -238,9 +240,11 @@ impl WellsAppView {
                 pane_id,
                 session_id,
             } => {
+                self.last_jumped_peek_session = None;
                 self.peek.dismiss_if_unpinned();
                 self.show_terminal();
                 self.state.layout.focus_pane(pane_id);
+                self.state.mark_session_read(&session_id);
                 self.record_recent_destination(Destination::Terminal(session_id));
                 self.save_layout();
                 self.sync_pane_attachments();

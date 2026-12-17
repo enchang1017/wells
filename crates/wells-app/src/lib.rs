@@ -3,6 +3,7 @@
 //! All state reducers, workspace layout persistence, VT100 cell rendering, keyboard byte
 //! encoding, and daemon synchronization are exported here so they can be verified headlessly.
 
+pub mod attention;
 pub mod backend;
 pub mod keymap;
 pub mod launch;
@@ -15,6 +16,11 @@ pub mod terminal;
 pub mod theme;
 pub mod ui;
 
+pub use attention::{
+    AgentJumpTarget, AgentLocation, AgentStatusFilter, AlertWatermark, AttentionAlert,
+    AttentionTracker, GlobalAgentEntry, UnreadReason, collect_global_agents, count_matching_agents,
+    next_agent_in_roster, next_attention_agent, resolve_agent_jump, watermark_for_session,
+};
 pub use backend::{
     AppBackend, AppBackendConfig, BackendCommand, BackendEvent, resolve_wells_cli_binary,
 };

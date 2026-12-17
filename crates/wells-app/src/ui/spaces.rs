@@ -8,10 +8,10 @@ use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
 use super::team_workspace::button;
 use super::{
-    COLOR_ACCENT_AMBER, COLOR_ACCENT_RED, COLOR_ACCENT_SKY, COLOR_BG_BASE, COLOR_BG_CARD_ACTIVE,
-    COLOR_BG_CARD_HOVER, COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR, COLOR_BORDER,
-    COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, PaneRuntime,
-    WellsAppView, with_hit_target,
+    COLOR_ACCENT_AMBER, COLOR_ACCENT_EMERALD, COLOR_ACCENT_RED, COLOR_ACCENT_SKY, COLOR_BG_BASE,
+    COLOR_BG_CARD_ACTIVE, COLOR_BG_CARD_HOVER, COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR,
+    COLOR_BORDER, COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
+    PaneRuntime, WellsAppView, with_hit_target,
 };
 use crate::backend::BackendCommand;
 use crate::layout::{CloseSpaceOutcome, SpaceId};
@@ -134,8 +134,12 @@ impl WellsAppView {
     }
 
     pub(super) fn select_workspace_space(&mut self, index: usize) {
+        self.last_jumped_peek_session = None;
         self.peek.dismiss_if_unpinned();
         if self.state.layout.select_space(index) {
+            if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+                self.state.mark_session_read(&session_id);
+            }
             self.show_terminal();
             self.dragging_split = None;
             self.selecting_pane = None;
@@ -355,6 +359,7 @@ impl WellsAppView {
                         let selector = format!("space-item-{idx}");
                         let active = summary.active;
                         let needs_you = summary.needs_you_count;
+                        let unread_done = summary.unread_done_count;
                         let working = summary.working_count;
                         let tab_count = summary.tab_count;
                         let machine = summary.machine;
@@ -439,7 +444,23 @@ impl WellsAppView {
                                             .child(needs_you.to_string()),
                                     )
                                 })
-                                .when(needs_you == 0 && working > 0, |row| {
+                                .when(needs_you == 0 && unread_done > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(rgba(0x10B9812A))
+                                            .border_1()
+                                            .border_color(rgb(COLOR_ACCENT_EMERALD))
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                            .child(unread_done.to_string()),
+                                    )
+                                })
+                                .when(needs_you == 0 && unread_done == 0 && working > 0, |row| {
                                     row.child(
                                         div()
                                             .flex_none()

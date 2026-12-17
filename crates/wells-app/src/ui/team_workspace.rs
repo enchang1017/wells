@@ -194,7 +194,7 @@ impl WellsAppView {
     pub(super) fn jump_to_needs_you(&mut self) {
         if let Some(item) = self.state.needs_you_queue().first() {
             self.state.banner_selected_index = 0;
-            self.focus_session_in_workspace(item.session_id.clone());
+            self.jump_to_session(&item.session_id.clone());
         } else {
             self.state.status_banner = Some("No agents need your input".to_owned());
         }
@@ -968,6 +968,13 @@ impl WellsAppView {
             let toggle_id = id.to_owned();
             let launch_id = id.to_owned();
             let selected = self.selected_team_id() == Some(id);
+            let team_unread_done = team.members.iter().any(|member| match &member.destination {
+                Destination::Terminal(sid) => {
+                    self.state.attention.unread_reason(sid)
+                        == Some(crate::attention::UnreadReason::BackgroundDone)
+                }
+                Destination::Surface(_) => false,
+            });
 
             group = group.child(
                 div()
@@ -1040,6 +1047,9 @@ impl WellsAppView {
                             )
                             .when(team.needs_attention > 0, |row| {
                                 row.child(status_dot(COLOR_ACCENT_AMBER))
+                            })
+                            .when(team.needs_attention == 0 && team_unread_done, |row| {
+                                row.child(status_dot(COLOR_ACCENT_EMERALD))
                             }),
                     )
                     .child(
@@ -1083,6 +1093,13 @@ impl WellsAppView {
                     self.surface.is_terminal() && self.state.layout.active_session_id() == Some(id)
                 }
                 Destination::Surface(surface) => &self.surface == surface,
+            };
+            let unread_done = match &member.destination {
+                Destination::Terminal(id) => {
+                    self.state.attention.unread_reason(id)
+                        == Some(crate::attention::UnreadReason::BackgroundDone)
+                }
+                Destination::Surface(_) => false,
             };
             let choice = member.destination.clone();
             let id = format!("sidebar-member-{choice:?}");
@@ -1145,6 +1162,17 @@ impl WellsAppView {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .when(unread_done, |status| {
+                                status.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded_full()
+                                        .bg(gpui::rgba(0x10B9812A))
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                        .child("New"),
+                                )
+                            })
                             .child(status_dot(member.color))
                             .child(
                                 div()
