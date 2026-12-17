@@ -1,5 +1,6 @@
 mod attach;
 mod attention;
+mod files;
 mod hooks;
 mod launchd;
 mod logs;
@@ -670,6 +671,12 @@ enum Commands {
         /// Command and arguments to execute (precede with `--` when passing flags).
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+
+    /// Cross-machine file workflows: read, send, atomic write, exact replace, and remote attachment staging.
+    File {
+        #[command(subcommand)]
+        action: files::FileCommand,
     },
 
     /// Orchestrate cross-agent teams (create, spawn, status, msg, broadcast, handoff, promote, revive, up).
@@ -1487,6 +1494,7 @@ fn main() -> ExitCode {
                 command,
             },
         ),
+        Some(Commands::File { action }) => files::run_file_command(cli.socket, autostart, action),
         Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
         Some(Commands::Template { action }) => {
             templates::run_template_command(cli.socket, autostart, action)
@@ -4688,5 +4696,195 @@ mod tests {
             other => panic!("expected ParentNotify, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["wells", "parent-notify", "t1", "--on", "--off"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_file_subcommands_and_rejects_conflicting_flags() {
+        let read_cli = Cli::try_parse_from([
+            "wells",
+            "file",
+            "read",
+            "/tmp/a.txt",
+            "--machine",
+            "box",
+            "--cwd",
+            "/tmp",
+            "--offset",
+            "10",
+            "--limit",
+            "64",
+            "--timeout-ms",
+            "5000",
+            "--json",
+        ])
+        .expect("parse file read");
+        match read_cli.command {
+            Some(Commands::File {
+                action:
+                    files::FileCommand::Read {
+                        path,
+                        machine,
+                        cwd,
+                        offset,
+                        limit,
+                        timeout_ms,
+                        json,
+                        ..
+                    },
+            }) => {
+                assert_eq!(path, "/tmp/a.txt");
+                assert_eq!(machine.as_deref(), Some("box"));
+                assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+                assert_eq!(offset, 10);
+                assert_eq!(limit, Some(64));
+                assert_eq!(timeout_ms, Some(5000));
+                assert!(json);
+            }
+            other => panic!("expected File::Read, got {other:?}"),
+        }
+
+        let send_cli = Cli::try_parse_from([
+            "wells",
+            "file",
+            "send",
+            "/local/src.bin",
+            "/remote/dst.bin",
+            "--transport-cmd",
+            "wells transport stdio",
+            "--preview",
+            "--expected-sha256",
+            &"a".repeat(64),
+            "--create-parents",
+            "--json",
+        ])
+        .expect("parse file send");
+        assert!(matches!(
+            send_cli.command,
+            Some(Commands::File {
+                action: files::FileCommand::Send {
+                    preview: true,
+                    create_parents: true,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+
+        let write_cli = Cli::try_parse_from([
+            "wells",
+            "file",
+            "write",
+            "/remote/doc.txt",
+            "--content",
+            "hello",
+            "--create-only",
+            "--json",
+        ])
+        .expect("parse file write");
+        assert!(matches!(
+            write_cli.command,
+            Some(Commands::File {
+                action: files::FileCommand::Write {
+                    create_only: true,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+
+        let replace_cli = Cli::try_parse_from([
+            "wells",
+            "file",
+            "replace",
+            "/remote/doc.txt",
+            "--old",
+            "foo",
+            "--new",
+            "bar",
+            "--all",
+            "--preview",
+            "--json",
+        ])
+        .expect("parse file replace");
+        assert!(matches!(
+            replace_cli.command,
+            Some(Commands::File {
+                action: files::FileCommand::Replace {
+                    all: true,
+                    preview: true,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+
+        let stage_cli = Cli::try_parse_from([
+            "wells",
+            "file",
+            "stage-attachment",
+            "/local/shot.png",
+            "--machine",
+            "box",
+            "--session",
+            "agent-1",
+            "--paste",
+            "--max-bytes",
+            "4096",
+            "--json",
+        ])
+        .expect("parse file stage-attachment");
+        assert!(matches!(
+            stage_cli.command,
+            Some(Commands::File {
+                action: files::FileCommand::StageAttachment {
+                    paste: true,
+                    max_bytes: 4096,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+
+        // Conflicting flags must be rejected by clap.
+        assert!(
+            Cli::try_parse_from([
+                "wells",
+                "file",
+                "read",
+                "/tmp/a.txt",
+                "--machine",
+                "box",
+                "--transport-cmd",
+                "wells transport stdio",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "wells",
+                "file",
+                "write",
+                "/tmp/a.txt",
+                "--content",
+                "hi",
+                "--from-file",
+                "/tmp/b.txt",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "wells",
+                "file",
+                "write",
+                "/tmp/a.txt",
+                "--content",
+                "hi",
+                "--create-only",
+                "--expected-sha256",
+                &"a".repeat(64),
+            ])
+            .is_err()
+        );
     }
 }

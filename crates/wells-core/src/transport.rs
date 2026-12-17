@@ -23,6 +23,10 @@ use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::files::{
+    FileOpRequest, FileOpResponse, FileWorkflowError, check_remote_supports_file_ops,
+    execute_client_file_op, serve_remote_file_op,
+};
 use crate::handshake::BINARY_VERSION;
 use crate::machine::{MachineConfig, resolve_ssh_bin, validate_ssh_host};
 use crate::machine_mgmt::parse_semver_triple;
@@ -36,7 +40,10 @@ pub const TRANSPORT_MAGIC: [u8; 4] = *b"WLTR";
 pub const FRAME_HEADER_LEN: usize = 9;
 
 /// Current stdio transport wire protocol version (semver; major mismatch is incompatible).
-pub const TRANSPORT_PROTOCOL_VERSION: &str = "1.0.0";
+///
+/// - `1.0.0`: F45 non-interactive `ExecStart` framing.
+/// - `1.1.0`: F46 cross-machine file workflow frames (`FileOpStart` / `FileOpResult`).
+pub const TRANSPORT_PROTOCOL_VERSION: &str = "1.1.0";
 
 /// Maximum payload length accepted for a single transport frame (256 KiB).
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -157,6 +164,8 @@ pub enum FrameTag {
     Cancel = 0x08,
     ExecExit = 0x09,
     Error = 0x0A,
+    FileOpStart = 0x0B,
+    FileOpResult = 0x0C,
 }
 
 impl FrameTag {
@@ -173,6 +182,8 @@ impl FrameTag {
             0x08 => Ok(Self::Cancel),
             0x09 => Ok(Self::ExecExit),
             0x0A => Ok(Self::Error),
+            0x0B => Ok(Self::FileOpStart),
+            0x0C => Ok(Self::FileOpResult),
             other => Err(TransportError::ProtocolError {
                 message: format!("unknown transport frame tag 0x{other:02x}"),
             }),
@@ -248,6 +259,8 @@ pub enum Frame {
     Cancel(CancelRequest),
     ExecExit(ExecExitStatus),
     Error(TransportRemoteError),
+    FileOpStart(FileOpRequest),
+    FileOpResult(FileOpResponse),
 }
 
 impl Frame {
@@ -264,6 +277,8 @@ impl Frame {
             Self::Cancel(_) => FrameTag::Cancel,
             Self::ExecExit(_) => FrameTag::ExecExit,
             Self::Error(_) => FrameTag::Error,
+            Self::FileOpStart(_) => FrameTag::FileOpStart,
+            Self::FileOpResult(_) => FrameTag::FileOpResult,
         }
     }
 }
@@ -583,6 +598,16 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, TransportError> {
                 message: format!("failed to serialize Error frame: {e}"),
             })?
         }
+        Frame::FileOpStart(req) => {
+            serde_json::to_vec(req).map_err(|e| TransportError::ProtocolError {
+                message: format!("failed to serialize FileOpStart frame: {e}"),
+            })?
+        }
+        Frame::FileOpResult(resp) => {
+            serde_json::to_vec(resp).map_err(|e| TransportError::ProtocolError {
+                message: format!("failed to serialize FileOpResult frame: {e}"),
+            })?
+        }
     };
 
     if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
@@ -667,6 +692,20 @@ fn decode_payload(tag: FrameTag, payload: Vec<u8>) -> Result<Frame, TransportErr
                     message: format!("malformed Error frame payload: {e}"),
                 })?;
             Ok(Frame::Error(err))
+        }
+        FrameTag::FileOpStart => {
+            let req =
+                serde_json::from_slice(&payload).map_err(|e| TransportError::ProtocolError {
+                    message: format!("malformed FileOpStart frame payload: {e}"),
+                })?;
+            Ok(Frame::FileOpStart(req))
+        }
+        FrameTag::FileOpResult => {
+            let resp =
+                serde_json::from_slice(&payload).map_err(|e| TransportError::ProtocolError {
+                    message: format!("malformed FileOpResult frame payload: {e}"),
+                })?;
+            Ok(Frame::FileOpResult(resp))
         }
     }
 }
@@ -1186,6 +1225,9 @@ where
 
     let request = match second {
         Frame::ExecStart(req) => req,
+        Frame::FileOpStart(file_req) => {
+            return serve_remote_file_op(file_req, reader, writer).await;
+        }
         Frame::Cancel(_) => return Ok(()),
         other => {
             let err_frame = Frame::Error(TransportRemoteError {
@@ -1956,6 +1998,64 @@ impl StdioTransportClient {
         }
 
         result
+    }
+
+    /// Executes a cross-machine file workflow operation (`FileOpRequest`) over this transport
+    /// connection, streaming upload/download bytes directly with zero Base64 overhead.
+    pub async fn file_op<SIn, SOut>(
+        mut self,
+        request: FileOpRequest,
+        upload: Option<SIn>,
+        download: SOut,
+        timeout: Option<Duration>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<FileOpResponse, FileWorkflowError>
+    where
+        SIn: AsyncRead + Unpin + Send + 'static,
+        SOut: AsyncWrite + Unpin,
+    {
+        if let Err(err) = check_remote_supports_file_ops(&self.remote_hello.protocol_version) {
+            let _ = self.close_transport(false).await;
+            return Err(err);
+        }
+
+        let reader = self.reader;
+        let writer = self.writer;
+        let mut child_opt = self.child.take();
+
+        let res = execute_client_file_op(
+            reader, writer, request, upload, download, timeout, cancel_rx,
+        )
+        .await;
+
+        let force_kill = match &res {
+            Ok((_, fk)) => *fk,
+            Err(FileWorkflowError::TransferInterrupted { .. })
+            | Err(FileWorkflowError::Transport(_)) => true,
+            Err(_) => false,
+        };
+
+        let diag = if let Some(ref mut child) = child_opt {
+            if force_kill {
+                child
+                    .kill_now(Duration::from_millis(DEFAULT_CANCEL_GRACE_MS))
+                    .await
+            } else {
+                child
+                    .shutdown(Duration::from_millis(DEFAULT_CANCEL_GRACE_MS))
+                    .await
+            }
+        } else {
+            String::new()
+        };
+
+        match res {
+            Ok((resp, _)) => Ok(resp),
+            Err(FileWorkflowError::Transport(err)) => Err(FileWorkflowError::Transport(
+                append_transport_diag(err, &diag),
+            )),
+            Err(other) => Err(other),
+        }
     }
 
     async fn close_transport(&mut self, force_kill: bool) -> String {
