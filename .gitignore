@@ -1,6 +1,7 @@
 /target
 /.worktrees
-Cargo.lock
 .DS_Store
 *.swp
 *.log
+
+/dist/

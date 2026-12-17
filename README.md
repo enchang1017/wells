@@ -151,28 +151,44 @@ wells team up feature-squad
 
 ## Installation
 
-**Requirements**: macOS (Apple Silicon recommended), Rust stable toolchain (`1.85+`, Rust 2024 edition).
+### Download for Apple Silicon
+
+The macOS 14+ preview includes the desktop app and a standalone CLI. You can run either without installing Rust. The app includes its own copy of the CLI.
+
+1. Open [GitHub Releases](https://github.com/enchang1017/wells/releases) and download the ZIP, the tar.gz and `SHA256SUMS` from the same preview. If no release is listed, sign in to GitHub, open the latest successful [macOS preview release run](https://github.com/enchang1017/wells/actions/workflows/release.yml), and download and unzip its **Wells-0.1.0-macos-arm64** artifact.
+2. In the folder containing the three files, verify both checksums before extracting them.
+
+```bash
+shasum -a 256 -c SHA256SUMS &&
+  ditto -x -k Wells-0.1.0-macos-arm64.zip . &&
+  tar -xzf wells-0.1.0-macos-arm64.tar.gz
+```
+
+3. Move `Wells.app` to Applications. For command-line use, place `wells` in a directory on your `PATH` and check `wells --version`.
+
+**Preview limitation** — These builds have ad hoc signatures and lack Apple notarization. macOS may block them. Leave Gatekeeper and quarantine protections in place. If blocked, wait for a notarized release or build from source.
+
+**Updates and rollback** — Keep copies of the previous app and CLI. Quit the GUI before replacing the pair. A running daemon can keep the older code. Finish active sessions before restarting it, as stopping the daemon can interrupt work. If the new version fails, restore the previous pair. Keep your existing settings and workspace files in place.
+
+### Build from source
+
+Use the current stable Rust toolchain. This build was tested with Rust 1.100.1. The checked-in lockfile pins the dependency versions used for release builds.
 
 ```bash
 git clone https://github.com/enchang1017/wells.git
 cd wells
-
-# 1. Install the `wells` CLI binary into ~/.cargo/bin
-cargo install --path crates/wells-cli
-
-# 2. (Optional) Build & install the native macOS GPUI app
+cargo install --locked --path crates/wells-cli
 ./scripts/bundle-macos-app.sh
 cp -R target/release/Wells.app /Applications/
+```
 
-# 3. (Optional) Register the background daemon with macOS launchd
+The following commands are optional. Run only the integrations you want to enable.
+
+```bash
 wells server launchd install
-
-# 4. Install the agent-native SKILL.md and coding-agent hooks
 wells skill install --target all
 wells hooks install claude
 ```
-
----
 
 ## Quick Start
 

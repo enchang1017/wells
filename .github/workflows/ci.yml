@@ -60,6 +60,9 @@ jobs:
       - name: Full workspace build
         run: cargo build --workspace --all-targets
 
+      - name: Smoke test macOS package
+        run: bash scripts/test-macos-package.sh --smoke
+
       - name: Check for leftover sandbox temp directories
         run: |
           leftover=$(find /tmp -maxdepth 1 -name 'w-*' -user "$(id -un)" -mmin -10 2>/dev/null || true)

@@ -38,3 +38,4 @@
 | [ADR-0024](./ADR-0024-remote-machine-management.md) | 遠端機器管理介面：SSH 設定探索、可驗證登入、重新命名、相容性檢查與安全升級（F43） | Accepted | 2026-12-16 |
 | [ADR-0025](./ADR-0025-stdio-transport-and-noninteractive-exec.md) | 受信任標準輸入輸出傳輸與非互動命令執行（F45） | Accepted | 2026-12-16 |
 | [ADR-0026](./ADR-0026-cross-machine-file-workflows.md) | 跨機器檔案工作流：安全讀寫、預覽、精準替換與遠端附件暫存（F46） | Accepted | 2026-12-16 |
+| [ADR-0027](./ADR-0027-macos-distribution.md) | macOS distribution and update policy | Accepted | 2026-12-17 |

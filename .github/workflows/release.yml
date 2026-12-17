@@ -1,0 +1,89 @@
+name: macOS preview release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Workspace version to package (for example 0.1.0)
+        required: true
+        type: string
+      publish_preview:
+        description: Publish an unnotarized ad hoc signed preview prerelease
+        required: true
+        default: false
+        type: boolean
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify requested workspace version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          actual=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          test "$actual" = "$REQUESTED_VERSION" || { echo "Requested $REQUESTED_VERSION, workspace is $actual" >&2; exit 1; }
+      - name: Build locked Apple Silicon package
+        run: bash scripts/package-macos.sh
+      - name: Verify package
+        run: bash scripts/test-macos-package.sh
+      - name: Upload downloadable packages
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wells-${{ inputs.version }}-macos-arm64
+          path: |
+            dist/Wells-${{ inputs.version }}-macos-arm64.zip
+            dist/wells-${{ inputs.version }}-macos-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90
+
+  publish-preview:
+    if: github.ref == 'refs/heads/main' && inputs.publish_preview
+    needs: package
+    runs-on: macos-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Confirm exact SHA has successful main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --branch main --event push --status success --json conclusion --jq 'length > 0' | grep -qx true
+      - uses: actions/download-artifact@v4
+        with:
+          name: Wells-${{ inputs.version }}-macos-arm64
+          path: dist
+      - name: Create and publish immutable preview prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}-preview.1"
+          existing=$(gh api "repos/$REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
+          if [[ -n "$existing" ]]; then echo "Git tag $tag already exists; refusing overwrite" >&2; exit 1; fi
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          gh release create "$tag" dist/Wells-"$VERSION"-macos-arm64.zip dist/wells-"$VERSION"-macos-arm64.tar.gz dist/SHA256SUMS --repo "$REPO" --target "$SHA" --draft --prerelease --title "Wells $tag (unnotarized preview)" --notes "Unnotarized ad hoc signed preview. Installation instructions: https://github.com/$REPO#installation"
+          gh release edit "$tag" --repo "$REPO" --draft=false
