@@ -116,6 +116,7 @@ pub enum ShortcutAction {
     RestoreParkedTab,
     NextAgent,
     PreviousAgent,
+    NextAttentionAgent,
     FindInTerminal,
     ClearTerminal,
     ZoomIn,
@@ -1053,7 +1054,7 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         id: "agent.next",
         action: ShortcutAction::NextAgent,
         title: "Next Agent",
-        description: "Focus the next session",
+        description: "Focus the next agent across Spaces (including subagents)",
         context: ActionContext::Workspace,
         params: NO_PARAMS,
         default_chord: Some("cmd+]"),
@@ -1063,10 +1064,20 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         id: "agent.previous",
         action: ShortcutAction::PreviousAgent,
         title: "Previous Agent",
-        description: "Focus the previous session",
+        description: "Focus the previous agent across Spaces (including subagents)",
         context: ActionContext::Workspace,
         params: NO_PARAMS,
         default_chord: Some("cmd+["),
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "agent.next_attention",
+        action: ShortcutAction::NextAttentionAgent,
+        title: "Next Attention / Unread Agent",
+        description: "Jump to the next Needs Reply or unread background-completed agent across Spaces",
+        context: ActionContext::Global,
+        params: NO_PARAMS,
+        default_chord: Some("cmd+shift+j"),
         default_aliases: &[],
     },
     RawActionSpec {
@@ -1939,6 +1950,7 @@ mod tests {
             ShortcutAction::RestoreParkedTab,
             ShortcutAction::NextAgent,
             ShortcutAction::PreviousAgent,
+            ShortcutAction::NextAttentionAgent,
             ShortcutAction::FindInTerminal,
             ShortcutAction::ClearTerminal,
             ShortcutAction::ZoomIn,
@@ -2002,6 +2014,7 @@ mod tests {
                 | ShortcutAction::RestoreParkedTab
                 | ShortcutAction::NextAgent
                 | ShortcutAction::PreviousAgent
+                | ShortcutAction::NextAttentionAgent
                 | ShortcutAction::FindInTerminal
                 | ShortcutAction::ClearTerminal
                 | ShortcutAction::ZoomIn
@@ -2091,6 +2104,14 @@ mod tests {
         assert_eq!(
             resolve(true, false, false, false, "]"),
             Some(ShortcutAction::NextAgent)
+        );
+        assert_eq!(
+            resolve(true, false, false, false, "["),
+            Some(ShortcutAction::PreviousAgent)
+        );
+        assert_eq!(
+            resolve(true, true, false, false, "j"),
+            Some(ShortcutAction::NextAttentionAgent)
         );
         assert_eq!(
             resolve(true, false, false, false, "y"),

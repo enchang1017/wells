@@ -8,6 +8,7 @@ use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, ProcessState, SessionId, SessionInfo, TeamRole,
 };
 
+use crate::attention::{AttentionAlert, AttentionTracker};
 use crate::layout::{PaneId, SessionFilter, SpaceId, WorkspaceLayout};
 
 /// Default fallback brand accent RGB when a custom adapter specifies no/invalid hex color.
@@ -153,6 +154,10 @@ pub struct SpaceSummary {
     pub needs_you_count: usize,
     /// Count of distinct running `Working` sessions bound in this Space.
     pub working_count: usize,
+    /// Count of distinct unread sessions (`NeedsReply` or `BackgroundDone`) associated with this Space.
+    pub unread_count: usize,
+    /// Count of distinct unread background-completed sessions associated with this Space.
+    pub unread_done_count: usize,
     /// `true` when this Space is currently active.
     pub active: bool,
 }
@@ -715,6 +720,8 @@ pub struct AppState {
     pub inspector_cache: Option<InspectorData>,
     /// Searchable Agent History & Team Revive drawer state.
     pub history: HistoryDrawerState,
+    /// Unified cross-Space unread state machine and reconnect-safe notification deduplicator (`F30`).
+    pub attention: AttentionTracker,
 }
 
 impl Default for AppState {
@@ -747,6 +754,7 @@ impl AppState {
             banner_selected_index: 0,
             inspector_cache: None,
             history: HistoryDrawerState::default(),
+            attention: AttentionTracker::default(),
         }
     }
 
@@ -771,20 +779,45 @@ impl AppState {
         self.layout.active_space().default_cwd.clone()
     }
 
-    /// Computes per-Space status rollups (`Needs You` and `Working` counts) across all tabs
-    /// and split panes in each Space, keeping Spaces strictly orthogonal to Team membership.
+    /// Computes per-Space status rollups (`Needs You`, `Working`, and unread counts from
+    /// [`Self::attention`]) across all tabs, split panes, and unpaned child subagents belonging
+    /// to mounted sessions in each Space, keeping Spaces strictly orthogonal to Team membership.
     pub fn space_summaries(&self) -> Vec<SpaceSummary> {
+        let mounted = self.layout.mounted_session_ids();
+        let mut unpaned_children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for session in &self.sessions {
+            let sid = session.id.as_str();
+            if mounted.contains(sid) {
+                continue;
+            }
+            if let Some(parent_id) = session.meta.parent_session_id.as_ref()
+                && parent_id.as_str() != sid
+            {
+                unpaned_children
+                    .entry(parent_id.as_str())
+                    .or_default()
+                    .push(sid);
+            }
+        }
+
         self.layout
             .spaces
             .iter()
             .enumerate()
             .map(|(idx, space)| {
                 let mut seen_sessions: HashSet<String> = HashSet::new();
+                let mut queue: Vec<String> = space.session_ids();
                 let mut needs_you_count = 0usize;
                 let mut working_count = 0usize;
-                for sid in space.session_ids() {
+                let mut space_sids: Vec<String> = Vec::new();
+                while let Some(sid) = queue.pop() {
                     if !seen_sessions.insert(sid.clone()) {
                         continue;
+                    }
+                    if let Some(children) = unpaned_children.get(sid.as_str()) {
+                        for &child_id in children {
+                            queue.push(child_id.to_owned());
+                        }
                     }
                     if let Some(session) = self.session_by_id(&sid)
                         && !session.process.is_exited()
@@ -795,7 +828,14 @@ impl AppState {
                             _ => {}
                         }
                     }
+                    space_sids.push(sid);
                 }
+                let unread_count = self
+                    .attention
+                    .unread_count_for(space_sids.iter().map(String::as_str));
+                let unread_done_count = self
+                    .attention
+                    .unread_done_count_for(space_sids.iter().map(String::as_str));
                 SpaceSummary {
                     id: space.id.clone(),
                     name: space.name.clone(),
@@ -805,10 +845,26 @@ impl AppState {
                     pane_count: space.pane_count(),
                     needs_you_count,
                     working_count,
+                    unread_count,
+                    unread_done_count,
                     active: idx == self.layout.active_space,
                 }
             })
             .collect()
+    }
+
+    /// Marks `session_id` as read in [`Self::attention`], syncing its current watermark so
+    /// subsequent daemon reconnects never resurrect it as unread or fire duplicate alerts.
+    pub fn mark_session_read(&mut self, session_id: &str) -> bool {
+        let session = self.session_by_id(session_id).cloned();
+        self.attention.mark_read(session_id, session.as_ref())
+    }
+
+    /// Records a daemon disconnect while preserving [`Self::attention`] watermarks and unread state
+    /// so the subsequent reconnect snapshot is deduplicated cleanly.
+    pub fn on_daemon_disconnected(&mut self) {
+        self.daemon_connected = false;
+        self.attention.on_disconnected();
     }
 
     /// Inserts or updates `session` in [`Self::sessions`] and re-sorts by urgency.
@@ -1324,11 +1380,21 @@ impl AppState {
         counts
     }
 
-    /// Replaces the full session list (e.g. after `session.list`), sorts by urgency,
-    /// and clears any pane bindings pointing at sessions that no longer exist.
+    /// Replaces the full session list (e.g. after `session.list`), sorts by urgency, reconciles
+    /// [`Self::attention`] watermarks, and clears any pane bindings pointing at sessions that no
+    /// longer exist.
     ///
     /// Returns the [`PaneId`]s whose bindings were cleared.
     pub fn apply_sessions(&mut self, sessions: Vec<SessionInfo>) -> Vec<PaneId> {
+        self.reconcile_sessions_with_alerts(sessions).0
+    }
+
+    /// Replaces the full session list, reconciles [`Self::attention`] with reconnect-safe
+    /// deduplication, clears vanished pane bindings, and returns `(cleared_panes, new_alerts)`.
+    pub fn reconcile_sessions_with_alerts(
+        &mut self,
+        sessions: Vec<SessionInfo>,
+    ) -> (Vec<PaneId>, Vec<AttentionAlert>) {
         self.sessions = sessions;
         self.sort_sessions();
 
@@ -1352,7 +1418,11 @@ impl AppState {
                 self.layout.active_team_tab = None;
             }
         }
-        cleared
+        let focused = self.layout.active_session_id().map(str::to_owned);
+        let alerts = self
+            .attention
+            .reconcile_sessions(&self.sessions, focused.as_deref());
+        (cleared, alerts)
     }
 
     /// Applies an incremental [`DaemonEvent`], preserving existing pane selections stably
@@ -1360,19 +1430,40 @@ impl AppState {
     ///
     /// Returns the [`PaneId`]s whose bindings were cleared (non-empty only on `SessionRemoved`).
     pub fn apply_event(&mut self, event: &DaemonEvent) -> Vec<PaneId> {
+        self.apply_event_with_alert(event).0
+    }
+
+    /// Applies an incremental [`DaemonEvent`], updates [`Self::attention`] with deduplication,
+    /// and returns `(cleared_panes, optional_new_alert)`.
+    pub fn apply_event_with_alert(
+        &mut self,
+        event: &DaemonEvent,
+    ) -> (Vec<PaneId>, Option<AttentionAlert>) {
         let mut cleared = Vec::new();
+        let mut alert = None;
+        let focused = self.layout.active_session_id().map(str::to_owned);
         match event {
             DaemonEvent::SessionSpawned { session, .. } => {
                 self.upsert_session(session.clone());
             }
             DaemonEvent::SessionStatusChanged {
                 session_id,
+                previous,
                 current,
                 ..
             } => {
+                let mut updated_snapshot = None;
                 if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
                     existing.status = current.clone();
+                    updated_snapshot = Some(existing.clone());
                     self.sort_sessions();
+                }
+                if let Some(ref snapshot) = updated_snapshot {
+                    alert = self.attention.on_status_changed(
+                        snapshot,
+                        previous.state,
+                        focused.as_deref(),
+                    );
                 }
             }
             DaemonEvent::SessionMetaUpdated {
@@ -1399,17 +1490,26 @@ impl AppState {
                 timestamp_ms,
                 ..
             } => {
+                let mut exited_info = None;
                 if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
+                    let prev_state = existing.status.state;
                     existing.process = ProcessState::Exited {
                         exit_code: *exit_code,
                         signal: signal.clone(),
                         exited_at_ms: *timestamp_ms,
                     };
+                    exited_info = Some((existing.clone(), prev_state));
                     self.sort_sessions();
+                }
+                if let Some((ref snapshot, prev_state)) = exited_info {
+                    alert =
+                        self.attention
+                            .on_session_exited(snapshot, prev_state, focused.as_deref());
                 }
             }
             DaemonEvent::SessionRemoved { session_id, .. } => {
                 self.sessions.retain(|s| &s.id != session_id);
+                self.attention.on_session_removed(session_id.as_str());
                 cleared = self.layout.remove_session_panes(session_id.as_str());
                 for pane_id in &cleared {
                     self.live_panes.remove(pane_id);
@@ -1423,7 +1523,7 @@ impl AppState {
                 }
             }
         }
-        cleared
+        (cleared, alert)
     }
 
     /// Sorts [`Self::sessions`] by Attention Inbox urgency:

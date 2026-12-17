@@ -3334,3 +3334,594 @@ fn gui_regression_f34_corrupt_preferences_recovers_warns_and_preserves_file_unti
     drop(view);
     sandbox.assert_no_leaks().expect("zero leaks");
 }
+
+#[gpui::test]
+fn gui_regression_f30_cross_space_agent_nav_peek_subagent_and_consistent_read_clearing(
+    cx: &mut TestAppContext,
+) {
+    use crate::attention::UnreadReason;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+
+    const SUB_BG_ID: &str = "s-beta-subagent";
+
+    let (pane_s1, pane_s2) = view.update(cx, |v, cx| {
+        let p_s1 = v.state.layout.focused_pane_id();
+        let (_space2, p_s2) = v.state.layout.create_space(
+            "Backend".to_owned(),
+            None,
+            Some("/tmp/proj-beta".to_owned()),
+        );
+        assert!(v.state.layout.select_space(0));
+        v.state.layout.focus_pane(p_s1);
+
+        v.state
+            .layout
+            .assign_session_to_pane(p_s1, Some(LEAD_ID.to_owned()));
+        v.state
+            .layout
+            .assign_session_to_pane(p_s2, Some(BETA_ID.to_owned()));
+        v.state.live_panes.insert(p_s1, LEAD_ID.to_owned());
+        v.state.live_panes.insert(p_s2, BETA_ID.to_owned());
+
+        let lead = make_session(SessionSpec {
+            id: LEAD_ID,
+            name: "Alpha Lead",
+            agent: AgentKind::Claude,
+            team: Some((TEAM_ALPHA_ID, "Alpha Team", TeamRole::Lead, None)),
+            state: AgentState::Working,
+            attention: None,
+            cwd: "/tmp/proj-alpha",
+            created_at_ms: 1_000,
+        });
+        let beta = make_session(SessionSpec {
+            id: BETA_ID,
+            name: "Beta Reviewer",
+            agent: AgentKind::Gemini,
+            team: Some((TEAM_BETA_ID, "Beta Team", TeamRole::Lead, None)),
+            state: AgentState::Working,
+            attention: None,
+            cwd: "/tmp/proj-beta",
+            created_at_ms: 1_200,
+        });
+        let sub_bg = make_session(SessionSpec {
+            id: SUB_BG_ID,
+            name: "Beta Subagent",
+            agent: AgentKind::Codex,
+            team: Some((TEAM_BETA_ID, "Beta Team", TeamRole::Worker, Some(BETA_ID))),
+            state: AgentState::Working,
+            attention: None,
+            cwd: "/tmp/proj-beta",
+            created_at_ms: 1_400,
+        });
+        v.state.apply_sessions(vec![lead, beta, sub_bg]);
+
+        // Unfocused `BETA_ID` finishes in background -> BackgroundDone unread.
+        let _ =
+            v.state
+                .apply_event_with_alert(&wells_protocol::DaemonEvent::SessionStatusChanged {
+                    session_id: SessionId::new(BETA_ID),
+                    name: Some("Beta Reviewer".to_owned()),
+                    previous: AgentStatus {
+                        state: AgentState::Working,
+                        updated_at_ms: 1_700,
+                        ..AgentStatus::default()
+                    },
+                    current: AgentStatus {
+                        state: AgentState::Done,
+                        message: Some("Review complete".to_owned()),
+                        updated_at_ms: 2_000,
+                        ..AgentStatus::default()
+                    },
+                    timestamp_ms: 2_000,
+                });
+
+        // Unfocused background subagent enters Blocked -> NeedsReply unread.
+        let _ =
+            v.state
+                .apply_event_with_alert(&wells_protocol::DaemonEvent::SessionStatusChanged {
+                    session_id: SessionId::new(SUB_BG_ID),
+                    name: Some("Beta Subagent".to_owned()),
+                    previous: AgentStatus {
+                        state: AgentState::Working,
+                        updated_at_ms: 1_900,
+                        ..AgentStatus::default()
+                    },
+                    current: AgentStatus {
+                        state: AgentState::Blocked,
+                        message: Some("Need API token".to_owned()),
+                        updated_at_ms: 2_100,
+                        attention: Some(AttentionInfo {
+                            reason: Some("Need API token".to_owned()),
+                            choices: vec!["Provide".to_owned()],
+                            since_ms: 2_100,
+                            inferred: false,
+                        }),
+                        ..AgentStatus::default()
+                    },
+                    timestamp_ms: 2_100,
+                });
+
+        v.ensure_pane_runtimes();
+        cx.notify();
+        (p_s1, p_s2)
+    });
+    draw_frame(cx);
+
+    // Space 2 rollup reflects BOTH mounted `BETA_ID` (unread done) AND its unpaned subagent (`NeedsReply`).
+    view.read_with(cx, |v, _| {
+        let summaries = v.state.space_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].unread_count, 0);
+        assert_eq!(summaries[1].unread_count, 2);
+        assert_eq!(summaries[1].unread_done_count, 1);
+        assert_eq!(summaries[1].needs_you_count, 1);
+        assert_eq!(
+            v.state.attention.unread_reason(BETA_ID),
+            Some(UnreadReason::BackgroundDone)
+        );
+        assert_eq!(
+            v.state.attention.unread_reason(SUB_BG_ID),
+            Some(UnreadReason::NeedsReply)
+        );
+    });
+
+    // 1. Cmd+] (`NextAgent`) jumps across Space 0 -> Space 1 (`BETA_ID`) and clears its unread state!
+    cx.simulate_keystrokes("cmd-]");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.layout.active_space, 1);
+        assert_eq!(v.state.layout.focused_pane_id(), pane_s2);
+        assert_eq!(v.state.layout.active_session_id(), Some(BETA_ID));
+        assert!(!v.peek.open);
+        assert!(!v.state.attention.is_unread(BETA_ID));
+        let summaries = v.state.space_summaries();
+        assert_eq!(summaries[1].unread_done_count, 0);
+        assert_eq!(summaries[1].unread_count, 1);
+    });
+
+    // 2. Cmd+] again opens F29 Peek on background subagent `SUB_BG_ID` and clears its unread state!
+    cx.simulate_keystrokes("cmd-]");
+    draw_frame(cx);
+    require_bounds(cx, "peek-panel");
+    view.read_with(cx, |v, _| {
+        assert!(v.peek.open);
+        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_BG_ID));
+        assert!(!v.state.attention.is_unread(SUB_BG_ID));
+        assert_eq!(v.state.attention.unread_count(), 0);
+        assert_eq!(v.state.space_summaries()[1].unread_count, 0);
+    });
+
+    // 3. Cmd+] wraps around to Space 0 (`LEAD_ID`) and dismisses unpinned Peek!
+    cx.simulate_keystrokes("cmd-]");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| {
+        assert!(!v.peek.open);
+        assert_eq!(v.state.layout.active_space, 0);
+        assert_eq!(v.state.layout.focused_pane_id(), pane_s1);
+        assert_eq!(v.state.layout.active_session_id(), Some(LEAD_ID));
+    });
+
+    // 4. Cmd+[ (`PreviousAgent`) wraps backward to `SUB_BG_ID` (opens Peek)!
+    cx.simulate_keystrokes("cmd-[");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.peek.open);
+        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_BG_ID));
+    });
+
+    // 5. Agents Panel Prev/Next buttons also work cleanly and fit 1280x820 and 720x520!
+    click_target(cx, "workspace-agents-open");
+    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
+        resize_window(cx, w, h);
+        let dialog = require_bounds(cx, "agents-panel-dialog");
+        let prev_btn = require_bounds(cx, "agents-nav-prev");
+        let next_btn = require_bounds(cx, "agents-nav-next");
+        assert!(
+            dialog.right().as_f32() <= w + 1.0 && dialog.bottom().as_f32() <= h + 1.0,
+            "agents dialog ({dialog:?}) must fit inside {w}x{h}"
+        );
+        assert!(
+            prev_btn.right() <= next_btn.left() + px(1.0),
+            "agents-nav-prev ({prev_btn:?}) must not overlap agents-nav-next ({next_btn:?}) at {w}x{h}"
+        );
+    }
+    resize_window(cx, 1280.0, 820.0);
+
+    click_target(cx, "agents-nav-prev");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.layout.active_space, 1);
+        assert_eq!(v.state.layout.active_session_id(), Some(BETA_ID));
+    });
+    click_target(cx, "agents-panel-close");
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
+fn gui_regression_f30_agents_panel_filters_include_subagents_and_notification_jump_clears_unread(
+    cx: &mut TestAppContext,
+) {
+    use crate::attention::UnreadReason;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+
+    const SUB_BLOCKED: &str = "s-sub-blocked";
+    const SUB_WORKING: &str = "s-sub-working";
+    const SUB_DONE: &str = "s-sub-done";
+
+    view.update(cx, |v, cx| {
+        let p_s1 = v.state.layout.focused_pane_id();
+        let (_s2, p_s2) = v
+            .state
+            .layout
+            .create_space("Space B".to_owned(), None, None);
+        assert!(v.state.layout.select_space(0));
+        v.state.layout.focus_pane(p_s1);
+
+        v.state
+            .layout
+            .assign_session_to_pane(p_s1, Some(LEAD_ID.to_owned()));
+        v.state
+            .layout
+            .assign_session_to_pane(p_s2, Some(BETA_ID.to_owned()));
+        v.state.live_panes.insert(p_s1, LEAD_ID.to_owned());
+        v.state.live_panes.insert(p_s2, BETA_ID.to_owned());
+
+        v.state.apply_sessions(vec![
+            make_session(SessionSpec {
+                id: LEAD_ID,
+                name: "Lead A",
+                agent: AgentKind::Claude,
+                team: Some((TEAM_ALPHA_ID, "Alpha", TeamRole::Lead, None)),
+                state: AgentState::Working,
+                attention: None,
+                cwd: "/tmp/a",
+                created_at_ms: 1_000,
+            }),
+            make_session(SessionSpec {
+                id: BETA_ID,
+                name: "Lead B",
+                agent: AgentKind::Gemini,
+                team: Some((TEAM_BETA_ID, "Beta", TeamRole::Lead, None)),
+                state: AgentState::Working,
+                attention: None,
+                cwd: "/tmp/b",
+                created_at_ms: 1_100,
+            }),
+            make_session(SessionSpec {
+                id: SUB_BLOCKED,
+                name: "Sub Blocked",
+                agent: AgentKind::Codex,
+                team: Some((TEAM_ALPHA_ID, "Alpha", TeamRole::Worker, Some(LEAD_ID))),
+                state: AgentState::Blocked,
+                attention: Some(AttentionInfo {
+                    reason: Some("Approve subagent command?".to_owned()),
+                    choices: vec!["y".to_owned()],
+                    since_ms: 1_200,
+                    inferred: false,
+                }),
+                cwd: "/tmp/a",
+                created_at_ms: 1_200,
+            }),
+            make_session(SessionSpec {
+                id: SUB_WORKING,
+                name: "Sub Working",
+                agent: AgentKind::Codex,
+                team: Some((TEAM_BETA_ID, "Beta", TeamRole::Worker, Some(BETA_ID))),
+                state: AgentState::Working,
+                attention: None,
+                cwd: "/tmp/b",
+                created_at_ms: 1_300,
+            }),
+            make_session(SessionSpec {
+                id: SUB_DONE,
+                name: "Sub Done",
+                agent: AgentKind::Codex,
+                team: Some((TEAM_BETA_ID, "Beta", TeamRole::Worker, Some(BETA_ID))),
+                state: AgentState::Working,
+                attention: None,
+                cwd: "/tmp/b",
+                created_at_ms: 1_400,
+            }),
+        ]);
+
+        // Transition both `BETA_ID` and `SUB_DONE` to Done in background while `LEAD_ID` is focused.
+        for (sid, ts) in [(BETA_ID, 2_000u64), (SUB_DONE, 2_100u64)] {
+            let _ = v.state.apply_event_with_alert(
+                &wells_protocol::DaemonEvent::SessionStatusChanged {
+                    session_id: SessionId::new(sid),
+                    name: None,
+                    previous: AgentStatus {
+                        state: AgentState::Working,
+                        updated_at_ms: ts - 100,
+                        ..AgentStatus::default()
+                    },
+                    current: AgentStatus {
+                        state: AgentState::Done,
+                        message: Some("Finished".to_owned()),
+                        updated_at_ms: ts,
+                        ..AgentStatus::default()
+                    },
+                    timestamp_ms: ts,
+                },
+            );
+        }
+        v.ensure_pane_runtimes();
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    // Open Agents Panel and verify every filter includes matching subagents.
+    click_target(cx, "workspace-agents-open");
+    require_bounds(cx, "agents-panel-dialog");
+
+    // 1. Needs Reply filter includes `SUB_BLOCKED`.
+    click_target(cx, "agents-filter-needs-you");
+    require_bounds(cx, &format!("agents-entry-{SUB_BLOCKED}"));
+    assert!(query_bounds(&format!("agents-entry-{SUB_WORKING}")).is_none());
+
+    // 2. Working filter includes both `LEAD_ID` and `SUB_WORKING`.
+    click_target(cx, "agents-filter-working");
+    require_bounds(cx, &format!("agents-entry-{LEAD_ID}"));
+    require_bounds(cx, &format!("agents-entry-{SUB_WORKING}"));
+    assert!(query_bounds(&format!("agents-entry-{SUB_BLOCKED}")).is_none());
+
+    // 3. Subagents filter shows all 3 subagents and excludes top-level leads.
+    click_target(cx, "agents-filter-subagents");
+    require_bounds(cx, &format!("agents-entry-{SUB_BLOCKED}"));
+    require_bounds(cx, &format!("agents-entry-{SUB_WORKING}"));
+    require_bounds(cx, &format!("agents-entry-{SUB_DONE}"));
+    assert!(query_bounds(&format!("agents-entry-{LEAD_ID}")).is_none());
+
+    // 4. Unread Done filter shows both `BETA_ID` and `SUB_DONE`; clicking `SUB_DONE` opens Peek
+    //    and clears its unread state consistently.
+    click_target(cx, "agents-filter-unread-done");
+    require_bounds(cx, &format!("agents-entry-{BETA_ID}"));
+    require_bounds(cx, &format!("agents-entry-{SUB_DONE}"));
+    click_target(cx, &format!("agents-entry-{SUB_DONE}"));
+
+    view.read_with(cx, |v, _| {
+        assert!(!v.agents_panel.open);
+        assert!(v.peek.open);
+        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_DONE));
+        assert!(!v.state.attention.is_unread(SUB_DONE));
+        assert_eq!(
+            v.state.attention.unread_reason(BETA_ID),
+            Some(UnreadReason::BackgroundDone)
+        );
+        assert_eq!(v.state.attention.unread_done_count(), 1);
+    });
+
+    // 5. Notification jump to `BETA_ID` switches to Space 1, dismisses unpinned Peek, and clears unread!
+    view.update(cx, |v, cx| {
+        assert!(v.jump_from_notification(BETA_ID));
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.layout.active_space, 1);
+        assert_eq!(v.state.layout.active_session_id(), Some(BETA_ID));
+        assert!(!v.peek.open);
+        assert!(!v.state.attention.is_unread(BETA_ID));
+        assert_eq!(v.state.attention.unread_done_count(), 0);
+        assert_eq!(v.state.space_summaries()[1].unread_done_count, 0);
+    });
+
+    // 6. Global shortcut Cmd+Shift+J (`NextAttentionAgent`) jumps to remaining blocked subagent!
+    cx.simulate_keystrokes("cmd-shift-j");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.peek.open);
+        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_BLOCKED));
+        assert!(!v.state.attention.is_unread(SUB_BLOCKED));
+    });
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
+fn gui_regression_f30_reconnect_deduplicates_notifications_and_preserves_read_state(
+    cx: &mut TestAppContext,
+) {
+    use crate::attention::UnreadReason;
+
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+
+    let (snapshot_after_transitions, snapshot_with_new_event) = view.update(cx, |v, cx| {
+        v.window_is_focused = false;
+        v.prefs_session.update_saved(|p| {
+            p.notifications_enabled = true;
+            p.notify_on_needs_you = true;
+            p.notify_on_complete = true;
+            p.notify_when_focused = true;
+        });
+
+        let pane1 = v.state.layout.focused_pane_id();
+        v.state
+            .layout
+            .assign_session_to_pane(pane1, Some(LEAD_ID.to_owned()));
+        v.state.live_panes.insert(pane1, LEAD_ID.to_owned());
+
+        let initial = vec![
+            make_session(SessionSpec {
+                id: LEAD_ID,
+                name: "Lead",
+                agent: AgentKind::Claude,
+                team: None,
+                state: AgentState::Working,
+                attention: None,
+                cwd: "/tmp/lead",
+                created_at_ms: 1_000,
+            }),
+            make_session(SessionSpec {
+                id: WORKER_ID,
+                name: "Worker",
+                agent: AgentKind::Codex,
+                team: None,
+                state: AgentState::Working,
+                attention: None,
+                cwd: "/tmp/worker",
+                created_at_ms: 1_100,
+            }),
+            make_session(SessionSpec {
+                id: BETA_ID,
+                name: "Beta",
+                agent: AgentKind::Gemini,
+                team: None,
+                state: AgentState::Working,
+                attention: None,
+                cwd: "/tmp/beta",
+                created_at_ms: 1_200,
+            }),
+        ];
+        let (_cleared, boot_alerts) = v.state.reconcile_sessions_with_alerts(initial);
+        assert!(boot_alerts.is_empty());
+        v.recorded_attention_dispatches.borrow_mut().clear();
+
+        // Deliver two live events while `LEAD_ID` is focused.
+        let (_, alert_blocked) =
+            v.state
+                .apply_event_with_alert(&wells_protocol::DaemonEvent::SessionStatusChanged {
+                    session_id: SessionId::new(WORKER_ID),
+                    name: Some("Worker".to_owned()),
+                    previous: AgentStatus {
+                        state: AgentState::Working,
+                        updated_at_ms: 1_600,
+                        ..AgentStatus::default()
+                    },
+                    current: AgentStatus {
+                        state: AgentState::Blocked,
+                        message: Some("Need approval".to_owned()),
+                        updated_at_ms: 5_000,
+                        attention: Some(AttentionInfo {
+                            reason: Some("Need approval".to_owned()),
+                            choices: vec!["y".to_owned()],
+                            since_ms: 5_000,
+                            inferred: false,
+                        }),
+                        ..AgentStatus::default()
+                    },
+                    timestamp_ms: 5_000,
+                });
+        if let Some(alert) = alert_blocked {
+            v.dispatch_attention_alert(alert);
+        }
+
+        let (_, alert_done) =
+            v.state
+                .apply_event_with_alert(&wells_protocol::DaemonEvent::SessionStatusChanged {
+                    session_id: SessionId::new(BETA_ID),
+                    name: Some("Beta".to_owned()),
+                    previous: AgentStatus {
+                        state: AgentState::Working,
+                        updated_at_ms: 1_700,
+                        ..AgentStatus::default()
+                    },
+                    current: AgentStatus {
+                        state: AgentState::Done,
+                        message: Some("Build green".to_owned()),
+                        updated_at_ms: 5_100,
+                        ..AgentStatus::default()
+                    },
+                    timestamp_ms: 5_100,
+                });
+        if let Some(alert) = alert_done {
+            v.dispatch_attention_alert(alert);
+        }
+
+        assert_eq!(v.recorded_attention_dispatches.borrow().len(), 2);
+        assert_eq!(
+            v.state.attention.unread_reason(WORKER_ID),
+            Some(UnreadReason::NeedsReply)
+        );
+        assert_eq!(
+            v.state.attention.unread_reason(BETA_ID),
+            Some(UnreadReason::BackgroundDone)
+        );
+
+        // User reads `BETA_ID` before daemon disconnects!
+        assert!(v.state.mark_session_read(BETA_ID));
+        assert!(!v.state.attention.is_unread(BETA_ID));
+
+        let same_snapshot = v.state.sessions.clone();
+        let mut newer_snapshot = same_snapshot.clone();
+        for s in &mut newer_snapshot {
+            if s.id.as_str() == BETA_ID {
+                s.status.state = AgentState::Blocked;
+                s.status.updated_at_ms = 9_000;
+                s.status.message = Some("New prompt after reconnect".to_owned());
+            }
+        }
+
+        cx.notify();
+        (same_snapshot, newer_snapshot)
+    });
+    draw_frame(cx);
+
+    // Simulate disconnect -> reconnect with IDENTICAL SessionList snapshot!
+    view.update(cx, |v, cx| {
+        v.state.on_daemon_disconnected();
+        v.state.daemon_connected = true;
+        let (_cleared, replay_alerts) = v
+            .state
+            .reconcile_sessions_with_alerts(snapshot_after_transitions);
+        for alert in replay_alerts {
+            v.dispatch_attention_alert(alert);
+        }
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.recorded_attention_dispatches.borrow().len(),
+            2,
+            "reconnect replay with identical SessionList must emit 0 duplicate notifications"
+        );
+        assert!(
+            !v.state.attention.is_unread(BETA_ID),
+            "previously read session must stay read across reconnect"
+        );
+        assert_eq!(
+            v.state.attention.unread_reason(WORKER_ID),
+            Some(UnreadReason::NeedsReply),
+            "still-unread session keeps unread state across reconnect"
+        );
+    });
+
+    // Now simulate another reconnect where `BETA_ID` has a GENUINELY NEW transition (updated_at_ms = 9000).
+    view.update(cx, |v, cx| {
+        v.state.on_daemon_disconnected();
+        v.state.daemon_connected = true;
+        let (_cleared, new_alerts) = v
+            .state
+            .reconcile_sessions_with_alerts(snapshot_with_new_event);
+        for alert in new_alerts {
+            v.dispatch_attention_alert(alert);
+        }
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.recorded_attention_dispatches.borrow().len(),
+            3,
+            "genuinely new transition after reconnect must fire exactly 1 notification"
+        );
+        assert_eq!(
+            v.state.attention.unread_reason(BETA_ID),
+            Some(UnreadReason::NeedsReply)
+        );
+    });
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}

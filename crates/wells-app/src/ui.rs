@@ -19,6 +19,10 @@ use wells_protocol::{
     AgentState, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, SessionId, SessionInfo, TeamRole,
 };
 
+use crate::attention::{
+    AgentJumpTarget, AgentStatusFilter, AttentionAlert, UnreadReason, collect_global_agents,
+    next_agent_in_roster, next_attention_agent, resolve_agent_jump,
+};
 use crate::backend::{AppBackend, BackendCommand, BackendEvent};
 use crate::keymap::{
     ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, KeymapLoadWarning, ShortcutAction,
@@ -259,6 +263,7 @@ pub struct WellsAppView {
     sent_kill_targets: Rc<RefCell<Vec<String>>>,
     peek: PeekState,
     peek_scroll: ScrollHandle,
+    last_jumped_peek_session: Option<String>,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
     surface: Surface,
@@ -549,6 +554,7 @@ impl WellsAppView {
             sent_kill_targets: Rc::new(RefCell::new(Vec::new())),
             peek: PeekState::default(),
             peek_scroll: ScrollHandle::new(),
+            last_jumped_peek_session: None,
             last_inspected_id: None,
             focus_handle,
             surface: Surface::Terminal,
@@ -718,7 +724,9 @@ impl WellsAppView {
     }
 
     fn focus_session_in_workspace(&mut self, session_id: String) {
+        self.last_jumped_peek_session = None;
         self.state.layout.restore_sidebar_session(&session_id);
+        self.state.mark_session_read(&session_id);
         self.record_recent_destination(Destination::Terminal(session_id.clone()));
         self.show_terminal();
         if let Some(existing_pane) = self.state.layout.find_pane_by_session(&session_id) {
@@ -737,6 +745,94 @@ impl WellsAppView {
             self.state.layout.new_tab(None).1
         };
         self.assign_and_attach(pane_id, session_id);
+    }
+
+    /// Unified cross-Space agent jump entry point (`F30`):
+    /// - If mounted in ANY Space/Tab/Pane -> switches Space, Tab, and Pane and focuses it.
+    /// - If it is an unpaned background subagent or parked session -> opens the F29 Peek panel.
+    /// - If it is an unpaned, unparked top-level session -> mounts/focuses it in workspace.
+    ///
+    /// Always clears the target session's unread state consistently across all surfaces.
+    pub(super) fn jump_to_session(&mut self, session_id: &str) -> bool {
+        let Some(target) = resolve_agent_jump(session_id, &self.state) else {
+            return false;
+        };
+        self.state.clear_text_focus();
+        self.selecting_pane = None;
+        self.dragging_split = None;
+        match target {
+            AgentJumpTarget::FocusPane {
+                pane_id,
+                session_id,
+                ..
+            } => {
+                self.last_jumped_peek_session = None;
+                self.peek.dismiss_if_unpinned();
+                self.state.layout.restore_sidebar_session(&session_id);
+                if let Some(team_id) = self
+                    .state
+                    .session_by_id(&session_id)
+                    .and_then(|s| s.meta.team_id.clone())
+                {
+                    self.folded_teams.remove(&team_id);
+                }
+                self.show_terminal();
+                self.state.layout.focus_pane(pane_id);
+                self.state.mark_session_read(&session_id);
+                self.record_recent_destination(Destination::Terminal(session_id));
+                self.save_layout();
+                self.sync_pane_attachments();
+                self.request_inspector_refresh(false);
+                true
+            }
+            AgentJumpTarget::OpenPeek { session_id } => {
+                self.last_jumped_peek_session = Some(session_id.clone());
+                self.open_peek_session(session_id);
+                true
+            }
+            AgentJumpTarget::MountInWorkspace { session_id } => {
+                self.last_jumped_peek_session = None;
+                self.peek.dismiss_if_unpinned();
+                if let Some(team_id) = self
+                    .state
+                    .session_by_id(&session_id)
+                    .and_then(|s| s.meta.team_id.clone())
+                {
+                    self.folded_teams.remove(&team_id);
+                }
+                self.focus_session_in_workspace(session_id);
+                true
+            }
+        }
+    }
+
+    /// Unified Notification Jump handler (`F30`): closes blocking overlays, jumps across Spaces
+    /// (or opens Peek for background subagents), and marks the target session read.
+    pub fn jump_from_notification(&mut self, session_id: &str) -> bool {
+        self.close_overlays();
+        self.jump_to_session(session_id)
+    }
+
+    /// Returns the currently focused or peek-navigated session ID for Prev/Next Agent stepping.
+    pub(super) fn current_navigated_session_id(&self) -> Option<&str> {
+        if let Some(ref sid) = self.last_jumped_peek_session
+            && ((self.peek.open && self.peek.session_id.as_deref() == Some(sid.as_str()))
+                || (self.agents_panel.open && self.state.session_by_id(sid).is_some()))
+        {
+            return Some(sid.as_str());
+        }
+        self.state.layout.active_session_id()
+    }
+
+    pub(super) fn jump_to_next_attention_agent(&mut self) {
+        let roster = collect_global_agents(&self.state, &self.state.attention);
+        let current = self.current_navigated_session_id();
+        if let Some(target) = next_attention_agent(&roster, current) {
+            self.jump_to_session(&target.session_id);
+        } else {
+            self.state.status_banner =
+                Some("No agents need attention or have unread output".to_owned());
+        }
     }
 
     fn sync_pane_attachments(&mut self) {
@@ -956,13 +1052,15 @@ impl WellsAppView {
     }
 
     fn select_workspace_tab(&mut self, index: usize) {
+        self.last_jumped_peek_session = None;
         self.peek.dismiss_if_unpinned();
         if index < self.state.layout.tabs().len() {
             self.show_terminal();
         }
         if self.state.layout.select_tab(index) {
-            if let Some(session_id) = self.state.layout.active_session_id() {
-                self.record_recent_destination(Destination::Terminal(session_id.to_owned()));
+            if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+                self.state.mark_session_read(&session_id);
+                self.record_recent_destination(Destination::Terminal(session_id));
             }
             if let Some(id) = self.selected_team_id().map(str::to_owned) {
                 self.folded_teams.remove(&id);
@@ -976,22 +1074,26 @@ impl WellsAppView {
     }
 
     fn cycle_pane_focus(&mut self, delta: isize) {
+        self.last_jumped_peek_session = None;
         self.peek.dismiss_if_unpinned();
         self.state.clear_text_focus();
         self.state.layout.cycle_focus(delta);
-        if let Some(session_id) = self.state.layout.active_session_id() {
-            self.record_recent_destination(Destination::Terminal(session_id.to_owned()));
+        if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+            self.state.mark_session_read(&session_id);
+            self.record_recent_destination(Destination::Terminal(session_id));
         }
         self.save_layout();
         self.request_inspector_refresh(false);
     }
 
     fn navigate_pane_focus(&mut self, dir: NavDirection) {
+        self.last_jumped_peek_session = None;
         self.peek.dismiss_if_unpinned();
         self.state.clear_text_focus();
         self.state.layout.navigate_focus(dir);
-        if let Some(session_id) = self.state.layout.active_session_id() {
-            self.record_recent_destination(Destination::Terminal(session_id.to_owned()));
+        if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+            self.state.mark_session_read(&session_id);
+            self.record_recent_destination(Destination::Terminal(session_id));
         }
         self.save_layout();
         self.request_inspector_refresh(false);
@@ -1008,20 +1110,41 @@ impl WellsAppView {
     }
 
     fn cycle_agent_focus(&mut self, delta: isize) {
-        let sessions: Vec<String> = self
-            .state
-            .sessions
-            .iter()
-            .map(|session| session.id.as_str().to_owned())
-            .collect();
-        if sessions.is_empty() {
-            return;
+        self.cycle_agent_focus_filtered(delta, AgentStatusFilter::All);
+    }
+
+    pub(super) fn cycle_agent_focus_filtered(&mut self, delta: isize, filter: AgentStatusFilter) {
+        let roster = collect_global_agents(&self.state, &self.state.attention);
+        let current = self.current_navigated_session_id();
+        if let Some(target) = next_agent_in_roster(&roster, current, delta, filter) {
+            self.jump_to_session(&target.session_id);
+        } else {
+            self.state.status_banner = Some(format!("No agents matching {}", filter.label()));
         }
-        let active = self.state.layout.active_session_id();
-        let index = active.and_then(|id| sessions.iter().position(|session| session == id));
-        let start = index.map_or(if delta > 0 { -1 } else { 0 }, |i| i as isize);
-        let next = (start + delta).rem_euclid(sessions.len() as isize) as usize;
-        self.focus_session_in_workspace(sessions[next].clone());
+    }
+
+    fn dispatch_attention_alert(&mut self, alert: AttentionAlert) {
+        let decision = evaluate_attention_dispatch(
+            self.prefs_session.active(),
+            alert.state,
+            self.window_is_focused,
+            env_notifications_disabled(),
+        );
+        #[cfg(test)]
+        {
+            self.recorded_attention_dispatches
+                .borrow_mut()
+                .push((alert.state, decision));
+        }
+        let title = format!("wells: {}", alert.session_name);
+        let subtitle = match alert.state {
+            AgentState::Blocked => "Needs You",
+            AgentState::Error => "Error",
+            AgentState::Done => "Done",
+            AgentState::Working => "Working",
+            AgentState::Idle => "Idle",
+        };
+        dispatch_desktop_attention(decision, &title, subtitle, &alert.body);
     }
 
     fn send_terminal_edit(&mut self, bytes: &[u8]) {
@@ -1049,10 +1172,11 @@ impl WellsAppView {
             changed = true;
             match event {
                 BackendEvent::Connected(connected) => {
-                    self.state.daemon_connected = connected;
                     if connected {
+                        self.state.daemon_connected = true;
                         self.state.status_banner = Some("Connected to wells daemon".to_owned());
                     } else {
+                        self.state.on_daemon_disconnected();
                         self.state.status_banner =
                             Some("Disconnected — reconnecting to wells daemon...".to_owned());
                         self.state.live_panes.clear();
@@ -1066,7 +1190,7 @@ impl WellsAppView {
                 BackendEvent::SessionsReplaced(sessions) => {
                     let previous_dismissal_count =
                         self.state.layout.dismissed_sidebar_sessions.len();
-                    let cleared = self.state.apply_sessions(sessions);
+                    let (cleared, alerts) = self.state.reconcile_sessions_with_alerts(sessions);
                     if self.state.layout.dismissed_sidebar_sessions.len()
                         != previous_dismissal_count
                     {
@@ -1083,37 +1207,11 @@ impl WellsAppView {
                     }
                     self.peek.reconcile_sessions(&self.state.sessions);
                     self.sync_pane_attachments();
+                    for alert in alerts {
+                        self.dispatch_attention_alert(alert);
+                    }
                 }
                 BackendEvent::DaemonEvent(daemon_event) => {
-                    let status_transition = match daemon_event.as_ref() {
-                        DaemonEvent::SessionStatusChanged {
-                            session_id,
-                            name,
-                            previous,
-                            current,
-                            ..
-                        } if previous.state != current.state => {
-                            let label = name
-                                .clone()
-                                .or_else(|| {
-                                    self.state
-                                        .session_by_id(session_id.as_str())
-                                        .and_then(|s| s.name.clone())
-                                })
-                                .unwrap_or_else(|| short_session_id(session_id.as_str()));
-                            let body = current
-                                .message
-                                .clone()
-                                .or_else(|| {
-                                    current.attention.as_ref().and_then(|a| a.reason.clone())
-                                })
-                                .unwrap_or_else(|| {
-                                    format!("Status changed to {:?}", current.state)
-                                });
-                            Some((label, current.state, body))
-                        }
-                        _ => None,
-                    };
                     let newly_spawned_id = match daemon_event.as_ref() {
                         DaemonEvent::SessionSpawned { session, .. } => {
                             Some(session.id.as_str().to_owned())
@@ -1125,7 +1223,7 @@ impl WellsAppView {
                         .layout
                         .active_session_id()
                         .is_some_and(|id| id == daemon_event.session_id().as_str());
-                    let cleared = self.state.apply_event(&daemon_event);
+                    let (cleared, alert) = self.state.apply_event_with_alert(&daemon_event);
                     for pane_id in cleared {
                         if let Some(rt) = self.panes.get_mut(&pane_id) {
                             rt.grid.reset();
@@ -1135,28 +1233,8 @@ impl WellsAppView {
                         self.state.live_panes.remove(&pane_id);
                         self.backend.send(BackendCommand::DetachPane { pane_id });
                     }
-                    if let Some((session_name, new_state, body)) = status_transition {
-                        let decision = evaluate_attention_dispatch(
-                            self.prefs_session.active(),
-                            new_state,
-                            self.window_is_focused,
-                            env_notifications_disabled(),
-                        );
-                        #[cfg(test)]
-                        {
-                            self.recorded_attention_dispatches
-                                .borrow_mut()
-                                .push((new_state, decision));
-                        }
-                        let title = format!("wells: {session_name}");
-                        let subtitle = match new_state {
-                            AgentState::Blocked => "Needs You",
-                            AgentState::Error => "Error",
-                            AgentState::Done => "Done",
-                            AgentState::Working => "Working",
-                            AgentState::Idle => "Idle",
-                        };
-                        dispatch_desktop_attention(decision, &title, subtitle, &body);
+                    if let Some(alert) = alert {
+                        self.dispatch_attention_alert(alert);
                     }
                     if let Some(id) = newly_spawned_id {
                         let focused = self.state.layout.focused_pane_id();
@@ -3604,6 +3682,7 @@ impl WellsAppView {
             return;
         };
         self.state.quick_reply.clear();
+        self.state.mark_session_read(&target);
         let is_blocked = self
             .state
             .session_by_id(&target)
@@ -3631,6 +3710,7 @@ impl WellsAppView {
         };
         self.state.banner_reply_draft.clear();
         self.state.banner_reply_focused = false;
+        self.state.mark_session_read(&item.session_id);
         self.backend.send(BackendCommand::QuickReply {
             target: item.session_id,
             text,
@@ -3734,6 +3814,7 @@ impl WellsAppView {
             ShortcutAction::RestoreParkedTab => self.restore_latest_parked_tab(),
             ShortcutAction::NextAgent => self.cycle_agent_focus(1),
             ShortcutAction::PreviousAgent => self.cycle_agent_focus(-1),
+            ShortcutAction::NextAttentionAgent => self.jump_to_next_attention_agent(),
             ShortcutAction::FindInTerminal => self.open_terminal_search(),
             ShortcutAction::ClearTerminal if terminal_ready => self.clear_focused_terminal(),
             ShortcutAction::ZoomIn => {
@@ -3811,6 +3892,7 @@ impl WellsAppView {
         if let Some(
             action @ (ShortcutAction::ToggleAgents
             | ShortcutAction::JumpToNeedsYou
+            | ShortcutAction::NextAttentionAgent
             | ShortcutAction::OpenActionPalette
             | ShortcutAction::OpenPalette),
         ) = global_action
@@ -4131,6 +4213,12 @@ impl WellsAppView {
                             !s.process.is_exited() && s.status.state == AgentState::Blocked
                         })
                 });
+                let tab_unread_done = pane_ids.iter().any(|&pid| {
+                    tab.root.session_for_pane(pid).is_some_and(|sid| {
+                        self.state.attention.unread_reason(sid)
+                            == Some(UnreadReason::BackgroundDone)
+                    })
+                });
 
                 let focused_session = tab
                     .active_session_id()
@@ -4233,6 +4321,16 @@ impl WellsAppView {
                                 .h(px(6.0))
                                 .rounded_full()
                                 .bg(rgb(COLOR_ACCENT_AMBER)),
+                        )
+                    })
+                    .when(!tab_needs_you && tab_unread_done, |pill| {
+                        pill.child(
+                            div()
+                                .flex_none()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(COLOR_ACCENT_EMERALD)),
                         )
                     })
                     .when_some(agent_visual, |pill, vis| {
@@ -4475,6 +4573,7 @@ impl WellsAppView {
                         .hover(|s| s.bg(rgba(0xF59E0B44)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
+                            view.state.mark_session_read(&target);
                             view.backend.send(BackendCommand::QuickReply {
                                 target: target.clone(),
                                 text: reply_text.clone(),
@@ -5886,8 +5985,10 @@ impl WellsAppView {
                     .layout
                     .session_for_pane(pane_id)
                     .map(str::to_owned);
+                view.last_jumped_peek_session = None;
                 view.state.layout.focus_pane(pane_id);
                 if let Some(session_id) = session_id {
+                    view.state.mark_session_read(&session_id);
                     view.record_recent_destination(Destination::Terminal(session_id));
                 }
                 view.save_layout();
