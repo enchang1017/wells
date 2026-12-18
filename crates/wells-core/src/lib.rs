@@ -6,6 +6,7 @@ pub mod activity;
 pub mod adapters;
 pub mod client;
 pub mod delivery;
+pub mod desktop_control;
 pub mod error;
 pub mod files;
 pub mod handshake;

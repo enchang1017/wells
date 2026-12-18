@@ -282,6 +282,13 @@ impl WellsAppView {
         self.inspect_launcher_folder(true);
     }
 
+    pub(super) fn prefill_launcher_folder(&mut self, folder: String) {
+        self.launcher.folder = folder;
+        self.launcher.select_all = false;
+        self.launcher.require_preferred_team = false;
+        self.inspect_launcher_folder(false);
+    }
+
     fn team_launch_folder(&self, team_id: &str) -> Option<String> {
         self.state
             .history

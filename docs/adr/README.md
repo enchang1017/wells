@@ -42,3 +42,4 @@
 | [ADR-0028](./ADR-0028-close-terminates-sessions.md) | 關閉即終止 session，移除背景預覽與收納（取代 ADR-0013 的 ⌘W detach、撤除 F29） | Accepted | 2026-12-18 |
 | [ADR-0029](./ADR-0029-space-scoped-to-folder.md) | Space 綁定資料夾，側欄只列該資料夾的 Team（修訂 ADR-0017） | Accepted | 2026-12-19 |
 | [ADR-0030](./ADR-0030-daemon-hosted-shared-layout.md) | Daemon 託管的共享版面、樂觀並行與三方合併（F40） | Accepted | 2026-12-19 |
+| [ADR-0031](./ADR-0031-desktop-control-endpoint.md) | 桌面控制端點、`wells desktop` 自動化與遮蔽截圖（F41） | Accepted | 2026-12-19 |

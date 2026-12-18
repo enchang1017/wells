@@ -261,6 +261,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | **History &amp; Hashes** | `wells history [--agent] [--team] [--cwd] [--limit]`, `wells resume <target>`, `wells session bind-hash <target> <hash>`, `wells logs <target>`, `wells agents ls` |
 | **Skills &amp; Hooks** | `wells skill print \| install \| status`, `wells hooks print \| install \| test \| ingest` |
 | **Daemon &amp; Remote** | `wells server start \| stop \| status \| launchd install \| uninstall`, `wells machine add \| ls \| rm`, `wells ui`, `wells schema` |
+| **Desktop App** | `wells desktop windows`, `wells desktop state [--window ID]`, `wells desktop actions [--available]`, `wells desktop run <action-id> [-p K=V]`, `wells desktop screenshot <path.png> [--redact]`, `wells desktop diagnose` (all `--json`) |
 
 </details>
 

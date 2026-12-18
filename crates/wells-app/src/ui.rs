@@ -60,6 +60,9 @@ use crate::theme::{ThemePalette, ThemePreset, remap_rendered_line};
 mod agents_panel;
 mod brand;
 mod daemon_warning;
+mod desktop_control;
+#[cfg(test)]
+mod desktop_control_tests;
 #[cfg(test)]
 mod gui_regression;
 mod inspector;
@@ -277,6 +280,9 @@ pub struct WellsAppView {
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
     layout_sync: Option<crate::layout_sync::LayoutSync>,
+    desktop_control: Option<desktop_control::DesktopControlState>,
+    diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
+    redact_regions: desktop_control::RedactRegions,
     _poll_task: Task<()>,
     _activity_task: Task<()>,
 }
@@ -587,6 +593,9 @@ impl WellsAppView {
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
             layout_sync: None,
+            desktop_control: None,
+            diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
+            redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
             _activity_task: activity_task,
         }
@@ -7024,6 +7033,7 @@ impl Render for WellsAppView {
         self.ensure_pane_runtimes();
         self.split_bounds.borrow_mut().clear();
         self.tab_bounds.borrow_mut().clear();
+        self.redact_regions.borrow_mut().clear();
         clear_hit_targets();
 
         let palette = self.theme();
@@ -7070,6 +7080,11 @@ impl Render for WellsAppView {
         } else {
             self.render_team_surface(&teams, cx)
         };
+        let terminal_or_team = desktop_control::redactable(
+            terminal_or_team,
+            desktop_control::REDACT_CONTENT,
+            &self.redact_regions,
+        );
 
         let ime_view = cx.entity();
         let ime_focus = self.focus_handle.clone();
@@ -7129,12 +7144,18 @@ impl Render for WellsAppView {
                     }),
             )
             .when(self.state.history.open, |root| {
-                root.child(self.render_history_drawer(cx))
+                root.child(desktop_control::redactable(
+                    self.render_history_drawer(cx),
+                    desktop_control::REDACT_HISTORY,
+                    &self.redact_regions,
+                ))
             })
             .when(self.palette.open, |root| {
-                root.child(
+                root.child(desktop_control::redactable(
                     workspace_overlay("palette-overlay").child(self.render_palette(&teams, cx)),
-                )
+                    desktop_control::REDACT_PALETTE,
+                    &self.redact_regions,
+                ))
             })
             .when(self.skill_open, |root| {
                 root.child(workspace_overlay("skill-overlay").child(self.render_skill_guide(cx)))
@@ -7151,10 +7172,18 @@ impl Render for WellsAppView {
                 )
             })
             .when(self.agents_panel.open, |root| {
-                root.child(self.render_agents_panel(&teams, cx))
+                root.child(desktop_control::redactable(
+                    self.render_agents_panel(&teams, cx),
+                    desktop_control::REDACT_AGENTS,
+                    &self.redact_regions,
+                ))
             })
             .when(self.launcher.open, |root| {
-                root.child(self.render_launcher(cx))
+                root.child(desktop_control::redactable(
+                    self.render_launcher(cx),
+                    desktop_control::REDACT_LAUNCHER,
+                    &self.redact_regions,
+                ))
             })
     }
 }

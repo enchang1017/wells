@@ -1,6 +1,7 @@
 //! Wire protocol, DTOs, JSON-RPC 2.0 NDJSON framing, and OpenRPC 1.3.2 schema for `wells`.
 #![recursion_limit = "256"]
 
+pub mod desktop;
 pub mod error;
 pub mod events;
 pub mod jsonrpc;

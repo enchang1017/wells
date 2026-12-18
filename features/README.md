@@ -52,7 +52,7 @@
 | **F38** | 父子工作監督 | Phase 8 | F37 | `done` | [F38-supervision.md](./F38-supervision.md) |
 | **F39** | 保留終端與故障恢復 | Phase 8 | F35 | `done` | [F39-recovery.md](./F39-recovery.md) |
 | **F40** | 多視窗共享版面 | Phase 8 | F27, F39 | `done` | [F40-shared-layout.md](./F40-shared-layout.md) |
-| **F41** | 桌面自動化與診斷 | Phase 8 | F33, F35 | `pending` | [F41-desktop-cli.md](./F41-desktop-cli.md) |
+| **F41** | 桌面自動化與診斷 | Phase 8 | F33, F35 | `done` | [F41-desktop-cli.md](./F41-desktop-cli.md) |
 | **F42** | Agent 操作指南與相容流程 | Phase 8 | F38, F41 | `pending` | [F42-skill-workflows.md](./F42-skill-workflows.md) |
 | **F43** | 遠端機器管理介面 | Phase 9 | F35 | `done` | [F43-machines.md](./F43-machines.md) |
 | **F44** | 遠端空間與終端重連 | Phase 9 | F40, F43 | `pending` | [F44-remote-spaces.md](./F44-remote-spaces.md) |
