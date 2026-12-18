@@ -340,6 +340,11 @@ impl WellsAppView {
                 self.request_inspector_refresh(false);
                 self.state.status_banner = Some(format!("Moved tab to space {target_name}"));
             }
+            MoveTabOutcome::MachineMismatch => {
+                self.state.status_banner = Some(format!(
+                    "Cannot move this tab to {target_name}: it runs on another machine"
+                ));
+            }
             MoveTabOutcome::AlreadyInSpace | MoveTabOutcome::NotFound => {}
         }
     }
@@ -347,6 +352,18 @@ impl WellsAppView {
     /// Resolves a clicked in-terminal session address (`t1`, `local:t2`, `<machine>:t3`):
     /// focuses its pane if mounted, otherwise opens it in a new tab.
     pub(super) fn jump_to_session_address(&mut self, raw_address: &str) {
+        let remote_aliases = self.state.layout.remote_aliases();
+        if let Some(resolved) = self
+            .state
+            .remote_sessions
+            .resolve_address(raw_address, |alias| remote_aliases.contains(alias))
+        {
+            match resolved {
+                Ok(key) => self.open_remote_session(key),
+                Err(reason) => self.state.status_banner = Some(reason),
+            }
+            return;
+        }
         match resolve_address_target(raw_address, &self.state.sessions, &self.state.layout) {
             AddressJumpOutcome::FocusPane {
                 pane_id,
@@ -362,6 +379,7 @@ impl WellsAppView {
                 self.state.status_banner = Some(format!("Jumped to {raw_address}"));
             }
             AddressJumpOutcome::OpenInTab { session_id } => {
+                self.ensure_local_space_active();
                 let (_tab_id, pane_id) = self.state.layout.open_session_in_new_tab(&session_id);
                 self.show_terminal();
                 self.ensure_pane_runtimes();

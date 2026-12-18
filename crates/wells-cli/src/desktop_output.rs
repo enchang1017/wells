@@ -38,11 +38,16 @@ pub(crate) fn selection(s: &DesktopSelection) -> String {
     let _ = writeln!(out, "surface    {surface}");
     let _ = writeln!(
         out,
-        "space      {} [{}] ({}/{})",
+        "space      {} [{}] ({}/{}){}",
         s.space.name,
         s.space.id,
         s.space.index + 1,
-        s.space.count
+        s.space.count,
+        s.space
+            .machine
+            .as_deref()
+            .map(|m| format!(" @{m}"))
+            .unwrap_or_default()
     );
     let pin = if s.tab.pinned { ", pinned" } else { "" };
     let _ = writeln!(
@@ -84,6 +89,14 @@ pub(crate) fn selection(s: &DesktopSelection) -> String {
             "disconnected"
         }
     );
+    for link in &s.machines {
+        let error = link
+            .last_error
+            .as_deref()
+            .map(|e| format!(" — {e}"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "machine    {} {}{error}", link.alias, link.state);
+    }
     out
 }
 
@@ -236,8 +249,13 @@ fn session_line(session: &DesktopSessionRef) -> String {
         .as_deref()
         .map(|n| format!(" ({n})"))
         .unwrap_or_default();
+    let machine = session
+        .machine
+        .as_deref()
+        .map(|m| format!("{m}:"))
+        .unwrap_or_default();
     format!(
-        "{} {}{name} [{}]{}",
+        "{machine}{} {}{name} [{}]{}",
         session.address.as_deref().unwrap_or("-"),
         session.id,
         session.state.as_deref().unwrap_or("unknown"),

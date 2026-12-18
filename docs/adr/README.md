@@ -44,3 +44,4 @@
 | [ADR-0030](./ADR-0030-daemon-hosted-shared-layout.md) | Daemon 託管的共享版面、樂觀並行與三方合併（F40） | Accepted | 2026-12-19 |
 | [ADR-0031](./ADR-0031-desktop-control-endpoint.md) | 桌面控制端點、`wells desktop` 自動化與遮蔽截圖（F41） | Accepted | 2026-12-19 |
 | [ADR-0032](./ADR-0032-skill-workflows-and-herdr-compat.md) | Wells Skill 工作流擴充、Herdr 對照驗證與文件防漂移（F42） | Accepted | 2026-12-19 |
+| [ADR-0033](./ADR-0033-remote-spaces-and-reattach.md) | 遠端 Space、機器範圍的 session 鍵與斷線不重送輸入（F44） | Accepted | 2026-12-19 |

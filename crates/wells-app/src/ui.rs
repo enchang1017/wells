@@ -23,7 +23,7 @@ use crate::attention::{
     AgentJumpTarget, AgentStatusFilter, AttentionAlert, UnreadReason, collect_global_agents,
     next_agent_in_roster, next_attention_agent, resolve_agent_jump,
 };
-use crate::backend::{AppBackend, BackendCommand, BackendEvent};
+use crate::backend::{AppBackend, BackendCommand, BackendEvent, resolve_wells_cli_binary};
 use crate::keymap::{
     ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, KeymapLoadWarning, ShortcutAction,
     resolve_keymap_path,
@@ -43,6 +43,7 @@ use crate::preferences::{
     dispatch_desktop_attention, env_notifications_disabled, evaluate_attention_dispatch,
     resolve_preferences_path,
 };
+use crate::remote::{MachineScope, RemoteHub, SessionKey};
 use crate::state::{
     AgentVisual, AppState, HistoryTab, NeedsYouItem, format_wait_duration, note_live_pane,
 };
@@ -68,6 +69,10 @@ mod gui_regression;
 mod inspector;
 mod launcher;
 mod layout_sync;
+mod remote_ui;
+#[cfg(test)]
+mod remote_ui_tests;
+mod remote_view;
 mod space_scope;
 mod space_switcher;
 mod spaces;
@@ -280,6 +285,8 @@ pub struct WellsAppView {
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
     layout_sync: Option<crate::layout_sync::LayoutSync>,
+    remote: RemoteHub,
+    input_notice: Option<remote_ui::InputNotice>,
     desktop_control: Option<desktop_control::DesktopControlState>,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
     redact_regions: desktop_control::RedactRegions,
@@ -412,6 +419,7 @@ impl WellsAppView {
         let prefs_session = PreferencesSession::new(preferences);
         let state = AppState::new(layout);
         let activity_paths = paths.clone();
+        let remote = RemoteHub::new(paths.clone(), resolve_wells_cli_binary());
         backend.send(BackendCommand::RefreshHistory);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -459,6 +467,10 @@ impl WellsAppView {
                             cx.notify();
                         }
                         if view.drain_layout_sync() {
+                            cx.notify();
+                        }
+                        view.reconcile_remote_links();
+                        if view.drain_remote_events() {
                             cx.notify();
                         }
                     })
@@ -593,6 +605,8 @@ impl WellsAppView {
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
             layout_sync: None,
+            remote,
+            input_notice: None,
             desktop_control: None,
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
@@ -704,7 +718,12 @@ impl WellsAppView {
         if !self.state.layout.inspector_open {
             return;
         }
-        let Some(active_id) = self.state.layout.active_session_id().map(str::to_owned) else {
+        let Some(active_id) = self
+            .state
+            .layout
+            .active_local_session_id()
+            .map(str::to_owned)
+        else {
             self.last_inspected_id = None;
             return;
         };
@@ -727,31 +746,7 @@ impl WellsAppView {
     }
 
     fn assign_and_attach(&mut self, pane_id: PaneId, session_id: String) {
-        if !self.state.layout.contains_pane(pane_id) {
-            return;
-        }
-        let already_live = self
-            .state
-            .live_panes
-            .get(&pane_id)
-            .is_some_and(|id| id == &session_id)
-            && self.state.layout.session_for_pane(pane_id) == Some(session_id.as_str());
-        self.state.layout.restore_sidebar_session(&session_id);
-        self.spawning_panes.remove(&pane_id);
-        self.state
-            .layout
-            .assign_session_to_pane(pane_id, Some(session_id.clone()));
-        self.save_layout();
-        self.request_inspector_refresh(false);
-        if already_live {
-            return;
-        }
-        self.clear_pane_interaction(pane_id);
-        self.pane_runtime_mut(pane_id).pending_attach = Some(session_id.clone());
-        self.backend.send(BackendCommand::AttachPane {
-            pane_id,
-            target: session_id,
-        });
+        self.assign_and_attach_key(pane_id, SessionKey::local(session_id));
     }
 
     fn focus_session_in_workspace(&mut self, session_id: String) {
@@ -759,6 +754,7 @@ impl WellsAppView {
         self.state.mark_session_read(&session_id);
         self.record_recent_destination(Destination::Terminal(session_id.clone()));
         self.show_terminal();
+        self.ensure_local_space_active();
         if let Some(existing_pane) = self.state.layout.find_pane_by_session(&session_id) {
             self.state.layout.focus_pane(existing_pane);
             self.save_layout();
@@ -767,7 +763,7 @@ impl WellsAppView {
             return;
         }
         let focused = self.state.layout.focused_pane_id();
-        let pane_id = if self.state.layout.active_session_id().is_none()
+        let pane_id = if self.state.layout.active_local_session_id().is_none()
             && !self.spawning_panes.contains(&focused)
         {
             focused
@@ -835,7 +831,7 @@ impl WellsAppView {
 
     /// Returns the currently focused session ID for Prev/Next Agent stepping.
     pub(super) fn current_navigated_session_id(&self) -> Option<&str> {
-        self.state.layout.active_session_id()
+        self.state.layout.active_local_session_id()
     }
 
     pub(super) fn jump_to_next_attention_agent(&mut self) {
@@ -853,6 +849,7 @@ impl WellsAppView {
         // Auto-select the highest-priority session into an empty single-pane initial workspace.
         let active_panes = self.state.layout.pane_ids();
         if self.layout_sync_ready()
+            && self.state.layout.active_space().scope().is_local()
             && self.state.layout.spaces.len() == 1
             && self.state.layout.tabs().len() == 1
             && active_panes.len() == 1
@@ -907,8 +904,7 @@ impl WellsAppView {
                         == Some(target.as_str());
                     if !live && !pending {
                         self.pane_runtime_mut(pane_id).pending_attach = Some(target.clone());
-                        self.backend
-                            .send(BackendCommand::AttachPane { pane_id, target });
+                        self.send_for_pane(pane_id, BackendCommand::AttachPane { pane_id, target });
                     }
                 }
                 None => {
@@ -916,7 +912,7 @@ impl WellsAppView {
                         rt.pending_attach = None;
                     }
                     if self.state.live_panes.remove(&pane_id).is_some() {
-                        self.backend.send(BackendCommand::DetachPane { pane_id });
+                        self.send_for_pane(pane_id, BackendCommand::DetachPane { pane_id });
                     }
                 }
             }
@@ -946,7 +942,7 @@ impl WellsAppView {
             {
                 self.media_paste_notice = None;
             }
-            self.backend.send(BackendCommand::DetachPane { pane_id });
+            self.detach_everywhere(pane_id);
         }
     }
 
@@ -973,18 +969,9 @@ impl WellsAppView {
         };
         rt.grid.resize(cols, rows);
         self.panes.insert(new_pane_id, rt);
-        self.spawning_panes.insert(new_pane_id);
         self.save_layout();
         self.request_inspector_refresh(false);
-
-        self.backend.send(BackendCommand::SpawnIntoPane {
-            pane_id: new_pane_id,
-            name: None,
-            command: Vec::new(),
-            cwd,
-            cols,
-            rows,
-        });
+        self.spawn_into_pane(new_pane_id, cwd, (cols, rows));
     }
 
     fn open_new_tab(&mut self) {
@@ -1010,48 +997,50 @@ impl WellsAppView {
         };
         rt.grid.resize(cols, rows);
         self.panes.insert(pane_id, rt);
-        self.spawning_panes.insert(pane_id);
         self.save_layout();
         self.request_inspector_refresh(false);
-
-        self.backend.send(BackendCommand::SpawnIntoPane {
+        if command.is_empty() {
+            self.spawn_into_pane(pane_id, cwd, (cols, rows));
+            return;
+        }
+        self.spawning_panes.insert(pane_id);
+        self.send_for_pane(
             pane_id,
-            name: None,
-            command,
-            cwd,
-            cols,
-            rows,
-        });
+            BackendCommand::SpawnIntoPane {
+                pane_id,
+                name: None,
+                command,
+                cwd,
+                cols,
+                rows,
+            },
+        );
     }
 
     fn close_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window) {
         self.dragging_split = None;
-        let session_id = self
-            .state
-            .layout
-            .session_for_pane(pane_id)
-            .map(str::to_owned);
+        let key = self.state.layout.session_key_for_pane(pane_id);
         match self.state.layout.close_pane_dismissing_sidebar(pane_id) {
             ClosePaneOutcome::ClosedPane { detached, .. }
             | ClosePaneOutcome::ClosedTab { detached, .. } => {
                 self.cleanup_detached_panes(detached);
-                self.kill_unreferenced_sessions(session_id);
+                self.kill_unreferenced_keys(key.into_iter().collect());
                 self.save_layout();
                 self.request_inspector_refresh(false);
             }
             ClosePaneOutcome::PinnedTabProtected => {
                 self.state.status_banner = Some("Tab is pinned — unpin before closing".to_owned());
             }
-            ClosePaneOutcome::CloseWindow => match session_id {
-                Some(sid) => {
-                    self.state.layout.remove_session(&sid);
-                    self.kill_unreferenced_sessions(Some(sid));
+            ClosePaneOutcome::CloseWindow => match key {
+                Some(key) => {
+                    self.state.layout.remove_session_panes_in(&key);
+                    self.kill_unreferenced_keys(vec![key]);
                     if let Some(rt) = self.panes.get_mut(&pane_id) {
                         rt.grid.reset();
                         rt.pending_attach = None;
                     }
                     self.state.live_panes.remove(&pane_id);
-                    self.backend.send(BackendCommand::DetachPane { pane_id });
+                    self.detach_everywhere(pane_id);
                     self.save_layout();
                 }
                 None => window.remove_window(),
@@ -1066,12 +1055,13 @@ impl WellsAppView {
 
     fn close_tab_by_index(&mut self, index: usize, window: &mut Window) {
         self.dragging_split = None;
-        let session_ids = self.state.layout.session_ids_in_tab(index);
+        let scope = self.state.layout.active_space().scope();
+        let keys = Self::keys_in_scope(&scope, self.state.layout.session_ids_in_tab(index));
         match self.state.layout.close_tab_dismissing_sidebar(index) {
             ClosePaneOutcome::ClosedTab { detached, .. }
             | ClosePaneOutcome::ClosedPane { detached, .. } => {
                 self.cleanup_detached_panes(detached);
-                self.kill_unreferenced_sessions(session_ids);
+                self.kill_unreferenced_keys(keys);
                 self.save_layout();
                 self.request_inspector_refresh(false);
             }
@@ -1079,26 +1069,11 @@ impl WellsAppView {
                 self.state.status_banner = Some("Tab is pinned — unpin before closing".to_owned());
             }
             ClosePaneOutcome::CloseWindow => {
-                for sid in &session_ids {
-                    self.state.layout.remove_session(sid);
+                for key in &keys {
+                    self.state.layout.remove_session_panes_in(key);
                 }
-                self.kill_unreferenced_sessions(session_ids);
+                self.kill_unreferenced_keys(keys);
                 window.remove_window();
-            }
-        }
-    }
-
-    fn kill_unreferenced_sessions(&mut self, session_ids: impl IntoIterator<Item = String>) {
-        for sid in session_ids {
-            if self.state.layout.find_pane_by_session(&sid).is_some() {
-                continue;
-            }
-            let running = self
-                .state
-                .session_by_id(&sid)
-                .is_some_and(|s| !s.process.is_exited());
-            if running {
-                self.send_kill_session(sid);
             }
         }
     }
@@ -1108,7 +1083,12 @@ impl WellsAppView {
             self.show_terminal();
         }
         if self.state.layout.select_tab(index) {
-            if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+            if let Some(session_id) = self
+                .state
+                .layout
+                .active_local_session_id()
+                .map(str::to_owned)
+            {
                 self.state.mark_session_read(&session_id);
                 self.record_recent_destination(Destination::Terminal(session_id));
             }
@@ -1126,7 +1106,12 @@ impl WellsAppView {
     fn cycle_pane_focus(&mut self, delta: isize) {
         self.state.clear_text_focus();
         self.state.layout.cycle_focus(delta);
-        if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+        if let Some(session_id) = self
+            .state
+            .layout
+            .active_local_session_id()
+            .map(str::to_owned)
+        {
             self.state.mark_session_read(&session_id);
             self.record_recent_destination(Destination::Terminal(session_id));
         }
@@ -1137,7 +1122,12 @@ impl WellsAppView {
     fn navigate_pane_focus(&mut self, dir: NavDirection) {
         self.state.clear_text_focus();
         self.state.layout.navigate_focus(dir);
-        if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+        if let Some(session_id) = self
+            .state
+            .layout
+            .active_local_session_id()
+            .map(str::to_owned)
+        {
             self.state.mark_session_read(&session_id);
             self.record_recent_destination(Destination::Terminal(session_id));
         }
@@ -1195,10 +1185,9 @@ impl WellsAppView {
 
     fn send_terminal_edit(&mut self, bytes: &[u8]) {
         if let Some(pane_id) = terminal_input_target(&self.state, &self.surface) {
-            self.backend.send(BackendCommand::SendRawInput {
-                pane_id,
-                bytes: bytes.to_vec(),
-            });
+            self.send_pane_input(pane_id, bytes.to_vec());
+        } else {
+            self.note_unsent_input();
         }
     }
 
@@ -1224,6 +1213,9 @@ impl WellsAppView {
         let mut changed = false;
         while let Some(event) = self.backend.try_recv() {
             changed = true;
+            if !self.pane_event_in_scope(&MachineScope::Local, &event) {
+                continue;
+            }
             match event {
                 BackendEvent::Connected(connected) => {
                     if connected {
@@ -1233,12 +1225,8 @@ impl WellsAppView {
                         self.state.on_daemon_disconnected();
                         self.state.status_banner =
                             Some("Disconnected — reconnecting to wells daemon...".to_owned());
-                        self.state.live_panes.clear();
                         self.native_activity.clear();
-                        self.spawning_panes.clear();
-                        for rt in self.panes.values_mut() {
-                            rt.pending_attach = None;
-                        }
+                        self.forget_scope_streams(&MachineScope::Local);
                     }
                 }
                 BackendEvent::SessionsReplaced(sessions) => {
@@ -1274,7 +1262,7 @@ impl WellsAppView {
                     let touches_inspected = self
                         .state
                         .layout
-                        .active_session_id()
+                        .active_local_session_id()
                         .is_some_and(|id| id == daemon_event.session_id().as_str());
                     let (cleared, alert) = self.state.apply_event_with_alert(&daemon_event);
                     for pane_id in cleared {
@@ -1291,7 +1279,8 @@ impl WellsAppView {
                     }
                     if let Some(id) = newly_spawned_id {
                         let focused = self.state.layout.focused_pane_id();
-                        if self.state.layout.active_session_id().is_none()
+                        if self.state.layout.active_space().scope().is_local()
+                            && self.state.layout.active_local_session_id().is_none()
                             && !self.spawning_panes.contains(&focused)
                         {
                             self.assign_and_attach(focused, id);
@@ -1302,27 +1291,7 @@ impl WellsAppView {
                     }
                 }
                 BackendEvent::PaneSpawned { pane_id, session } => {
-                    self.launcher_spawned(pane_id);
-                    self.spawning_panes.remove(&pane_id);
-                    if let Some(id) = &session.meta.team_id {
-                        self.folded_teams.remove(id);
-                    }
-                    let sid = session.id.as_str().to_owned();
-                    let label = session
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| short_session_id(&sid));
-                    self.state.upsert_session(*session);
-                    if self.state.layout.contains_pane(pane_id) {
-                        self.state
-                            .layout
-                            .assign_session_to_pane(pane_id, Some(sid.clone()));
-                        self.clear_pane_interaction(pane_id);
-                        self.pane_runtime_mut(pane_id).pending_attach = Some(sid);
-                        self.save_layout();
-                        self.request_inspector_refresh(false);
-                    }
-                    self.state.status_banner = Some(format!("Spawned {label}"));
+                    self.apply_pane_spawned(pane_id, *session, MachineScope::Local);
                 }
                 BackendEvent::PaneSpawnFailed { pane_id, message } => {
                     self.launcher_spawn_failed(pane_id, &message);
@@ -1336,7 +1305,7 @@ impl WellsAppView {
                         && self
                             .state
                             .layout
-                            .active_session_id()
+                            .active_local_session_id()
                             .is_some_and(|id| id == session.id.as_str())
                     {
                         self.request_inspector_refresh(true);
@@ -1364,91 +1333,36 @@ impl WellsAppView {
                     bytes,
                     scrollback_lines,
                 } => {
-                    self.accept_snapshot(pane_id, &session_id, &bytes, &scrollback_lines);
-                    if self.term_search.open && self.state.layout.focused_pane_id() == pane_id {
-                        self.recompute_terminal_search(false, false);
-                    }
+                    self.apply_pane_snapshot(pane_id, &session_id, &bytes, &scrollback_lines);
                 }
                 BackendEvent::PaneOutput {
                     pane_id,
                     session_id,
                     bytes,
                 } => {
-                    if self
-                        .state
-                        .live_panes
-                        .get(&pane_id)
-                        .is_some_and(|id| id == session_id.as_str())
-                        && self.state.layout.session_for_pane(pane_id) == Some(session_id.as_str())
-                        && let Some(rt) = self.panes.get_mut(&pane_id)
-                    {
-                        let was_alt = rt.grid.alternate_screen();
-                        rt.grid.feed(&bytes);
-                        let is_alt = rt.grid.alternate_screen();
-                        if was_alt != is_alt {
-                            rt.selection = None;
-                            rt.wheel_accum_y = 0.0;
-                            rt.follow_tail = true;
-                            if is_alt {
-                                rt.scroll_handle.set_offset(point(px(0.0), px(0.0)));
-                            } else {
-                                rt.scroll_handle.scroll_to_bottom();
-                            }
-                            if self.selecting_pane == Some(pane_id) {
-                                self.selecting_pane = None;
-                            }
-                        } else if !is_alt && rt.follow_tail {
-                            rt.scroll_handle.scroll_to_bottom();
-                        }
-                        if self.term_search.open && self.state.layout.focused_pane_id() == pane_id {
-                            self.recompute_terminal_search(false, false);
-                        }
-                    }
+                    self.apply_pane_output(pane_id, &session_id, &bytes);
                 }
                 BackendEvent::PaneDetached {
                     pane_id,
                     session_id,
                 } => {
-                    if self
-                        .state
-                        .live_panes
-                        .get(&pane_id)
-                        .is_some_and(|id| id == session_id.as_str())
-                    {
-                        self.state.live_panes.remove(&pane_id);
-                    }
+                    self.apply_pane_detached(pane_id, &session_id);
                 }
                 BackendEvent::AttachFailed {
                     pane_id,
                     target,
                     message,
                 } => {
-                    self.state.status_banner = Some(message);
-                    if self.state.layout.contains_pane(pane_id) {
-                        if let Some(live) = self.state.live_panes.get(&pane_id).cloned() {
-                            if let Some(rt) = self.panes.get_mut(&pane_id) {
-                                rt.pending_attach = None;
-                            }
-                            if self.state.layout.session_for_pane(pane_id) != Some(live.as_str()) {
-                                self.state
-                                    .layout
-                                    .assign_session_to_pane(pane_id, Some(live));
-                                self.save_layout();
-                            }
-                        } else if self.state.layout.session_for_pane(pane_id)
-                            == Some(target.as_str())
-                            || self
-                                .panes
-                                .get(&pane_id)
-                                .and_then(|rt| rt.pending_attach.as_deref())
-                                == Some(target.as_str())
-                        {
-                            self.pane_runtime_mut(pane_id).pending_attach = Some(target);
-                        }
-                    }
+                    self.apply_attach_failed(pane_id, target, message);
                 }
                 BackendEvent::Banner(msg) => {
                     self.state.status_banner = Some(msg);
+                }
+                BackendEvent::LinkFailed(message) => {
+                    self.state.status_banner = Some(message);
+                }
+                BackendEvent::InputDropped { pane_id, message } => {
+                    self.note_input_dropped(pane_id, message);
                 }
                 BackendEvent::DaemonVersionChecked(warning) => {
                     self.state.daemon_version_warning = warning;
@@ -1459,6 +1373,112 @@ impl WellsAppView {
             self.request_team_archives();
         }
         changed
+    }
+
+    fn apply_pane_spawned(&mut self, pane_id: PaneId, session: SessionInfo, scope: MachineScope) {
+        self.launcher_spawned(pane_id);
+        self.spawning_panes.remove(&pane_id);
+        if let Some(id) = &session.meta.team_id {
+            self.folded_teams.remove(id);
+        }
+        let sid = session.id.as_str().to_owned();
+        let label = session
+            .name
+            .clone()
+            .unwrap_or_else(|| short_session_id(&sid));
+        self.store_scoped_session(&scope, session);
+        if self.state.layout.contains_pane(pane_id) {
+            self.state
+                .layout
+                .assign_session_to_pane(pane_id, Some(sid.clone()));
+            self.clear_pane_interaction(pane_id);
+            self.pane_runtime_mut(pane_id).pending_attach = Some(sid);
+            self.save_layout();
+            self.request_inspector_refresh(false);
+        }
+        self.state.status_banner = Some(format!("Spawned {label}"));
+    }
+
+    fn apply_pane_snapshot(
+        &mut self,
+        pane_id: PaneId,
+        session_id: &SessionId,
+        bytes: &[u8],
+        scrollback_lines: &[String],
+    ) {
+        self.accept_snapshot(pane_id, session_id, bytes, scrollback_lines);
+        if self.term_search.open && self.state.layout.focused_pane_id() == pane_id {
+            self.recompute_terminal_search(false, false);
+        }
+    }
+
+    fn apply_pane_output(&mut self, pane_id: PaneId, session_id: &SessionId, bytes: &[u8]) {
+        if self
+            .state
+            .live_panes
+            .get(&pane_id)
+            .is_some_and(|id| id == session_id.as_str())
+            && self.state.layout.session_for_pane(pane_id) == Some(session_id.as_str())
+            && let Some(rt) = self.panes.get_mut(&pane_id)
+        {
+            let was_alt = rt.grid.alternate_screen();
+            rt.grid.feed(bytes);
+            let is_alt = rt.grid.alternate_screen();
+            if was_alt != is_alt {
+                rt.selection = None;
+                rt.wheel_accum_y = 0.0;
+                rt.follow_tail = true;
+                if is_alt {
+                    rt.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                } else {
+                    rt.scroll_handle.scroll_to_bottom();
+                }
+                if self.selecting_pane == Some(pane_id) {
+                    self.selecting_pane = None;
+                }
+            } else if !is_alt && rt.follow_tail {
+                rt.scroll_handle.scroll_to_bottom();
+            }
+            if self.term_search.open && self.state.layout.focused_pane_id() == pane_id {
+                self.recompute_terminal_search(false, false);
+            }
+        }
+    }
+
+    fn apply_pane_detached(&mut self, pane_id: PaneId, session_id: &SessionId) {
+        if self
+            .state
+            .live_panes
+            .get(&pane_id)
+            .is_some_and(|id| id == session_id.as_str())
+        {
+            self.state.live_panes.remove(&pane_id);
+        }
+    }
+
+    fn apply_attach_failed(&mut self, pane_id: PaneId, target: String, message: String) {
+        self.state.status_banner = Some(message);
+        if self.state.layout.contains_pane(pane_id) {
+            if let Some(live) = self.state.live_panes.get(&pane_id).cloned() {
+                if let Some(rt) = self.panes.get_mut(&pane_id) {
+                    rt.pending_attach = None;
+                }
+                if self.state.layout.session_for_pane(pane_id) != Some(live.as_str()) {
+                    self.state
+                        .layout
+                        .assign_session_to_pane(pane_id, Some(live));
+                    self.save_layout();
+                }
+            } else if self.state.layout.session_for_pane(pane_id) == Some(target.as_str())
+                || self
+                    .panes
+                    .get(&pane_id)
+                    .and_then(|rt| rt.pending_attach.as_deref())
+                    == Some(target.as_str())
+            {
+                self.pane_runtime_mut(pane_id).pending_attach = Some(target);
+            }
+        }
     }
 
     fn close_overlays(&mut self) {
@@ -2939,8 +2959,7 @@ impl WellsAppView {
                     row_1,
                     ticks,
                 ) {
-                    self.backend
-                        .send(BackendCommand::SendRawInput { pane_id, bytes });
+                    self.send_pane_input(pane_id, bytes);
                 }
             }
             cx.stop_propagation();
@@ -3213,11 +3232,14 @@ impl WellsAppView {
         if follow {
             rt.scroll_handle.scroll_to_bottom();
         }
-        self.backend.send(BackendCommand::Resize {
+        self.send_for_pane(
             pane_id,
-            cols,
-            rows,
-        });
+            BackendCommand::Resize {
+                pane_id,
+                cols,
+                rows,
+            },
+        );
         true
     }
 
@@ -3375,8 +3397,7 @@ impl WellsAppView {
         self.sent_raw_inputs
             .borrow_mut()
             .push((pane_id, bytes.clone()));
-        self.backend
-            .send(BackendCommand::SendRawInput { pane_id, bytes });
+        self.send_pane_input(pane_id, bytes);
     }
 
     fn space_machine_for_pane(&self, pane_id: PaneId) -> Option<&str> {
@@ -3407,11 +3428,7 @@ impl WellsAppView {
         self.state.clear_text_focus();
         self.state.layout.focus_pane(pane_id);
 
-        let session = self
-            .state
-            .layout
-            .session_for_pane(pane_id)
-            .and_then(|id| self.state.session_by_id(id));
+        let session = self.state.session_for_pane_scoped(pane_id);
         let space_machine = self.space_machine_for_pane(pane_id);
 
         let target = match check_media_paste_target(pane_id, session, space_machine) {
@@ -3443,11 +3460,7 @@ impl WellsAppView {
         self.state.clear_text_focus();
         self.state.layout.focus_pane(pane_id);
 
-        let session = self
-            .state
-            .layout
-            .session_for_pane(pane_id)
-            .and_then(|id| self.state.session_by_id(id));
+        let session = self.state.session_for_pane_scoped(pane_id);
         let space_machine = self.space_machine_for_pane(pane_id);
 
         let target = match check_media_paste_target(pane_id, session, space_machine) {
@@ -3616,10 +3629,9 @@ impl WellsAppView {
                 rt.selection = None;
             }
             self.snap_pane_to_bottom(pane_id);
-            self.backend.send(BackendCommand::SendRawInput {
-                pane_id,
-                bytes: text.as_bytes().to_vec(),
-            });
+            self.send_pane_input(pane_id, text.as_bytes().to_vec());
+        } else {
+            self.note_unsent_input();
         }
     }
 
@@ -3730,7 +3742,12 @@ impl WellsAppView {
         if text.is_empty() {
             return;
         }
-        let Some(target) = self.state.layout.active_session_id().map(str::to_owned) else {
+        let Some(target) = self
+            .state
+            .layout
+            .active_local_session_id()
+            .map(str::to_owned)
+        else {
             self.state.status_banner = Some("Select a running session before sending".to_owned());
             return;
         };
@@ -4216,6 +4233,9 @@ impl WellsAppView {
             if snapped || cleared_sel {
                 cx.notify();
             }
+        } else if encode_keystroke_with_shift(key, key_char, shift, ctrl, alt, cmd).is_some() {
+            self.note_unsent_input();
+            cx.notify();
         }
     }
 
@@ -4224,6 +4244,7 @@ impl WellsAppView {
         let palette = self.theme();
         let active_tab_idx = self.state.layout.active_tab_index();
         let tab_count = self.state.layout.tabs().len();
+        let tab_scope = self.state.layout.active_space().scope();
         let workspace_tabs: Vec<gpui::Stateful<Div>> = self
             .state
             .layout
@@ -4240,21 +4261,26 @@ impl WellsAppView {
                 let tab_needs_you = pane_ids.iter().any(|&pid| {
                     tab.root
                         .session_for_pane(pid)
-                        .and_then(|sid| self.state.session_by_id(sid))
+                        .and_then(|sid| {
+                            self.state
+                                .session_by_key(&SessionKey::new(tab_scope.clone(), sid))
+                        })
                         .is_some_and(|s| {
                             !s.process.is_exited() && s.status.state == AgentState::Blocked
                         })
                 });
-                let tab_unread_done = pane_ids.iter().any(|&pid| {
-                    tab.root.session_for_pane(pid).is_some_and(|sid| {
-                        self.state.attention.unread_reason(sid)
-                            == Some(UnreadReason::BackgroundDone)
-                    })
-                });
+                let tab_unread_done = tab_scope.is_local()
+                    && pane_ids.iter().any(|&pid| {
+                        tab.root.session_for_pane(pid).is_some_and(|sid| {
+                            self.state.attention.unread_reason(sid)
+                                == Some(UnreadReason::BackgroundDone)
+                        })
+                    });
 
-                let focused_session = tab
-                    .active_session_id()
-                    .and_then(|sid| self.state.session_by_id(sid));
+                let focused_session = tab.active_session_id().and_then(|sid| {
+                    self.state
+                        .session_by_key(&SessionKey::new(tab_scope.clone(), sid))
+                });
                 let agent_visual = focused_session.map(|s| self.state.agent_visual_for(s));
 
                 let label = workspace_tab_label(
@@ -5319,7 +5345,8 @@ impl WellsAppView {
             None
         };
         let bound_id = self.state.layout.session_for_pane(pane_id);
-        let session = bound_id.and_then(|id| self.state.session_by_id(id));
+        let session = self.state.session_for_pane_scoped(pane_id);
+        let link_overlay = self.render_pane_link_overlay(pane_id);
         let is_attached = bound_id.is_some()
             && self.state.live_panes.get(&pane_id).map(String::as_str) == bound_id;
         let is_spawning = self.spawning_panes.contains(&pane_id);
@@ -5817,6 +5844,7 @@ impl WellsAppView {
                 .when_some(media_error, |wrap, notice| {
                     wrap.child(self.render_media_paste_error(notice, cx))
                 })
+                .when_some(link_overlay, |wrap, overlay| wrap.child(overlay))
         } else {
             div()
                 .relative()
@@ -5864,6 +5892,7 @@ impl WellsAppView {
                 .when_some(media_error, |wrap, notice| {
                     wrap.child(self.render_media_paste_error(notice, cx))
                 })
+                .when_some(link_overlay, |wrap, overlay| wrap.child(overlay))
         };
 
         let view = cx.entity();
@@ -7116,14 +7145,18 @@ impl Render for WellsAppView {
             .when(self.state.layout.sidebar_visible, |root| {
                 let space = self.state.layout.active_space();
                 let mounted: HashSet<String> = space.session_ids().into_iter().collect();
-                let sidebar_teams: Vec<_> = space_scope::teams_in_space(
-                    team_model::teams(&self.state, &self.native_activity),
-                    space.default_cwd.as_deref(),
-                    &mounted,
-                )
-                .into_iter()
-                .filter(|team| team.id.is_none() || team.running > 0)
-                .collect();
+                let sidebar_teams: Vec<_> = if space.scope().is_local() {
+                    space_scope::teams_in_space(
+                        team_model::teams(&self.state, &self.native_activity),
+                        space.default_cwd.as_deref(),
+                        &mounted,
+                    )
+                    .into_iter()
+                    .filter(|team| team.id.is_none() || team.running > 0)
+                    .collect()
+                } else {
+                    Vec::new()
+                };
                 root.child(self.render_team_sidebar(&sidebar_teams, compact, cx))
             })
             .child(

@@ -21,4 +21,5 @@ wells-protocol.workspace = true
 wells-tui.workspace = true
 
 [dev-dependencies]
+wells-app = { path = "../wells-app" }
 wells-test-harness.workspace = true

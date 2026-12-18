@@ -10,6 +10,7 @@ use wells_protocol::{
 
 use crate::attention::{AttentionAlert, AttentionTracker};
 use crate::layout::{PaneId, SessionFilter, SpaceId, WorkspaceLayout};
+use crate::remote::{RemoteSessions, SessionKey};
 
 /// Default fallback brand accent RGB when a custom adapter specifies no/invalid hex color.
 pub const DEFAULT_AGENT_ACCENT_RGB: u32 = 0x64748B;
@@ -698,6 +699,8 @@ pub struct AppState {
     pub layout: WorkspaceLayout,
     /// Currently attached live pane -> session ID map.
     pub live_panes: HashMap<PaneId, String>,
+    /// Sessions of remote machines, kept apart from [`Self::sessions`] (ADR-0033).
+    pub remote_sessions: RemoteSessions,
     /// Agent adapter registry used to resolve icons, brand colors, and native resume commands.
     pub registry: AgentRegistry,
     /// Whether the background client is currently connected to `wells-core`.
@@ -745,6 +748,7 @@ impl AppState {
             sessions: Vec::new(),
             layout,
             live_panes: HashMap::new(),
+            remote_sessions: RemoteSessions::default(),
             registry,
             daemon_connected: false,
             status_banner: None,
@@ -765,9 +769,7 @@ impl AppState {
     /// `worktree_path` when set), falling back to the active Space's `default_cwd`, used to
     /// inherit `cwd` on `⌘D`, `⌘⇧D`, and `⌘T`.
     pub fn focused_session_cwd(&self) -> Option<String> {
-        if let Some(active_id) = self.layout.active_session_id()
-            && let Some(session) = self.session_by_id(active_id)
-        {
+        if let Some(session) = self.session_for_pane_scoped(self.layout.focused_pane_id()) {
             let cwd = session
                 .meta
                 .worktree_path
@@ -826,6 +828,7 @@ impl AppState {
             .iter()
             .enumerate()
             .map(|(idx, space)| {
+                let scope = space.scope();
                 let mut seen_sessions: HashSet<String> = HashSet::new();
                 let mut queue: Vec<String> = space.session_ids();
                 let mut needs_you_count = 0usize;
@@ -835,12 +838,15 @@ impl AppState {
                     if !seen_sessions.insert(sid.clone()) {
                         continue;
                     }
-                    if let Some(children) = unpaned_children.get(sid.as_str()) {
+                    if scope.is_local()
+                        && let Some(children) = unpaned_children.get(sid.as_str())
+                    {
                         for &child_id in children {
                             queue.push(child_id.to_owned());
                         }
                     }
-                    if let Some(session) = self.session_by_id(&sid)
+                    if let Some(session) =
+                        self.session_by_key(&SessionKey::new(scope.clone(), &sid))
                         && !session.process.is_exited()
                     {
                         match session.status.state {
@@ -850,6 +856,9 @@ impl AppState {
                         }
                     }
                     space_sids.push(sid);
+                }
+                if !scope.is_local() {
+                    space_sids.clear();
                 }
                 let unread_count = self
                     .attention
@@ -1306,7 +1315,7 @@ impl AppState {
 
     /// Builds the Agent Inspector ViewModel for the currently active/focused session.
     pub fn inspector_view_model(&self) -> Option<InspectorViewModel> {
-        let active_id = self.layout.active_session_id()?;
+        let active_id = self.layout.active_local_session_id()?;
         let session = self.session_by_id(active_id)?;
         let cache = self
             .inspector_cache
@@ -1439,7 +1448,7 @@ impl AppState {
                 self.layout.active_team_tab = None;
             }
         }
-        let focused = self.layout.active_session_id().map(str::to_owned);
+        let focused = self.layout.active_local_session_id().map(str::to_owned);
         let alerts = self
             .attention
             .reconcile_sessions(&self.sessions, focused.as_deref());
@@ -1462,7 +1471,7 @@ impl AppState {
     ) -> (Vec<PaneId>, Option<AttentionAlert>) {
         let mut cleared = Vec::new();
         let mut alert = None;
-        let focused = self.layout.active_session_id().map(str::to_owned);
+        let focused = self.layout.active_local_session_id().map(str::to_owned);
         match event {
             DaemonEvent::SessionSpawned { session, .. } => {
                 self.upsert_session(session.clone());

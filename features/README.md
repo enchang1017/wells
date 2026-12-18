@@ -55,7 +55,7 @@
 | **F41** | 桌面自動化與診斷 | Phase 8 | F33, F35 | `done` | [F41-desktop-cli.md](./F41-desktop-cli.md) |
 | **F42** | Agent 操作指南與相容流程 | Phase 8 | F38, F41 | `done` | [F42-skill-workflows.md](./F42-skill-workflows.md) |
 | **F43** | 遠端機器管理介面 | Phase 9 | F35 | `done` | [F43-machines.md](./F43-machines.md) |
-| **F44** | 遠端空間與終端重連 | Phase 9 | F40, F43 | `pending` | [F44-remote-spaces.md](./F44-remote-spaces.md) |
+| **F44** | 遠端空間與終端重連 | Phase 9 | F40, F43 | `done` | [F44-remote-spaces.md](./F44-remote-spaces.md) |
 | **F45** | 標準輸入輸出傳輸與非互動命令 | Phase 9 | F43 | `done` | [F45-transport.md](./F45-transport.md) |
 | **F46** | 跨機器檔案工作流 | Phase 9 | F45, F32 | `done` | [F46-files.md](./F46-files.md) |
 | **F47** | 可自訂版面 | Phase 10 | F34, F41 | `pending` | [F47-layouts.md](./F47-layouts.md) |

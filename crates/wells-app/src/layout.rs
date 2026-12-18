@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::layout_ids;
+use crate::remote::MachineScope;
 
 /// Default sidebar width in logical pixels.
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.0;
@@ -167,6 +168,8 @@ pub enum MoveTabOutcome {
     AlreadyInSpace,
     /// Either the tab ID or the target Space ID was not found.
     NotFound,
+    /// The target Space runs on a different machine; sessions cannot cross daemons.
+    MachineMismatch,
 }
 
 /// Result of deleting a [`WorkspaceSpace`].
@@ -1747,18 +1750,10 @@ impl WorkspaceLayout {
             .position(|space| space.contains_pane(pane_id))
     }
 
-    /// Returns the Space index containing `session_id`, preferring the active Space first.
+    /// Returns the local Space index containing `session_id`, preferring the active Space.
     pub fn space_for_session(&self, session_id: &str) -> Option<usize> {
-        if self
-            .active_space()
-            .find_pane_by_session(session_id)
-            .is_some()
-        {
-            return Some(self.active_space);
-        }
-        self.spaces
-            .iter()
-            .position(|space| space.find_pane_by_session(session_id).is_some())
+        let pane = self.find_pane_by_session_in(&MachineScope::Local, session_id)?;
+        self.space_for_pane(pane)
     }
 
     /// Returns `(space_index, tab_index)` for `tab_id` across all Spaces.
@@ -1825,14 +1820,26 @@ impl WorkspaceLayout {
         })
     }
 
-    /// Finds the first [`PaneId`] bound to `session_id`, preferring the active Space/tab first,
-    /// then scanning all other Spaces.
+    /// Finds the first local [`PaneId`] bound to `session_id`, preferring the active Space/tab.
     pub fn find_pane_by_session(&self, session_id: &str) -> Option<PaneId> {
-        if let Some(pid) = self.active_space().find_pane_by_session(session_id) {
+        self.find_pane_by_session_in(&MachineScope::Local, session_id)
+    }
+
+    /// Finds a pane bound to `session_id` among Spaces of `scope` only (ADR-0033).
+    pub fn find_pane_by_session_in(
+        &self,
+        scope: &MachineScope,
+        session_id: &str,
+    ) -> Option<PaneId> {
+        let active = self.active_space();
+        if scope.owns_space_machine(active.machine.as_deref())
+            && let Some(pid) = active.find_pane_by_session(session_id)
+        {
             return Some(pid);
         }
         self.spaces
             .iter()
+            .filter(|space| scope.owns_space_machine(space.machine.as_deref()))
             .find_map(|space| space.find_pane_by_session(session_id))
     }
 
@@ -1854,10 +1861,14 @@ impl WorkspaceLayout {
         false
     }
 
-    /// Collects all session IDs currently mounted in any pane across all Spaces and tabs.
+    /// Collects all local session IDs currently mounted in any pane of a local Space.
     pub fn mounted_session_ids(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
-        for space in &self.spaces {
+        for space in self
+            .spaces
+            .iter()
+            .filter(|space| MachineScope::Local.owns_space_machine(space.machine.as_deref()))
+        {
             for sid in space.session_ids() {
                 ids.insert(sid);
             }
@@ -2139,6 +2150,9 @@ impl WorkspaceLayout {
         if src_space_idx == dst_space_idx {
             return MoveTabOutcome::AlreadyInSpace;
         }
+        if self.spaces[src_space_idx].scope() != self.spaces[dst_space_idx].scope() {
+            return MoveTabOutcome::MachineMismatch;
+        }
 
         let moved = self.spaces[src_space_idx].tabs.remove(tab_idx);
         let replacement_pane = if self.spaces[src_space_idx].tabs.is_empty() {
@@ -2289,24 +2303,37 @@ impl WorkspaceLayout {
         self.active_tab_mut().root.set_split_ratio(path, ratio)
     }
 
-    /// Clears `session_id` across ALL tabs and leaves without destroying any splits.
+    /// Clears local `session_id` bindings without destroying any splits.
     ///
     /// Returns `true` if at least one pane binding was cleared.
     pub fn remove_session(&mut self, session_id: &str) -> bool {
         !self.remove_session_panes(session_id).is_empty()
     }
 
-    /// Clears `session_id` across ALL tabs and leaves without destroying splits,
+    /// Clears local `session_id` bindings without destroying splits,
     /// returning the list of cleared [`PaneId`]s.
     pub fn remove_session_panes(&mut self, session_id: &str) -> Vec<PaneId> {
         self.retain_sessions(|bound| bound != session_id)
     }
 
-    /// Clears any pane binding across ALL Spaces and tabs where `keep(session_id)`
-    /// returns `false`, returning the list of cleared active [`PaneId`]s.
+    /// Clears any pane binding in local Spaces where `keep(session_id)` returns `false`,
+    /// returning the list of cleared [`PaneId`]s. Remote Spaces are never touched.
     pub fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) -> Vec<PaneId> {
+        self.retain_sessions_in(&MachineScope::Local, keep)
+    }
+
+    /// Like [`Self::retain_sessions`] but only touches Spaces of `scope` (ADR-0033).
+    pub fn retain_sessions_in(
+        &mut self,
+        scope: &MachineScope,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<PaneId> {
         let mut cleared = Vec::new();
-        for space in &mut self.spaces {
+        for space in self
+            .spaces
+            .iter_mut()
+            .filter(|space| scope.owns_space_machine(space.machine.as_deref()))
+        {
             for tab in &mut space.tabs {
                 tab.root.retain_sessions(&keep, &mut cleared);
             }
@@ -2909,16 +2936,23 @@ mod tests {
         assert!(layout.assign_session_to_pane(p4, Some("sess-remote".into())));
         assert_eq!(layout.space_for_session("sess-feat"), Some(1));
         assert_eq!(layout.space_for_session("sess-debug"), Some(2));
-        assert_eq!(layout.space_for_session("sess-remote"), Some(3));
+        assert_eq!(layout.space_for_session("sess-remote"), None);
+        assert_eq!(
+            layout.find_pane_by_session_in(&MachineScope::remote("prod-gpu"), "sess-remote"),
+            Some(p4)
+        );
 
         // Focusing a pane in another space switches active_space automatically.
         assert!(layout.focus_pane(p2));
         assert_eq!(layout.active_space, 1);
         assert_eq!(layout.active_session_id(), Some("sess-feat"));
 
-        // Removing a session clears it across non-active spaces too.
-        assert!(layout.remove_session("sess-remote"));
-        assert_eq!(layout.session_for_pane(p4), None);
+        // Removing a session clears it across non-active local spaces; remote Spaces are
+        // only cleared through their own machine scope.
+        assert!(!layout.remove_session("sess-remote"));
+        assert!(layout.remove_session("sess-debug"));
+        assert_eq!(layout.session_for_pane(p3), None);
+        assert_eq!(layout.session_for_pane(p4), Some("sess-remote"));
         assert_eq!(layout.session_for_pane(p2), Some("sess-feat"));
     }
 

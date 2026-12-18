@@ -135,6 +135,7 @@ async fn adopts_existing_sessions_atomically_without_replacing_the_live_pty() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: Default::default(),
+        remote: None,
     });
     receive(&backend, "backend connects", |event| {
         matches!(event, BackendEvent::Connected(true)).then_some(())

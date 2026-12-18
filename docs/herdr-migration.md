@@ -85,7 +85,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `hc file edit --old --new` | `wells file replace <path> --old <text> --new <text>` | supported | Exit 3 `target_not_found` when the text is absent. | 05 |
 | `hc put <t> <file>` | `wells file send <src> <dest> [--machine <alias>]` | partial | Targets a machine path, not a terminal's directory. | 08 |
 | `hc machine ls` | `wells machine ls` | supported | `wells machine add`, `discover`, `login`, `rename`, `rm`, `check`, `upgrade` also exist. | 05 |
-| `hc run --on <machine>` | `wells exec --machine <alias>` | unsupported | No remote PTY spawn from the CLI; only non-interactive `exec`. | 08 |
+| `hc run --on <machine>` | `wells exec --machine <alias>` | unsupported | No remote PTY spawn from the CLI; only non-interactive `exec`. The app opens shells in a Space bound to a machine (F44). | 08 |
 | `hc schema` | `wells schema` | supported | OpenRPC 1.3.2, including `layout.get`, `layout.update`, `layout.watch`. | 05 |
 | `hc server status` | `wells server status` | supported | | 05 |
 | `hc server restart` | `wells server stop; wells server start` | partial | | 08 |

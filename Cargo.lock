@@ -6020,6 +6020,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "wells-app",
  "wells-core",
  "wells-protocol",
  "wells-test-harness",

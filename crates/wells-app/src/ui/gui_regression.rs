@@ -2786,6 +2786,12 @@ fn gui_regression_f32_oversized_image_and_remote_target_rejection(cx: &mut TestA
         v.state
             .layout
             .assign_session_to_pane(r_pane, Some(WORKER_ID.to_owned()));
+        let worker = v
+            .state
+            .session_by_id(WORKER_ID)
+            .cloned()
+            .expect("worker session");
+        v.state.remote_sessions.upsert("gpu-01", worker);
         v.state.live_panes.insert(r_pane, WORKER_ID.to_owned());
         cx.notify();
         r_pane

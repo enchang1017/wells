@@ -181,6 +181,20 @@ pub struct DesktopSpaceRef {
     pub name: String,
     pub index: usize,
     pub count: usize,
+    /// Remote machine alias of the Space (`None` = local daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// Connection status of one remote machine used by a Space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopMachineLink {
+    pub alias: String,
+    /// `connecting`, `connected`, `disconnected` or `unavailable`.
+    pub state: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Active tab reference inside [`DesktopSelection`].
@@ -204,6 +218,9 @@ pub struct DesktopSessionRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     pub attached: bool,
+    /// Remote machine running the session (`None` = local daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// Current selection state of one window (`desktop.state`).
@@ -224,6 +241,9 @@ pub struct DesktopSelection {
     pub inspector_open: bool,
     pub overlays: Vec<String>,
     pub daemon_connected: bool,
+    /// Remote machine links used by Spaces of this window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<DesktopMachineLink>,
 }
 
 /// Parameter metadata of a registered action.

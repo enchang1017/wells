@@ -25,6 +25,11 @@ use wells_protocol::{
 
 use crate::launch::{AutostartGate, daemon_launch_env, resolve_spawn_cwd};
 use crate::layout::PaneId;
+use crate::remote::{
+    LinkKind, MachineScope, OfflineAction, RemoteLinkConfig, RetryDelay, check_remote_protocol,
+    dropped_input_message, may_replay_after_disconnect, offline_action, offline_spawn_message,
+    prepare_remote_link,
+};
 use crate::state::{GitSummary, InspectorData, TimelineEntry};
 use crate::terminal::TERMINAL_SCROLLBACK_LINES;
 
@@ -294,6 +299,13 @@ pub enum BackendEvent {
     },
     /// Informational or error status message for the UI status bar.
     Banner(String),
+    /// Connecting to the daemon failed; the worker retries after a delay.
+    LinkFailed(String),
+    /// Input was dropped because the link or the pane stream was down; it is never replayed.
+    InputDropped {
+        pane_id: Option<PaneId>,
+        message: String,
+    },
 }
 
 /// Configuration for [`AppBackend::start_with_config`].
@@ -307,6 +319,8 @@ pub struct AppBackendConfig {
     pub reconnect_interval: Duration,
     /// Environment overlay passed to a daemon this process spawns. Empty inherits the parent.
     pub daemon_env: BTreeMap<String, String>,
+    /// Remote machine reached through its forwarded socket; `None` targets the local daemon.
+    pub remote: Option<RemoteLinkConfig>,
 }
 
 impl AppBackendConfig {
@@ -317,6 +331,40 @@ impl AppBackendConfig {
             autostart_daemon: true,
             reconnect_interval: DEFAULT_RECONNECT_INTERVAL,
             daemon_env: daemon_launch_env(),
+            remote: None,
+        }
+    }
+
+    /// Worker configuration for a remote machine: no daemon auto-start, backoff reconnects.
+    pub fn for_remote(remote: RemoteLinkConfig) -> Self {
+        Self {
+            paths: remote.remote_paths(),
+            autostart_daemon: false,
+            reconnect_interval: DEFAULT_RECONNECT_INTERVAL,
+            daemon_env: BTreeMap::new(),
+            remote: Some(remote),
+        }
+    }
+
+    pub fn link_kind(&self) -> LinkKind {
+        if self.remote.is_some() {
+            LinkKind::Remote
+        } else {
+            LinkKind::Local
+        }
+    }
+
+    pub fn scope(&self) -> MachineScope {
+        match &self.remote {
+            Some(remote) => MachineScope::remote(remote.alias()),
+            None => MachineScope::Local,
+        }
+    }
+
+    fn retry_delay(&self) -> RetryDelay {
+        match self.remote {
+            Some(_) => RetryDelay::remote(),
+            None => RetryDelay::Fixed(self.reconnect_interval),
         }
     }
 }
@@ -506,13 +554,14 @@ async fn run_backend_loop(
     let mut autostart = AutostartGate::default();
     let mut saw_daemon = false;
     let mut queued: VecDeque<BackendCommand> = VecDeque::new();
+    let mut retry = config.retry_delay();
 
     loop {
         if shutdown_requested(&shutdown_rx) {
             break;
         }
 
-        let conn = match with_shutdown(&mut shutdown_rx, connect_daemon(&config.paths)).await {
+        let conn = match with_shutdown(&mut shutdown_rx, connect_link(&config, &event_tx)).await {
             Err(()) => break,
             Ok(Ok(conn)) => conn,
             Ok(Err(CoreError::DaemonNotRunning { .. }))
@@ -521,9 +570,9 @@ async fn run_backend_loop(
                 let wells_bin = resolve_wells_cli_binary();
                 if !autostart.should_attempt(&wells_bin) {
                     if !wait_offline(
-                        &config.paths,
+                        &config,
                         &event_tx,
-                        config.reconnect_interval,
+                        retry.next_delay(),
                         &mut cmd_rx,
                         &mut shutdown_rx,
                         &mut desired_panes,
@@ -558,9 +607,9 @@ async fn run_backend_loop(
                                     "Waiting for daemon: {err}"
                                 )));
                                 if !wait_offline(
-                                    &config.paths,
+                                    &config,
                                     &event_tx,
-                                    config.reconnect_interval,
+                                    retry.next_delay(),
                                     &mut cmd_rx,
                                     &mut shutdown_rx,
                                     &mut desired_panes,
@@ -581,9 +630,9 @@ async fn run_backend_loop(
                             wells_bin.display()
                         )));
                         if !wait_offline(
-                            &config.paths,
+                            &config,
                             &event_tx,
-                            config.reconnect_interval,
+                            retry.next_delay(),
                             &mut cmd_rx,
                             &mut shutdown_rx,
                             &mut desired_panes,
@@ -600,9 +649,9 @@ async fn run_backend_loop(
             }
             Ok(Err(_)) => {
                 if !wait_offline(
-                    &config.paths,
+                    &config,
                     &event_tx,
-                    config.reconnect_interval,
+                    retry.next_delay(),
                     &mut cmd_rx,
                     &mut shutdown_rx,
                     &mut desired_panes,
@@ -617,17 +666,37 @@ async fn run_backend_loop(
             }
         };
 
-        saw_daemon = true;
-        let _ = event_tx.send(BackendEvent::Connected(true));
-        spawn_refresh_history(config.paths.clone(), event_tx.clone());
         let mut conn = conn;
-        match with_shutdown(&mut shutdown_rx, conn.rpc_client.status()).await {
+        match with_shutdown(&mut shutdown_rx, verify_link(&config, &mut conn)).await {
             Err(()) => break,
-            Ok(Ok(status)) => {
-                let warning = crate::daemon_version::daemon_version_warning(&status);
+            Ok(Ok(warning)) => {
                 let _ = event_tx.send(BackendEvent::DaemonVersionChecked(warning));
             }
-            Ok(Err(_)) => {}
+            Ok(Err(message)) => {
+                conn.shutdown();
+                let _ = event_tx.send(BackendEvent::LinkFailed(message));
+                if !wait_offline(
+                    &config,
+                    &event_tx,
+                    retry.next_delay(),
+                    &mut cmd_rx,
+                    &mut shutdown_rx,
+                    &mut desired_panes,
+                    &mut pane_sizes,
+                    &mut queued,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+        }
+        saw_daemon = true;
+        retry.reset();
+        let _ = event_tx.send(BackendEvent::Connected(true));
+        if config.remote.is_none() {
+            spawn_refresh_history(config.paths.clone(), event_tx.clone());
         }
 
         match with_shutdown(
@@ -648,9 +717,9 @@ async fn run_backend_loop(
                 conn.shutdown();
                 let _ = event_tx.send(BackendEvent::Connected(false));
                 if !wait_offline(
-                    &config.paths,
+                    &config,
                     &event_tx,
-                    config.reconnect_interval,
+                    retry.next_delay(),
                     &mut cmd_rx,
                     &mut shutdown_rx,
                     &mut desired_panes,
@@ -690,9 +759,9 @@ async fn run_backend_loop(
             conn.shutdown();
             let _ = event_tx.send(BackendEvent::Connected(false));
             if !wait_offline(
-                &config.paths,
+                &config,
                 &event_tx,
-                config.reconnect_interval,
+                retry.next_delay(),
                 &mut cmd_rx,
                 &mut shutdown_rx,
                 &mut desired_panes,
@@ -723,9 +792,9 @@ async fn run_backend_loop(
             conn.shutdown();
             let _ = event_tx.send(BackendEvent::Connected(false));
             if !wait_offline(
-                &config.paths,
+                &config,
                 &event_tx,
-                config.reconnect_interval,
+                retry.next_delay(),
                 &mut cmd_rx,
                 &mut shutdown_rx,
                 &mut desired_panes,
@@ -775,10 +844,8 @@ async fn run_backend_loop(
                             stop_worker = true;
                             break;
                         }
-                        Dispatch::Disconnected(retry) => {
-                            if let Some(retry) = retry {
-                                queued.push_front(retry);
-                            }
+                        Dispatch::Disconnected(pending) => {
+                            requeue_after_disconnect(pending, &config, &event_tx, &mut queued);
                             disconnected = true;
                             break;
                         }
@@ -866,9 +933,9 @@ async fn run_backend_loop(
             break;
         }
         if !wait_offline(
-            &config.paths,
+            &config,
             &event_tx,
-            config.reconnect_interval,
+            retry.next_delay(),
             &mut cmd_rx,
             &mut shutdown_rx,
             &mut desired_panes,
@@ -916,10 +983,8 @@ async fn replay_queued(
         {
             Dispatch::Done => {}
             Dispatch::Shutdown => return true,
-            Dispatch::Disconnected(retry) => {
-                if let Some(retry) = retry {
-                    queued.push_front(retry);
-                }
+            Dispatch::Disconnected(pending) => {
+                requeue_after_disconnect(pending, config, event_tx, queued);
                 return false;
             }
         }
@@ -1108,7 +1173,7 @@ async fn dispatch_command(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .or_else(spawn_cwd_string);
+                        .or_else(|| config.remote.is_none().then(spawn_cwd_string).flatten());
                     (
                         SessionSpawnParams {
                             name: name.clone(),
@@ -1306,6 +1371,12 @@ async fn dispatch_command(
                 return Dispatch::Done;
             }
             let Some(active) = active_panes.get_mut(&pane_id) else {
+                let _ = event_tx.send(BackendEvent::InputDropped {
+                    pane_id: Some(pane_id),
+                    message: "Input not sent: the terminal is reattaching. Type again once it \
+                              shows LIVE."
+                        .to_owned(),
+                });
                 return Dispatch::Done;
             };
             match with_shutdown(shutdown_rx, active.writer.send_input(&bytes)).await {
@@ -2482,7 +2553,7 @@ async fn attach_pane(
 
 #[allow(clippy::too_many_arguments)]
 async fn wait_offline(
-    paths: &RuntimePaths,
+    config: &AppBackendConfig,
     event_tx: &std_mpsc::Sender<BackendEvent>,
     delay: Duration,
     cmd_rx: &mut tokio_mpsc::UnboundedReceiver<BackendCommand>,
@@ -2494,6 +2565,7 @@ async fn wait_offline(
     if shutdown_requested(shutdown_rx) {
         return false;
     }
+    let paths = &config.paths;
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
     loop {
@@ -2520,10 +2592,7 @@ async fn wait_offline(
                     Some(BackendCommand::InspectLaunchFolder { request_id, cwd, preferred_team }) => {
                         inspect_launch_folder(paths.clone(), event_tx.clone(), request_id, cwd, preferred_team);
                     }
-                    Some(BackendCommand::LaunchIntoPane { pane_id, .. }) => {
-                        pane_spawn_failed(event_tx, pane_id, "Wells is offline. Try again when the daemon connects.".into());
-                    }
-                    Some(cmd) => accept_offline(cmd, desired_panes, pane_sizes, queued),
+                    Some(cmd) => accept_offline(cmd, config, event_tx, desired_panes, pane_sizes, queued),
                 }
             }
         }
@@ -2532,9 +2601,34 @@ async fn wait_offline(
 
 fn accept_offline(
     cmd: BackendCommand,
+    config: &AppBackendConfig,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
     desired_panes: &mut HashMap<PaneId, String>,
     pane_sizes: &mut HashMap<PaneId, (u16, u16)>,
     queued: &mut VecDeque<BackendCommand>,
+) {
+    match offline_action(&cmd, config.link_kind()) {
+        OfflineAction::TrackPane => track_offline_pane(cmd, desired_panes, pane_sizes),
+        OfflineAction::Queue => queued.push_back(cmd),
+        OfflineAction::DropInput => {
+            let _ = event_tx.send(BackendEvent::InputDropped {
+                pane_id: input_pane(&cmd),
+                message: dropped_input_message(&config.scope()),
+            });
+        }
+        OfflineAction::FailSpawn => {
+            if let Some(pane_id) = spawn_pane(&cmd) {
+                pane_spawn_failed(event_tx, pane_id, offline_spawn_message(&config.scope()));
+            }
+        }
+        OfflineAction::Ignore => {}
+    }
+}
+
+fn track_offline_pane(
+    cmd: BackendCommand,
+    desired_panes: &mut HashMap<PaneId, String>,
+    pane_sizes: &mut HashMap<PaneId, (u16, u16)>,
 ) {
     match cmd {
         BackendCommand::AttachPane { pane_id, target } => {
@@ -2551,26 +2645,110 @@ fn accept_offline(
         } if cols > 0 && rows > 0 => {
             pane_sizes.insert(pane_id, (cols, rows));
         }
-        BackendCommand::Spawn { .. }
-        | BackendCommand::SpawnIntoPane { .. }
-        | BackendCommand::Kill { .. }
-        | BackendCommand::SendText { .. }
-        | BackendCommand::QuickReply { .. }
-        | BackendCommand::PromoteLead { .. }
-        | BackendCommand::AdoptSession { .. }
-        | BackendCommand::ReviveSession { .. }
-        | BackendCommand::ReviveTeam { .. }
-        | BackendCommand::Refresh
-        | BackendCommand::Remove { .. } => queued.push_back(cmd),
-        BackendCommand::RefreshHistory
-        | BackendCommand::RefreshInspector { .. }
-        | BackendCommand::ArchiveTeam { .. }
-        | BackendCommand::InspectLaunchFolder { .. }
-        | BackendCommand::LaunchIntoPane { .. }
-        | BackendCommand::SendRawInput { .. }
-        | BackendCommand::Resize { .. }
-        | BackendCommand::Shutdown => {}
+        _ => {}
     }
+}
+
+fn input_pane(cmd: &BackendCommand) -> Option<PaneId> {
+    match cmd {
+        BackendCommand::SendRawInput { pane_id, .. } => Some(*pane_id),
+        _ => None,
+    }
+}
+
+fn spawn_pane(cmd: &BackendCommand) -> Option<PaneId> {
+    match cmd {
+        BackendCommand::SpawnIntoPane { pane_id, .. }
+        | BackendCommand::LaunchIntoPane { pane_id, .. } => Some(*pane_id),
+        _ => None,
+    }
+}
+
+fn requeue_after_disconnect(
+    pending: Option<BackendCommand>,
+    config: &AppBackendConfig,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
+    queued: &mut VecDeque<BackendCommand>,
+) {
+    let Some(cmd) = pending else {
+        return;
+    };
+    if may_replay_after_disconnect(&cmd, config.link_kind()) {
+        queued.push_front(cmd);
+        return;
+    }
+    if let Some(pane_id) = spawn_pane(&cmd) {
+        pane_spawn_failed(
+            event_tx,
+            pane_id,
+            format!(
+                "Connection to {} dropped while starting the session. Check the session list \
+                 before trying again.",
+                config.scope()
+            ),
+        );
+        return;
+    }
+    let _ = event_tx.send(BackendEvent::InputDropped {
+        pane_id: input_pane(&cmd),
+        message: format!(
+            "{} It may not have been delivered.",
+            dropped_input_message(&config.scope())
+        ),
+    });
+}
+
+async fn connect_link(
+    config: &AppBackendConfig,
+    event_tx: &std_mpsc::Sender<BackendEvent>,
+) -> Result<ConnectedSession, CoreError> {
+    let Some(remote) = &config.remote else {
+        return connect_daemon(&config.paths).await;
+    };
+    let checked = match prepare_remote_link(remote).await {
+        Ok(()) => probe_remote_protocol(config, remote.alias()).await,
+        Err(message) => Err(message),
+    };
+    if let Err(message) = checked {
+        let _ = event_tx.send(BackendEvent::LinkFailed(message.clone()));
+        return Err(CoreError::Io(std::io::Error::other(message)));
+    }
+    connect_daemon(&config.paths).await.inspect_err(|err| {
+        let _ = event_tx.send(BackendEvent::LinkFailed(format!(
+            "Cannot reach the wells daemon on {}: {err}",
+            remote.alias()
+        )));
+    })
+}
+
+/// Refuses a remote daemon with another wire protocol before any session RPC is sent.
+async fn probe_remote_protocol(config: &AppBackendConfig, alias: &str) -> Result<(), String> {
+    let mut client = DaemonClient::connect(&config.paths.socket_path)
+        .await
+        .map_err(|err| format!("Cannot reach the wells daemon on {alias}: {err}"))?;
+    let status = client
+        .status()
+        .await
+        .map_err(|err| format!("{alias} did not answer server.status: {err}"))?;
+    check_remote_protocol(alias, &status)
+}
+
+/// Daemon build warning shown once connected.
+async fn verify_link(
+    config: &AppBackendConfig,
+    conn: &mut ConnectedSession,
+) -> Result<Option<String>, String> {
+    let Ok(status) = conn.rpc_client.status().await else {
+        return Ok(None);
+    };
+    let warning = crate::daemon_version::daemon_version_warning(&status);
+    Ok(match &config.remote {
+        Some(remote) => {
+            check_remote_protocol(remote.alias(), &status)?;
+            warning.map(|w| format!("{}: {w}", remote.alias()))
+        }
+        None => warning,
+    })
 }
 
 fn is_current_generation(
@@ -2726,7 +2904,14 @@ mod tests {
     }
 
     #[test]
-    fn offline_queue_keeps_spawn_into_pane_kill_text_quick_reply_revive_and_dynamic_panes() {
+    fn offline_queue_keeps_spawns_kills_and_panes_but_drops_input() {
+        let config = AppBackendConfig::new(RuntimePaths {
+            socket_path: PathBuf::from("/tmp/wells-test.sock"),
+            pid_path: PathBuf::from("/tmp/wells-test.pid"),
+            state_dir: PathBuf::from("/tmp/wells-test-state"),
+            log_dir: PathBuf::from("/tmp/wells-test-log"),
+        });
+        let (event_tx, event_rx) = std_mpsc::channel();
         let mut desired: HashMap<PaneId, String> = HashMap::new();
         let mut sizes: HashMap<PaneId, (u16, u16)> = HashMap::new();
         let mut queued = VecDeque::new();
@@ -2737,6 +2922,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
             },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
@@ -2750,12 +2937,16 @@ mod tests {
                 cols: 90,
                 rows: 30,
             },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
         );
         accept_offline(
             BackendCommand::Kill { target: "q".into() },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
@@ -2765,6 +2956,8 @@ mod tests {
                 target: "q".into(),
                 text: "hi".into(),
             },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
@@ -2775,6 +2968,8 @@ mod tests {
                 text: "y".into(),
                 no_enter: false,
             },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
@@ -2783,12 +2978,16 @@ mod tests {
             BackendCommand::ReviveTeam {
                 team_id: "t-1".into(),
             },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
         );
         accept_offline(
             BackendCommand::Refresh,
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
@@ -2799,6 +2998,8 @@ mod tests {
                 cols: 100,
                 rows: 40,
             },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
@@ -2808,12 +3009,170 @@ mod tests {
                 pane_id: PaneId(9),
                 target: "s-9".into(),
             },
+            &config,
+            &event_tx,
             &mut desired,
             &mut sizes,
             &mut queued,
         );
-        assert_eq!(queued.len(), 7);
+        accept_offline(
+            BackendCommand::SendRawInput {
+                pane_id: PaneId(9),
+                bytes: b"ls\r".to_vec(),
+            },
+            &config,
+            &event_tx,
+            &mut desired,
+            &mut sizes,
+            &mut queued,
+        );
+        assert_eq!(queued.len(), 5);
+        assert!(queued.iter().all(|cmd| !matches!(
+            cmd,
+            BackendCommand::SendText { .. }
+                | BackendCommand::QuickReply { .. }
+                | BackendCommand::SendRawInput { .. }
+        )));
+        let dropped: Vec<_> = event_rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                BackendEvent::InputDropped { pane_id, message } => Some((pane_id, message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped.len(), 3);
+        assert_eq!(dropped[2].0, Some(PaneId(9)));
+        assert!(dropped.iter().all(|(_, m)| m.contains("never replayed")));
         assert_eq!(sizes.get(&PaneId(12)), Some(&(100, 40)));
         assert_eq!(desired.get(&PaneId(9)).map(String::as_str), Some("s-9"));
+    }
+
+    fn test_paths() -> RuntimePaths {
+        RuntimePaths {
+            socket_path: PathBuf::from("/tmp/wells-f44.sock"),
+            pid_path: PathBuf::from("/tmp/wells-f44.pid"),
+            state_dir: PathBuf::from("/tmp/wells-f44-state"),
+            log_dir: PathBuf::from("/tmp/wells-f44-log"),
+        }
+    }
+
+    fn remote_config() -> AppBackendConfig {
+        let machine = wells_core::MachineConfig::new(
+            "dev@gpu.example",
+            Some("gpu"),
+            None,
+            None,
+            PathBuf::from("/tmp/m-gpu-f44.sock"),
+        )
+        .expect("machine config");
+        AppBackendConfig::for_remote(RemoteLinkConfig::new(
+            machine,
+            test_paths(),
+            PathBuf::from("wells"),
+        ))
+    }
+
+    #[test]
+    fn remote_config_targets_forwarded_socket_without_autostart() {
+        let config = remote_config();
+        assert_eq!(
+            config.paths.socket_path,
+            PathBuf::from("/tmp/m-gpu-f44.sock")
+        );
+        assert!(!config.autostart_daemon);
+        assert_eq!(config.link_kind(), LinkKind::Remote);
+        assert_eq!(config.scope(), MachineScope::remote("gpu"));
+        assert_eq!(
+            AppBackendConfig::new(test_paths()).scope(),
+            MachineScope::Local
+        );
+    }
+
+    #[test]
+    fn remote_offline_spawn_fails_fast_with_machine_name() {
+        let config = remote_config();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let mut queued = VecDeque::new();
+        accept_offline(
+            BackendCommand::SpawnIntoPane {
+                pane_id: PaneId(3),
+                name: None,
+                command: Vec::new(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+            },
+            &config,
+            &event_tx,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut queued,
+        );
+        assert!(queued.is_empty());
+        match event_rx.try_recv().expect("spawn failure event") {
+            BackendEvent::PaneSpawnFailed { pane_id, message } => {
+                assert_eq!(pane_id, PaneId(3));
+                assert!(message.contains("gpu is disconnected"));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn broken_input_rpc_is_reported_not_requeued() {
+        let config = AppBackendConfig::new(test_paths());
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let mut queued = VecDeque::new();
+        requeue_after_disconnect(
+            Some(BackendCommand::SendText {
+                target: "w".into(),
+                text: "deploy".into(),
+            }),
+            &config,
+            &event_tx,
+            &mut queued,
+        );
+        requeue_after_disconnect(
+            Some(BackendCommand::Kill { target: "w".into() }),
+            &config,
+            &event_tx,
+            &mut queued,
+        );
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(queued[0], BackendCommand::Kill { .. }));
+        match event_rx.try_recv().expect("dropped event") {
+            BackendEvent::InputDropped { message, .. } => {
+                assert!(message.contains("may not have been delivered"));
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn broken_remote_spawn_reports_failure_instead_of_respawning() {
+        let config = remote_config();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let mut queued = VecDeque::new();
+        requeue_after_disconnect(
+            Some(BackendCommand::SpawnIntoPane {
+                pane_id: PaneId(4),
+                name: None,
+                command: Vec::new(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+            }),
+            &config,
+            &event_tx,
+            &mut queued,
+        );
+        assert!(queued.is_empty());
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(BackendEvent::PaneSpawnFailed {
+                pane_id: PaneId(4),
+                ..
+            })
+        ));
     }
 }

@@ -625,6 +625,13 @@ impl WellsAppView {
     ) -> Div {
         let chrome = self.workspace_chrome();
         let palette = self.theme();
+        let remote_alias = self
+            .state
+            .layout
+            .active_space()
+            .scope()
+            .alias()
+            .map(str::to_owned);
         div()
             .w(px(if compact { 220.0 } else { SIDEBAR_WIDTH }))
             .flex_none()
@@ -736,7 +743,10 @@ impl WellsAppView {
                     .overflow_y_scroll()
                     .px_2()
                     .children(teams.iter().map(|team| self.render_team_group(team, cx)))
-                    .when(teams.is_empty(), |tree| {
+                    .when_some(remote_alias.clone(), |tree, alias| {
+                        tree.child(self.render_remote_sessions(&alias, cx))
+                    })
+                    .when(teams.is_empty() && remote_alias.is_none(), |tree| {
                         tree.child(
                             div()
                                 .px_2()

@@ -6,8 +6,8 @@ use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 use super::space_scope::resolve_space_folder;
 use super::team_workspace::button;
 use super::{PaneRuntime, WellsAppView, with_hit_target};
-use crate::backend::BackendCommand;
 use crate::layout::{CloseSpaceOutcome, SpaceId};
+use crate::remote::load_machine;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum SpaceModalMode {
@@ -128,7 +128,12 @@ impl WellsAppView {
 
     pub(super) fn select_workspace_space(&mut self, index: usize) {
         if self.state.layout.select_space(index) {
-            if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
+            if let Some(session_id) = self
+                .state
+                .layout
+                .active_local_session_id()
+                .map(str::to_owned)
+            {
                 self.state.mark_session_read(&session_id);
             }
             self.show_terminal();
@@ -177,9 +182,10 @@ impl WellsAppView {
     }
 
     fn resolve_new_space_fields(&self) -> Result<(String, Option<String>, Option<String>), String> {
-        let machine = {
-            let trimmed = self.space_modal.machine.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        let machine = match self.space_modal.machine.trim() {
+            "" => None,
+            alias if alias.eq_ignore_ascii_case(wells_core::LOCAL_MACHINE_ALIAS) => None,
+            alias => Some(load_machine(self.backend.paths(), alias)?.alias),
         };
         let raw_folder = self.space_modal.default_cwd.trim();
         let default_cwd = if machine.is_some() {
@@ -229,16 +235,8 @@ impl WellsAppView {
                 self.save_layout();
                 self.request_inspector_refresh(false);
 
-                if self.state.daemon_connected && machine.is_none() {
-                    self.spawning_panes.insert(pane_id);
-                    self.backend.send(BackendCommand::SpawnIntoPane {
-                        pane_id,
-                        name: None,
-                        command: Vec::new(),
-                        cwd: default_cwd,
-                        cols,
-                        rows,
-                    });
+                if machine.is_some() || self.state.daemon_connected {
+                    self.spawn_into_pane(pane_id, default_cwd, (cols, rows));
                 }
                 let label = self.state.layout.active_space().display_name();
                 self.state.status_banner = Some(format!("Created space {label}"));

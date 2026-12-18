@@ -173,6 +173,7 @@ async fn app_backend_syncs_events_attaches_live_terminal_and_survives_client_clo
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::default();
@@ -285,6 +286,7 @@ async fn app_backend_reconnects_and_resyncs_after_daemon_restart() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
 
     let mut state = AppState::default();
@@ -353,6 +355,119 @@ async fn app_backend_reconnects_and_resyncs_after_daemon_restart() {
     sandbox.assert_no_leaks().expect("zero process leaks");
 }
 
+async fn read_session_text(paths: &RuntimePaths, target: &str) -> String {
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect for read");
+    rpc.session_read(&wells_protocol::SessionReadParams {
+        target: target.to_owned(),
+        lines: Some(200),
+        raw: false,
+    })
+    .await
+    .map(|read| read.content)
+    .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_sent_while_local_daemon_is_down_is_dropped_and_never_replayed() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let echo = sandbox
+        .mock_agents()
+        .write_interactive_echo("offline-echo")
+        .expect("write echo agent");
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(1_500),
+        daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
+    });
+    assert!(backend.send(BackendCommand::SendText {
+        target: "worker".into(),
+        text: "offline-text".into(),
+    }));
+    assert!(backend.send(BackendCommand::QuickReply {
+        target: "worker".into(),
+        text: "offline-quick".into(),
+        no_enter: false,
+    }));
+    assert!(backend.send(BackendCommand::SendRawInput {
+        pane_id: PaneId(1),
+        bytes: b"offline-raw\r".to_vec(),
+    }));
+    let mut dropped = Vec::new();
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "offline input dropped",
+        || {
+            while let Some(event) = backend.try_recv() {
+                if let BackendEvent::InputDropped { message, .. } = event {
+                    dropped.push(message);
+                }
+            }
+            let done = dropped.len() == 3;
+            async move { done.then_some(()) }
+        },
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}: {dropped:?}"));
+    assert!(dropped.iter().all(|m| m.contains("never replayed")));
+
+    let server_task = start_sandbox_daemon(&paths).await;
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect daemon");
+    rpc.session_spawn(&wells_protocol::SessionSpawnParams {
+        name: Some("worker".into()),
+        command: vec![echo.to_string_lossy().into_owned()],
+        cols: Some(80),
+        rows: Some(24),
+        ..Default::default()
+    })
+    .await
+    .expect("spawn worker");
+    drop(rpc);
+
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen_snapshot = false;
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen_snapshot,
+        "reconnect after restart",
+        |state, _, _| state.daemon_connected,
+    )
+    .await;
+    assert!(backend.send(BackendCommand::SendText {
+        target: "worker".into(),
+        text: "online-text".into(),
+    }));
+    let text = wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        "online text echoed",
+        || {
+            let paths = paths.clone();
+            async move {
+                let text = read_session_text(&paths, "worker").await;
+                text.contains("ECHO:online-text").then_some(text)
+            }
+        },
+    )
+    .await
+    .expect("online echo");
+    assert!(!text.contains("offline"), "offline input replayed: {text}");
+
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_queued_while_daemon_is_down_runs_after_reconnect() {
     let mut sandbox = TestSandbox::new().expect("create TestSandbox");
@@ -362,6 +477,7 @@ async fn spawn_queued_while_daemon_is_down_runs_after_reconnect() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     assert!(backend.send(BackendCommand::Spawn {
         name: Some("queued-sleep".into()),
@@ -452,6 +568,7 @@ async fn app_backend_syncs_team_hierarchy_and_promotes_lead() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::default();
@@ -537,6 +654,7 @@ async fn app_backend_quick_reply_clears_blocked_attention_and_writes_pty() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::default();
@@ -679,6 +797,7 @@ async fn app_backend_loads_history_inspector_and_revives_session_and_team() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::default();
@@ -868,6 +987,7 @@ async fn failed_attach_keeps_the_previous_pane_writer() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::default();
@@ -1012,6 +1132,7 @@ async fn attach_hydrates_preexisting_scrollback_lines_above_viewport() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::new(80, 24);
@@ -1150,6 +1271,7 @@ async fn attach_preserves_tui_modes_and_forwards_encoded_mouse_wheel() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grid = TerminalGrid::new(80, 24);
@@ -1247,6 +1369,7 @@ async fn spawn_into_pane_inherits_cwd_and_streams_directly_to_target_pane() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut pane_grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
@@ -1347,6 +1470,7 @@ async fn recursive_split_three_concurrent_panes_and_close_kills_only_closed_sess
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut pane_grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
@@ -1599,6 +1723,7 @@ async fn app_folder_launch_attaches_lead_and_joins_the_selected_same_folder_team
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: [("PATH".into(), login_bin.to_str().unwrap().into())].into(),
+        remote: None,
     });
     wait_for_launcher_event(&backend, "daemon connection", |event| {
         matches!(event, BackendEvent::Connected(true)).then_some(())
@@ -1924,6 +2049,7 @@ async fn spaces_same_folder_coexist_with_team_and_standalone_sessions_and_detach
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
@@ -2165,6 +2291,7 @@ async fn move_tab_keeps_daemon_session_alive_and_close_kill_terminates_pty() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let mut grids: HashMap<PaneId, TerminalGrid> = HashMap::new();
@@ -3198,6 +3325,7 @@ async fn f30_real_daemon_subagent_unread_and_reconnect_deduplication() {
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
         daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
     });
     let mut state = AppState::default();
     let pane1 = state.layout.focused_pane_id();

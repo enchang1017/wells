@@ -251,6 +251,13 @@ impl WellsAppView {
         if self.launcher.pending_pane.is_some() {
             return;
         }
+        if let Some(alias) = self.state.layout.active_space().scope().alias() {
+            self.state.status_banner = Some(format!(
+                "The agent launcher starts agents on this Mac. In the {alias} Space, press ⌘T \
+                 for a remote shell and start the agent there."
+            ));
+            return;
+        }
         self.close_overlays();
         let require_preferred_team = team_id.is_some();
         let preferred_team = team_id.or_else(|| self.selected_team_id().map(str::to_owned));

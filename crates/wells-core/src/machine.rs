@@ -22,7 +22,9 @@ use crate::error::CoreError;
 use crate::paths::{
     ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, RuntimePaths, validate_socket_path,
 };
-use crate::pid::{PidStatus, inspect_pid_file, is_process_alive, remove_pid_file};
+use crate::pid::{
+    PidStatus, inspect_pid_file, is_process_alive, remove_pid_file, remove_pid_file_if_matches,
+};
 
 /// Reserved alias representing the local `wells-core` daemon.
 pub const LOCAL_MACHINE_ALIAS: &str = "local";
@@ -1612,7 +1614,7 @@ pub async fn stop_machine_tunnel(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let _ = remove_pid_file(&pid_path);
+    let _ = remove_pid_file_if_matches(&pid_path, pid);
     Ok(true)
 }
 

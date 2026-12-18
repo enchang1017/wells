@@ -16,9 +16,9 @@ use wells_core::{BINARY_VERSION, now_epoch_ms};
 use wells_protocol::JsonRpcError;
 use wells_protocol::desktop::{
     DesktopActionsResult, DesktopCall, DesktopCaptureParams, DesktopCaptureResult,
-    DesktopDiagnostic, DesktopDiagnosticsResult, DesktopRect, DesktopRedactRegion,
-    DesktopRunActionParams, DesktopRunActionResult, DesktopSelection, DesktopSessionRef,
-    DesktopSpaceRef, DesktopTabRef, DesktopWindowInfo, desktop_error_code,
+    DesktopDiagnostic, DesktopDiagnosticsResult, DesktopMachineLink, DesktopRect,
+    DesktopRedactRegion, DesktopRunActionParams, DesktopRunActionResult, DesktopSelection,
+    DesktopSessionRef, DesktopSpaceRef, DesktopTabRef, DesktopWindowInfo, desktop_error_code,
 };
 
 use super::WellsAppView;
@@ -242,15 +242,28 @@ impl WellsAppView {
     }
 
     fn desktop_session_ref(&self, pane: crate::layout::PaneId) -> Option<DesktopSessionRef> {
-        let id = self.state.layout.session_for_pane(pane)?;
-        let info = self.state.session_by_id(id);
+        let key = self.state.layout.session_key_for_pane(pane)?;
+        let info = self.state.session_by_key(&key);
         Some(DesktopSessionRef {
-            id: id.to_owned(),
             name: info.and_then(|s| s.name.clone()),
             address: info.and_then(|s| s.address.clone()),
             state: info.map(|s| s.status.state.to_string()),
-            attached: self.state.live_panes.get(&pane).map(String::as_str) == Some(id),
+            attached: self.state.live_panes.get(&pane) == Some(&key.id),
+            machine: key.scope.alias().map(str::to_owned),
+            id: key.id,
         })
+    }
+
+    fn desktop_machine_links(&self) -> Vec<DesktopMachineLink> {
+        self.remote
+            .statuses()
+            .map(|(alias, status)| DesktopMachineLink {
+                alias: alias.to_owned(),
+                state: status.state_name().to_owned(),
+                label: status.label(),
+                last_error: status.last_error().map(str::to_owned),
+            })
+            .collect()
     }
 
     pub(super) fn desktop_selection(&self, window: &Window) -> DesktopSelection {
@@ -275,6 +288,7 @@ impl WellsAppView {
                 name: space.display_name(),
                 index: layout.active_space,
                 count: layout.spaces.len(),
+                machine: space.scope().alias().map(str::to_owned),
             },
             tab: DesktopTabRef {
                 id: tab.id,
@@ -291,6 +305,7 @@ impl WellsAppView {
             inspector_open: layout.inspector_open,
             overlays: self.open_overlays(),
             daemon_connected: self.state.daemon_connected,
+            machines: self.desktop_machine_links(),
         }
     }
 

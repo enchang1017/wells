@@ -5,6 +5,7 @@ use gpui::{
     px, rgb, rgba,
 };
 
+use super::remote_view::link_dot;
 use super::space_scope::display_folder;
 use super::team_workspace::{SimpleTooltip, TextTooltip, button};
 use super::{ThemePalette, WellsAppView, with_hit_target};
@@ -115,8 +116,13 @@ impl WellsAppView {
         let selector = format!("space-item-{idx}");
         let active = summary.active;
         let badge = status_badge(chrome, &summary);
+        let link = self.space_link_hint(summary.machine.as_deref());
+        let link_line = link
+            .as_ref()
+            .map(|(_, detail)| format!("\n{detail}"))
+            .unwrap_or_default();
         let tooltip: SharedString = format!(
-            "{} · {} — double-click to rename, drag to reorder",
+            "{} · {} — double-click to rename, drag to reorder{link_line}",
             summary.name,
             folder_label(&summary)
         )
@@ -176,6 +182,7 @@ impl WellsAppView {
                     }
                 }),
             )
+            .when_some(link, |pill, (color, _)| pill.child(link_dot(color)))
             .child(
                 div()
                     .min_w(px(0.0))
