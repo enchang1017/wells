@@ -4,7 +4,26 @@ use wells_protocol::AgentKind;
 
 use super::*;
 use crate::backend::{FolderLaunch, LaunchDestination, LaunchFolder};
+use crate::launch::installed_agent_kinds;
 use crate::state::split_command_line;
+
+fn default_launcher_agent(
+    adapters: &[wells_core::AgentAdapter],
+    installed: Option<&HashSet<AgentKind>>,
+) -> Option<AgentKind> {
+    let Some(installed) = installed else {
+        return Some(AgentKind::Claude);
+    };
+    if installed.contains(&AgentKind::Claude) {
+        return Some(AgentKind::Claude);
+    }
+    adapters
+        .iter()
+        .map(|adapter| &adapter.kind)
+        .find(|kind| **kind != AgentKind::Shell && installed.contains(*kind))
+        .or_else(|| installed.get(&AgentKind::Shell))
+        .cloned()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum LauncherField {
@@ -36,7 +55,8 @@ pub(super) struct Launcher {
     destination: Destination,
     team_name: String,
     name: String,
-    agent: Option<AgentKind>,
+    pub(super) agent: Option<AgentKind>,
+    pub(super) installed_agents: Option<HashSet<AgentKind>>,
     command: String,
     field: LauncherField,
     select_all: bool,
@@ -61,6 +81,7 @@ impl Default for Launcher {
             team_name: String::new(),
             name: String::new(),
             agent: Some(AgentKind::Claude),
+            installed_agents: None,
             command: String::new(),
             field: LauncherField::Folder,
             select_all: false,
@@ -241,6 +262,11 @@ impl WellsAppView {
             .or_else(|| std::env::var("HOME").ok())
             .unwrap_or_default();
 
+        let installed_agents = self
+            .backend
+            .login_path()
+            .map(|path| installed_agent_kinds(self.state.registry.list(), path));
+        let agent = default_launcher_agent(self.state.registry.list(), installed_agents.as_ref());
         self.launcher = Launcher {
             open: true,
             folder,
@@ -248,6 +274,8 @@ impl WellsAppView {
             require_preferred_team,
             request_id: self.launcher.request_id,
             select_all: true,
+            agent,
+            installed_agents,
             ..Launcher::default()
         };
         self.backend.send(BackendCommand::RefreshHistory);
@@ -922,15 +950,31 @@ impl WellsAppView {
                     .children(self.state.registry.list().iter().map(|adapter| {
                         let kind = adapter.kind.clone();
                         let label = adapter.display_name.clone();
+                        let installed = self
+                            .launcher
+                            .installed_agents
+                            .as_ref()
+                            .is_none_or(|kinds| kinds.contains(&kind));
+                        let missing_tip: SharedString = format!(
+                            "{} is not installed (`{}` not found on PATH)",
+                            label, adapter.cli_binary
+                        )
+                        .into();
                         launcher_button(
                             chrome,
                             ElementId::Name(format!("launcher-agent-{}", kind.as_str()).into()),
                             self.launcher.agent.as_ref() == Some(&kind),
                         )
+                        .when(!installed, |button| {
+                            button.opacity(0.4).cursor_default().tooltip(move |_, cx| {
+                                cx.new(|_| TextTooltip(missing_tip.clone())).into()
+                            })
+                        })
                         .child(super::brand::icon(&kind, 16.))
                         .child(label)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            if view.launcher.pending_pane.is_none()
+                            if installed
+                                && view.launcher.pending_pane.is_none()
                                 && !view.launcher.pending_adoption
                             {
                                 view.launcher.agent = Some(kind.clone());
@@ -1008,6 +1052,31 @@ fn launcher_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_agent_falls_back_when_claude_is_missing() {
+        let registry = AgentRegistry::builtin();
+        let adapters = registry.list();
+        assert_eq!(
+            default_launcher_agent(adapters, None),
+            Some(AgentKind::Claude)
+        );
+        let with_claude: HashSet<_> = [AgentKind::Claude, AgentKind::Shell].into();
+        assert_eq!(
+            default_launcher_agent(adapters, Some(&with_claude)),
+            Some(AgentKind::Claude)
+        );
+        let codex_only: HashSet<_> = [AgentKind::Codex, AgentKind::Shell].into();
+        assert_eq!(
+            default_launcher_agent(adapters, Some(&codex_only)),
+            Some(AgentKind::Codex)
+        );
+        let shell_only: HashSet<_> = [AgentKind::Shell].into();
+        assert_eq!(
+            default_launcher_agent(adapters, Some(&shell_only)),
+            Some(AgentKind::Shell)
+        );
+    }
 
     fn team(id: &str, name: &str) -> TeamRecord {
         TeamRecord {

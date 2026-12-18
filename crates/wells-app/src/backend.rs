@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc as std_mpsc;
@@ -357,6 +356,7 @@ fn resolve_wells_cli_binary_with(
 /// It does not call `server.shutdown` or `session.kill`.
 pub struct AppBackend {
     paths: RuntimePaths,
+    login_path: Option<String>,
     cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
     event_rx: std_mpsc::Receiver<BackendEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -375,6 +375,7 @@ impl AppBackend {
         let (event_tx, event_rx) = std_mpsc::channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let paths = config.paths.clone();
+        let login_path = config.daemon_env.get("PATH").cloned();
 
         let worker = thread::Builder::new()
             .name("wells-app-backend".to_owned())
@@ -389,11 +390,17 @@ impl AppBackend {
 
         Self {
             paths,
+            login_path,
             cmd_tx,
             event_rx,
             shutdown_tx,
             worker: Some(worker),
         }
+    }
+
+    /// Login-shell `PATH` used to resolve agent CLIs, when known.
+    pub fn login_path(&self) -> Option<&str> {
+        self.login_path.as_deref()
     }
 
     /// Returns the resolved [`RuntimePaths`] targeted by this backend.
@@ -2040,14 +2047,7 @@ fn resolve_adapter_executable(
 
     // Use the user's login PATH even when the daemon was started earlier by another client.
     if let Some(path) = launcher_path
-        && let Some(executable) = std::env::split_paths(path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(binary.as_str()))
-            .find(|candidate| {
-                candidate
-                    .metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
+        && let Some(executable) = crate::launch::find_executable(path, binary.as_str())
             .and_then(|candidate| candidate.into_os_string().into_string().ok())
     {
         *binary = executable;

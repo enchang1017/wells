@@ -1,6 +1,6 @@
 //! Finder-safe daemon launch environment and spawn working directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -9,9 +9,41 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use std::os::unix::fs::PermissionsExt;
 
+use wells_core::AgentAdapter;
+use wells_protocol::AgentKind;
+
 /// Prefix used when the login shell cannot be asked for `PATH`.
 const FALLBACK_PATH_PREFIX: &str =
     "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin";
+
+/// First executable file named `name` in the absolute entries of a `PATH` string.
+pub fn find_executable(path: &str, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// Agent kinds whose CLI (or a detect alias) is on `path`; the shell is always available.
+pub fn installed_agent_kinds<'a>(
+    adapters: impl IntoIterator<Item = &'a AgentAdapter>,
+    path: &str,
+) -> HashSet<AgentKind> {
+    adapters
+        .into_iter()
+        .filter(|adapter| {
+            adapter.kind == AgentKind::Shell
+                || std::iter::once(&adapter.cli_binary)
+                    .chain(&adapter.detect_binaries)
+                    .any(|binary| find_executable(path, binary).is_some())
+        })
+        .map(|adapter| adapter.kind.clone())
+        .collect()
+}
 
 /// Returns a session cwd that is never the Finder launch directory `/`.
 pub fn resolve_spawn_cwd(current: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
@@ -150,6 +182,30 @@ fn push_unique_entries(out: &mut Vec<String>, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_agents_require_an_executable_cli_or_alias_on_path() {
+        let root = std::env::temp_dir().join(format!("wells-installed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("bin dir");
+        let write = |name: &str, mode: u32| {
+            let file = bin.join(name);
+            fs::write(&file, "#!/bin/sh\n").expect("write fake cli");
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        write("claude", 0o755);
+        write("codex", 0o644);
+        let registry = wells_core::AgentRegistry::builtin();
+        let path = format!("relative/dir:{}", bin.display());
+        let installed = installed_agent_kinds(registry.list(), &path);
+        assert!(installed.contains(&AgentKind::Claude));
+        assert!(installed.contains(&AgentKind::Shell));
+        assert!(!installed.contains(&AgentKind::Codex));
+        assert!(!installed.contains(&AgentKind::Gemini));
+        assert_eq!(find_executable("", "claude"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn spawn_cwd_uses_home_for_finder_root_and_keeps_a_real_directory() {

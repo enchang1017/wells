@@ -269,6 +269,32 @@ fn open_test_view_with_preferences(
 }
 
 #[gpui::test]
+fn gui_regression_launcher_disables_cli_agents_that_are_not_installed(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    click_target(cx, "workspace-open-folder");
+    assert!(view.read_with(cx, |v, _| v.launcher.open));
+    view.update(cx, |v, cx| {
+        v.launcher.installed_agents = Some([AgentKind::Codex, AgentKind::Shell].into());
+        v.launcher.agent = Some(AgentKind::Codex);
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    click_target(cx, "launcher-agent-claude");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.launcher.agent.clone()),
+        Some(AgentKind::Codex),
+        "a CLI that is not installed must not be selectable"
+    );
+    click_target(cx, "launcher-agent-shell");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.launcher.agent.clone()),
+        Some(AgentKind::Shell)
+    );
+}
+
+#[gpui::test]
 fn gui_regression_header_buttons_and_titlebar_double_click(cx: &mut TestAppContext) {
     let sandbox = TestSandbox::new().expect("test sandbox");
     let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
