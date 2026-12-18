@@ -80,6 +80,9 @@ pub(crate) fn selection(s: &DesktopSelection) -> String {
         on_off(s.sidebar_visible),
         on_off(s.inspector_open)
     );
+    if let Some(layout) = &s.layout {
+        let _ = writeln!(out, "layout     {layout}");
+    }
     let _ = writeln!(
         out,
         "daemon     {}",

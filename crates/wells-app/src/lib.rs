@@ -14,6 +14,7 @@ pub mod launch;
 pub mod layout;
 pub mod layout_ids;
 pub mod layout_merge;
+pub mod layout_profiles;
 mod layout_scope;
 pub mod layout_sync;
 pub mod layout_sync_worker;

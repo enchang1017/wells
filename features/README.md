@@ -58,7 +58,7 @@
 | **F44** | 遠端空間與終端重連 | Phase 9 | F40, F43 | `done` | [F44-remote-spaces.md](./F44-remote-spaces.md) |
 | **F45** | 標準輸入輸出傳輸與非互動命令 | Phase 9 | F43 | `done` | [F45-transport.md](./F45-transport.md) |
 | **F46** | 跨機器檔案工作流 | Phase 9 | F45, F32 | `done` | [F46-files.md](./F46-files.md) |
-| **F47** | 可自訂版面 | Phase 10 | F34, F41 | `pending` | [F47-layouts.md](./F47-layouts.md) |
+| **F47** | 可自訂版面 | Phase 10 | F34, F41 | `done` | [F47-layouts.md](./F47-layouts.md) |
 | **F48** | 擴充面板與權限 | Phase 10 | F47 | `pending` | [F48-extensions.md](./F48-extensions.md) |
 | **F49** | 內建面板與通知收件匣 | Phase 10 | F48 | `pending` | [F49-panels.md](./F49-panels.md) |
 | **F50** | 安裝、更新及回退 | Phase 11 | F34, F39 | `in_progress` | [F50-distribution.md](./F50-distribution.md) |

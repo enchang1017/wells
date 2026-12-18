@@ -301,8 +301,9 @@ impl WellsAppView {
             pane_count: tab.pane_count(),
             zoomed: layout.is_active_tab_zoomed(),
             session,
-            sidebar_visible: layout.sidebar_visible,
+            sidebar_visible: self.sidebar_shown(),
             inspector_open: layout.inspector_open,
+            layout: Some(self.layouts.profiles.active_name().to_owned()),
             overlays: self.open_overlays(),
             daemon_connected: self.state.daemon_connected,
             machines: self.desktop_machine_links(),
@@ -350,6 +351,11 @@ impl WellsAppView {
         action: ShortcutAction,
         params: &std::collections::BTreeMap<String, String>,
     ) -> Option<Result<(), JsonRpcError>> {
+        if crate::layout_profiles::is_layout_action(action) {
+            return self
+                .run_layout_action(action, params)
+                .map(|result| result.map_err(action_failed));
+        }
         match action {
             ShortcutAction::NewSpace => {
                 let name = params.get("name")?;
@@ -437,6 +443,7 @@ impl WellsAppView {
                 "preferences",
                 self.preferences_warning.as_ref().map(|w| w.summary.clone()),
             ),
+            ("layouts", self.layouts.warning()),
             ("space_dialog", self.space_modal.error.clone()),
             (
                 "media_paste",

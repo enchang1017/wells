@@ -16,7 +16,6 @@ use crate::keymap::{
 };
 use crate::layout::SpaceId;
 
-const SIDEBAR_WIDTH: f32 = 252.0;
 const CARD_WIDTH: f32 = 226.0;
 const CARD_HEIGHT: f32 = 108.0;
 const GRAPH_COLUMN: f32 = 280.0;
@@ -633,7 +632,11 @@ impl WellsAppView {
             .alias()
             .map(str::to_owned);
         div()
-            .w(px(if compact { 220.0 } else { SIDEBAR_WIDTH }))
+            .w(px(if compact {
+                220.0
+            } else {
+                self.dock_size(crate::layout_profiles::DockSlot::Left)
+            }))
             .flex_none()
             .flex()
             .flex_col()

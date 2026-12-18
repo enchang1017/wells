@@ -9,6 +9,7 @@ use wells_protocol::desktop::{DesktopActionInfo, DesktopActionParam, desktop_err
 use crate::keymap::{ActionContext, ActionRegistry, ActionSpec, EffectiveKeymap, ShortcutAction};
 
 const MAX_PARAM_CHARS: usize = 512;
+const MAX_DOCK_PX: f32 = 4096.0;
 
 /// Snapshot of the UI facts that decide whether an action can run right now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -179,6 +180,17 @@ fn validate_kind(kind: &str, value: &str) -> Result<String, String> {
         "path" if !(trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")) => {
             Err(format!("expected an absolute path, got `{trimmed}`"))
         }
+        "dock" => crate::layout_profiles::DockSlot::parse(trimmed)
+            .map(|slot| slot.id().to_owned())
+            .ok_or_else(|| format!("expected left, right or bottom, got `{trimmed}`")),
+        "px" => match trimmed.parse::<f32>() {
+            Ok(size) if size.is_finite() && size > 0.0 && size <= MAX_DOCK_PX => {
+                Ok(trimmed.to_owned())
+            }
+            _ => Err(format!(
+                "expected a size in pixels between 1 and {MAX_DOCK_PX}, got `{trimmed}`"
+            )),
+        },
         _ => Ok(trimmed.to_owned()),
     }
 }
@@ -258,6 +270,33 @@ mod tests {
         let err =
             validate_params(spec("tab.select_2"), &params(&[("index", "10")])).expect_err("range");
         assert!(err.contains("1..9"), "{err}");
+    }
+
+    #[test]
+    fn layout_dock_and_size_kinds_are_validated() {
+        let ok = validate_params(
+            spec("layout.resize"),
+            &params(&[("dock", " Left "), ("size", "300")]),
+        )
+        .expect("ok");
+        assert_eq!(ok, params(&[("dock", "left"), ("size", "300")]));
+        let err = validate_params(
+            spec("layout.resize"),
+            &params(&[("dock", "top"), ("size", "300")]),
+        )
+        .expect_err("dock");
+        assert!(err.contains("left, right or bottom"), "{err}");
+        for bad in ["0", "-5", "wide", "NaN", "5000"] {
+            let err = validate_params(
+                spec("layout.resize"),
+                &params(&[("dock", "left"), ("size", bad)]),
+            )
+            .expect_err(bad);
+            assert!(err.contains("size in pixels"), "{bad}: {err}");
+        }
+        let err = prepare_action("layout.toggle_panel", &BTreeMap::new(), &env()).expect_err("p");
+        assert_eq!(err.code, desktop_error_code::INVALID_ACTION_PARAMS);
+        assert!(prepare_action("layout.switch", &BTreeMap::new(), &env()).is_ok());
     }
 
     #[test]

@@ -308,6 +308,9 @@ pub struct WorkspaceLayout {
     /// Optional custom terminal monospace font size in logical pixels (`[10.0, 24.0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_font_size: Option<f32>,
+    /// Name of the active layout profile (`F47`); local to this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_profile: Option<String>,
     /// Fields this version does not interpret. They round-trip through `layout.json`.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -353,6 +356,7 @@ impl Default for WorkspaceLayout {
             sidebar_visible: true,
             compact_mode: false,
             terminal_font_size: None,
+            layout_profile: None,
             extra: BTreeMap::new(),
             id_tag: 0,
         }
@@ -396,6 +400,8 @@ struct RawWorkspaceLayout {
     compact_mode: bool,
     #[serde(default)]
     terminal_font_size: Option<f32>,
+    #[serde(default)]
+    layout_profile: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -423,6 +429,7 @@ impl Default for RawWorkspaceLayout {
             sidebar_visible: true,
             compact_mode: false,
             terminal_font_size: None,
+            layout_profile: None,
             extra: BTreeMap::new(),
         }
     }
@@ -485,6 +492,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             sidebar_visible: raw.sidebar_visible,
             compact_mode: raw.compact_mode,
             terminal_font_size: raw.terminal_font_size,
+            layout_profile: raw.layout_profile,
             extra: raw.extra,
             id_tag: 0,
         };
@@ -1551,6 +1559,7 @@ impl WorkspaceLayout {
             "dismissed_sidebar_sessions",
             "sidebar_visible",
             "compact_mode",
+            "layout_profile",
             "parked_tabs",
             "parked_session_ids",
         ] {

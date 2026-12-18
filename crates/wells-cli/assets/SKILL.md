@@ -233,6 +233,18 @@ wells desktop diagnose --json                # daemon connection, desktop socket
 `pane.close` and `tab.close` terminate the sessions in them. Sessions do not
 appear in a pane because of labels; open a tab or pane and pick the session.
 
+Panel arrangement is a per-client layout (built-ins `Default`, `Focus`,
+`Review`; user copies live in `~/.config/wells/layouts/*.json` and reload
+automatically). Editing a built-in first saves it as "<name> Copy":
+
+```bash
+wells desktop run layout.switch --param name=Focus
+wells desktop run layout.duplicate --param name=Wide
+wells desktop run layout.resize --param dock=right --param size=480
+wells desktop run layout.toggle_panel --param panel=quick_reply
+wells desktop run layout.reset
+```
+
 ---
 
 ## 7. Notifications & Attention

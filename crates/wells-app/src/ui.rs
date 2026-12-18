@@ -32,6 +32,7 @@ use crate::layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, NavDirection, PaneId, SplitAxis, SplitNode,
     WorkspaceLayout,
 };
+use crate::layout_profiles::{DockSlot, PANEL_INSPECTOR, PANEL_QUICK_REPLY, PANEL_TEAMS};
 use crate::media::{
     ClipboardPayload, DEFAULT_STAGED_MEDIA_TTL, MAX_PASTED_IMAGE_BYTES, MediaPasteError,
     MediaPasteNotice, MediaPasteSource, PastedImageFormat, PendingMediaPaste, StagedMediaTracker,
@@ -68,7 +69,11 @@ mod desktop_control_tests;
 mod gui_regression;
 mod inspector;
 mod launcher;
+mod layout_docks;
+mod layout_settings;
 mod layout_sync;
+#[cfg(test)]
+mod layout_tests;
 mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
@@ -165,9 +170,6 @@ pub(super) fn workspace_overlay(id: &'static str) -> gpui::Stateful<Div> {
         .occlude()
         .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
 }
-
-/// Width of the dockable right-side Agent Inspector panel.
-const INSPECTOR_WIDTH: f32 = 320.0;
 
 /// Width/height of interactive draggable split dividers in logical pixels.
 const SPLIT_DIVIDER_PX: f32 = 4.0;
@@ -288,6 +290,7 @@ pub struct WellsAppView {
     remote: RemoteHub,
     input_notice: Option<remote_ui::InputNotice>,
     desktop_control: Option<desktop_control::DesktopControlState>,
+    layouts: layout_docks::LayoutUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
     redact_regions: desktop_control::RedactRegions,
     _poll_task: Task<()>,
@@ -317,6 +320,7 @@ impl WellsAppView {
             cx,
         );
         view.enable_layout_sync();
+        view.enable_layout_profiles(crate::layout_profiles::resolve_layouts_dir(), cx);
         view
     }
 
@@ -417,6 +421,7 @@ impl WellsAppView {
             preferences.font_size_px = clamp_terminal_font_size(legacy_font_size);
         }
         let prefs_session = PreferencesSession::new(preferences);
+        let layouts = layout_docks::LayoutUi::new(layout.layout_profile.as_deref());
         let state = AppState::new(layout);
         let activity_paths = paths.clone();
         let remote = RemoteHub::new(paths.clone(), resolve_wells_cli_binary());
@@ -608,6 +613,7 @@ impl WellsAppView {
             remote,
             input_notice: None,
             desktop_control: None,
+            layouts,
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
@@ -1854,7 +1860,8 @@ impl WellsAppView {
                         |view| {
                             view.state.layout.compact_mode = !view.state.layout.compact_mode;
                         },
-                    ));
+                    ))
+                    .child(self.render_layout_settings(cx));
                 if let Some(warning) = &self.preferences_warning {
                     modal = modal.child(with_hit_target(
                         div()
@@ -3044,9 +3051,12 @@ impl WellsAppView {
     fn handle_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_dock_drag_move(event, window, cx) {
+            return;
+        }
         if let Some(from_idx) = self.dragging_tab {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.dragging_tab = None;
@@ -3144,6 +3154,9 @@ impl WellsAppView {
         cx: &mut Context<Self>,
     ) {
         self.dragging_space = None;
+        if self.finish_dock_drag(cx) {
+            return;
+        }
         if self.dragging_tab.take().is_some() {
             self.save_layout();
             cx.notify();
@@ -3805,10 +3818,7 @@ impl WellsAppView {
             ShortcutAction::OpenActionPalette => self.toggle_action_palette(),
             ShortcutAction::ToggleAgents => self.toggle_agents_panel(),
             ShortcutAction::JumpToNeedsYou => self.jump_to_needs_you(),
-            ShortcutAction::ToggleSidebar => {
-                self.state.layout.sidebar_visible = !self.state.layout.sidebar_visible;
-                self.save_layout();
-            }
+            ShortcutAction::ToggleSidebar => self.toggle_sidebar_dock(),
             ShortcutAction::ToggleHistory => self.toggle_history_drawer(),
             ShortcutAction::ToggleInspector if from_palette || self.surface.is_terminal() => {
                 self.toggle_inspector();
@@ -3895,6 +3905,9 @@ impl WellsAppView {
             ShortcutAction::TerminalWordLeft => self.send_terminal_edit(b"\x1bb"),
             ShortcutAction::TerminalWordRight => self.send_terminal_edit(b"\x1bf"),
             ShortcutAction::TerminalDeleteWord => self.send_terminal_edit(b"\x17"),
+            action if crate::layout_profiles::is_layout_action(action) => {
+                return self.dispatch_layout_palette_action(action);
+            }
             _ => return false,
         }
         true
@@ -4467,27 +4480,26 @@ impl WellsAppView {
             .gap_1()
             .h(px(43.0))
             .flex_none()
-            .pl(px(if self.state.layout.sidebar_visible {
-                8.0
-            } else {
-                72.0
-            }))
+            .pl(px(if self.sidebar_shown() { 8.0 } else { 72.0 }))
             .pr_2()
             .bg(rgb(palette.bg_surface))
             .border_b_1()
             .border_color(rgb(palette.border))
-            .when(!self.state.layout.sidebar_visible, |bar| {
-                bar.child(
-                    button(chrome, "workspace-show-sidebar", "Teams")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.state.layout.sidebar_visible = true;
-                            view.save_layout();
-                            cx.notify();
-                        })),
-                )
-            })
+            .when(
+                !self.sidebar_shown() && self.dock_holds(DockSlot::Left, PANEL_TEAMS),
+                |bar| {
+                    bar.child(
+                        button(chrome, "workspace-show-sidebar", "Teams")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.focus_handle.focus(window, cx);
+                                view.state.layout.sidebar_visible = true;
+                                view.save_layout();
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
             .child(self.render_space_strip(cx))
             .child(with_hit_target(
                 div()
@@ -6184,7 +6196,7 @@ impl WellsAppView {
                 .flex()
                 .flex_col()
                 .flex_none()
-                .w(px(INSPECTOR_WIDTH))
+                .w(px(self.dock_size(DockSlot::Right)))
                 .h_full()
                 .bg(rgb(chrome.bg_surface))
                 .border_l_1()
@@ -7100,11 +7112,18 @@ impl Render for WellsAppView {
                                 .flex()
                                 .flex_col()
                                 .child(self.render_workspace_panes(cx))
-                                .child(self.render_quick_reply_bar(compact, cx)),
+                                .when(self.bottom_dock_shows(PANEL_QUICK_REPLY), |column| {
+                                    column.child(self.render_quick_reply_bar(compact, cx))
+                                }),
                         )
-                        .when(self.state.layout.inspector_open, |row| {
-                            row.child(self.render_inspector_panel(cx))
-                        }),
+                        .when(
+                            self.state.layout.inspector_open
+                                && self.dock_holds(DockSlot::Right, PANEL_INSPECTOR),
+                            |row| {
+                                row.child(self.render_dock_handle(DockSlot::Right, cx))
+                                    .child(self.render_inspector_panel(cx))
+                            },
+                        ),
                 )
         } else {
             self.render_team_surface(&teams, cx)
@@ -7142,7 +7161,7 @@ impl Render for WellsAppView {
                 .absolute()
                 .inset_0(),
             )
-            .when(self.state.layout.sidebar_visible, |root| {
+            .when(self.sidebar_shown(), |root| {
                 let space = self.state.layout.active_space();
                 let mounted: HashSet<String> = space.session_ids().into_iter().collect();
                 let sidebar_teams: Vec<_> = if space.scope().is_local() {
@@ -7158,6 +7177,7 @@ impl Render for WellsAppView {
                     Vec::new()
                 };
                 root.child(self.render_team_sidebar(&sidebar_teams, compact, cx))
+                    .child(self.render_dock_handle(DockSlot::Left, cx))
             })
             .child(
                 div()

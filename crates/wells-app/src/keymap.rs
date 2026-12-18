@@ -123,6 +123,12 @@ pub enum ShortcutAction {
     TerminalWordLeft,
     TerminalWordRight,
     TerminalDeleteWord,
+    LayoutSwitch,
+    LayoutDuplicate,
+    LayoutReset,
+    LayoutTogglePanel,
+    LayoutResize,
+    LayoutDelete,
 }
 
 impl ShortcutAction {
@@ -642,6 +648,53 @@ const PARAM_SEARCH_QUERY: &[ActionParamSpec] = &[ActionParamSpec {
     description: "Text query to search in terminal scrollback",
     required: false,
 }];
+
+const PARAM_LAYOUT_SWITCH: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "name",
+    kind: "string",
+    description: "Layout to apply (omit to cycle to the next layout)",
+    required: false,
+}];
+const PARAM_LAYOUT_DUPLICATE: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "name",
+    kind: "string",
+    description: "Name for the new user layout (default: \"<active> Copy\")",
+    required: false,
+}];
+const PARAM_LAYOUT_DELETE: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "name",
+    kind: "string",
+    description: "User layout to delete",
+    required: true,
+}];
+const PARAM_LAYOUT_TOGGLE_PANEL: &[ActionParamSpec] = &[
+    ActionParamSpec {
+        name: "panel",
+        kind: "string",
+        description: "Panel id (teams, inspector, quick_reply)",
+        required: true,
+    },
+    ActionParamSpec {
+        name: "dock",
+        kind: "dock",
+        description: "Dock to show or move the panel in (left, right, bottom)",
+        required: false,
+    },
+];
+const PARAM_LAYOUT_RESIZE: &[ActionParamSpec] = &[
+    ActionParamSpec {
+        name: "dock",
+        kind: "dock",
+        description: "Dock to resize (left, right, bottom)",
+        required: true,
+    },
+    ActionParamSpec {
+        name: "size",
+        kind: "px",
+        description: "Width (left/right) or height (bottom) in logical pixels",
+        required: true,
+    },
+];
 
 struct RawActionSpec {
     id: &'static str,
@@ -1233,6 +1286,66 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         context: ActionContext::Terminal,
         params: NO_PARAMS,
         default_chord: Some("alt+backspace"),
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "layout.switch",
+        action: ShortcutAction::LayoutSwitch,
+        title: "Switch Layout",
+        description: "Apply a built-in or saved layout, or cycle to the next one",
+        context: ActionContext::Workspace,
+        params: PARAM_LAYOUT_SWITCH,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "layout.duplicate",
+        action: ShortcutAction::LayoutDuplicate,
+        title: "Duplicate Layout",
+        description: "Save the active layout as an independent user copy",
+        context: ActionContext::Workspace,
+        params: PARAM_LAYOUT_DUPLICATE,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "layout.reset",
+        action: ShortcutAction::LayoutReset,
+        title: "Reset Layout",
+        description: "Restore the active layout to its built-in origin",
+        context: ActionContext::Workspace,
+        params: NO_PARAMS,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "layout.toggle_panel",
+        action: ShortcutAction::LayoutTogglePanel,
+        title: "Toggle Layout Panel",
+        description: "Show or hide a panel in the active layout",
+        context: ActionContext::Workspace,
+        params: PARAM_LAYOUT_TOGGLE_PANEL,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "layout.resize",
+        action: ShortcutAction::LayoutResize,
+        title: "Resize Layout Dock",
+        description: "Set the width or height of a dock in the active layout",
+        context: ActionContext::Workspace,
+        params: PARAM_LAYOUT_RESIZE,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "layout.delete",
+        action: ShortcutAction::LayoutDelete,
+        title: "Delete Layout",
+        description: "Delete a user layout file",
+        context: ActionContext::Workspace,
+        params: PARAM_LAYOUT_DELETE,
+        default_chord: None,
         default_aliases: &[],
     },
     RawActionSpec {
@@ -1902,6 +2015,12 @@ mod tests {
             ShortcutAction::TerminalWordLeft,
             ShortcutAction::TerminalWordRight,
             ShortcutAction::TerminalDeleteWord,
+            ShortcutAction::LayoutSwitch,
+            ShortcutAction::LayoutDuplicate,
+            ShortcutAction::LayoutReset,
+            ShortcutAction::LayoutTogglePanel,
+            ShortcutAction::LayoutResize,
+            ShortcutAction::LayoutDelete,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -1960,7 +2079,13 @@ mod tests {
                 | ShortcutAction::TerminalClearLine
                 | ShortcutAction::TerminalWordLeft
                 | ShortcutAction::TerminalWordRight
-                | ShortcutAction::TerminalDeleteWord => {}
+                | ShortcutAction::TerminalDeleteWord
+                | ShortcutAction::LayoutSwitch
+                | ShortcutAction::LayoutDuplicate
+                | ShortcutAction::LayoutReset
+                | ShortcutAction::LayoutTogglePanel
+                | ShortcutAction::LayoutResize
+                | ShortcutAction::LayoutDelete => {}
             }
         }
         variants
