@@ -29,6 +29,8 @@ pub mod error_code {
     pub const TIMEOUT: i32 = -32005;
     /// Target prefix matched multiple sessions.
     pub const AMBIGUOUS_TARGET: i32 = -32006;
+    /// Shared layout update was based on a stale revision.
+    pub const LAYOUT_CONFLICT: i32 = -32007;
 }
 
 /// JSON-RPC 2.0 error object returned inside an error [`crate::JsonRpcResponse`].
@@ -143,6 +145,17 @@ impl JsonRpcError {
     }
 }
 
+impl JsonRpcError {
+    /// `-32007` Layout conflict carrying the daemon's current `revision` and `document`.
+    pub fn layout_conflict(revision: u64, document: Option<Value>) -> Self {
+        Self::with_data(
+            error_code::LAYOUT_CONFLICT,
+            format!("layout revision conflict: current revision is {revision}"),
+            serde_json::json!({ "revision": revision, "document": document }),
+        )
+    }
+}
+
 /// Errors produced while encoding, decoding, or validating wire protocol frames.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -230,6 +243,10 @@ mod tests {
             (
                 JsonRpcError::ambiguous_target("ab", vec!["ab12".into(), "ab34".into()]),
                 error_code::AMBIGUOUS_TARGET,
+            ),
+            (
+                JsonRpcError::layout_conflict(3, Some(serde_json::json!({ "spaces": [] }))),
+                error_code::LAYOUT_CONFLICT,
             ),
         ];
 

@@ -11,6 +11,7 @@ pub mod files;
 pub mod handshake;
 pub mod keys;
 pub mod launchd;
+pub mod layout_store;
 pub mod logrotate;
 pub mod machine;
 pub mod machine_mgmt;
@@ -74,6 +75,7 @@ pub use launchd::{
     UninstallReport, bootout_args, bootstrap_args, default_plist_path, gui_domain,
     install_launch_agent, render_plist, service_target, uninstall_launch_agent, xml_escape,
 };
+pub use layout_store::{LayoutStore, SHARED_LAYOUT_FILE};
 pub use logrotate::{
     DEFAULT_LOG_ROTATE_INTERVAL, DEFAULT_LOG_ROTATE_KEEP, DEFAULT_LOG_ROTATE_THRESHOLD_BYTES,
     LogRotationPolicy, RotationOutcome, rotate_if_needed, rotated_log_path,

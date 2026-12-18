@@ -5,6 +5,8 @@
 - **Related Features**: `F27`, `F28`
 
 > 側欄 Team 與 Space 的關係已由 [ADR-0029](./ADR-0029-space-scoped-to-folder.md) 修訂：Space 綁定資料夾，側欄只列該資料夾的 Team。
+>
+> Space、分頁與分割樹的保存來源已由 [ADR-0030](./ADR-0030-daemon-hosted-shared-layout.md) 改為 daemon 託管的共享文件；焦點、縮放與目前 Space 仍留在本地 `layout.json`。
 
 ## Context
 目前 `wells-app` 的 `WorkspaceLayout`（ADR-0013）只有單層 `tabs: Vec<WorkspaceTab>` 與 `active_team_tab` 篩選器，缺少最上層的 **Space（專案工作區容器）**。當使用者同時處理多個 repo、或在同一資料夾開兩個不同任務（一個多 Agent 團隊＋一個獨立除錯終端）、或跨本機／遠端機器工作時，所有分頁混在一起難以管理。

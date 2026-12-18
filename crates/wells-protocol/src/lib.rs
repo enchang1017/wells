@@ -4,6 +4,7 @@
 pub mod error;
 pub mod events;
 pub mod jsonrpc;
+pub mod layout;
 pub mod methods;
 pub mod schema;
 pub mod types;
@@ -16,6 +17,11 @@ pub use events::DaemonEvent;
 pub use jsonrpc::{
     JSONRPC_VERSION, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     RequestId, decode_ndjson, decode_ndjson_line, encode_ndjson_line,
+};
+pub use layout::{
+    DEFAULT_LAYOUT_WATCH_TIMEOUT_MS, LayoutConflictData, LayoutGetParams, LayoutGetResult,
+    LayoutUpdateParams, LayoutUpdateResult, LayoutWatchParams, LayoutWatchResult,
+    MAX_LAYOUT_WATCH_TIMEOUT_MS,
 };
 pub use methods::{
     ALL_METHODS, ALL_NOTIFICATIONS, EventsNotification, EventsSubscribeParams,

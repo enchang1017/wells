@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::layout_ids;
+
 /// Default sidebar width in logical pixels.
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.0;
 /// Minimum allowed sidebar width in logical pixels.
@@ -203,7 +205,12 @@ pub struct WorkspaceTab {
     /// Root of this tab's recursive split tree.
     pub root: SplitNode,
     /// Currently focused leaf pane within this tab.
+    #[serde(default = "unset_pane_id")]
     pub focused_pane: PaneId,
+}
+
+fn unset_pane_id() -> PaneId {
+    PaneId(0)
 }
 
 /// Top-level project workspace container orthogonal to Teams (ADR-0017).
@@ -301,6 +308,9 @@ pub struct WorkspaceLayout {
     /// Fields this version does not interpret. They round-trip through `layout.json`.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+    /// Client namespace for newly allocated ids (see [`crate::layout_ids`]); never persisted.
+    #[serde(skip)]
+    pub id_tag: u32,
 }
 
 /// Alias kept for clarity in documentation and tests referencing `LayoutConfig`.
@@ -341,6 +351,7 @@ impl Default for WorkspaceLayout {
             compact_mode: false,
             terminal_font_size: None,
             extra: BTreeMap::new(),
+            id_tag: 0,
         }
     }
 }
@@ -472,6 +483,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             compact_mode: raw.compact_mode,
             terminal_font_size: raw.terminal_font_size,
             extra: raw.extra,
+            id_tag: 0,
         };
         layout.normalize();
         Ok(layout)
@@ -848,19 +860,29 @@ impl SplitNode {
     }
 
     /// Normalizes ratios and trims empty session bindings recursively, ensuring unique `PaneId`s.
-    fn normalize_ids(&mut self, seen_panes: &mut HashSet<PaneId>, next_pane_id: &mut u64) {
+    fn normalize_ids(
+        &mut self,
+        seen_panes: &mut HashSet<PaneId>,
+        next_pane_id: &mut u64,
+        tag: u32,
+    ) {
         match self {
             Self::Leaf {
                 pane_id,
                 session_id,
             } => {
                 if pane_id.0 == 0 || !seen_panes.insert(*pane_id) {
-                    let allocated = PaneId((*next_pane_id).max(1));
-                    *next_pane_id = allocated.0.saturating_add(1);
-                    seen_panes.insert(allocated);
+                    let allocated = loop {
+                        let counter = (*next_pane_id).max(1);
+                        *next_pane_id = counter.saturating_add(1);
+                        let candidate = PaneId(layout_ids::compose_id(tag, counter));
+                        if seen_panes.insert(candidate) {
+                            break candidate;
+                        }
+                    };
                     *pane_id = allocated;
-                } else {
-                    *next_pane_id = (*next_pane_id).max(pane_id.0.saturating_add(1));
+                } else if let Some(after) = layout_ids::counter_after(tag, pane_id.0) {
+                    *next_pane_id = (*next_pane_id).max(after);
                 }
                 *session_id = session_id
                     .take()
@@ -874,8 +896,8 @@ impl SplitNode {
                 ..
             } => {
                 *ratio = clamp_ratio(*ratio);
-                first.normalize_ids(seen_panes, next_pane_id);
-                second.normalize_ids(seen_panes, next_pane_id);
+                first.normalize_ids(seen_panes, next_pane_id, tag);
+                second.normalize_ids(seen_panes, next_pane_id, tag);
             }
         }
     }
@@ -1326,13 +1348,16 @@ impl WorkspaceLayout {
             .terminal_font_size
             .map(crate::terminal::clamp_terminal_font_size);
 
+        let tag = self.id_tag;
         if self.spaces.is_empty() {
-            let space_id = SpaceId::new(format!("space-{}", self.next_space_id.max(1)));
-            self.next_space_id = self.next_space_id.max(1).saturating_add(1);
-            let pane_id = PaneId(self.next_pane_id.max(1));
-            self.next_pane_id = pane_id.0.saturating_add(1);
-            let tab_id = self.next_tab_id.max(1);
-            self.next_tab_id = tab_id.saturating_add(1);
+            let space_counter = self.next_space_id.max(1);
+            self.next_space_id = space_counter.saturating_add(1);
+            let space_id = SpaceId::new(format!(
+                "space-{}",
+                layout_ids::compose_id(tag, space_counter)
+            ));
+            let pane_id = self.alloc_pane_id();
+            let tab_id = self.alloc_tab_id();
             self.spaces.push(WorkspaceSpace {
                 id: space_id,
                 name: String::new(),
@@ -1363,19 +1388,24 @@ impl WorkspaceLayout {
         // First scan max existing IDs across ALL spaces so newly allocated
         // fallback IDs never collide.
         for space in &self.spaces {
-            if let Some(num) = space
+            if let Some(after) = space
                 .id
                 .as_str()
                 .trim()
                 .strip_prefix("space-")
                 .and_then(|rest| rest.parse::<u64>().ok())
+                .and_then(|num| layout_ids::counter_after(tag, num))
             {
-                max_space_id = max_space_id.max(num.saturating_add(1));
+                max_space_id = max_space_id.max(after);
             }
             for tab in &space.tabs {
-                max_tab_id = max_tab_id.max(tab.id.saturating_add(1));
+                if let Some(after) = layout_ids::counter_after(tag, tab.id) {
+                    max_tab_id = max_tab_id.max(after);
+                }
                 for pid in tab.root.pane_ids() {
-                    max_pane_id = max_pane_id.max(pid.0.saturating_add(1));
+                    if let Some(after) = layout_ids::counter_after(tag, pid.0) {
+                        max_pane_id = max_pane_id.max(after);
+                    }
                 }
             }
         }
@@ -1390,7 +1420,7 @@ impl WorkspaceLayout {
                 loop {
                     let next = self.next_space_id.max(1);
                     self.next_space_id = next.saturating_add(1);
-                    candidate = format!("space-{next}");
+                    candidate = format!("space-{}", layout_ids::compose_id(tag, next));
                     if seen_spaces.insert(candidate.clone()) {
                         break;
                     }
@@ -1419,10 +1449,12 @@ impl WorkspaceLayout {
                 .filter(|c| !c.is_empty());
 
             if space.tabs.is_empty() {
-                let pane_id = PaneId(self.next_pane_id.max(1));
-                self.next_pane_id = pane_id.0.saturating_add(1);
-                let tab_id = self.next_tab_id.max(1);
-                self.next_tab_id = tab_id.saturating_add(1);
+                let pane_counter = self.next_pane_id.max(1);
+                self.next_pane_id = pane_counter.saturating_add(1);
+                let pane_id = PaneId(layout_ids::compose_id(tag, pane_counter));
+                let tab_counter = self.next_tab_id.max(1);
+                self.next_tab_id = tab_counter.saturating_add(1);
+                let tab_id = layout_ids::compose_id(tag, tab_counter);
                 space.tabs.push(WorkspaceTab {
                     id: tab_id,
                     title: None,
@@ -1438,9 +1470,14 @@ impl WorkspaceLayout {
 
             for tab in &mut space.tabs {
                 if tab.id == 0 || !seen_tabs.insert(tab.id) {
-                    tab.id = self.next_tab_id.max(1);
-                    self.next_tab_id = tab.id.saturating_add(1);
-                    seen_tabs.insert(tab.id);
+                    tab.id = loop {
+                        let counter = self.next_tab_id.max(1);
+                        self.next_tab_id = counter.saturating_add(1);
+                        let candidate = layout_ids::compose_id(tag, counter);
+                        if seen_tabs.insert(candidate) {
+                            break candidate;
+                        }
+                    };
                 }
                 tab.title = tab
                     .title
@@ -1448,7 +1485,7 @@ impl WorkspaceLayout {
                     .map(|t| t.trim().to_owned())
                     .filter(|t| !t.is_empty());
                 tab.root
-                    .normalize_ids(&mut seen_panes, &mut self.next_pane_id);
+                    .normalize_ids(&mut seen_panes, &mut self.next_pane_id, tag);
                 if !tab.root.contains_pane(tab.focused_pane) {
                     tab.focused_pane = tab.root.first_pane();
                 }
@@ -1518,27 +1555,39 @@ impl WorkspaceLayout {
         }
     }
 
+    /// Switches id allocation to the client namespace `tag` (`0` = legacy single client).
+    pub fn set_id_tag(&mut self, tag: u32) {
+        self.id_tag = tag.min(layout_ids::MAX_CLIENT_TAG);
+        self.next_space_id = 1;
+        self.next_tab_id = 1;
+        self.next_pane_id = 1;
+        self.normalize();
+    }
+
     fn alloc_space_id(&mut self) -> SpaceId {
         loop {
             let next = self.next_space_id.max(1);
             self.next_space_id = next.saturating_add(1);
-            let candidate = SpaceId::new(format!("space-{next}"));
+            let candidate = SpaceId::new(format!(
+                "space-{}",
+                layout_ids::compose_id(self.id_tag, next)
+            ));
             if !self.spaces.iter().any(|s| s.id == candidate) {
                 return candidate;
             }
         }
     }
 
-    fn alloc_pane_id(&mut self) -> PaneId {
-        let id = PaneId(self.next_pane_id.max(1));
-        self.next_pane_id = id.0.saturating_add(1);
-        id
+    pub(crate) fn alloc_pane_id(&mut self) -> PaneId {
+        let counter = self.next_pane_id.max(1);
+        self.next_pane_id = counter.saturating_add(1);
+        PaneId(layout_ids::compose_id(self.id_tag, counter))
     }
 
-    fn alloc_tab_id(&mut self) -> u64 {
-        let id = self.next_tab_id.max(1);
-        self.next_tab_id = id.saturating_add(1);
-        id
+    pub(crate) fn alloc_tab_id(&mut self) -> u64 {
+        let counter = self.next_tab_id.max(1);
+        self.next_tab_id = counter.saturating_add(1);
+        layout_ids::compose_id(self.id_tag, counter)
     }
 
     /// Returns a reference to the currently active [`WorkspaceSpace`].

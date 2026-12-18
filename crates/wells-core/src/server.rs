@@ -16,21 +16,23 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use wells_protocol::{
     DaemonEvent, EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcError,
-    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
-    ServerPingParams, ServerPingResult, ServerShutdownParams, ServerShutdownResult,
-    ServerStatusParams, ServerStatusResult, SessionAdoptParams, SessionAttachParams,
-    SessionAttachResult, SessionDeliverCancelParams, SessionDeliverParams, SessionGetParams,
-    SessionId, SessionInputNotification, SessionKillParams, SessionLabelParams, SessionListParams,
-    SessionOutputNotification, SessionParentNotifyParams, SessionPreserveParams,
-    SessionQuickReplyParams, SessionReadParams, SessionRecoverParams, SessionRemoveParams,
-    SessionReportParams, SessionResizeParams, SessionSendParams, SessionSpawnParams,
-    SessionSuperviseCancelParams, SessionSuperviseParams, SessionUpdateMetaParams,
-    SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method, notification,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, LayoutGetParams,
+    LayoutUpdateParams, LayoutWatchParams, PROTOCOL_VERSION, ServerPingParams, ServerPingResult,
+    ServerShutdownParams, ServerShutdownResult, ServerStatusParams, ServerStatusResult,
+    SessionAdoptParams, SessionAttachParams, SessionAttachResult, SessionDeliverCancelParams,
+    SessionDeliverParams, SessionGetParams, SessionId, SessionInputNotification, SessionKillParams,
+    SessionLabelParams, SessionListParams, SessionOutputNotification, SessionParentNotifyParams,
+    SessionPreserveParams, SessionQuickReplyParams, SessionReadParams, SessionRecoverParams,
+    SessionRemoveParams, SessionReportParams, SessionResizeParams, SessionSendParams,
+    SessionSpawnParams, SessionSuperviseCancelParams, SessionSuperviseParams,
+    SessionUpdateMetaParams, SessionWaitParams, decode_ndjson_line, encode_ndjson_line, method,
+    notification,
 };
 
 use crate::client::{probe_daemon, probe_ping};
 use crate::error::CoreError;
 use crate::handshake::BINARY_VERSION;
+use crate::layout_store::LayoutStore;
 use crate::logrotate::{DEFAULT_LOG_ROTATE_INTERVAL, LogRotationPolicy, spawn_log_rotation_task};
 use crate::notify::{MacOsNotifier, NotificationConfig, NotificationDispatcher, Notifier};
 use crate::paths::{RuntimePaths, validate_socket_path};
@@ -90,6 +92,7 @@ pub struct DaemonState {
     server_version: String,
     sessions: Arc<SessionManager>,
     team_store: Option<TeamStore>,
+    layout: Arc<LayoutStore>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_force: AtomicBool,
 }
@@ -115,6 +118,7 @@ impl DaemonState {
         let team_store = store
             .as_ref()
             .and_then(|store| TeamStore::open_at(store.state_dir()).ok());
+        let layout = Arc::new(open_layout_store(store.as_deref()));
         let sessions = Arc::new(SessionManager::with_store(socket_path.clone(), store));
         let state = Self {
             started_at: Instant::now(),
@@ -123,6 +127,7 @@ impl DaemonState {
             server_version: server_version.into(),
             sessions,
             team_store,
+            layout,
             shutdown_tx,
             shutdown_force: AtomicBool::new(false),
         };
@@ -137,6 +142,11 @@ impl DaemonState {
     /// Returns a shared handle to the managed PTY [`SessionManager`].
     pub fn sessions_arc(&self) -> Arc<SessionManager> {
         Arc::clone(&self.sessions)
+    }
+
+    /// Returns the shared workspace layout store.
+    pub fn layout(&self) -> &LayoutStore {
+        &self.layout
     }
 
     /// Returns whether force-shutdown was requested via `server.shutdown`.
@@ -457,9 +467,43 @@ impl DaemonState {
                 }
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            method::LAYOUT_GET => match req.parse_params::<LayoutGetParams>() {
+                Ok(_) => typed_ok_outcome(req.id, &self.layout.get(), false),
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::LAYOUT_UPDATE => match req.parse_params::<LayoutUpdateParams>() {
+                Ok(params) => match self.layout.update(params) {
+                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                    Err(err) => error_outcome(req.id, err),
+                },
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
+            method::LAYOUT_WATCH => match req.parse_params::<LayoutWatchParams>() {
+                Ok(params) => {
+                    let result = self.layout.watch(params).await;
+                    typed_ok_outcome(req.id, &result, false)
+                }
+                Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
+            },
             unknown => error_outcome(req.id, JsonRpcError::method_not_found(unknown)),
         };
         (outcome, None)
+    }
+}
+
+fn open_layout_store(store: Option<&SessionStore>) -> LayoutStore {
+    let Some(store) = store else {
+        return LayoutStore::in_memory();
+    };
+    match LayoutStore::open(store.state_dir()) {
+        Ok(layout) => layout,
+        Err(err) => {
+            eprintln!(
+                "wells: shared layout persistence disabled; cannot open {:?}: {err}",
+                store.state_dir()
+            );
+            LayoutStore::in_memory()
+        }
     }
 }
 

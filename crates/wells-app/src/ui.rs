@@ -64,6 +64,7 @@ mod daemon_warning;
 mod gui_regression;
 mod inspector;
 mod launcher;
+mod layout_sync;
 mod space_scope;
 mod space_switcher;
 mod spaces;
@@ -275,6 +276,7 @@ pub struct WellsAppView {
     tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
+    layout_sync: Option<crate::layout_sync::LayoutSync>,
     _poll_task: Task<()>,
     _activity_task: Task<()>,
 }
@@ -291,7 +293,7 @@ impl WellsAppView {
         let backend = AppBackend::start(paths.clone());
         let keymap_path = resolve_keymap_path();
         let preferences_path = resolve_preferences_path();
-        Self::new_with_backend(
+        let mut view = Self::new_with_backend(
             paths,
             layout_path,
             keymap_path,
@@ -300,7 +302,9 @@ impl WellsAppView {
             backend,
             window,
             cx,
-        )
+        );
+        view.enable_layout_sync();
+        view
     }
 
     /// Match the original Metal snapshot regardless of local preferences or app defaults.
@@ -448,6 +452,9 @@ impl WellsAppView {
                         if view.drain_backend_events() {
                             cx.notify();
                         }
+                        if view.drain_layout_sync() {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !alive {
@@ -579,6 +586,7 @@ impl WellsAppView {
             tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
+            layout_sync: None,
             _poll_task: poll_task,
             _activity_task: activity_task,
         }
@@ -835,7 +843,8 @@ impl WellsAppView {
     fn sync_pane_attachments(&mut self) {
         // Auto-select the highest-priority session into an empty single-pane initial workspace.
         let active_panes = self.state.layout.pane_ids();
-        if self.state.layout.spaces.len() == 1
+        if self.layout_sync_ready()
+            && self.state.layout.spaces.len() == 1
             && self.state.layout.tabs().len() == 1
             && active_panes.len() == 1
         {

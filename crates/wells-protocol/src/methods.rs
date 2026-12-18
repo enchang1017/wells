@@ -12,7 +12,7 @@ use crate::types::{
     TeamRole, WaitCondition,
 };
 
-/// RPC method name constants for all 26 request/response methods.
+/// RPC method name constants for all 29 request/response methods.
 pub mod method {
     /// Health check / liveness probe.
     pub const SERVER_PING: &str = "server.ping";
@@ -65,6 +65,12 @@ pub mod method {
     pub const SESSION_REMOVE: &str = "session.remove";
     /// Attach interactively to a session's live output/input stream.
     pub const SESSION_ATTACH: &str = "session.attach";
+    /// Read the daemon-hosted shared workspace layout document and its revision.
+    pub const LAYOUT_GET: &str = "layout.get";
+    /// Replace the shared workspace layout document when `base_revision` is current.
+    pub const LAYOUT_UPDATE: &str = "layout.update";
+    /// Long-poll until the shared workspace layout revision differs from `since_revision`.
+    pub const LAYOUT_WATCH: &str = "layout.watch";
 
     /// Subscribe to real-time daemon lifecycle and status events.
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
@@ -100,8 +106,8 @@ pub const METHOD_SESSION_PRESERVE: &str = method::SESSION_PRESERVE;
 /// Top-level alias for [`method::SESSION_RECOVER`].
 pub const METHOD_SESSION_RECOVER: &str = method::SESSION_RECOVER;
 
-/// Complete list of all 26 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 26] = [
+/// Complete list of all 29 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 29] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -128,6 +134,9 @@ pub const ALL_METHODS: [&str; 26] = [
     method::SESSION_REMOVE,
     method::SESSION_ATTACH,
     method::EVENTS_SUBSCRIBE,
+    method::LAYOUT_GET,
+    method::LAYOUT_UPDATE,
+    method::LAYOUT_WATCH,
 ];
 
 /// Streaming JSON-RPC 2.0 notification method names used by attach and event streams.
