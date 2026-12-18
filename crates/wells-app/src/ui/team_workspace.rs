@@ -41,13 +41,13 @@ pub(super) static INSPECTOR_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
         include_bytes!("../../../../assets/ui/inspector.svg").to_vec(),
     ))
 });
-static DASHBOARD_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+pub(super) static DASHBOARD_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
         include_bytes!("../../../../assets/ui/dashboard.svg").to_vec(),
     ))
 });
-static WORKFLOW_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+pub(super) static WORKFLOW_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
         include_bytes!("../../../../assets/ui/workflow.svg").to_vec(),
@@ -788,7 +788,6 @@ impl WellsAppView {
 
     fn render_team_group(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
         let chrome = self.workspace_chrome();
-        let team_title = team.name.to_owned();
         let sidebar_branches =
             team_model::branches_matching(&team.members, |member| match &member.destination {
                 Destination::Terminal(id) => !self.state.layout.is_sidebar_session_dismissed(id),
@@ -807,9 +806,6 @@ impl WellsAppView {
             .border_color(rgb(chrome.border_subtle));
         if let Some(id) = team.id {
             let expanded = !self.folded_teams.contains(id);
-            let toggle_id = id.to_owned();
-            let launch_id = id.to_owned();
-            let selected = self.selected_team_id() == Some(id);
             let team_unread_done = team.members.iter().any(|member| match &member.destination {
                 Destination::Terminal(sid) => {
                     self.state.attention.unread_reason(sid)
@@ -818,96 +814,7 @@ impl WellsAppView {
                 Destination::Surface(_) => false,
             });
 
-            group = group.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id(format!("team-toggle-{id}"))
-                            .debug_selector({
-                                let team_toggle = format!("team-toggle-{id}");
-                                move || team_toggle.clone()
-                            })
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .items_start()
-                            .gap_1()
-                            .px_1()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(chrome.bg_hover)))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                if !view.folded_teams.remove(&toggle_id) {
-                                    view.folded_teams.insert(toggle_id.clone());
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(12.0))
-                                    .flex_none()
-                                    .text_sm()
-                                    .text_color(rgb(chrome.text_muted))
-                                    .child(if expanded { "▾" } else { "▸" }),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        ellipsis(team.name.to_owned())
-                                            .id(format!("sidebar-team-name-{id}"))
-                                            .tooltip({
-                                                let title = team_title.clone();
-                                                move |_, cx| {
-                                                    cx.new(|_| TextTooltip(title.clone().into()))
-                                                        .into()
-                                                }
-                                            })
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(if selected {
-                                                chrome.accent
-                                            } else {
-                                                chrome.text_primary
-                                            })),
-                                    )
-                                    .when_some(self.team_folder_hint(team.cwd), |label, cwd| {
-                                        label.child(
-                                            ellipsis(cwd)
-                                                .text_xs()
-                                                .text_color(rgb(chrome.text_muted)),
-                                        )
-                                    }),
-                            )
-                            .when(team.needs_attention > 0, |row| {
-                                row.child(status_dot(chrome.accent_amber))
-                            })
-                            .when(team.needs_attention == 0 && team_unread_done, |row| {
-                                row.child(status_dot(chrome.accent_emerald))
-                            }),
-                    )
-                    .child(self.render_pin(id, "Dashboard", Surface::Dashboard(id.to_owned()), cx))
-                    .child(self.render_pin(id, "Workflow", Surface::Workflow(id.to_owned()), cx))
-                    .child(
-                        button(chrome, format!("team-add-{id}"), "+")
-                            .size(px(26.0))
-                            .justify_center()
-                            .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Add teammate")).into())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                view.open_launcher(Some(launch_id.clone()));
-                                cx.notify();
-                            })),
-                    ),
-            );
+            group = group.child(self.render_team_header(team, id, expanded, team_unread_done, cx));
             if !expanded {
                 return group;
             }
@@ -1020,41 +927,6 @@ impl WellsAppView {
                     ),
                 selector,
             )
-        }))
-    }
-
-    fn render_pin(
-        &self,
-        id: &str,
-        title: &'static str,
-        surface: Surface,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let chrome = self.workspace_chrome();
-        let selected = self.surface == surface;
-        let destination = Destination::Surface(surface);
-        let icon = if title == "Dashboard" {
-            DASHBOARD_ICON.clone()
-        } else {
-            WORKFLOW_ICON.clone()
-        };
-        button(
-            chrome,
-            format!("team-{title}-{id}"),
-            img(icon).size(px(15.0)),
-        )
-        .size(px(26.0))
-        .justify_center()
-        .tooltip(move |_, cx| cx.new(|_| SimpleTooltip(title)).into())
-        .when(selected, |item| {
-            item.bg(rgb(chrome.bg_active))
-                .border_1()
-                .border_color(rgb(chrome.accent))
-        })
-        .on_click(cx.listener(move |view, _, window, cx| {
-            view.focus_handle.focus(window, cx);
-            view.select_destination(&destination);
-            cx.notify();
         }))
     }
 
@@ -2081,7 +1953,7 @@ pub(super) fn setting_row(
     }))
 }
 
-fn status_dot(color: u32) -> Div {
+pub(super) fn status_dot(color: u32) -> Div {
     div()
         .flex_none()
         .size(px(6.0))
@@ -2089,7 +1961,7 @@ fn status_dot(color: u32) -> Div {
         .bg(rgb(color))
 }
 
-fn ellipsis(text: String) -> Div {
+pub(super) fn ellipsis(text: String) -> Div {
     div()
         .min_w(px(0.0))
         .overflow_hidden()

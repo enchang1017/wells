@@ -26,5 +26,7 @@ ADR-0017 讓 Space 與 Team 完全正交：側欄 Teams 永遠列出全部 Team�
 
 ## Amendment（2026-12-19）：Team 自動關閉與精簡操作
 - **最後一個成員結束即關閉 Team**：App 觀察到某 Team 在 daemon 中的成員全部結束（含 ⌘W 關閉後終止），即呼叫 `TeamStore::archive_team` 封存。封存的 Team 不再出現在側欄、launcher 與 `wells team ls`，仍可從 History 復活；`add_member`、`replace_member`（加入、復活）會自動解除封存。側欄另外隱藏沒有任何執行中成員的 Team（例如建立後從未成功啟動的空 Team），但不封存它，以免與正在啟動的 launcher 競爭。
-- **Dashboard / Workflow 改為圖示**：移到 Team 標題列（名稱右側，與 `+` 並排），以 tooltip 說明，不再佔一整列，多個 Team 時也能快速切換檢視。
+- **Dashboard / Workflow 分段按鈕**：Team 標題縮成一行（▾ 收合、名稱、灰色路徑、`+`），下方是一條「圖示＋文字」的 Dashboard | Workflow 分段按鈕，目前檢視高亮；點 Team 名稱直接開 Dashboard。只放圖示太不顯眼，主打功能需要文字標示。
+- **Agents 計數**：平常顯示執行中 agent 數，有待回覆或背景完成未讀時改顯示該數量並上色，tooltip 說明；原本只計待處理數，平時顯示 0 會被誤解為沒有 agent。
+- **Inspector 精簡**：只保留身分（圖示、名稱、狀態、`agent · 角色 · team`、可點擊複製的短 ID）、有 vendor 對話 hash 時才出現的 Resume 指令、Workspace（縮寫路徑、worktree、git 分支與變更）、依狀態而定的動作（執行中：Kill／Make Lead／Add to Team；已結束：Revive／Remove）與預設收合的 Activity。移除重複的 session ID、重複的執行檔路徑與 "No vendor session hash bound yet" 等內部用語。
 - **頂端右側只留 Inspector 圖示**：移除 `+` 新分頁、Split Right、Split Down 按鈕；對應功能保留在 ⌘T、⌘D、⌘⇧D 與 ⌘⇧P 動作面板。

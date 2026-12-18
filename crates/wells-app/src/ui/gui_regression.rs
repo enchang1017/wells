@@ -315,6 +315,83 @@ fn gui_regression_launcher_disables_cli_agents_that_are_not_installed(cx: &mut T
 }
 
 #[gpui::test]
+fn gui_regression_team_header_views_and_slim_inspector(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+    draw_frame(cx);
+
+    click_target(cx, &format!("sidebar-team-name-{TEAM_ALPHA_ID}"));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.surface.clone()),
+        Surface::Dashboard(TEAM_ALPHA_ID.to_owned()),
+        "clicking the team name opens its dashboard"
+    );
+    click_target(cx, &format!("team-Workflow-{TEAM_ALPHA_ID}"));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.surface.clone()),
+        Surface::Workflow(TEAM_ALPHA_ID.to_owned())
+    );
+    click_target(cx, &format!("team-toggle-{TEAM_ALPHA_ID}"));
+    assert!(query_bounds(&format!("team-Dashboard-{TEAM_ALPHA_ID}")).is_none());
+    click_target(cx, &format!("team-toggle-{TEAM_ALPHA_ID}"));
+    require_bounds(cx, &format!("team-Dashboard-{TEAM_ALPHA_ID}"));
+
+    view.update(cx, |v, cx| {
+        v.show_terminal();
+        v.state.layout.inspector_open = true;
+        cx.notify();
+    });
+    draw_frame(cx);
+    require_bounds(cx, "inspector-panel");
+    require_bounds(cx, "inspector-kill-btn");
+    require_bounds(cx, "inspector-copy-session-id");
+    assert!(
+        query_bounds("inspector-revive-btn").is_none(),
+        "running sessions cannot be revived"
+    );
+    require_bounds(cx, "inspector-copy-resume-btn");
+    view.update(cx, |v, cx| {
+        if let Some(session) = v
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id.as_str() == LEAD_ID)
+        {
+            session.meta.agent_session_hash = None;
+        }
+        v.state.inspector_cache = None;
+        cx.notify();
+    });
+    draw_frame(cx);
+    assert!(
+        query_bounds("inspector-copy-resume-btn").is_none(),
+        "no resume block without a vendor conversation hash"
+    );
+
+    click_target(cx, "inspector-timeline-toggle");
+    assert!(view.read_with(cx, |v, _| v.inspector_timeline_open));
+
+    view.update(cx, |v, cx| {
+        if let Some(session) = v
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id.as_str() == LEAD_ID)
+        {
+            session.process = ProcessState::Exited {
+                exit_code: Some(0),
+                signal: None,
+                exited_at_ms: 2_000,
+            };
+        }
+        cx.notify();
+    });
+    draw_frame(cx);
+    require_bounds(cx, "inspector-revive-btn");
+}
+
+#[gpui::test]
 fn gui_regression_header_buttons_and_titlebar_double_click(cx: &mut TestAppContext) {
     let sandbox = TestSandbox::new().expect("test sandbox");
     let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);

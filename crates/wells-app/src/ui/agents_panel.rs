@@ -139,7 +139,21 @@ impl WellsAppView {
             })
             .count();
         let unread_done = self.state.attention.unread_done_count();
-        let count = needs_reply + unread_done;
+        let running = self
+            .state
+            .sessions
+            .iter()
+            .filter(|s| !s.process.is_exited())
+            .count();
+        let attention = needs_reply + unread_done;
+        let count = if attention > 0 { attention } else { running };
+        let tooltip: SharedString = if needs_reply > 0 {
+            format!("{needs_reply} agent(s) need your reply · {running} running").into()
+        } else if unread_done > 0 {
+            format!("{unread_done} finished in the background · {running} running").into()
+        } else {
+            format!("{running} agent(s) running").into()
+        };
         let accent = if needs_reply > 0 {
             chrome.accent_amber
         } else if unread_done > 0 {
@@ -177,6 +191,10 @@ impl WellsAppView {
                 .text_color(rgb(accent))
                 .cursor_pointer()
                 .hover(move |row| row.bg(rgb(chrome.bg_hover)))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| super::team_workspace::TextTooltip(tooltip.clone()))
+                        .into()
+                })
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus_handle.focus(window, cx);
                     view.toggle_agents_panel();
