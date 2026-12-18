@@ -52,7 +52,7 @@ fi
 CLI_ARCHS="$(lipo -archs "$CLI_PATH")" || fail "could not inspect CLI architecture"
 [[ "$CLI_ARCHS" == arm64 ]] || fail "CLI must contain only arm64, got: $CLI_ARCHS"
 CLI_VERSION="$("$CLI_PATH" --version 2>&1)" || fail "could not query CLI version"
-[[ "$CLI_VERSION" == "wells $VERSION" || "$CLI_VERSION" == "wells-cli $VERSION" ]] || fail "CLI version mismatch (expected $VERSION, got '$CLI_VERSION')"
+[[ "$CLI_VERSION" == "wells $VERSION" || "$CLI_VERSION" == "wells $VERSION+"* ]] || fail "CLI version mismatch (expected $VERSION, got '$CLI_VERSION')"
 
 # The app bundle helper uses the same target dir. Run after compilation to
 # create metadata from the workspace version and copy the exact CLI binary.

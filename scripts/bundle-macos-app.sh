@@ -39,7 +39,7 @@ for binary in "$APP_BIN" "$CLI_BIN"; do
   fi
 done
 CLI_VERSION="$("$CLI_BIN" --version 2>&1)" || { echo "Could not query CLI version" >&2; exit 1; }
-if [[ "$CLI_VERSION" != "wells $VERSION" && "$CLI_VERSION" != "wells-cli $VERSION" ]]; then
+if [[ "$CLI_VERSION" != "wells $VERSION" && "$CLI_VERSION" != "wells $VERSION+"* ]]; then
   echo "CLI version mismatch: expected $VERSION, got '$CLI_VERSION'" >&2
   exit 1
 fi

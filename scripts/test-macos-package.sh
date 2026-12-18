@@ -69,8 +69,8 @@ codesign --verify --deep --strict "$app"
 expected_version="wells $version"
 cli_version="$("$archive_cli" --version)"
 app_cli_version="$("$app_cli" --version)"
-[[ "$cli_version" == "$expected_version" ]] || { echo "CLI version mismatch: $cli_version" >&2; exit 1; }
-[[ "$app_cli_version" == "$expected_version" ]] || { echo "App CLI version mismatch: $app_cli_version" >&2; exit 1; }
+[[ "$cli_version" == "$expected_version" || "$cli_version" == "$expected_version+"* ]] || { echo "CLI version mismatch: $cli_version" >&2; exit 1; }
+[[ "$app_cli_version" == "$cli_version" ]] || { echo "App CLI version mismatch: $app_cli_version" >&2; exit 1; }
 cli_protocol="$("$archive_cli" --protocol-version)"
 app_cli_protocol="$("$app_cli" --protocol-version)"
 [[ -n "$cli_protocol" && "$cli_protocol" == "$app_cli_protocol" ]] || { echo "Protocol version mismatch or empty protocol version" >&2; exit 1; }
