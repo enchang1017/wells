@@ -37,7 +37,6 @@ use crate::media::{
     MediaPasteNotice, MediaPasteSource, PastedImageFormat, PendingMediaPaste, StagedMediaTracker,
     check_media_paste_target, extract_clipboard_payload,
 };
-use crate::peek::{PeekState, collect_background_jobs};
 use crate::preferences::{
     AppPreferences, CELL_WIDTH_STEP, DEFAULT_FONT_SIZE_PX, FONT_FAMILY_PRESETS, LINE_HEIGHT_STEP,
     NotificationSound, PreferencesLoadWarning, PreferencesSession, adjust_scroll_delta_y,
@@ -64,7 +63,6 @@ mod brand;
 #[cfg(test)]
 mod gui_regression;
 mod launcher;
-mod peek;
 mod spaces;
 mod tabs;
 mod team_model;
@@ -252,9 +250,6 @@ pub struct WellsAppView {
     sent_raw_inputs: RecordedRawInputs,
     #[cfg(test)]
     sent_kill_targets: Rc<RefCell<Vec<String>>>,
-    peek: PeekState,
-    peek_scroll: ScrollHandle,
-    last_jumped_peek_session: Option<String>,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
     surface: Surface,
@@ -441,7 +436,6 @@ impl WellsAppView {
                             && last_session_refresh.elapsed() >= Duration::from_millis(750)
                         {
                             view.backend.send(BackendCommand::Refresh);
-                            view.refresh_open_peek();
                             last_session_refresh = std::time::Instant::now();
                         }
                         if view.drain_backend_events() {
@@ -557,9 +551,6 @@ impl WellsAppView {
             sent_raw_inputs: Rc::new(RefCell::new(Vec::new())),
             #[cfg(test)]
             sent_kill_targets: Rc::new(RefCell::new(Vec::new())),
-            peek: PeekState::default(),
-            peek_scroll: ScrollHandle::new(),
-            last_jumped_peek_session: None,
             last_inspected_id: None,
             focus_handle,
             surface: Surface::Terminal,
@@ -737,7 +728,6 @@ impl WellsAppView {
     }
 
     fn focus_session_in_workspace(&mut self, session_id: String) {
-        self.last_jumped_peek_session = None;
         self.state.layout.restore_sidebar_session(&session_id);
         self.state.mark_session_read(&session_id);
         self.record_recent_destination(Destination::Terminal(session_id.clone()));
@@ -762,8 +752,7 @@ impl WellsAppView {
 
     /// Unified cross-Space agent jump entry point (`F30`):
     /// - If mounted in ANY Space/Tab/Pane -> switches Space, Tab, and Pane and focuses it.
-    /// - If it is an unpaned background subagent or parked session -> opens the F29 Peek panel.
-    /// - If it is an unpaned, unparked top-level session -> mounts/focuses it in workspace.
+    /// - Otherwise mounts/focuses it in the workspace.
     ///
     /// Always clears the target session's unread state consistently across all surfaces.
     pub(super) fn jump_to_session(&mut self, session_id: &str) -> bool {
@@ -779,8 +768,6 @@ impl WellsAppView {
                 session_id,
                 ..
             } => {
-                self.last_jumped_peek_session = None;
-                self.peek.dismiss_if_unpinned();
                 self.state.layout.restore_sidebar_session(&session_id);
                 if let Some(team_id) = self
                     .state
@@ -798,14 +785,7 @@ impl WellsAppView {
                 self.request_inspector_refresh(false);
                 true
             }
-            AgentJumpTarget::OpenPeek { session_id } => {
-                self.last_jumped_peek_session = Some(session_id.clone());
-                self.open_peek_session(session_id);
-                true
-            }
             AgentJumpTarget::MountInWorkspace { session_id } => {
-                self.last_jumped_peek_session = None;
-                self.peek.dismiss_if_unpinned();
                 if let Some(team_id) = self
                     .state
                     .session_by_id(&session_id)
@@ -819,21 +799,15 @@ impl WellsAppView {
         }
     }
 
-    /// Unified Notification Jump handler (`F30`): closes blocking overlays, jumps across Spaces
-    /// (or opens Peek for background subagents), and marks the target session read.
+    /// Unified Notification Jump handler (`F30`): closes blocking overlays, jumps across Spaces,
+    /// and marks the target session read.
     pub fn jump_from_notification(&mut self, session_id: &str) -> bool {
         self.close_overlays();
         self.jump_to_session(session_id)
     }
 
-    /// Returns the currently focused or peek-navigated session ID for Prev/Next Agent stepping.
+    /// Returns the currently focused session ID for Prev/Next Agent stepping.
     pub(super) fn current_navigated_session_id(&self) -> Option<&str> {
-        if let Some(ref sid) = self.last_jumped_peek_session
-            && ((self.peek.open && self.peek.session_id.as_deref() == Some(sid.as_str()))
-                || (self.agents_panel.open && self.state.session_by_id(sid).is_some()))
-        {
-            return Some(sid.as_str());
-        }
         self.state.layout.active_session_id()
     }
 
@@ -863,7 +837,6 @@ impl WellsAppView {
                         .state
                         .layout
                         .is_sidebar_session_dismissed(session.id.as_str())
-                        && !self.state.layout.is_session_parked(session.id.as_str())
                 })
             {
                 self.state
@@ -1025,19 +998,36 @@ impl WellsAppView {
 
     fn close_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window) {
         self.dragging_split = None;
+        let session_id = self
+            .state
+            .layout
+            .session_for_pane(pane_id)
+            .map(str::to_owned);
         match self.state.layout.close_pane_dismissing_sidebar(pane_id) {
             ClosePaneOutcome::ClosedPane { detached, .. }
             | ClosePaneOutcome::ClosedTab { detached, .. } => {
                 self.cleanup_detached_panes(detached);
+                self.kill_unreferenced_sessions(session_id);
                 self.save_layout();
                 self.request_inspector_refresh(false);
             }
             ClosePaneOutcome::PinnedTabProtected => {
                 self.state.status_banner = Some("Tab is pinned — unpin before closing".to_owned());
             }
-            ClosePaneOutcome::CloseWindow => {
-                window.remove_window();
-            }
+            ClosePaneOutcome::CloseWindow => match session_id {
+                Some(sid) => {
+                    self.state.layout.remove_session(&sid);
+                    self.kill_unreferenced_sessions(Some(sid));
+                    if let Some(rt) = self.panes.get_mut(&pane_id) {
+                        rt.grid.reset();
+                        rt.pending_attach = None;
+                    }
+                    self.state.live_panes.remove(&pane_id);
+                    self.backend.send(BackendCommand::DetachPane { pane_id });
+                    self.save_layout();
+                }
+                None => window.remove_window(),
+            },
         }
     }
 
@@ -1048,10 +1038,12 @@ impl WellsAppView {
 
     fn close_tab_by_index(&mut self, index: usize, window: &mut Window) {
         self.dragging_split = None;
+        let session_ids = self.state.layout.session_ids_in_tab(index);
         match self.state.layout.close_tab_dismissing_sidebar(index) {
             ClosePaneOutcome::ClosedTab { detached, .. }
             | ClosePaneOutcome::ClosedPane { detached, .. } => {
                 self.cleanup_detached_panes(detached);
+                self.kill_unreferenced_sessions(session_ids);
                 self.save_layout();
                 self.request_inspector_refresh(false);
             }
@@ -1059,14 +1051,31 @@ impl WellsAppView {
                 self.state.status_banner = Some("Tab is pinned — unpin before closing".to_owned());
             }
             ClosePaneOutcome::CloseWindow => {
+                for sid in &session_ids {
+                    self.state.layout.remove_session(sid);
+                }
+                self.kill_unreferenced_sessions(session_ids);
                 window.remove_window();
             }
         }
     }
 
+    fn kill_unreferenced_sessions(&mut self, session_ids: impl IntoIterator<Item = String>) {
+        for sid in session_ids {
+            if self.state.layout.find_pane_by_session(&sid).is_some() {
+                continue;
+            }
+            let running = self
+                .state
+                .session_by_id(&sid)
+                .is_some_and(|s| !s.process.is_exited());
+            if running {
+                self.send_kill_session(sid);
+            }
+        }
+    }
+
     fn select_workspace_tab(&mut self, index: usize) {
-        self.last_jumped_peek_session = None;
-        self.peek.dismiss_if_unpinned();
         if index < self.state.layout.tabs().len() {
             self.show_terminal();
         }
@@ -1087,8 +1096,6 @@ impl WellsAppView {
     }
 
     fn cycle_pane_focus(&mut self, delta: isize) {
-        self.last_jumped_peek_session = None;
-        self.peek.dismiss_if_unpinned();
         self.state.clear_text_focus();
         self.state.layout.cycle_focus(delta);
         if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
@@ -1100,8 +1107,6 @@ impl WellsAppView {
     }
 
     fn navigate_pane_focus(&mut self, dir: NavDirection) {
-        self.last_jumped_peek_session = None;
-        self.peek.dismiss_if_unpinned();
         self.state.clear_text_focus();
         self.state.layout.navigate_focus(dir);
         if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
@@ -1218,7 +1223,6 @@ impl WellsAppView {
                         self.state.live_panes.remove(&pane_id);
                         self.backend.send(BackendCommand::DetachPane { pane_id });
                     }
-                    self.peek.reconcile_sessions(&self.state.sessions);
                     self.sync_pane_attachments();
                     for alert in alerts {
                         self.dispatch_attention_alert(alert);
@@ -1317,23 +1321,6 @@ impl WellsAppView {
                 }
                 BackendEvent::InspectorLoaded(data) => {
                     self.state.inspector_cache = Some(data);
-                }
-                BackendEvent::PeekLoaded {
-                    session_id,
-                    content,
-                } => {
-                    if self
-                        .peek
-                        .apply_snapshot(&session_id, &content, now_epoch_ms())
-                    {
-                        self.peek_scroll.scroll_to_bottom();
-                    }
-                }
-                BackendEvent::PeekFailed {
-                    session_id,
-                    message,
-                } => {
-                    self.peek.apply_error(&session_id, message);
                 }
                 BackendEvent::PaneSnapshot {
                     pane_id,
@@ -1447,7 +1434,6 @@ impl WellsAppView {
             self.launcher.open = false;
         }
         self.state.history.close();
-        self.peek.dismiss_if_unpinned();
         self.state.clear_text_focus();
     }
 
@@ -2962,9 +2948,6 @@ impl WellsAppView {
                     .and_then(|line| link_at_column(line, cell.col))
             });
             if let Some(link) = detected {
-                if !matches!(link.kind, LinkKind::SessionAddress { .. }) {
-                    self.peek.dismiss_if_unpinned();
-                }
                 let cwd = self
                     .state
                     .layout
@@ -2977,8 +2960,6 @@ impl WellsAppView {
                 return;
             }
         }
-
-        self.peek.dismiss_if_unpinned();
 
         let mode = match event.click_count {
             0 | 1 => SelectionMode::Char,
@@ -3772,8 +3753,6 @@ impl WellsAppView {
             ShortcutAction::ToggleInspector if from_palette || self.surface.is_terminal() => {
                 self.toggle_inspector();
             }
-            ShortcutAction::TogglePeek => self.toggle_peek(),
-            ShortcutAction::ParkSession => self.park_focused_session(),
             ShortcutAction::Refresh => {
                 self.backend.send(BackendCommand::Refresh);
                 self.backend.send(BackendCommand::RefreshHistory);
@@ -3831,7 +3810,6 @@ impl WellsAppView {
             ShortcutAction::CloseTab => {
                 self.close_tab_by_index(self.state.layout.active_tab_index(), window);
             }
-            ShortcutAction::KillPane => self.kill_focused_pane(window),
             ShortcutAction::NextTab => self.cycle_workspace_tab(1),
             ShortcutAction::PreviousTab => self.cycle_workspace_tab(-1),
             ShortcutAction::SelectTab(index) => self.select_workspace_tab(index.saturating_sub(1)),
@@ -3839,8 +3817,6 @@ impl WellsAppView {
             ShortcutAction::TogglePinTab => self.toggle_pin_active_tab(),
             ShortcutAction::MoveTabLeft => self.move_active_tab(-1),
             ShortcutAction::MoveTabRight => self.move_active_tab(1),
-            ShortcutAction::ParkTab => self.park_active_tab(),
-            ShortcutAction::RestoreParkedTab => self.restore_latest_parked_tab(),
             ShortcutAction::NextAgent => self.cycle_agent_focus(1),
             ShortcutAction::PreviousAgent => self.cycle_agent_focus(-1),
             ShortcutAction::NextAttentionAgent => self.jump_to_next_attention_agent(),
@@ -4182,20 +4158,6 @@ impl WellsAppView {
             }
         }
 
-        // Dismiss unpinned Peek drawer on bare Escape without disturbing main terminal focus;
-        // when Peek is pinned, Escape passes straight through to the focused terminal PTY.
-        if !cmd
-            && !ctrl
-            && !alt
-            && !shift
-            && key.eq_ignore_ascii_case("escape")
-            && self.peek.dismiss_if_unpinned()
-        {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
         // Forward raw terminal keystrokes to the focused attached pane.
         if let Some(pane_id) = terminal_input_target(&self.state, &self.surface)
             && let Some(bytes) = encode_keystroke_with_shift(key, key_char, shift, ctrl, alt, cmd)
@@ -4219,9 +4181,6 @@ impl WellsAppView {
         let palette = self.theme();
         let active_tab_idx = self.state.layout.active_tab_index();
         let tab_count = self.state.layout.tabs().len();
-        let parked_count = self.state.layout.parked_tabs.len();
-        let bg_jobs_count = collect_background_jobs(&self.state).len();
-        let peek_open = self.peek.open;
         let workspace_tabs: Vec<gpui::Stateful<Div>> = self
             .state
             .layout
@@ -4483,41 +4442,6 @@ impl WellsAppView {
                         cx.notify();
                     })),
             )
-            .when(bg_jobs_count > 0, |bar| {
-                bar.child(
-                    button(chrome, "ws-bg-jobs-btn", format!("Bg ({bg_jobs_count})"))
-                        .border_1()
-                        .border_color(rgb(if peek_open {
-                            chrome.accent
-                        } else {
-                            chrome.border
-                        }))
-                        .text_color(rgb(chrome.accent))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            cx.stop_propagation();
-                            view.focus_handle.focus(window, cx);
-                            view.toggle_peek();
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(parked_count > 0, |bar| {
-                bar.child(
-                    button(
-                        chrome,
-                        "ws-parked-tabs-btn",
-                        format!("Parked ({parked_count})"),
-                    )
-                    .text_color(rgb(chrome.accent))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.open_parked_tabs_palette();
-                        cx.notify();
-                    })),
-                )
-            })
             .when(self.surface.is_terminal(), |row| {
                 row.child(
                     button(
@@ -5464,41 +5388,6 @@ impl WellsAppView {
             )
         });
 
-        let kill_btn = (session.is_some_and(|s| !s.process.is_exited())
-            && (!single_pane || is_zoomed))
-            .then(|| {
-                with_hit_target(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "pane-kill-btn-{}",
-                            pane_id.0
-                        ))))
-                        .debug_selector(move || format!("pane-kill-btn-{}", pane_id.0))
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(rgb(chrome.accent_red))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(rgba(0xF8717126)))
-                        .tooltip(|_, cx| {
-                            cx.new(|_| {
-                                TextTooltip("Kill session — terminate PTY process (⌘⌥W)".into())
-                            })
-                            .into()
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            cx.stop_propagation();
-                            view.focus_handle.focus(window, cx);
-                            view.kill_pane_by_id(pane_id, window);
-                            cx.notify();
-                        }))
-                        .child("Kill"),
-                    format!("pane-kill-btn-{}", pane_id.0),
-                )
-            });
-
         let close_btn = can_close_pane.then(|| {
             with_hit_target(
                 div()
@@ -5518,12 +5407,8 @@ impl WellsAppView {
                             .text_color(rgb(chrome.text_primary))
                     })
                     .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            TextTooltip(
-                                "Close pane — detach only, keep session running (⌘W)".into(),
-                            )
-                        })
-                        .into()
+                        cx.new(|_| TextTooltip("Close pane and terminate its session (⌘W)".into()))
+                            .into()
                     })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
@@ -5680,7 +5565,6 @@ impl WellsAppView {
                             })
                             .when_some(zoom_badge, |row, badge| row.child(badge))
                             .when_some(zoom_btn, |row, btn| row.child(btn))
-                            .when_some(kill_btn, |row, btn| row.child(btn))
                             .when_some(close_btn, |row, btn| row.child(btn)),
                     )
             }
@@ -6027,7 +5911,6 @@ impl WellsAppView {
                     .layout
                     .session_for_pane(pane_id)
                     .map(str::to_owned);
-                view.last_jumped_peek_session = None;
                 view.state.layout.focus_pane(pane_id);
                 if let Some(session_id) = session_id {
                     view.state.mark_session_read(&session_id);
@@ -6210,12 +6093,7 @@ impl WellsAppView {
         }
     }
 
-    fn render_workspace_panes(
-        &self,
-        window_width: f32,
-        window_height: f32,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_workspace_panes(&self, cx: &mut Context<Self>) -> Div {
         let active_tab = self.state.layout.active_tab();
         let pane_ids = active_tab.pane_ids();
         let can_close_pane = pane_ids.len() > 1;
@@ -6249,9 +6127,6 @@ impl WellsAppView {
             .flex()
             .flex_row()
             .child(content)
-            .when(self.peek.open, |pane_area| {
-                pane_area.child(self.render_peek_panel(window_width, window_height, cx))
-            })
     }
 
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> Div {
@@ -7684,7 +7559,6 @@ impl Render for WellsAppView {
         let palette = self.theme();
         let window_bounds = window.bounds();
         let window_width = window_bounds.size.width.as_f32();
-        let window_height = window_bounds.size.height.as_f32();
         let compact = self.state.layout.compact_mode || window_width < 720.0;
         let settings_modal = self.settings_open.then(|| self.render_settings(cx));
         let teams = team_model::teams(&self.state, &self.native_activity);
@@ -7716,7 +7590,7 @@ impl Render for WellsAppView {
                                 .min_h(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .child(self.render_workspace_panes(window_width, window_height, cx))
+                                .child(self.render_workspace_panes(cx))
                                 .child(self.render_quick_reply_bar(compact, cx)),
                         )
                         .when(self.state.layout.inspector_open, |row| {
@@ -7738,14 +7612,6 @@ impl Render for WellsAppView {
             .text_color(rgb(palette.text_primary))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    if view.peek.dismiss_if_unpinned() {
-                        cx.notify();
-                    }
-                }),
-            )
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .child(

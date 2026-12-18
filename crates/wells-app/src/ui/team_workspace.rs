@@ -15,7 +15,6 @@ use crate::keymap::{
     ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, ShortcutAction, action_matches_terms,
 };
 use crate::layout::SpaceId;
-use crate::peek::{BackgroundJobEntry, collect_background_jobs};
 
 const SIDEBAR_WIDTH: f32 = 252.0;
 const CARD_WIDTH: f32 = 226.0;
@@ -55,7 +54,6 @@ enum PaletteTarget {
     Space(SpaceId),
     Destination(Destination),
     WorkspaceTab(u64),
-    ParkedTab(usize),
     History,
     Action(ShortcutAction),
     MoveTabToSpace(SpaceId),
@@ -170,16 +168,6 @@ impl WellsAppView {
         }
         self.toggle_palette();
         self.palette.mode = PaletteMode::Actions;
-    }
-
-    pub(super) fn open_parked_tabs_palette(&mut self) {
-        self.close_overlays();
-        self.palette = Palette {
-            open: true,
-            query: "parked".to_owned(),
-            mode: PaletteMode::Navigate,
-            ..Palette::default()
-        };
     }
 
     pub(super) fn record_recent_destination(&mut self, destination: Destination) {
@@ -302,10 +290,6 @@ impl WellsAppView {
                     self.palette.open = false;
                 }
             }
-            PaletteTarget::ParkedTab(index) => {
-                self.palette.open = false;
-                self.restore_parked_tab_at(*index);
-            }
             PaletteTarget::History => {
                 self.palette.open = false;
                 self.toggle_history_drawer();
@@ -324,11 +308,9 @@ impl WellsAppView {
     pub(super) fn palette_action_results(&self, query: &str) -> Vec<PaletteResult> {
         let zoomed = self.state.layout.is_active_tab_zoomed();
         let pinned = self.state.layout.active_tab().pinned;
-        let parked_count = self.state.layout.parked_tabs.len();
         let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
 
-        let mut results =
-            palette_actions_with_context(&self.keymap, query, zoomed, pinned, parked_count);
+        let mut results = palette_actions_with_context(&self.keymap, query, zoomed, pinned);
 
         if self.state.layout.spaces.len() > 1 {
             let active_space_id = self.state.layout.active_space_id();
@@ -510,49 +492,6 @@ impl WellsAppView {
                         },
                     );
                 }
-            }
-        }
-        for (index, parked) in self.state.layout.parked_tabs.iter().enumerate() {
-            let label = parked
-                .tab
-                .title
-                .clone()
-                .or_else(|| {
-                    parked
-                        .tab
-                        .active_session_id()
-                        .and_then(|id| self.state.session_by_id(id))
-                        .and_then(|session| session.name.clone())
-                })
-                .unwrap_or_else(|| format!("Parked Tab {}", index + 1));
-            let space_name = self
-                .state
-                .layout
-                .spaces
-                .iter()
-                .find(|s| s.id == parked.source_space_id)
-                .map(|s| s.name.as_str())
-                .unwrap_or(parked.source_space_id.as_str());
-            let detail = format!(
-                "Parked tab · from {space_name} · {} pane{} · Restore",
-                parked.tab.pane_count(),
-                if parked.tab.pane_count() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            );
-            if query_matches(&terms, &label, &detail) {
-                insert_unique_result(
-                    &mut results,
-                    &mut seen,
-                    PaletteResult {
-                        title: label,
-                        detail,
-                        badge: "Parked".to_owned(),
-                        target: PaletteTarget::ParkedTab(index),
-                    },
-                );
             }
         }
         if lower_query.contains("history") {
@@ -776,9 +715,6 @@ impl WellsAppView {
                     .overflow_y_scroll()
                     .px_2()
                     .children(teams.iter().map(|team| self.render_team_group(team, cx)))
-                    .when_some(self.render_sidebar_background_jobs(cx), |tree, bg| {
-                        tree.child(bg)
-                    })
                     .when(teams.is_empty(), |tree| {
                         tree.child(
                             div()
@@ -827,127 +763,6 @@ impl WellsAppView {
                         }),
                     )),
             )
-    }
-
-    fn render_sidebar_background_jobs(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let chrome = self.workspace_chrome();
-        let jobs = collect_background_jobs(&self.state);
-        if jobs.is_empty() {
-            return None;
-        }
-        let peeked_id = self
-            .peek
-            .open
-            .then_some(self.peek.session_id.as_deref())
-            .flatten();
-
-        let rows = jobs.into_iter().map(|job: BackgroundJobEntry| {
-            let sid = job.session_id.clone();
-            let selector = format!("sidebar-bg-job-{sid}");
-            let active = peeked_id == Some(sid.as_str());
-            let status_color = if !job.running {
-                chrome.text_muted
-            } else {
-                match job.status {
-                    wells_protocol::AgentState::Blocked => chrome.accent_amber,
-                    wells_protocol::AgentState::Error => 0xF87171,
-                    wells_protocol::AgentState::Working => chrome.accent,
-                    wells_protocol::AgentState::Done => chrome.accent_emerald,
-                    wells_protocol::AgentState::Idle => chrome.text_secondary,
-                }
-            };
-            super::with_hit_target(
-                div()
-                    .id(format!("sidebar-bg-job-{sid}"))
-                    .debug_selector({
-                        let selector = selector.clone();
-                        move || selector.clone()
-                    })
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_l_1()
-                    .border_color(rgb(if active {
-                        chrome.accent
-                    } else {
-                        chrome.bg_surface
-                    }))
-                    .when(active, |row| row.bg(rgb(chrome.bg_active)))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(chrome.bg_hover)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        cx.stop_propagation();
-                        view.focus_handle.focus(window, cx);
-                        view.open_peek_session(sid.clone());
-                        cx.notify();
-                    }))
-                    .child(brand::icon(&job.agent.kind, 16.0))
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(ellipsis(job.display_name).text_xs())
-                            .when(job.parked || job.address.is_some(), |col| {
-                                let meta = match (job.address.as_deref(), job.parked) {
-                                    (Some(addr), true) => format!("{addr} · Parked"),
-                                    (Some(addr), false) => format!("{addr} · Background"),
-                                    (None, true) => "Parked".to_owned(),
-                                    (None, false) => "Background".to_owned(),
-                                };
-                                col.child(ellipsis(meta).text_xs().text_color(rgb(if job.parked {
-                                    chrome.accent_amber
-                                } else {
-                                    chrome.text_muted
-                                })))
-                            }),
-                    )
-                    .child(status_dot(status_color)),
-                selector,
-            )
-        });
-
-        Some(super::with_hit_target(
-            div()
-                .debug_selector(|| "sidebar-bg-section".to_owned())
-                .flex()
-                .flex_col()
-                .gap_1()
-                .pt_1()
-                .pb_2()
-                .mb_2()
-                .border_t_1()
-                .border_color(rgb(chrome.border_subtle))
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(chrome.text_secondary))
-                                .child("Background & Parked"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(chrome.text_muted))
-                                .child("Peek"),
-                        ),
-                )
-                .children(rows),
-            "sidebar-bg-section",
-        ))
     }
 
     fn render_team_group(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
@@ -2002,7 +1817,7 @@ pub(super) fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String
 
 #[cfg(test)]
 fn palette_actions(query: &str) -> Vec<PaletteResult> {
-    palette_actions_with_context(&EffectiveKeymap::defaults(), query, false, false, 0)
+    palette_actions_with_context(&EffectiveKeymap::defaults(), query, false, false)
 }
 
 fn palette_actions_with_context(
@@ -2010,7 +1825,6 @@ fn palette_actions_with_context(
     query: &str,
     zoomed: bool,
     pinned: bool,
-    parked_count: usize,
 ) -> Vec<PaletteResult> {
     let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
     ActionRegistry::all()
@@ -2023,10 +1837,6 @@ fn palette_actions_with_context(
                 ShortcutAction::TogglePinTab if pinned => {
                     (spec.title, "Unpin active tab so it can be moved or closed")
                 }
-                ShortcutAction::RestoreParkedTab if parked_count > 0 => (
-                    spec.title,
-                    "Restore most recently parked tab into active space",
-                ),
                 _ => (spec.title, spec.description),
             };
             if !action_matches_terms(spec, keymap, &terms, title, description) {
@@ -2428,11 +2238,8 @@ mod tests {
             "Swap Pane Down",
             "Rename Tab",
             "Toggle Pin Tab",
-            "Park Tab",
-            "Restore Parked Tab",
-            "Close Pane (Detach)",
-            "Close Tab (Detach)",
-            "Kill Pane Session (Terminate)",
+            "Close Pane",
+            "Close Tab",
             "Toggle Sidebar",
             "Next Tab",
             "Previous Tab",
@@ -2445,7 +2252,7 @@ mod tests {
             );
         }
         let zoomed_actions =
-            palette_actions_with_context(&EffectiveKeymap::defaults(), "zoom", true, false, 0);
+            palette_actions_with_context(&EffectiveKeymap::defaults(), "zoom", true, false);
         assert!(
             zoomed_actions
                 .iter()
@@ -2459,7 +2266,7 @@ mod tests {
                 Some(KeyChord::parse("cmd+shift+r").expect("valid chord")),
             )
             .expect("rebind");
-        let rebound = palette_actions_with_context(&custom, "⌘⇧R", false, false, 0);
+        let rebound = palette_actions_with_context(&custom, "⌘⇧R", false, false);
         assert_eq!(rebound.len(), 1);
         assert_eq!(rebound[0].title, "Split Right");
         assert_eq!(rebound[0].badge, "⌘⇧R");

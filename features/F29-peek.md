@@ -1,6 +1,6 @@
 # F29 — 背景工作預覽與收納
 
-- **Status**: `done`
+- **Status**: `removed`（2026-12-18，見 [ADR-0028](../docs/adr/ADR-0028-close-terminates-sessions.md)；終端內 address 跳轉保留，未掛載時改開新分頁）
 - **Dependencies**: F27
 
 ## Definition of Done

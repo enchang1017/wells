@@ -106,10 +106,7 @@ pub enum AgentLocation {
         pane_id: PaneId,
     },
     /// Running or completed in the background (not mounted in any pane).
-    Background {
-        /// `true` when explicitly shelved via F29 session parking.
-        parked: bool,
-    },
+    Background,
 }
 
 impl AgentLocation {
@@ -124,7 +121,7 @@ impl AgentLocation {
     pub fn space_id(&self) -> Option<&SpaceId> {
         match self {
             Self::Mounted { space_id, .. } => Some(space_id),
-            Self::Background { .. } => None,
+            Self::Background => None,
         }
     }
 
@@ -133,7 +130,7 @@ impl AgentLocation {
     pub const fn pane_id(&self) -> Option<PaneId> {
         match self {
             Self::Mounted { pane_id, .. } => Some(*pane_id),
-            Self::Background { .. } => None,
+            Self::Background => None,
         }
     }
 
@@ -146,8 +143,7 @@ impl AgentLocation {
                 tab_index,
                 ..
             } => format!("{space_name} · Tab {}", tab_index + 1),
-            Self::Background { parked: true } => "Parked".to_owned(),
-            Self::Background { parked: false } => "Background".to_owned(),
+            Self::Background => "Background".to_owned(),
         }
     }
 }
@@ -653,7 +649,7 @@ impl GlobalAgentEntry {
     }
 }
 
-/// Collects every tracked session across ALL Spaces, tabs, split panes, background/parked jobs,
+/// Collects every tracked session across ALL Spaces, tabs, split panes, background jobs,
 /// and child subagents in deterministic order:
 ///
 /// 1. Walk Spaces (`0..spaces.len()`) -> Tabs (`0..tabs.len()`) -> Split Panes (left-to-right /
@@ -714,12 +710,11 @@ pub fn collect_global_agents(
             if !emitted.insert(cid) {
                 continue;
             }
-            let parked = state.layout.is_session_parked(cid);
             entries.push(build_global_entry(
                 child,
                 state,
                 tracker,
-                AgentLocation::Background { parked },
+                AgentLocation::Background,
             ));
             emit_unpaned_descendants(cid, state, tracker, unpaned_children, emitted, entries);
         }
@@ -778,12 +773,11 @@ pub fn collect_global_agents(
             continue;
         }
         emitted.insert(sid);
-        let parked = state.layout.is_session_parked(sid);
         entries.push(build_global_entry(
             session,
             state,
             tracker,
-            AgentLocation::Background { parked },
+            AgentLocation::Background,
         ));
         emit_unpaned_descendants(
             sid,
@@ -799,12 +793,11 @@ pub fn collect_global_agents(
     for session in &state.sessions {
         let sid = session.id.as_str();
         if emitted.insert(sid) {
-            let parked = state.layout.is_session_parked(sid);
             entries.push(build_global_entry(
                 session,
                 state,
                 tracker,
-                AgentLocation::Background { parked },
+                AgentLocation::Background,
             ));
         }
     }
@@ -958,16 +951,13 @@ pub enum AgentJumpTarget {
         pane_id: PaneId,
         session_id: String,
     },
-    /// Unpaned background subagent or explicitly parked session: preview in the F29 Peek panel.
-    OpenPeek { session_id: String },
-    /// Unpaned, unparked top-level session: mount into empty pane or new tab in workspace.
+    /// Not mounted in any pane: mount into an empty pane or new tab in the workspace.
     MountInWorkspace { session_id: String },
 }
 
 /// Resolves how to navigate to `session_id` across Spaces:
 /// - If mounted in ANY Space/Tab/Pane -> [`AgentJumpTarget::FocusPane`]
-/// - Else if it is a background subagent (`parent_session_id.is_some()`) or parked -> [`AgentJumpTarget::OpenPeek`]
-/// - Else (unpaned top-level session) -> [`AgentJumpTarget::MountInWorkspace`]
+/// - Else -> [`AgentJumpTarget::MountInWorkspace`]
 #[must_use]
 pub fn resolve_agent_jump(session_id: &str, state: &AppState) -> Option<AgentJumpTarget> {
     let session = state.session_by_id(session_id)?;
@@ -987,15 +977,9 @@ pub fn resolve_agent_jump(session_id: &str, state: &AppState) -> Option<AgentJum
         }
     }
 
-    if session.meta.parent_session_id.is_some() || state.layout.is_session_parked(session_id) {
-        Some(AgentJumpTarget::OpenPeek {
-            session_id: session_id.to_owned(),
-        })
-    } else {
-        Some(AgentJumpTarget::MountInWorkspace {
-            session_id: session_id.to_owned(),
-        })
-    }
+    Some(AgentJumpTarget::MountInWorkspace {
+        session_id: session.id.as_str().to_owned(),
+    })
 }
 
 fn find_mounted_location_in_space(
@@ -1216,7 +1200,7 @@ mod tests {
 
         let roster = collect_global_agents(&state, &state.attention);
 
-        // Next from a1 -> a2 (Space 2 mounted) -> sub2 (Background subagent -> OpenPeek) -> wraps to a1.
+        // Next from a1 -> a2 (Space 2 mounted) -> sub2 (Background subagent -> MountInWorkspace) -> wraps to a1.
         let n1 = next_agent_in_roster(&roster, Some("a1"), 1, AgentStatusFilter::All)
             .expect("next after a1");
         assert_eq!(n1.session_id, "a2");
@@ -1234,7 +1218,7 @@ mod tests {
         assert_eq!(n2.session_id, "sub2");
         assert_eq!(
             resolve_agent_jump("sub2", &state),
-            Some(AgentJumpTarget::OpenPeek {
+            Some(AgentJumpTarget::MountInWorkspace {
                 session_id: "sub2".to_owned()
             })
         );

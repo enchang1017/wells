@@ -148,24 +148,6 @@ pub enum ClosePaneOutcome {
     PinnedTabProtected,
 }
 
-/// Result of parking (stashing) a workspace tab out of the active tab strip.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParkTabOutcome {
-    /// Stashed the tab into `parked_tabs` while keeping background daemon sessions alive.
-    Parked {
-        /// Identifier of the parked tab.
-        tab_id: u64,
-        /// Pane IDs from the parked tab that must be detached from `AppBackend`.
-        detached: Vec<PaneId>,
-        /// Newly focused pane ID in the surviving active tab.
-        new_focus: PaneId,
-    },
-    /// Cannot park the sole remaining tab of a Space (invariant: always `>= 1` tab per Space).
-    CannotParkLastTab,
-    /// No tab matched the requested tab ID.
-    NotFound,
-}
-
 /// Result of moving a workspace tab from one Space to another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveTabOutcome {
@@ -222,18 +204,6 @@ pub struct WorkspaceTab {
     pub root: SplitNode,
     /// Currently focused leaf pane within this tab.
     pub focused_pane: PaneId,
-}
-
-/// A stashed workspace tab parked out of the active tab strip while keeping daemon sessions alive.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ParkedTab {
-    /// The stashed workspace tab with its full split tree and session bindings preserved.
-    pub tab: WorkspaceTab,
-    /// The Space from which this tab was originally parked.
-    pub source_space_id: SpaceId,
-    /// UNIX epoch timestamp (ms) when this tab was parked.
-    #[serde(default)]
-    pub parked_at_ms: u64,
 }
 
 /// Top-level project workspace container orthogonal to Teams (ADR-0017).
@@ -324,13 +294,6 @@ pub struct WorkspaceLayout {
     /// Whether workspace controls use the compact presentation.
     #[serde(default)]
     pub compact_mode: bool,
-    /// Stashed workspace tabs parked out of the active strip while keeping daemon sessions alive.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parked_tabs: Vec<ParkedTab>,
-    /// Session IDs explicitly parked (shelved) out of active panes while keeping their daemon
-    /// processes alive and peekable.
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    pub parked_session_ids: HashSet<String>,
     /// Optional custom terminal monospace font size in logical pixels (`[10.0, 24.0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_font_size: Option<f32>,
@@ -375,8 +338,6 @@ impl Default for WorkspaceLayout {
             dismissed_sidebar_sessions: HashSet::new(),
             sidebar_visible: true,
             compact_mode: false,
-            parked_tabs: Vec::new(),
-            parked_session_ids: HashSet::new(),
             terminal_font_size: None,
             extra: BTreeMap::new(),
         }
@@ -419,10 +380,6 @@ struct RawWorkspaceLayout {
     sidebar_visible: bool,
     compact_mode: bool,
     #[serde(default)]
-    parked_tabs: Vec<ParkedTab>,
-    #[serde(default)]
-    parked_session_ids: HashSet<String>,
-    #[serde(default)]
     terminal_font_size: Option<f32>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -450,8 +407,6 @@ impl Default for RawWorkspaceLayout {
             dismissed_sidebar_sessions: HashSet::new(),
             sidebar_visible: true,
             compact_mode: false,
-            parked_tabs: Vec::new(),
-            parked_session_ids: HashSet::new(),
             terminal_font_size: None,
             extra: BTreeMap::new(),
         }
@@ -514,8 +469,6 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             dismissed_sidebar_sessions: raw.dismissed_sidebar_sessions,
             sidebar_visible: raw.sidebar_visible,
             compact_mode: raw.compact_mode,
-            parked_tabs: raw.parked_tabs,
-            parked_session_ids: raw.parked_session_ids,
             terminal_font_size: raw.terminal_font_size,
             extra: raw.extra,
         };
@@ -1386,7 +1339,7 @@ impl WorkspaceLayout {
         let mut max_tab_id = self.next_tab_id.max(1);
         let mut max_pane_id = self.next_pane_id.max(1);
 
-        // First scan max existing IDs across ALL spaces and parked tabs so newly allocated
+        // First scan max existing IDs across ALL spaces so newly allocated
         // fallback IDs never collide.
         for space in &self.spaces {
             if let Some(num) = space
@@ -1403,12 +1356,6 @@ impl WorkspaceLayout {
                 for pid in tab.root.pane_ids() {
                     max_pane_id = max_pane_id.max(pid.0.saturating_add(1));
                 }
-            }
-        }
-        for parked in &self.parked_tabs {
-            max_tab_id = max_tab_id.max(parked.tab.id.saturating_add(1));
-            for pid in parked.tab.root.pane_ids() {
-                max_pane_id = max_pane_id.max(pid.0.saturating_add(1));
             }
         }
         self.next_space_id = max_space_id;
@@ -1512,32 +1459,6 @@ impl WorkspaceLayout {
             }
         }
 
-        for parked in &mut self.parked_tabs {
-            let trimmed_source = parked.source_space_id.as_str().trim().to_owned();
-            if !trimmed_source.is_empty() {
-                parked.source_space_id = SpaceId::new(trimmed_source);
-            }
-            if parked.tab.id == 0 || !seen_tabs.insert(parked.tab.id) {
-                parked.tab.id = self.next_tab_id.max(1);
-                self.next_tab_id = parked.tab.id.saturating_add(1);
-                seen_tabs.insert(parked.tab.id);
-            }
-            parked.tab.title = parked
-                .tab
-                .title
-                .take()
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty());
-            parked
-                .tab
-                .root
-                .normalize_ids(&mut seen_panes, &mut self.next_pane_id);
-            if !parked.tab.root.contains_pane(parked.tab.focused_pane) {
-                parked.tab.focused_pane = parked.tab.root.first_pane();
-            }
-            parked.tab.validate_zoom();
-        }
-
         if self.active_space >= self.spaces.len() {
             self.active_space = self.spaces.len() - 1;
         }
@@ -1548,11 +1469,6 @@ impl WorkspaceLayout {
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty());
         self.dismissed_sidebar_sessions = std::mem::take(&mut self.dismissed_sidebar_sessions)
-            .into_iter()
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty())
-            .collect();
-        self.parked_session_ids = std::mem::take(&mut self.parked_session_ids)
             .into_iter()
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty())
@@ -1871,16 +1787,10 @@ impl WorkspaceLayout {
     }
 
     /// Assigns `session_id` to a specific `pane_id` in whichever Space & tab owns it.
-    ///
-    /// Mounting a session into a pane automatically removes it from [`Self::parked_session_ids`].
     pub fn assign_session_to_pane(&mut self, pane_id: PaneId, session_id: Option<String>) -> bool {
-        let bound_id = session_id.clone();
         for space in &mut self.spaces {
             for tab in &mut space.tabs {
                 if tab.root.set_session_for_pane(pane_id, session_id.clone()) {
-                    if let Some(ref sid) = bound_id {
-                        self.parked_session_ids.remove(sid.as_str());
-                    }
                     return true;
                 }
             }
@@ -1899,70 +1809,13 @@ impl WorkspaceLayout {
         ids
     }
 
-    /// Returns `true` when `session_id` is explicitly shelved in [`Self::parked_session_ids`].
-    pub fn is_session_parked(&self, session_id: &str) -> bool {
-        self.parked_session_ids.contains(session_id)
-    }
-
-    /// Parks (shelves) `session_id` out of any active panes WITHOUT terminating its OS process.
-    ///
-    /// Returns every [`PaneId`] that was detached from `session_id` (caller must detach from
-    /// `AppBackend` without sending `Kill`):
-    /// - If a bound pane is part of a multi-pane split tab, that split leaf is removed and its
-    ///   sibling is promoted.
-    /// - Else if its tab is unpinned and its Space has `> 1` tabs, that tab is closed.
-    /// - Else (sole pane of sole tab, or pinned tab), the pane's `session_id` is cleared in place
-    ///   so the Space keeps its `>= 1` tab invariant without closing the window.
-    pub fn park_session(&mut self, session_id: &str) -> Vec<PaneId> {
-        let trimmed = session_id.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        self.parked_session_ids.insert(trimmed.to_owned());
-        self.dismissed_sidebar_sessions.remove(trimmed);
-
-        let mut detached = Vec::new();
-        while let Some(pane_id) = self.find_pane_by_session(trimmed) {
-            match self.close_pane_inner(pane_id, false) {
-                ClosePaneOutcome::ClosedPane { detached: d, .. }
-                | ClosePaneOutcome::ClosedTab { detached: d, .. } => {
-                    detached.extend(d);
-                }
-                ClosePaneOutcome::CloseWindow | ClosePaneOutcome::PinnedTabProtected => {
-                    // Preserve the window / pinned tab while detaching the session from the pane.
-                    self.assign_session_to_pane(pane_id, None);
-                    detached.push(pane_id);
-                    break;
-                }
-            }
-        }
-        detached
-    }
-
-    /// Removes `session_id` from [`Self::parked_session_ids`], returning `true` if it was parked.
-    pub fn unpark_session(&mut self, session_id: &str) -> bool {
-        self.parked_session_ids.remove(session_id)
-    }
-
-    /// Promotes a background/parked `session_id` into a newly opened tab in the active Space,
-    /// focuses it, and returns `(tab_id, pane_id)`.
-    pub fn promote_session_to_tab(&mut self, session_id: &str) -> (u64, PaneId) {
-        self.parked_session_ids.remove(session_id);
+    /// Opens an unmounted `session_id` in a newly focused tab in the active Space and returns
+    /// `(tab_id, pane_id)`.
+    pub fn open_session_in_new_tab(&mut self, session_id: &str) -> (u64, PaneId) {
         self.dismissed_sidebar_sessions.remove(session_id);
         let (tab_id, pane_id) = self.new_tab(None);
         self.assign_session_to_pane(pane_id, Some(session_id.to_owned()));
         (tab_id, pane_id)
-    }
-
-    /// Promotes a background/parked `session_id` into a new split pane beside/below the currently
-    /// focused pane along `axis` WITHOUT destroying the focused pane, focuses the new pane, and
-    /// returns its [`PaneId`].
-    pub fn promote_session_to_split(&mut self, session_id: &str, axis: SplitAxis) -> PaneId {
-        self.parked_session_ids.remove(session_id);
-        self.dismissed_sidebar_sessions.remove(session_id);
-        let new_pane = self.split_focused(axis);
-        self.assign_session_to_pane(new_pane, Some(session_id.to_owned()));
-        new_pane
     }
 
     /// Focuses `pane_id`, automatically switching `active_space` and `active_tab` if `pane_id`
@@ -2212,67 +2065,6 @@ impl WorkspaceLayout {
         Some(new_pinned)
     }
 
-    /// Parks (stashes) `tab_id` out of the active tab strip into [`Self::parked_tabs`] while
-    /// keeping its underlying daemon sessions alive.
-    ///
-    /// Rejects parking the last remaining tab of its Space with [`ParkTabOutcome::CannotParkLastTab`].
-    pub fn park_tab(&mut self, tab_id: u64) -> ParkTabOutcome {
-        self.park_tab_at(tab_id, wells_core::now_epoch_ms())
-    }
-
-    /// Parks `tab_id` with an explicit `parked_at_ms` timestamp (useful for deterministic tests).
-    pub fn park_tab_at(&mut self, tab_id: u64, parked_at_ms: u64) -> ParkTabOutcome {
-        let Some((space_idx, tab_idx)) = self.find_tab_by_id(tab_id) else {
-            return ParkTabOutcome::NotFound;
-        };
-        if self.spaces[space_idx].tabs.len() <= 1 {
-            return ParkTabOutcome::CannotParkLastTab;
-        }
-        let source_space_id = self.spaces[space_idx].id.clone();
-        let removed = self.spaces[space_idx].tabs.remove(tab_idx);
-        let detached = removed.pane_ids();
-        let space = &mut self.spaces[space_idx];
-        if space.active_tab >= space.tabs.len() {
-            space.active_tab = space.tabs.len() - 1;
-        } else if tab_idx < space.active_tab {
-            space.active_tab = space.active_tab.saturating_sub(1);
-        }
-        self.parked_tabs.push(ParkedTab {
-            tab: removed,
-            source_space_id,
-            parked_at_ms,
-        });
-        let new_focus = self.focused_pane_id();
-        ParkTabOutcome::Parked {
-            tab_id,
-            detached,
-            new_focus,
-        }
-    }
-
-    /// Restores the parked tab at `index` from [`Self::parked_tabs`] into the active Space and selects it.
-    pub fn unpark_tab(&mut self, index: usize) -> Option<(u64, PaneId)> {
-        if index >= self.parked_tabs.len() {
-            return None;
-        }
-        let mut parked = self.parked_tabs.remove(index);
-        if !parked.tab.root.contains_pane(parked.tab.focused_pane) {
-            parked.tab.focused_pane = parked.tab.root.first_pane();
-        }
-        parked.tab.validate_zoom();
-        let tab_id = parked.tab.id;
-        let focused_pane = parked.tab.focused_pane;
-        let space = self.active_space_mut();
-        let insert_idx = if parked.tab.pinned {
-            space.tabs.iter().take_while(|t| t.pinned).count()
-        } else {
-            space.tabs.len()
-        };
-        space.tabs.insert(insert_idx, parked.tab);
-        space.active_tab = insert_idx;
-        Some((tab_id, focused_pane))
-    }
-
     /// Moves `tab_id` to `target_space_id`, preserving its entire split tree and session bindings.
     ///
     /// If the moved tab was the sole remaining tab in its source Space, a fresh empty replacement
@@ -2454,7 +2246,7 @@ impl WorkspaceLayout {
         self.retain_sessions(|bound| bound != session_id)
     }
 
-    /// Clears any pane binding across ALL Spaces, tabs, and parked tabs where `keep(session_id)`
+    /// Clears any pane binding across ALL Spaces and tabs where `keep(session_id)`
     /// returns `false`, returning the list of cleared active [`PaneId`]s.
     pub fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) -> Vec<PaneId> {
         let mut cleared = Vec::new();
@@ -2463,11 +2255,6 @@ impl WorkspaceLayout {
                 tab.root.retain_sessions(&keep, &mut cleared);
             }
         }
-        let mut parked_cleared = Vec::new();
-        for parked in &mut self.parked_tabs {
-            parked.tab.root.retain_sessions(&keep, &mut parked_cleared);
-        }
-        self.parked_session_ids.retain(|id| keep(id));
         cleared
     }
 
@@ -3346,65 +3133,6 @@ mod tests {
     }
 
     #[test]
-    fn tab_park_and_unpark_round_trip_and_last_tab_guard() {
-        let mut layout = WorkspaceLayout::default();
-        let t1 = layout.active_tab().id;
-        let p1 = layout.focused_pane_id();
-        layout.assign_session_to_pane(p1, Some("s-main".into()));
-
-        // Cannot park the sole remaining tab of a Space.
-        assert_eq!(
-            layout.park_tab_at(t1, 1000),
-            ParkTabOutcome::CannotParkLastTab
-        );
-        assert_eq!(layout.park_tab_at(999, 1000), ParkTabOutcome::NotFound);
-        assert!(layout.parked_tabs.is_empty());
-
-        // Create a second tab with a split tree and park it.
-        let (t2, p2) = layout.new_tab(Some("Refactor".into()));
-        layout.assign_session_to_pane(p2, Some("s-ref-1".into()));
-        let p3 = layout.split_focused(SplitAxis::Vertical);
-        layout.assign_session_to_pane(p3, Some("s-ref-2".into()));
-        layout.set_split_ratio(&[], 0.35);
-
-        assert_eq!(
-            layout.park_tab_at(t2, 12_345),
-            ParkTabOutcome::Parked {
-                tab_id: t2,
-                detached: vec![p2, p3],
-                new_focus: p1,
-            }
-        );
-        assert_eq!(layout.tabs().len(), 1);
-        assert_eq!(layout.active_tab().id, t1);
-        assert_eq!(layout.parked_tabs.len(), 1);
-        assert_eq!(layout.parked_tabs[0].parked_at_ms, 12_345);
-        assert_eq!(
-            layout.parked_tabs[0].source_space_id,
-            SpaceId::new("space-1")
-        );
-        assert_eq!(layout.parked_tabs[0].tab.title.as_deref(), Some("Refactor"));
-        assert_eq!(layout.parked_tabs[0].tab.pane_ids(), vec![p2, p3]);
-
-        // Unparking out of bounds returns None.
-        assert_eq!(layout.unpark_tab(5), None);
-
-        // Unparking restores the entire split tree, ratio, title, and session bindings into the active Space!
-        assert_eq!(layout.unpark_tab(0), Some((t2, p3)));
-        assert!(layout.parked_tabs.is_empty());
-        assert_eq!(layout.tabs().len(), 2);
-        assert_eq!(layout.active_tab().id, t2);
-        assert_eq!(layout.active_tab().title.as_deref(), Some("Refactor"));
-        assert_eq!(layout.focused_pane_id(), p3);
-        assert_eq!(layout.session_for_pane(p2), Some("s-ref-1"));
-        assert_eq!(layout.session_for_pane(p3), Some("s-ref-2"));
-        match &layout.active_tab().root {
-            SplitNode::Split { ratio, .. } => assert!((*ratio - 0.35).abs() < 1e-6),
-            _ => panic!("expected split ratio preserved across park/unpark"),
-        }
-    }
-
-    #[test]
     fn move_tab_to_space_preserves_split_tree_and_space_invariants() {
         let mut layout = WorkspaceLayout::default();
         let space1_id = layout.active_space().id.clone();
@@ -3626,7 +3354,7 @@ mod tests {
         let dir = unique_temp_dir("f28-roundtrip");
         let path = dir.join("layout.json");
 
-        // 1. Existing v4 layout JSON without `pinned`, `zoomed_pane`, or `parked_tabs` loads cleanly.
+        // 1. Existing v4 layout JSON without `pinned` or `zoomed_pane` loads cleanly.
         let v4_without_f28 = r#"{
             "spaces": [
                 {
@@ -3656,9 +3384,8 @@ mod tests {
         assert!(loaded_v4.persist);
         assert!(!loaded_v4.layout.active_tab().pinned);
         assert_eq!(loaded_v4.layout.active_tab().zoomed_pane, None);
-        assert!(loaded_v4.layout.parked_tabs.is_empty());
 
-        // 2. Full F28 state (pinned tab, zoomed split pane, parked tab) round-trips identically.
+        // 2. Full F28 state (pinned tab, zoomed split pane) round-trips identically.
         let mut layout = WorkspaceLayout::default();
         let t1 = layout.active_tab().id;
         let p1 = layout.focused_pane_id();
@@ -3669,24 +3396,12 @@ mod tests {
         assert_eq!(layout.toggle_pin_tab(t1), Some(true));
         assert_eq!(layout.toggle_zoom_focused_pane(), Some(p2));
 
-        let (t2, p3) = layout.new_tab(Some("Parked Job".into()));
-        layout.assign_session_to_pane(p3, Some("s-parked".into()));
-        assert!(matches!(
-            layout.park_tab_at(t2, 555_000),
-            ParkTabOutcome::Parked { .. }
-        ));
-
         layout.save_to_path(&path).expect("save f28 layout");
         let reloaded = WorkspaceLayout::load_from_path(&path);
         assert!(reloaded.persist);
         assert_eq!(reloaded.layout, layout);
         assert!(reloaded.layout.active_tab().pinned);
         assert_eq!(reloaded.layout.active_tab().zoomed_pane, Some(p2));
-        assert_eq!(reloaded.layout.parked_tabs.len(), 1);
-        assert_eq!(
-            reloaded.layout.parked_tabs[0].tab.title.as_deref(),
-            Some("Parked Job")
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3742,70 +3457,5 @@ mod tests {
         assert_eq!(clamped.layout.terminal_font_size, Some(24.0));
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn f29_park_unpark_promote_and_layout_persistence_roundtrip() {
-        let mut layout = WorkspaceLayout::default();
-        let pane1 = layout.focused_pane_id();
-        layout.assign_session_to_pane(pane1, Some("s-main".to_owned()));
-        let pane2 = layout.split_focused(SplitAxis::Horizontal);
-        layout.assign_session_to_pane(pane2, Some("s-worker".to_owned()));
-        assert_eq!(layout.mounted_session_ids().len(), 2);
-
-        // 1. Park a session from a split pane: collapses split cleanly, detaches pane2, marks parked.
-        let detached = layout.park_session("s-worker");
-        assert_eq!(detached, vec![pane2]);
-        assert!(layout.is_session_parked("s-worker"));
-        assert!(layout.find_pane_by_session("s-worker").is_none());
-        assert_eq!(layout.active_tab().pane_count(), 1);
-        assert_eq!(layout.session_for_pane(pane1), Some("s-main"));
-
-        // 2. Park the sole session of the sole tab: clears binding in place without losing the tab.
-        let detached_main = layout.park_session("s-main");
-        assert_eq!(detached_main, vec![pane1]);
-        assert!(layout.is_session_parked("s-main"));
-        assert_eq!(layout.tabs().len(), 1);
-        assert_eq!(layout.session_for_pane(pane1), None);
-
-        // 3. Persistence round-trip + backwards-compatibility without `parked_session_ids`.
-        let serialized = serde_json::to_string(&layout).expect("serialize layout");
-        assert!(serialized.contains("parked_session_ids"));
-        let deserialized: WorkspaceLayout =
-            serde_json::from_str(&serialized).expect("deserialize layout with parked_session_ids");
-        assert!(deserialized.is_session_parked("s-worker"));
-        assert!(deserialized.is_session_parked("s-main"));
-
-        let legacy_json = serde_json::json!({
-            "sidebar_width": 280.0,
-            "filter": "all",
-            "sidebar_visible": true
-        });
-        let legacy: WorkspaceLayout =
-            serde_json::from_value(legacy_json).expect("legacy layout without parked_session_ids");
-        assert!(legacy.parked_session_ids.is_empty());
-
-        // 4. Promote to Tab unparks and opens a focused new tab.
-        layout.assign_session_to_pane(pane1, Some("s-main".to_owned()));
-        assert!(!layout.is_session_parked("s-main"));
-        let (_, promoted_tab_pane) = layout.promote_session_to_tab("s-worker");
-        assert!(!layout.is_session_parked("s-worker"));
-        assert_eq!(layout.tabs().len(), 2);
-        assert_eq!(layout.focused_pane_id(), promoted_tab_pane);
-        assert_eq!(layout.active_session_id(), Some("s-worker"));
-
-        // 5. Promote to Split splits focused pane without destroying existing pane.
-        let split_pane = layout.promote_session_to_split("s-bg-3", SplitAxis::Horizontal);
-        assert_eq!(layout.active_tab().pane_count(), 2);
-        assert_eq!(layout.session_for_pane(promoted_tab_pane), Some("s-worker"));
-        assert_eq!(layout.session_for_pane(split_pane), Some("s-bg-3"));
-        assert_eq!(layout.focused_pane_id(), split_pane);
-
-        // 6. Parking blank string is a no-op; retain_sessions prunes vanished parked sessions.
-        assert!(layout.park_session("   ").is_empty());
-        layout.park_session("s-gone");
-        assert!(layout.is_session_parked("s-gone"));
-        layout.retain_sessions(|id| id != "s-gone");
-        assert!(!layout.is_session_parked("s-gone"));
     }
 }

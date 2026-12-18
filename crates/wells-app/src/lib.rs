@@ -3,19 +3,22 @@
 //! All state reducers, workspace layout persistence, VT100 cell rendering, keyboard byte
 //! encoding, and daemon synchronization are exported here so they can be verified headlessly.
 
+pub mod address;
 pub mod attention;
 pub mod backend;
 pub mod keymap;
 pub mod launch;
 pub mod layout;
 pub mod media;
-pub mod peek;
 pub mod preferences;
 pub mod state;
 pub mod terminal;
 pub mod theme;
 pub mod ui;
 
+pub use address::{
+    AddressJumpOutcome, is_valid_short_address, parse_session_address_token, resolve_address_target,
+};
 pub use attention::{
     AgentJumpTarget, AgentLocation, AgentStatusFilter, AlertWatermark, AttentionAlert,
     AttentionTracker, GlobalAgentEntry, UnreadReason, collect_global_agents, count_matching_agents,
@@ -32,8 +35,8 @@ pub use keymap::{
 };
 pub use layout::{
     ClosePaneOutcome, CloseSpaceOutcome, DEFAULT_SPLIT_RATIO, LayoutConfig, MAX_SPLIT_RATIO,
-    MIN_SPLIT_RATIO, MoveTabOutcome, NavDirection, PaneId, ParkTabOutcome, ParkedTab,
-    SessionFilter, SpaceId, SplitAxis, SplitNode, WorkspaceLayout, WorkspaceSpace, WorkspaceTab,
+    MIN_SPLIT_RATIO, MoveTabOutcome, NavDirection, PaneId, SessionFilter, SpaceId, SplitAxis,
+    SplitNode, WorkspaceLayout, WorkspaceSpace, WorkspaceTab,
 };
 pub use media::{
     ClipboardPayload, DEFAULT_STAGED_MEDIA_TTL, MAX_PASTED_IMAGE_BYTES, MediaPasteError,
@@ -43,11 +46,6 @@ pub use media::{
     default_staged_media_dir, detect_image_dimensions, detect_remote_machine, encode_paths_for_pty,
     extract_clipboard_payload, format_byte_size, format_paths_for_terminal, shell_escape_path,
     shell_escape_str, stage_clipboard_image, stage_clipboard_image_in,
-};
-pub use peek::{
-    AddressJumpOutcome, BackgroundJobEntry, MAX_PEEK_LINES, PEEK_READ_LINES, PeekState,
-    collect_background_jobs, is_valid_short_address, parse_session_address_token,
-    resolve_address_target,
 };
 pub use preferences::{
     AppPreferences, AttentionDispatchDecision, CELL_WIDTH_STEP, DEFAULT_CELL_WIDTH_SCALE,

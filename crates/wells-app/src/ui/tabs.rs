@@ -1,13 +1,12 @@
 //! Advanced tab management & pane zoom / swap / equalize actions and modals (`F28`, ADR-0013, ADR-0017).
 
-use gpui::{Context, Div, FontWeight, KeyDownEvent, MouseButton, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, KeyDownEvent, MouseButton, div, prelude::*, px, rgb};
 
+use super::team_model::Destination;
 use super::team_workspace::button;
 use super::{WellsAppView, with_hit_target};
-use crate::backend::BackendCommand;
-use crate::layout::{
-    ClosePaneOutcome, MoveTabOutcome, NavDirection, PaneId, ParkTabOutcome, SpaceId,
-};
+use crate::address::{AddressJumpOutcome, resolve_address_target};
+use crate::layout::{MoveTabOutcome, NavDirection, SpaceId};
 
 const KEYBOARD_SPLIT_RESIZE_STEP: f32 = 0.05;
 
@@ -316,49 +315,6 @@ impl WellsAppView {
         }
     }
 
-    pub(super) fn park_active_tab(&mut self) {
-        let tab_id = self.state.layout.active_tab().id;
-        self.dragging_split = None;
-        self.dragging_tab = None;
-        match self.state.layout.park_tab(tab_id) {
-            ParkTabOutcome::Parked { detached, .. } => {
-                self.cleanup_detached_panes(detached);
-                self.save_layout();
-                self.sync_pane_attachments();
-                self.request_inspector_refresh(false);
-                self.state.status_banner =
-                    Some("Parked tab (background sessions kept running)".to_owned());
-            }
-            ParkTabOutcome::CannotParkLastTab => {
-                self.state.status_banner = Some("Cannot park the last tab in a space".to_owned());
-            }
-            ParkTabOutcome::NotFound => {}
-        }
-    }
-
-    pub(super) fn restore_parked_tab_at(&mut self, index: usize) {
-        if let Some((_tab_id, _focus_pane)) = self.state.layout.unpark_tab(index) {
-            self.show_terminal();
-            self.dragging_split = None;
-            self.dragging_tab = None;
-            self.ensure_pane_runtimes();
-            self.save_layout();
-            self.sync_pane_attachments();
-            self.request_inspector_refresh(false);
-            self.state.status_banner = Some("Restored parked tab".to_owned());
-        } else {
-            self.state.status_banner = Some("No parked tabs to restore".to_owned());
-        }
-    }
-
-    pub(super) fn restore_latest_parked_tab(&mut self) {
-        if let Some(last_idx) = self.state.layout.parked_tabs.len().checked_sub(1) {
-            self.restore_parked_tab_at(last_idx);
-        } else {
-            self.state.status_banner = Some("No parked tabs to restore".to_owned());
-        }
-    }
-
     pub(super) fn move_active_tab_to_space(&mut self, target_space_id: &SpaceId) {
         let tab_id = self.state.layout.active_tab().id;
         let target_name = self
@@ -388,63 +344,34 @@ impl WellsAppView {
         }
     }
 
-    /// Terminates the underlying daemon PTY process bound to `pane_id` AND closes the pane.
-    ///
-    /// Contrast with [`Self::close_pane_by_id`] (`⌘W`), which ONLY detaches the pane while
-    /// keeping the background daemon session running.
-    pub(super) fn kill_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window) {
-        self.dragging_split = None;
-        let session_id = self
-            .state
-            .layout
-            .session_for_pane(pane_id)
-            .map(str::to_owned);
-        if let Some(ref sid) = session_id {
-            let running = self
-                .state
-                .session_by_id(sid)
-                .is_some_and(|s| !s.process.is_exited());
-            if running {
-                self.send_kill_session(sid.clone());
-            }
-            self.state.layout.remove_session(sid);
-        }
-        match self
-            .state
-            .layout
-            .force_close_pane_dismissing_sidebar(pane_id)
-        {
-            ClosePaneOutcome::ClosedPane { detached, .. }
-            | ClosePaneOutcome::ClosedTab { detached, .. } => {
-                self.cleanup_detached_panes(detached);
+    /// Resolves a clicked in-terminal session address (`t1`, `local:t2`, `<machine>:t3`):
+    /// focuses its pane if mounted, otherwise opens it in a new tab.
+    pub(super) fn jump_to_session_address(&mut self, raw_address: &str) {
+        match resolve_address_target(raw_address, &self.state.sessions, &self.state.layout) {
+            AddressJumpOutcome::FocusPane {
+                pane_id,
+                session_id,
+            } => {
+                self.show_terminal();
+                self.state.layout.focus_pane(pane_id);
+                self.state.mark_session_read(&session_id);
+                self.record_recent_destination(Destination::Terminal(session_id));
                 self.save_layout();
+                self.sync_pane_attachments();
                 self.request_inspector_refresh(false);
-                self.state.status_banner = Some("Terminated session & closed pane".to_owned());
+                self.state.status_banner = Some(format!("Jumped to {raw_address}"));
             }
-            ClosePaneOutcome::CloseWindow => {
-                // Sole pane of sole tab: keep window open with detached empty pane if killed,
-                // or close window if already empty? Keeping pane detached after killing its
-                // process avoids unexpectedly quitting the app when terminating a single session,
-                // while detaching the killed pane cleanly.
-                if session_id.is_some() {
-                    if let Some(rt) = self.panes.get_mut(&pane_id) {
-                        rt.grid.reset();
-                        rt.pending_attach = None;
-                    }
-                    self.state.live_panes.remove(&pane_id);
-                    self.backend.send(BackendCommand::DetachPane { pane_id });
-                    self.save_layout();
-                    self.state.status_banner = Some("Terminated session".to_owned());
-                } else {
-                    window.remove_window();
-                }
+            AddressJumpOutcome::OpenInTab { session_id } => {
+                let (_tab_id, pane_id) = self.state.layout.open_session_in_new_tab(&session_id);
+                self.show_terminal();
+                self.ensure_pane_runtimes();
+                self.assign_and_attach(pane_id, session_id.clone());
+                self.record_recent_destination(Destination::Terminal(session_id));
+                self.state.status_banner = Some(format!("Opened {raw_address} in new tab"));
             }
-            ClosePaneOutcome::PinnedTabProtected => {}
+            AddressJumpOutcome::NotFound { reason, .. } => {
+                self.state.status_banner = Some(reason);
+            }
         }
-    }
-
-    pub(super) fn kill_focused_pane(&mut self, window: &mut Window) {
-        let pane_id = self.state.layout.focused_pane_id();
-        self.kill_pane_by_id(pane_id, window);
     }
 }

@@ -81,8 +81,6 @@ pub enum ShortcutAction {
     ToggleSidebar,
     ToggleHistory,
     ToggleInspector,
-    TogglePeek,
-    ParkSession,
     Refresh,
     NewSpace,
     NewSession,
@@ -104,7 +102,6 @@ pub enum ShortcutAction {
     GoDown,
     ClosePane,
     CloseTab,
-    KillPane,
     NextTab,
     PreviousTab,
     SelectTab(usize),
@@ -112,8 +109,6 @@ pub enum ShortcutAction {
     TogglePinTab,
     MoveTabLeft,
     MoveTabRight,
-    ParkTab,
-    RestoreParkedTab,
     NextAgent,
     PreviousAgent,
     NextAttentionAgent,
@@ -911,30 +906,10 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         default_aliases: &[],
     },
     RawActionSpec {
-        id: "tab.park",
-        action: ShortcutAction::ParkTab,
-        title: "Park Tab",
-        description: "Stash active tab out of tab bar (keep sessions running)",
-        context: ActionContext::Workspace,
-        params: NO_PARAMS,
-        default_chord: None,
-        default_aliases: &[],
-    },
-    RawActionSpec {
-        id: "tab.restore_parked",
-        action: ShortcutAction::RestoreParkedTab,
-        title: "Restore Parked Tab",
-        description: "Restore a parked tab into active space",
-        context: ActionContext::Workspace,
-        params: NO_PARAMS,
-        default_chord: None,
-        default_aliases: &[],
-    },
-    RawActionSpec {
         id: "pane.close",
         action: ShortcutAction::ClosePane,
-        title: "Close Pane (Detach)",
-        description: "Detach focused pane while keeping daemon session running",
+        title: "Close Pane",
+        description: "Terminate the focused pane's session and close the pane",
         context: ActionContext::Workspace,
         params: NO_PARAMS,
         default_chord: Some("cmd+w"),
@@ -943,21 +918,11 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
     RawActionSpec {
         id: "tab.close",
         action: ShortcutAction::CloseTab,
-        title: "Close Tab (Detach)",
-        description: "Detach active tab while keeping daemon sessions running",
+        title: "Close Tab",
+        description: "Terminate every session in the active tab and close it",
         context: ActionContext::Workspace,
         params: NO_PARAMS,
         default_chord: Some("cmd+shift+w"),
-        default_aliases: &[],
-    },
-    RawActionSpec {
-        id: "pane.kill",
-        action: ShortcutAction::KillPane,
-        title: "Kill Pane Session (Terminate)",
-        description: "Terminate PTY process and close focused pane",
-        context: ActionContext::Workspace,
-        params: NO_PARAMS,
-        default_chord: Some("cmd+alt+w"),
         default_aliases: &[],
     },
     RawActionSpec {
@@ -968,26 +933,6 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         context: ActionContext::Terminal,
         params: NO_PARAMS,
         default_chord: Some("cmd+i"),
-        default_aliases: &[],
-    },
-    RawActionSpec {
-        id: "panel.peek",
-        action: ShortcutAction::TogglePeek,
-        title: "Toggle Background Peek",
-        description: "Preview or dismiss background (unpaned) jobs without stealing focus",
-        context: ActionContext::Workspace,
-        params: NO_PARAMS,
-        default_chord: Some("cmd+shift+k"),
-        default_aliases: &[],
-    },
-    RawActionSpec {
-        id: "session.park",
-        action: ShortcutAction::ParkSession,
-        title: "Park Focused Session",
-        description: "Shelve focused session out of active panes while keeping process running",
-        context: ActionContext::Workspace,
-        params: NO_PARAMS,
-        default_chord: None,
         default_aliases: &[],
     },
     RawActionSpec {
@@ -1916,8 +1861,6 @@ mod tests {
             ShortcutAction::ToggleSidebar,
             ShortcutAction::ToggleHistory,
             ShortcutAction::ToggleInspector,
-            ShortcutAction::TogglePeek,
-            ShortcutAction::ParkSession,
             ShortcutAction::Refresh,
             ShortcutAction::NewSpace,
             ShortcutAction::NewSession,
@@ -1939,15 +1882,12 @@ mod tests {
             ShortcutAction::GoDown,
             ShortcutAction::ClosePane,
             ShortcutAction::CloseTab,
-            ShortcutAction::KillPane,
             ShortcutAction::NextTab,
             ShortcutAction::PreviousTab,
             ShortcutAction::RenameTab,
             ShortcutAction::TogglePinTab,
             ShortcutAction::MoveTabLeft,
             ShortcutAction::MoveTabRight,
-            ShortcutAction::ParkTab,
-            ShortcutAction::RestoreParkedTab,
             ShortcutAction::NextAgent,
             ShortcutAction::PreviousAgent,
             ShortcutAction::NextAttentionAgent,
@@ -1979,8 +1919,6 @@ mod tests {
                 | ShortcutAction::ToggleSidebar
                 | ShortcutAction::ToggleHistory
                 | ShortcutAction::ToggleInspector
-                | ShortcutAction::TogglePeek
-                | ShortcutAction::ParkSession
                 | ShortcutAction::Refresh
                 | ShortcutAction::NewSpace
                 | ShortcutAction::NewSession
@@ -2002,7 +1940,6 @@ mod tests {
                 | ShortcutAction::GoDown
                 | ShortcutAction::ClosePane
                 | ShortcutAction::CloseTab
-                | ShortcutAction::KillPane
                 | ShortcutAction::NextTab
                 | ShortcutAction::PreviousTab
                 | ShortcutAction::SelectTab(_)
@@ -2010,8 +1947,6 @@ mod tests {
                 | ShortcutAction::TogglePinTab
                 | ShortcutAction::MoveTabLeft
                 | ShortcutAction::MoveTabRight
-                | ShortcutAction::ParkTab
-                | ShortcutAction::RestoreParkedTab
                 | ShortcutAction::NextAgent
                 | ShortcutAction::PreviousAgent
                 | ShortcutAction::NextAttentionAgent
@@ -2166,10 +2101,6 @@ mod tests {
         assert_eq!(
             resolve(true, false, false, true, "["),
             Some(ShortcutAction::ShrinkSplit)
-        );
-        assert_eq!(
-            resolve(true, false, false, true, "w"),
-            Some(ShortcutAction::KillPane)
         );
         assert_eq!(
             resolve(false, false, true, true, "left"),

@@ -129,8 +129,6 @@ impl WellsAppView {
     }
 
     pub(super) fn select_workspace_space(&mut self, index: usize) {
-        self.last_jumped_peek_session = None;
-        self.peek.dismiss_if_unpinned();
         if self.state.layout.select_space(index) {
             if let Some(session_id) = self.state.layout.active_session_id().map(str::to_owned) {
                 self.state.mark_session_read(&session_id);

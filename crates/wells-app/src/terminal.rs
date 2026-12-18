@@ -1748,7 +1748,7 @@ fn parse_link_token(raw_token: &str, token_start_col: usize) -> Option<DetectedL
     }
 
     // Match wells session short addresses (`t1`, `t42`, `local:t7`, `prod:t2`).
-    if let Some((machine, address)) = crate::peek::parse_session_address_token(candidate) {
+    if let Some((machine, address)) = crate::address::parse_session_address_token(candidate) {
         return Some(DetectedLink {
             text: candidate.to_owned(),
             start_col,

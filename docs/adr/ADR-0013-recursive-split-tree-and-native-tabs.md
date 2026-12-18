@@ -1,3 +1,5 @@
+> `⌘W` 的 detach 行為已由 [ADR-0028](./ADR-0028-close-terminates-sessions.md) 取代：關閉窗格／分頁會終止其 session。
+
 # ADR-0013: `wells-app` 遞迴二元分割樹（Recursive Split Tree）與原生分頁（Tabs）
 
 - **Status**: Accepted

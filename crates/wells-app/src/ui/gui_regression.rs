@@ -635,6 +635,9 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |v, _| {
         v.state.layout.is_sidebar_session_dismissed(BETA_ID)
     }));
+    assert!(view.read_with(cx, |v, _| {
+        v.sent_kill_targets.borrow().iter().any(|t| t == BETA_ID)
+    }));
     assert!(
         query_bounds(&format!("sidebar-session-{BETA_ID}")).is_none(),
         "dismissed session must be hidden from sidebar"
@@ -655,6 +658,103 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| v.state.layout.tabs().len()),
         tabs_before_close - 1
     );
+}
+
+#[gpui::test]
+fn gui_regression_close_pane_and_tab_kill_sessions_except_pinned(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+
+    let pane1 = view.update(cx, |v, _| {
+        v.sent_kill_targets.borrow_mut().clear();
+        v.state.layout.focused_pane_id()
+    });
+
+    // 1. Split, mount BETA_ID in the new pane, then Cmd+W -> pane closes and BETA_ID is killed.
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
+    let pane2 = view.update(cx, |v, cx| {
+        let p2 = v.state.layout.focused_pane_id();
+        v.spawning_panes.remove(&p2);
+        v.state
+            .layout
+            .assign_session_to_pane(p2, Some(BETA_ID.to_owned()));
+        v.state.live_panes.insert(p2, BETA_ID.to_owned());
+        cx.notify();
+        p2
+    });
+    draw_frame(cx);
+    assert_ne!(pane1, pane2);
+
+    cx.simulate_keystrokes("cmd-w");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.layout.active_tab().pane_count(), 1);
+        assert_eq!(v.state.layout.session_for_pane(pane1), Some(LEAD_ID));
+        assert_eq!(
+            v.sent_kill_targets.borrow().as_slice(),
+            [BETA_ID.to_owned()],
+            "Cmd+W must kill the closed pane's running session"
+        );
+    });
+
+    // 2. New tab with SOLO_ID and a split WORKER_ID -> Cmd+Shift+W kills both sessions.
+    cx.simulate_keystrokes("cmd-t");
+    draw_frame(cx);
+    view.update(cx, |v, cx| {
+        let p = v.state.layout.focused_pane_id();
+        v.spawning_panes.remove(&p);
+        v.state
+            .layout
+            .assign_session_to_pane(p, Some(SOLO_ID.to_owned()));
+        v.state.live_panes.insert(p, SOLO_ID.to_owned());
+        let split = v.state.layout.split_focused(crate::SplitAxis::Horizontal);
+        v.state
+            .layout
+            .assign_session_to_pane(split, Some(WORKER_ID.to_owned()));
+        v.state.live_panes.insert(split, WORKER_ID.to_owned());
+        v.sent_kill_targets.borrow_mut().clear();
+        cx.notify();
+    });
+    draw_frame(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 2);
+
+    cx.simulate_keystrokes("cmd-shift-w");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.layout.tabs().len(), 1);
+        assert_eq!(v.state.layout.session_for_pane(pane1), Some(LEAD_ID));
+        let mut killed = v.sent_kill_targets.borrow().clone();
+        killed.sort();
+        let mut expected = vec![SOLO_ID.to_owned(), WORKER_ID.to_owned()];
+        expected.sort();
+        assert_eq!(
+            killed, expected,
+            "Cmd+Shift+W must kill every session in the tab"
+        );
+    });
+
+    // 3. Pinned tab -> Cmd+W and Cmd+Shift+W are rejected and nothing is killed.
+    view.update(cx, |v, cx| {
+        let tab_id = v.state.layout.active_tab().id;
+        assert_eq!(v.state.layout.toggle_pin_tab(tab_id), Some(true));
+        v.sent_kill_targets.borrow_mut().clear();
+        cx.notify();
+    });
+    draw_frame(cx);
+    cx.simulate_keystrokes("cmd-w");
+    draw_frame(cx);
+    cx.simulate_keystrokes("cmd-shift-w");
+    draw_frame(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.layout.tabs().len(), 1);
+        assert_eq!(v.state.layout.session_for_pane(pane1), Some(LEAD_ID));
+        assert!(
+            v.sent_kill_targets.borrow().is_empty(),
+            "pinned tab must never kill its sessions on close shortcuts"
+        );
+    });
 }
 
 #[gpui::test]
@@ -1421,7 +1521,7 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn gui_regression_tabs_rename_pin_park_move_and_pane_zoom_swap_equalize(cx: &mut TestAppContext) {
+fn gui_regression_tabs_rename_pin_move_and_pane_zoom_swap_equalize(cx: &mut TestAppContext) {
     let sandbox = TestSandbox::new().expect("test sandbox");
     let layout_path = sandbox.root_dir().join("layout.json");
     WorkspaceLayout::default()
@@ -1450,7 +1550,6 @@ fn gui_regression_tabs_rename_pin_park_move_and_pane_zoom_swap_equalize(cx: &mut
     draw_frame(cx);
     require_bounds(cx, &format!("term-scroll-{}", pane1.0));
     require_bounds(cx, &format!("term-scroll-{}", pane2.0));
-    require_bounds(cx, &format!("pane-kill-btn-{}", pane2.0));
     require_bounds(cx, &format!("pane-close-btn-{}", pane2.0));
 
     cx.simulate_keystrokes("cmd-shift-enter");
@@ -1594,7 +1693,7 @@ fn gui_regression_tabs_rename_pin_park_move_and_pane_zoom_swap_equalize(cx: &mut
         "pinned tab must be protected from accidental close"
     );
 
-    // Unpin tab 2 before parking it.
+    // Unpin tab 2 so it can be moved.
     cx.simulate_keystrokes("cmd-shift-p");
     draw_frame(cx);
     cx.simulate_input("Toggle Pin Tab");
@@ -1603,40 +1702,7 @@ fn gui_regression_tabs_rename_pin_park_move_and_pane_zoom_swap_equalize(cx: &mut
     draw_frame(cx);
     assert!(view.read_with(cx, |v, _| !v.state.layout.active_tab().pinned));
 
-    // 6. Park active tab via Command Palette -> Parked pill appears -> click pill & Enter restores it!
-    cx.simulate_keystrokes("cmd-shift-p");
-    draw_frame(cx);
-    cx.simulate_input("Park Tab");
-    draw_frame(cx);
-    cx.simulate_keystrokes("enter");
-    draw_frame(cx);
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 1);
-    assert_eq!(
-        view.read_with(cx, |v, _| v.state.layout.parked_tabs.len()),
-        1
-    );
-    // Parked tab's daemon session remains alive & visible in sidebar.
-    assert!(view.read_with(cx, |v, _| {
-        !v.state.layout.is_sidebar_session_dismissed(SOLO_ID)
-    }));
-
-    click_target(cx, "ws-parked-tabs-btn");
-    assert!(view.read_with(cx, |v, _| v.palette.open));
-    cx.simulate_keystrokes("enter");
-    draw_frame(cx);
-    assert!(view.read_with(cx, |v, _| !v.palette.open));
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 2);
-    assert!(view.read_with(cx, |v, _| v.state.layout.parked_tabs.is_empty()));
-    assert_eq!(
-        view.read_with(cx, |v, _| v
-            .state
-            .layout
-            .active_session_id()
-            .map(str::to_owned)),
-        Some(SOLO_ID.to_owned())
-    );
-
-    // 7. Create a second Space and move the active tab to it via Command Palette!
+    // 6. Create a second Space and move the active tab to it via Command Palette!
     click_target(cx, "space-new-btn");
     cx.simulate_input("Ops Space");
     draw_frame(cx);
@@ -2889,289 +2955,7 @@ fn gui_regression_f64_black_gold_preview_cancel_and_save(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn gui_regression_f29_peek_pin_close_preserves_input_and_never_kills_process(
-    cx: &mut TestAppContext,
-) {
-    let mut sandbox = TestSandbox::new().expect("test sandbox");
-    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
-    seed_populated_view(&view, cx);
-
-    // Assign short addresses (`t1`..`t4`) to our seeded sessions.
-    let main_pane = view.update(cx, |v, cx| {
-        for (idx, session) in v.state.sessions.iter_mut().enumerate() {
-            session.address = Some(format!("t{}", idx + 1));
-        }
-        v.sent_raw_inputs.borrow_mut().clear();
-        v.sent_kill_targets.borrow_mut().clear();
-        cx.notify();
-        v.state.layout.focused_pane_id()
-    });
-    draw_frame(cx);
-
-    // 1. Background/Parked badge & sidebar section render for unpaned sessions.
-    require_bounds(cx, "ws-bg-jobs-btn");
-    require_bounds(cx, "sidebar-bg-section");
-    require_bounds(cx, &format!("sidebar-bg-job-{WORKER_ID}"));
-
-    // 2. Click background job row -> opens non-intrusive Peek panel for WORKER_ID.
-    click_target(cx, &format!("sidebar-bg-job-{WORKER_ID}"));
-    view.update(cx, |v, cx| {
-        assert!(v.peek.open);
-        assert!(!v.peek.pinned);
-        assert_eq!(v.peek.session_id.as_deref(), Some(WORKER_ID));
-        v.peek
-            .apply_snapshot(WORKER_ID, "worker boot\nrunning migration...", 1_000);
-        cx.notify();
-    });
-    draw_frame(cx);
-
-    // 3. Non-overlapping bounds at BOTH 1280x820 and 720x520.
-    for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
-        resize_window(cx, w, h);
-        let panel = require_bounds(cx, "peek-panel");
-        let pin = require_bounds(cx, "peek-pin");
-        let close = require_bounds(cx, "peek-close");
-        let output = require_bounds(cx, "peek-output");
-        let park = require_bounds(cx, "peek-park");
-        let to_split = require_bounds(cx, "peek-to-split");
-        let to_tab = require_bounds(cx, "peek-to-tab");
-
-        assert!(
-            panel.left().as_f32() >= 0.0
-                && panel.top().as_f32() >= 0.0
-                && panel.right().as_f32() <= w + 1.0
-                && panel.bottom().as_f32() <= h + 1.0,
-            "peek-panel ({panel:?}) must stay inside {w}x{h}"
-        );
-        assert!(
-            pin.right() <= close.left(),
-            "peek-pin ({pin:?}) overlapped peek-close ({close:?}) at {w}x{h}"
-        );
-        assert!(
-            park.right() <= to_split.left() && to_split.right() <= to_tab.left(),
-            "peek footer buttons overlapped at {w}x{h}: park={park:?}, split={to_split:?}, tab={to_tab:?}"
-        );
-        assert!(
-            output.bottom() <= park.top(),
-            "peek-output ({output:?}) overlapped footer ({park:?}) at {w}x{h}"
-        );
-    }
-    resize_window(cx, 1280.0, 820.0);
-
-    // 4. Wheel scroll over peek-panel MUST NOT leak to the underlying terminal pane.
-    view.update(cx, |v, _| {
-        v.panes
-            .get_mut(&main_pane)
-            .unwrap()
-            .grid
-            .feed(b"\x1b[?1000h\x1b[?1006h");
-    });
-    let panel_bounds = require_bounds(cx, "peek-panel");
-    cx.simulate_event(ScrollEvent {
-        position: panel_bounds.center(),
-        delta: ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
-        ..Default::default()
-    });
-    assert_eq!(
-        view.read_with(cx, |v, _| v.panes[&main_pane].wheel_accum_y),
-        0.0,
-        "wheel scroll over peek-panel must not leak into underlying terminal"
-    );
-
-    // 5. Typing while unpinned Peek is open MUST keep flowing into the focused main terminal.
-    view.update(cx, |v, _| v.sent_raw_inputs.borrow_mut().clear());
-    cx.simulate_keystrokes("a b c");
-    draw_frame(cx);
-    let typed_while_open: Vec<u8> = view.read_with(cx, |v, _| {
-        v.sent_raw_inputs
-            .borrow()
-            .iter()
-            .filter(|(pid, _)| *pid == main_pane)
-            .flat_map(|(_, bytes)| bytes.iter().copied())
-            .collect()
-    });
-    assert_eq!(
-        typed_while_open, b"abc",
-        "opening Peek must NEVER steal main terminal keyboard input"
-    );
-
-    // 6. Toggle Pin -> click outside on main pane & switch tab -> pinned Peek STAYS OPEN.
-    click_target(cx, "peek-pin");
-    assert!(view.read_with(cx, |v, _| v.peek.open && v.peek.pinned));
-
-    let pane_bounds = view.read_with(cx, |v, _| v.panes[&main_pane].scroll_handle.bounds());
-    // Click top-left of main pane (well outside bottom-right peek-panel).
-    cx.simulate_click(
-        point(
-            pane_bounds.origin.x + px(24.0),
-            pane_bounds.origin.y + px(24.0),
-        ),
-        Modifiers::none(),
-    );
-    draw_frame(cx);
-    assert!(
-        view.read_with(cx, |v, _| v.peek.open && v.peek.pinned),
-        "pinned Peek must remain open after clicking outside"
-    );
-
-    // Typing while pinned Peek is open continues reaching the main terminal.
-    view.update(cx, |v, _| v.sent_raw_inputs.borrow_mut().clear());
-    cx.simulate_keystrokes("x y");
-    draw_frame(cx);
-    let typed_while_pinned: Vec<u8> = view.read_with(cx, |v, _| {
-        v.sent_raw_inputs
-            .borrow()
-            .iter()
-            .filter(|(pid, _)| *pid == main_pane)
-            .flat_map(|(_, bytes)| bytes.iter().copied())
-            .collect()
-    });
-    assert_eq!(typed_while_pinned, b"xy");
-
-    // 7. Unpin -> click outside -> unpinned Peek auto-dismisses.
-    click_target(cx, "peek-pin");
-    assert!(view.read_with(cx, |v, _| v.peek.open && !v.peek.pinned));
-    cx.simulate_click(
-        point(
-            pane_bounds.origin.x + px(24.0),
-            pane_bounds.origin.y + px(24.0),
-        ),
-        Modifiers::none(),
-    );
-    draw_frame(cx);
-    assert!(
-        view.read_with(cx, |v, _| !v.peek.open),
-        "unpinned Peek must auto-dismiss on outside click"
-    );
-
-    // 8. Re-open via shortcut (`cmd-shift-k`), dismiss with `Esc`, then re-open, pin, and close
-    //    via `peek-close` -> main terminal still receives keystrokes and ZERO kills sent!
-    cx.simulate_keystrokes("cmd-shift-k");
-    draw_frame(cx);
-    assert!(view.read_with(cx, |v, _| v.peek.open));
-    cx.simulate_keystrokes("escape");
-    draw_frame(cx);
-    assert!(view.read_with(cx, |v, _| !v.peek.open));
-
-    cx.simulate_keystrokes("cmd-shift-k");
-    draw_frame(cx);
-    click_target(cx, "peek-pin");
-    click_target(cx, "peek-close");
-    assert!(view.read_with(cx, |v, _| !v.peek.open));
-
-    view.update(cx, |v, _| v.sent_raw_inputs.borrow_mut().clear());
-    cx.simulate_keystrokes("z");
-    draw_frame(cx);
-    view.read_with(cx, |v, _| {
-        let bytes: Vec<u8> = v
-            .sent_raw_inputs
-            .borrow()
-            .iter()
-            .filter(|(pid, _)| *pid == main_pane)
-            .flat_map(|(_, b)| b.iter().copied())
-            .collect();
-        assert_eq!(
-            bytes, b"z",
-            "main terminal must remain focused after closing Peek"
-        );
-        assert!(
-            v.sent_kill_targets.borrow().is_empty(),
-            "opening/pinning/closing Peek must NEVER send BackendCommand::Kill"
-        );
-    });
-
-    drop(view);
-    sandbox.assert_no_leaks().expect("zero leaks");
-}
-
-#[gpui::test]
-fn gui_regression_f29_promote_to_split_promote_to_tab_and_park_session(cx: &mut TestAppContext) {
-    let mut sandbox = TestSandbox::new().expect("test sandbox");
-    let layout_path = sandbox.state_dir().join("layout-f29.json");
-    WorkspaceLayout::default()
-        .save_to_path(&layout_path)
-        .expect("init layout");
-
-    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), Some(layout_path.clone()));
-    seed_populated_view(&view, cx);
-
-    let initial_pane = view.update(cx, |v, cx| {
-        v.sent_kill_targets.borrow_mut().clear();
-        cx.notify();
-        v.state.layout.focused_pane_id()
-    });
-    draw_frame(cx);
-
-    // 1. Open Peek on WORKER_ID and promote to Split (`peek-to-split`).
-    click_target(cx, &format!("sidebar-bg-job-{WORKER_ID}"));
-    require_bounds(cx, "peek-panel");
-    click_target(cx, "peek-to-split");
-
-    view.read_with(cx, |v, _| {
-        assert!(!v.peek.open, "unpinned peek closes after promote to split");
-        assert_eq!(v.state.layout.active_tab().pane_count(), 2);
-        assert_eq!(
-            v.state.layout.session_for_pane(initial_pane),
-            Some(LEAD_ID),
-            "existing pane must remain intact after promote to split"
-        );
-        assert_eq!(
-            v.state.layout.active_session_id(),
-            Some(WORKER_ID),
-            "promoted split pane must mount WORKER_ID and take focus"
-        );
-        assert!(v.sent_kill_targets.borrow().is_empty());
-    });
-
-    // 2. Open Peek on BETA_ID and promote to Tab (`peek-to-tab`).
-    click_target(cx, &format!("sidebar-bg-job-{BETA_ID}"));
-    require_bounds(cx, "peek-panel");
-    click_target(cx, "peek-to-tab");
-
-    view.read_with(cx, |v, _| {
-        assert!(!v.peek.open);
-        assert_eq!(v.state.layout.tabs().len(), 2);
-        assert_eq!(v.state.layout.active_tab_index(), 1);
-        assert_eq!(v.state.layout.active_session_id(), Some(BETA_ID));
-        assert_eq!(
-            v.state.layout.tabs()[0].pane_count(),
-            2,
-            "original split tab must remain intact"
-        );
-        assert!(v.sent_kill_targets.borrow().is_empty());
-    });
-
-    // 3. Park active session BETA_ID -> detached without killing process, persisted in layout.json,
-    //    and immediately visible in the Background & Parked sidebar tray!
-    view.update(cx, |v, cx| {
-        v.park_focused_session();
-        cx.notify();
-    });
-    draw_frame(cx);
-
-    view.read_with(cx, |v, _| {
-        assert!(v.state.layout.is_session_parked(BETA_ID));
-        assert!(v.state.layout.find_pane_by_session(BETA_ID).is_none());
-        assert!(
-            v.sent_kill_targets.borrow().is_empty(),
-            "parking a session must NEVER kill its OS process"
-        );
-    });
-    require_bounds(cx, &format!("sidebar-bg-job-{BETA_ID}"));
-
-    let persisted = WorkspaceLayout::load_from_path(&layout_path);
-    assert!(persisted.persist);
-    assert!(
-        persisted.layout.is_session_parked(BETA_ID),
-        "parked_session_ids must persist across layout.json reloads"
-    );
-
-    drop(view);
-    sandbox.assert_no_leaks().expect("zero leaks");
-}
-
-#[gpui::test]
-fn gui_regression_f29_in_terminal_address_jump_peeks_unpaned_and_focuses_mounted(
+fn gui_regression_f29_in_terminal_address_jump_opens_unmounted_in_tab_and_focuses_mounted(
     cx: &mut TestAppContext,
 ) {
     let mut sandbox = TestSandbox::new().expect("test sandbox");
@@ -3230,7 +3014,7 @@ fn gui_regression_f29_in_terminal_address_jump_peeks_unpaned_and_focuses_mounted
     });
     let pad = crate::terminal::TERMINAL_PADDING_PX;
 
-    // 1. Cmd+Click on `t2` (unpaned background session) -> opens Peek panel on WORKER_ID!
+    // 1. Cmd+Click on `t2` (unmounted session) -> opens WORKER_ID in a new focused tab!
     let t2_pos = point(
         term_origin.x + px(pad + 6.5 * char_w),
         term_origin.y + px(pad + (target_line_idx as f32 + 0.5) * line_h + offset_y),
@@ -3250,28 +3034,36 @@ fn gui_regression_f29_in_terminal_address_jump_peeks_unpaned_and_focuses_mounted
     });
     draw_frame(cx);
 
-    view.read_with(cx, |v, _| {
-        assert!(
-            v.peek.open,
-            "expected Cmd+Click on t2 to open peek; peek={:?} banner={:?} term_origin={:?} offset_y={offset_y} line={target_line_idx} t2_pos={t2_pos:?} scroll_bounds={:?}",
-            v.peek,
+    let worker_pane = view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.state.layout.tabs().len(),
+            3,
+            "expected Cmd+Click on t2 to open a new tab; banner={:?} term_origin={:?} offset_y={offset_y} line={target_line_idx} t2_pos={t2_pos:?}",
             v.state.status_banner,
             term_origin,
-            v.panes[&pane1].scroll_handle.bounds()
         );
-    });
-    require_bounds(cx, "peek-panel");
-    view.read_with(cx, |v, _| {
-        assert!(v.peek.open);
-        assert_eq!(v.peek.session_id.as_deref(), Some(WORKER_ID));
+        assert_eq!(v.state.layout.active_tab_index(), 2);
+        assert_eq!(v.state.layout.active_session_id(), Some(WORKER_ID));
+        assert_eq!(v.state.layout.active_tab().pane_count(), 1);
         assert_eq!(
-            v.state.layout.focused_pane_id(),
-            pane1,
-            "peeking an unpaned address must keep the main pane focused"
+            v.state.layout.tabs()[0].pane_count(),
+            1,
+            "original tab must remain intact"
         );
+        assert_eq!(v.state.layout.session_for_pane(pane1), Some(LEAD_ID));
+        assert!(v.sent_kill_targets.borrow().is_empty());
+        v.state.layout.focused_pane_id()
     });
+    require_bounds(cx, &format!("term-scroll-{}", worker_pane.0));
 
-    // 2. Cmd+Click on `t3` (already mounted in tab 2) -> focuses tab 2 / pane2 & dismisses unpinned peek!
+    view.update(cx, |v, cx| {
+        assert!(v.state.layout.select_tab(0));
+        v.state.layout.focus_pane(pane1);
+        cx.notify();
+    });
+    draw_frame(cx);
+
+    // 2. Back on tab 1, Cmd+Click on `t3` (already mounted in tab 2) -> focuses tab 2 / pane2!
     let t3_pos = point(
         term_origin.x + px(pad + 21.5 * char_w),
         term_origin.y + px(pad + (target_line_idx as f32 + 0.5) * line_h + offset_y),
@@ -3292,10 +3084,8 @@ fn gui_regression_f29_in_terminal_address_jump_peeks_unpaned_and_focuses_mounted
     draw_frame(cx);
 
     view.read_with(cx, |v, _| {
-        assert!(
-            !v.peek.open,
-            "unpinned peek dismisses when jumping to a mounted pane"
-        );
+        assert_eq!(v.state.layout.tabs().len(), 3);
+        assert_eq!(v.state.layout.active_tab_index(), 1);
         assert_eq!(v.state.layout.focused_pane_id(), pane2);
         assert_eq!(v.state.layout.active_session_id(), Some(BETA_ID));
         assert!(v.sent_kill_targets.borrow().is_empty());
@@ -3386,7 +3176,7 @@ fn gui_regression_f34_corrupt_preferences_recovers_warns_and_preserves_file_unti
 }
 
 #[gpui::test]
-fn gui_regression_f30_cross_space_agent_nav_peek_subagent_and_consistent_read_clearing(
+fn gui_regression_f30_cross_space_agent_nav_mounts_subagent_and_consistent_read_clearing(
     cx: &mut TestAppContext,
 ) {
     use crate::attention::UnreadReason;
@@ -3524,41 +3314,42 @@ fn gui_regression_f30_cross_space_agent_nav_peek_subagent_and_consistent_read_cl
         assert_eq!(v.state.layout.active_space, 1);
         assert_eq!(v.state.layout.focused_pane_id(), pane_s2);
         assert_eq!(v.state.layout.active_session_id(), Some(BETA_ID));
-        assert!(!v.peek.open);
         assert!(!v.state.attention.is_unread(BETA_ID));
         let summaries = v.state.space_summaries();
         assert_eq!(summaries[1].unread_done_count, 0);
         assert_eq!(summaries[1].unread_count, 1);
     });
 
-    // 2. Cmd+] again opens F29 Peek on background subagent `SUB_BG_ID` and clears its unread state!
+    // 2. Cmd+] again mounts background subagent `SUB_BG_ID` in a new Space 1 tab and clears its unread state!
     cx.simulate_keystrokes("cmd-]");
     draw_frame(cx);
-    require_bounds(cx, "peek-panel");
-    view.read_with(cx, |v, _| {
-        assert!(v.peek.open);
-        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_BG_ID));
+    let pane_sub = view.read_with(cx, |v, _| {
+        assert_eq!(v.state.layout.active_space, 1);
+        assert_eq!(v.state.layout.tabs().len(), 2);
+        assert_eq!(v.state.layout.active_session_id(), Some(SUB_BG_ID));
+        assert_eq!(v.state.layout.session_for_pane(pane_s2), Some(BETA_ID));
         assert!(!v.state.attention.is_unread(SUB_BG_ID));
         assert_eq!(v.state.attention.unread_count(), 0);
         assert_eq!(v.state.space_summaries()[1].unread_count, 0);
+        v.state.layout.focused_pane_id()
     });
 
-    // 3. Cmd+] wraps around to Space 0 (`LEAD_ID`) and dismisses unpinned Peek!
+    // 3. Cmd+] wraps around to Space 0 (`LEAD_ID`)!
     cx.simulate_keystrokes("cmd-]");
     draw_frame(cx);
     view.read_with(cx, |v, _| {
-        assert!(!v.peek.open);
         assert_eq!(v.state.layout.active_space, 0);
         assert_eq!(v.state.layout.focused_pane_id(), pane_s1);
         assert_eq!(v.state.layout.active_session_id(), Some(LEAD_ID));
     });
 
-    // 4. Cmd+[ (`PreviousAgent`) wraps backward to `SUB_BG_ID` (opens Peek)!
+    // 4. Cmd+[ (`PreviousAgent`) wraps backward to the now-mounted `SUB_BG_ID` pane!
     cx.simulate_keystrokes("cmd-[");
     draw_frame(cx);
     view.read_with(cx, |v, _| {
-        assert!(v.peek.open);
-        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_BG_ID));
+        assert_eq!(v.state.layout.active_space, 1);
+        assert_eq!(v.state.layout.focused_pane_id(), pane_sub);
+        assert_eq!(v.state.layout.active_session_id(), Some(SUB_BG_ID));
     });
 
     // 5. Agents Panel Prev/Next buttons also work cleanly and fit 1280x820 and 720x520!
@@ -3727,8 +3518,8 @@ fn gui_regression_f30_agents_panel_filters_include_subagents_and_notification_ju
     require_bounds(cx, &format!("agents-entry-{SUB_DONE}"));
     assert!(query_bounds(&format!("agents-entry-{LEAD_ID}")).is_none());
 
-    // 4. Unread Done filter shows both `BETA_ID` and `SUB_DONE`; clicking `SUB_DONE` opens Peek
-    //    and clears its unread state consistently.
+    // 4. Unread Done filter shows both `BETA_ID` and `SUB_DONE`; clicking `SUB_DONE` mounts it in a
+    //    new Space 0 tab and clears its unread state consistently.
     click_target(cx, "agents-filter-unread-done");
     require_bounds(cx, &format!("agents-entry-{BETA_ID}"));
     require_bounds(cx, &format!("agents-entry-{SUB_DONE}"));
@@ -3736,8 +3527,9 @@ fn gui_regression_f30_agents_panel_filters_include_subagents_and_notification_ju
 
     view.read_with(cx, |v, _| {
         assert!(!v.agents_panel.open);
-        assert!(v.peek.open);
-        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_DONE));
+        assert_eq!(v.state.layout.active_space, 0);
+        assert_eq!(v.state.layout.tabs().len(), 2);
+        assert_eq!(v.state.layout.active_session_id(), Some(SUB_DONE));
         assert!(!v.state.attention.is_unread(SUB_DONE));
         assert_eq!(
             v.state.attention.unread_reason(BETA_ID),
@@ -3746,7 +3538,7 @@ fn gui_regression_f30_agents_panel_filters_include_subagents_and_notification_ju
         assert_eq!(v.state.attention.unread_done_count(), 1);
     });
 
-    // 5. Notification jump to `BETA_ID` switches to Space 1, dismisses unpinned Peek, and clears unread!
+    // 5. Notification jump to `BETA_ID` switches to Space 1 and clears unread!
     view.update(cx, |v, cx| {
         assert!(v.jump_from_notification(BETA_ID));
         cx.notify();
@@ -3756,18 +3548,17 @@ fn gui_regression_f30_agents_panel_filters_include_subagents_and_notification_ju
     view.read_with(cx, |v, _| {
         assert_eq!(v.state.layout.active_space, 1);
         assert_eq!(v.state.layout.active_session_id(), Some(BETA_ID));
-        assert!(!v.peek.open);
         assert!(!v.state.attention.is_unread(BETA_ID));
         assert_eq!(v.state.attention.unread_done_count(), 0);
         assert_eq!(v.state.space_summaries()[1].unread_done_count, 0);
     });
 
-    // 6. Global shortcut Cmd+Shift+J (`NextAttentionAgent`) jumps to remaining blocked subagent!
+    // 6. Global shortcut Cmd+Shift+J (`NextAttentionAgent`) mounts the remaining blocked subagent!
     cx.simulate_keystrokes("cmd-shift-j");
     draw_frame(cx);
     view.read_with(cx, |v, _| {
-        assert!(v.peek.open);
-        assert_eq!(v.peek.session_id.as_deref(), Some(SUB_BLOCKED));
+        assert_eq!(v.state.layout.active_space, 1);
+        assert_eq!(v.state.layout.active_session_id(), Some(SUB_BLOCKED));
         assert!(!v.state.attention.is_unread(SUB_BLOCKED));
     });
 

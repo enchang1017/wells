@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use wells_app::{
     AppBackend, AppBackendConfig, AppState, BackendCommand, BackendEvent, ClosePaneOutcome,
-    MoveTabOutcome, PaneId, ParkTabOutcome, SplitAxis, TerminalGrid, WorkspaceLayout,
+    MoveTabOutcome, PaneId, SplitAxis, TerminalGrid, WorkspaceLayout,
     fit_terminal_cells_with_metrics, terminal_metrics_for_font_size,
 };
 use wells_core::{
@@ -1330,7 +1330,7 @@ async fn spawn_into_pane_inherits_cwd_and_streams_directly_to_target_pane() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recursive_split_three_concurrent_panes_and_detach_preserves_daemon_session() {
+async fn recursive_split_three_concurrent_panes_and_close_kills_only_closed_session() {
     let mut sandbox = TestSandbox::new().expect("create TestSandbox");
     let paths = runtime_paths_for(&sandbox);
     let server_task = start_sandbox_daemon(&paths).await;
@@ -1457,7 +1457,7 @@ async fn recursive_split_three_concurrent_panes_and_detach_preserves_daemon_sess
     .await
     .expect("all 3 panes echoed independently");
 
-    // Close P2 in layout -> detach P2 only -> P2's daemon session MUST stay alive!
+    // Close P2 (Cmd+W) -> detach P2 and Kill its session only.
     let p2_session_id = pane_sessions.get(&p2).expect("p2 session id").clone();
     assert_eq!(
         state.layout.close_pane(p2),
@@ -1484,8 +1484,11 @@ async fn recursive_split_three_concurrent_panes_and_detach_preserves_daemon_sess
     )
     .await
     .expect("P2 detached");
+    assert!(backend.send(BackendCommand::Kill {
+        target: p2_session_id.clone(),
+    }));
 
-    // P3 must continue working after P2 is closed & detached.
+    // P3 must continue working after P2 is closed & killed.
     assert!(backend.send(BackendCommand::SendRawInput {
         pane_id: p3,
         bytes: b"after-close\r".to_vec(),
@@ -1509,25 +1512,32 @@ async fn recursive_split_three_concurrent_panes_and_detach_preserves_daemon_sess
     .await
     .expect("P3 still live");
 
-    // Verify P2's session is STILL running in the daemon after pane close/detach.
+    // Verify P2's session process exited in the daemon after pane close.
     let mut verify_rpc = DaemonClient::connect(&paths.socket_path)
         .await
         .expect("connect rpc");
-    let listed = verify_rpc
-        .session_list(&SessionListParams {
-            include_exited: true,
-        })
-        .await
-        .expect("session.list");
-    let p2_info = listed
-        .sessions
-        .iter()
-        .find(|s| s.id.as_str() == p2_session_id)
-        .expect("P2 session still registered in daemon");
-    assert!(
-        p2_info.process.is_running(),
-        "closing/detaching a split pane must keep its background daemon session alive"
-    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let listed = verify_rpc
+            .session_list(&SessionListParams {
+                include_exited: true,
+            })
+            .await
+            .expect("session.list");
+        let p2_exited = listed
+            .sessions
+            .iter()
+            .find(|s| s.id.as_str() == p2_session_id)
+            .is_none_or(|s| s.process.is_exited());
+        if p2_exited {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing a split pane must kill its daemon session"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     drop(verify_rpc);
 
     drop(backend);
@@ -2017,7 +2027,7 @@ async fn spaces_same_folder_coexist_with_team_and_standalone_sessions_and_detach
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn park_and_move_tab_keeps_daemon_sessions_alive_while_kill_terminates_pty() {
+async fn move_tab_keeps_daemon_session_alive_and_close_kill_terminates_pty() {
     let mut sandbox = TestSandbox::new().expect("create TestSandbox");
     let paths = runtime_paths_for(&sandbox);
     let server_task = start_sandbox_daemon(&paths).await;
@@ -2151,92 +2161,7 @@ async fn park_and_move_tab_keeps_daemon_sessions_alive_while_kill_terminates_pty
     .await
     .expect("panes attached");
 
-    // 1. Park Tab B -> detach its pane -> daemon session MUST stay alive!
-    let detached = match state.layout.park_tab(tab_b_id) {
-        ParkTabOutcome::Parked { detached, .. } => detached,
-        other => panic!("expected Parked, got {other:?}"),
-    };
-    assert_eq!(detached, vec![pane_b]);
-    for pid in detached {
-        assert!(backend.send(BackendCommand::DetachPane { pane_id: pid }));
-    }
-
-    {
-        let mut rpc = DaemonClient::connect(&paths.socket_path)
-            .await
-            .expect("connect rpc after park");
-        let listed = rpc
-            .session_list(&SessionListParams {
-                include_exited: false,
-            })
-            .await
-            .expect("session.list after park");
-        assert!(
-            listed.sessions.iter().any(|s| s.id.as_str() == sess_b_id),
-            "parking a tab must keep its daemon session running"
-        );
-    }
-
-    // 2. Unpark Tab B and reattach -> verify live PTY still responds!
-    let (restored_tab_id, restored_pane_b) = state.layout.unpark_tab(0).expect("unpark tab B");
-    assert_eq!(restored_tab_id, tab_b_id);
-    assert_eq!(restored_pane_b, pane_b);
-    snapshots.remove(&pane_b);
-    assert!(backend.send(BackendCommand::AttachPane {
-        pane_id: pane_b,
-        target: sess_b_id.clone(),
-    }));
-    wait_until(
-        Duration::from_secs(5),
-        Duration::from_millis(15),
-        "reattached pane_b snapshot",
-        || {
-            while let Some(ev) = backend.try_recv() {
-                if let BackendEvent::PaneSnapshot {
-                    pane_id,
-                    bytes,
-                    scrollback_lines,
-                    ..
-                } = ev
-                {
-                    snapshots.insert(pane_id, true);
-                    let g = grids.entry(pane_id).or_default();
-                    g.reset();
-                    g.feed(&bytes);
-                    g.seed_scrollback_prefix(&scrollback_lines);
-                }
-            }
-            let ok = snapshots.get(&pane_b).copied().unwrap_or(false);
-            async move { ok.then_some(()) }
-        },
-    )
-    .await
-    .expect("pane_b reattached");
-
-    assert!(backend.send(BackendCommand::SendRawInput {
-        pane_id: pane_b,
-        bytes: b"after-unpark\r".to_vec(),
-    }));
-    wait_until(
-        Duration::from_secs(5),
-        Duration::from_millis(15),
-        "ECHO:after-unpark",
-        || {
-            while let Some(ev) = backend.try_recv() {
-                if let BackendEvent::PaneOutput { pane_id, bytes, .. } = ev {
-                    grids.entry(pane_id).or_default().feed(&bytes);
-                }
-            }
-            let ok = grids
-                .get(&pane_b)
-                .is_some_and(|g| g.plain_text().contains("ECHO:after-unpark"));
-            async move { ok.then_some(()) }
-        },
-    )
-    .await
-    .expect("pane_b echoed after unpark");
-
-    // 3. Move Tab B to a newly created Space 2 -> session stays live & interactive!
+    // 1. Move Tab B to a newly created Space 2 -> session stays live & interactive!
     let space2_id = state
         .layout
         .create_space("Target Space", None, Some(cwd.clone()))
@@ -2274,28 +2199,12 @@ async fn park_and_move_tab_keeps_daemon_sessions_alive_while_kill_terminates_pty
     .await
     .expect("pane_b echoed after cross-space move");
 
-    // 4. Close (detach only) keeps sess_b running; explicit Kill terminates sess_b PTY!
+    // 2. Close pane B (Cmd+W): detach its pane and Kill sess_b -> PTY terminates, sess_a stays alive!
     assert!(matches!(
         state.layout.close_pane(pane_b),
         ClosePaneOutcome::ClosedTab { .. }
     ));
     assert!(backend.send(BackendCommand::DetachPane { pane_id: pane_b }));
-    {
-        let mut rpc = DaemonClient::connect(&paths.socket_path)
-            .await
-            .expect("connect rpc after close");
-        let listed = rpc
-            .session_list(&SessionListParams {
-                include_exited: false,
-            })
-            .await
-            .expect("session.list after close");
-        assert!(
-            listed.sessions.iter().any(|s| s.id.as_str() == sess_b_id),
-            "closing a pane/tab (detach) must NOT kill the daemon session"
-        );
-    }
-
     assert!(backend.send(BackendCommand::Kill {
         target: sess_b_id.clone(),
     }));
@@ -2990,11 +2899,8 @@ async fn f34_preferences_persistence_corrupt_recovery_and_live_pty_typography_re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn f29_background_job_peek_read_park_and_close_keeps_os_process_running() {
-    use wells_app::{
-        AddressJumpOutcome, PEEK_READ_LINES, PeekState, collect_background_jobs,
-        resolve_address_target,
-    };
+async fn f29_address_jump_resolves_unmounted_to_new_tab_and_mounted_to_pane() {
+    use wells_app::{AddressJumpOutcome, resolve_address_target};
 
     let mut sandbox = TestSandbox::new().expect("create TestSandbox");
     let paths = runtime_paths_for(&sandbox);
@@ -3043,7 +2949,7 @@ async fn f29_background_job_peek_read_park_and_close_keeps_os_process_running() 
             command: vec![
                 "/bin/sh".to_owned(),
                 "-c".to_owned(),
-                "printf 'BG_PEEK_MARKER_7501\\n'; sleep 60".to_owned(),
+                "printf 'BG_MARKER_7501\\n'; sleep 60".to_owned(),
             ],
             cwd: Some(sandbox.root_dir().to_string_lossy().into_owned()),
             cols: Some(80),
@@ -3093,14 +2999,10 @@ async fn f29_background_job_peek_read_park_and_close_keeps_os_process_running() 
     )
     .await;
 
-    // 2. Verify background classification & address resolution distinguish mounted vs unpaned.
-    let bg_jobs = collect_background_jobs(&state);
-    assert_eq!(bg_jobs.len(), 1);
-    assert_eq!(bg_jobs[0].session_id, bg_id);
-    assert_eq!(bg_jobs[0].address.as_deref(), Some(bg_addr.as_str()));
+    // 2. Address resolution distinguishes mounted vs unmounted sessions.
     assert_eq!(
         resolve_address_target(&bg_addr, &state.sessions, &state.layout),
-        AddressJumpOutcome::OpenPeek {
+        AddressJumpOutcome::OpenInTab {
             session_id: bg_id.clone(),
         }
     );
@@ -3112,78 +3014,17 @@ async fn f29_background_job_peek_read_park_and_close_keeps_os_process_running() 
         }
     );
 
-    // 3. Issue read-only `ReadPeek` for the unpaned background session and verify live output!
-    let mut peek = PeekState::default();
-    peek.open_session(bg_id.clone());
-    let mut peek_content = String::new();
-    wait_until(
-        Duration::from_secs(5),
-        Duration::from_millis(25),
-        "ReadPeek returns background worker marker output",
-        || {
-            backend.send(BackendCommand::ReadPeek {
-                session_id: bg_id.clone(),
-                lines: PEEK_READ_LINES,
-            });
-            let mut got = false;
-            for ev in drain_into_state(&backend, &mut state, &mut grid, &mut seen_snapshot) {
-                if let BackendEvent::PeekLoaded {
-                    session_id,
-                    content,
-                } = ev
-                    && session_id == bg_id
-                    && content.contains("BG_PEEK_MARKER_7501")
-                {
-                    peek.apply_snapshot(&session_id, &content, 1_000);
-                    peek_content = content;
-                    got = true;
-                }
-            }
-            async move { got.then_some(()) }
-        },
-    )
-    .await
-    .expect("received real background output in PeekLoaded");
-    assert!(peek_content.contains("BG_PEEK_MARKER_7501"));
-    assert!(
-        peek.lines
-            .iter()
-            .any(|line| line.contains("BG_PEEK_MARKER_7501"))
+    // 3. Opening the unmounted session in a new tab makes its address resolve to that pane.
+    let (_bg_tab_id, bg_pane) = state.layout.open_session_in_new_tab(&bg_id);
+    assert_eq!(state.layout.tabs().len(), 2);
+    assert_eq!(state.layout.active_session_id(), Some(bg_id.as_str()));
+    assert_eq!(
+        resolve_address_target(&bg_addr, &state.sessions, &state.layout),
+        AddressJumpOutcome::FocusPane {
+            pane_id: bg_pane,
+            session_id: bg_id.clone(),
+        }
     );
-
-    // 4. Park `main_id` (detach PaneId(1), NEVER kill) and close Peek -> verify BOTH real OS
-    //    processes remain `ProcessState::Running` on the live daemon!
-    let detached = state.layout.park_session(&main_id);
-    assert_eq!(detached, vec![PaneId(1)]);
-    for pid in detached {
-        assert!(backend.send(BackendCommand::DetachPane { pane_id: pid }));
-    }
-    peek.close();
-    assert!(!peek.open);
-
-    // Verify via fresh RPC connection that neither session was terminated.
-    let mut verify_rpc = DaemonClient::connect(&paths.socket_path)
-        .await
-        .expect("connect verify rpc");
-    let listed = verify_rpc
-        .session_list(&SessionListParams {
-            include_exited: true,
-        })
-        .await
-        .expect("list sessions after park & peek close");
-    for (label, sid) in [("main", &main_id), ("bg-worker", &bg_id)] {
-        let info = listed
-            .sessions
-            .iter()
-            .find(|s| s.id.as_str() == sid)
-            .unwrap_or_else(|| panic!("{label} session must still exist on daemon"));
-        assert!(
-            info.process.is_running(),
-            "{label} OS process must still be Running after park & peek close, got {:?}",
-            info.process
-        );
-    }
-    drop(verify_rpc);
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;
@@ -3315,7 +3156,7 @@ async fn f30_real_daemon_subagent_unread_and_reconnect_deduplication() {
     .expect("subagents transitioned via real OSC 7501");
 
     // 2. Verify global roster includes both background subagents under Space 1's parent,
-    //    status filters match them, and jump resolves background subagents to OpenPeek!
+    //    status filters match them, and jump resolves background subagents to MountInWorkspace!
     let roster = collect_global_agents(&state, &state.attention);
     assert_eq!(roster.len(), 3);
     assert!(roster.iter().any(|e| {
@@ -3325,7 +3166,7 @@ async fn f30_real_daemon_subagent_unread_and_reconnect_deduplication() {
     }));
     assert_eq!(
         resolve_agent_jump(&sub_done_id, &state),
-        Some(AgentJumpTarget::OpenPeek {
+        Some(AgentJumpTarget::MountInWorkspace {
             session_id: sub_done_id.clone()
         })
     );
