@@ -675,7 +675,6 @@ impl WellsAppView {
                     ),
                 "workspace-titlebar",
             ))
-            .child(self.render_space_switcher(cx))
             .child(
                 div()
                     .h(px(43.0))
@@ -777,6 +776,9 @@ impl WellsAppView {
                 Destination::Terminal(id) => !self.state.layout.is_sidebar_session_dismissed(id),
                 Destination::Surface(_) => true,
             });
+        if team.id.is_none() && sidebar_branches.is_empty() {
+            return div();
+        }
         let mut group = div()
             .flex()
             .flex_col()

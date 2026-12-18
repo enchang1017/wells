@@ -153,21 +153,6 @@ impl WellsAppView {
         }
     }
 
-    pub(super) fn move_active_space(&mut self, delta: isize) {
-        let current = self.state.layout.active_space;
-        let len = self.state.layout.spaces.len();
-        if len < 2 {
-            return;
-        }
-        let target = current as isize + delta;
-        if target < 0 || target >= len as isize {
-            return;
-        }
-        if self.state.layout.reorder_space(current, target as usize) {
-            self.save_layout();
-        }
-    }
-
     pub(super) fn delete_active_space(&mut self) {
         let active = self.state.layout.active_space();
         let id = active.id.clone();

@@ -65,6 +65,26 @@ fn click_target(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
     bounds
 }
 
+fn drag_between(cx: &mut VisualTestContext, from: &str, to: &str) {
+    let start = require_bounds(cx, from).center();
+    let end = require_bounds(cx, to).center();
+    cx.simulate_event(MouseDownEvent {
+        position: start,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    draw_frame(cx);
+    cx.simulate_event(MouseUpEvent {
+        position: end,
+        button: MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    draw_frame(cx);
+}
+
 fn dispatch_mouse_click(cx: &mut VisualTestContext, x: f32, y: f32, click_count: usize) {
     let position = point(px(x), px(y));
     cx.simulate_event(MouseDownEvent {
@@ -1384,22 +1404,18 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     draw_frame(cx);
 
     // Space 0 is scoped to `/tmp/proj-alpha`: Alpha shows, Beta and the solo shell do not.
-    require_bounds(cx, "space-switcher");
+    require_bounds(cx, "space-strip");
     require_bounds(cx, &format!("sidebar-session-{LEAD_ID}"));
     assert!(query_bounds(&format!("sidebar-session-{BETA_ID}")).is_none());
     assert!(query_bounds(&format!("sidebar-session-{SOLO_ID}")).is_none());
 
-    // The list is collapsed by default; a lone Space offers no delete or reorder actions.
-    assert!(query_bounds("space-new-btn").is_none());
-    click_target(cx, "space-switcher");
-    require_bounds(cx, "space-rename-btn");
+    // A lone Space cannot be closed.
+    require_bounds(cx, "space-item-0");
     assert!(query_bounds("space-delete-btn").is_none());
-    assert!(query_bounds("space-move-up-btn").is_none());
-    assert!(query_bounds("space-move-down-btn").is_none());
 
     // 1. "+ New Space" -> folder first -> a missing folder is rejected -> a real folder names the Space.
     click_target(cx, "space-new-btn");
-    assert!(view.read_with(cx, |v, _| v.space_modal.open && !v.space_menu_open));
+    assert!(view.read_with(cx, |v, _| v.space_modal.open));
     require_bounds(cx, "space-modal");
     require_bounds(cx, "space-form-name");
     require_bounds(cx, "space-form-cwd");
@@ -1473,8 +1489,8 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     require_bounds(cx, &format!("sidebar-session-{SOLO_ID}"));
     assert!(query_bounds(&format!("sidebar-session-{LEAD_ID}")).is_none());
 
-    // 2. Rename by double-clicking the switcher: clearing the name reverts to the folder name.
-    let switcher = require_bounds(cx, "space-switcher");
+    // 2. Rename by double-clicking the Space pill: clearing the name reverts to the folder name.
+    let switcher = require_bounds(cx, "space-item-1");
     let double_click_switcher = |cx: &mut VisualTestContext| {
         dispatch_mouse_click(
             cx,
@@ -1506,9 +1522,8 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
         "Debug Renamed"
     );
 
-    // 3. Reorder Space 2 up -> moves to index 0 while staying active -> move back down to index 1.
-    click_target(cx, "space-switcher");
-    click_target(cx, "space-move-up-btn");
+    // 3. Drag Space 2 onto Space 1 -> moves to index 0 while staying active -> drag it back.
+    drag_between(cx, "space-item-1", "space-item-0");
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 0);
     assert_eq!(
         view.read_with(cx, |v, _| v.state.layout.spaces[0].name.clone()),
@@ -1519,7 +1534,7 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
         "proj-alpha"
     );
 
-    click_target(cx, "space-move-down-btn");
+    drag_between(cx, "space-item-0", "space-item-1");
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 1);
     assert_eq!(
         view.read_with(cx, |v, _| v.state.layout.spaces[0].display_name()),
@@ -1566,7 +1581,6 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     assert_eq!(disk_two.layout.spaces[1].name, "Debug Renamed");
 
     // 6. Delete Space 2 -> detaches its pane without killing SOLO_ID daemon session!
-    click_target(cx, "space-switcher");
     click_target(cx, "space-delete-btn");
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 1);
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 0);
@@ -1765,7 +1779,6 @@ fn gui_regression_tabs_rename_pin_move_and_pane_zoom_swap_equalize(cx: &mut Test
     assert!(view.read_with(cx, |v, _| !v.state.layout.active_tab().pinned));
 
     // 6. Create a second Space and move the active tab to it via Command Palette!
-    click_target(cx, "space-switcher");
     click_target(cx, "space-new-btn");
     view.update(cx, |v, cx| {
         v.space_modal.default_cwd = sandbox.root_dir().to_str().unwrap().to_owned();
@@ -1778,7 +1791,6 @@ fn gui_regression_tabs_rename_pin_move_and_pane_zoom_swap_equalize(cx: &mut Test
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 2);
 
     // Switch back to Space 0, select Solo Tab, and move it into Ops Space.
-    click_target(cx, "space-switcher");
     click_target(cx, "space-item-0");
     let solo_idx = view.read_with(cx, |v, _| {
         v.state

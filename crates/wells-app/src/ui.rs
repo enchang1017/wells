@@ -268,7 +268,7 @@ pub struct WellsAppView {
     settings_keymap_scroll: ScrollHandle,
     settings_appearance_scroll: ScrollHandle,
     space_modal: SpaceModalState,
-    space_menu_open: bool,
+    dragging_space: Option<usize>,
     tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
@@ -570,7 +570,7 @@ impl WellsAppView {
             settings_keymap_scroll: ScrollHandle::new(),
             settings_appearance_scroll: ScrollHandle::new(),
             space_modal: SpaceModalState::default(),
-            space_menu_open: false,
+            dragging_space: None,
             tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
@@ -3090,6 +3090,7 @@ impl WellsAppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dragging_space = None;
         if self.dragging_tab.take().is_some() {
             self.save_layout();
             cx.notify();
@@ -4427,6 +4428,7 @@ impl WellsAppView {
                         })),
                 )
             })
+            .child(self.render_space_strip(cx))
             .child(with_hit_target(
                 div()
                     .id("terminal-tabs")
