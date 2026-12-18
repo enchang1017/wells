@@ -50,6 +50,7 @@ pub fn offline_action(cmd: &BackendCommand, kind: LinkKind) -> OfflineAction {
         | BackendCommand::RefreshInspector { .. }
         | BackendCommand::ArchiveTeam { .. }
         | BackendCommand::InspectLaunchFolder { .. }
+        | BackendCommand::ReadOutput { .. }
         | BackendCommand::Shutdown => OfflineAction::Ignore,
     }
 }

@@ -83,6 +83,9 @@ pub(crate) fn selection(s: &DesktopSelection) -> String {
     if let Some(layout) = &s.layout {
         let _ = writeln!(out, "layout     {layout}");
     }
+    if let Some(unread) = s.inbox_unread {
+        let _ = writeln!(out, "inbox      {unread} unread");
+    }
     let _ = writeln!(
         out,
         "daemon     {}",

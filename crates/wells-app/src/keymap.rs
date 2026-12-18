@@ -130,6 +130,10 @@ pub enum ShortcutAction {
     LayoutResize,
     LayoutDelete,
     ExtensionInvoke,
+    PanelFocus,
+    InboxMarkAllRead,
+    InboxClear,
+    InboxOpenLatest,
 }
 
 impl ShortcutAction {
@@ -688,11 +692,17 @@ const PARAM_EXTENSION_INVOKE: &[ActionParamSpec] = &[
         required: false,
     },
 ];
+const PARAM_PANEL_FOCUS: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "panel",
+    kind: "string",
+    description: "Panel id to show, expand and reveal (e.g. inbox, git, output)",
+    required: true,
+}];
 const PARAM_LAYOUT_TOGGLE_PANEL: &[ActionParamSpec] = &[
     ActionParamSpec {
         name: "panel",
         kind: "string",
-        description: "Panel id (teams, inspector, quick_reply)",
+        description: "Panel id (teams, inspector, quick_reply, spaces, agents, git, output, inbox or ext:<name>.<panel>)",
         required: true,
     },
     ActionParamSpec {
@@ -1380,6 +1390,46 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         default_aliases: &[],
     },
     RawActionSpec {
+        id: "panel.focus",
+        action: ShortcutAction::PanelFocus,
+        title: "Focus Panel",
+        description: "Show a panel in the active layout, reveal its dock and expand it",
+        context: ActionContext::Workspace,
+        params: PARAM_PANEL_FOCUS,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "inbox.mark_all_read",
+        action: ShortcutAction::InboxMarkAllRead,
+        title: "Mark All Notifications Read",
+        description: "Mark every notification in the inbox as read",
+        context: ActionContext::Workspace,
+        params: NO_PARAMS,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "inbox.clear",
+        action: ShortcutAction::InboxClear,
+        title: "Clear Notifications",
+        description: "Remove every notification from the inbox",
+        context: ActionContext::Workspace,
+        params: NO_PARAMS,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "inbox.open_latest",
+        action: ShortcutAction::InboxOpenLatest,
+        title: "Open Latest Notification",
+        description: "Mark the newest unread notification read and jump to its source",
+        context: ActionContext::Workspace,
+        params: NO_PARAMS,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
         id: "app.hide",
         action: ShortcutAction::Hide,
         title: "Hide Wells",
@@ -2053,6 +2103,10 @@ mod tests {
             ShortcutAction::LayoutResize,
             ShortcutAction::LayoutDelete,
             ShortcutAction::ExtensionInvoke,
+            ShortcutAction::PanelFocus,
+            ShortcutAction::InboxMarkAllRead,
+            ShortcutAction::InboxClear,
+            ShortcutAction::InboxOpenLatest,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2118,7 +2172,11 @@ mod tests {
                 | ShortcutAction::LayoutTogglePanel
                 | ShortcutAction::LayoutResize
                 | ShortcutAction::LayoutDelete
-                | ShortcutAction::ExtensionInvoke => {}
+                | ShortcutAction::ExtensionInvoke
+                | ShortcutAction::PanelFocus
+                | ShortcutAction::InboxMarkAllRead
+                | ShortcutAction::InboxClear
+                | ShortcutAction::InboxOpenLatest => {}
             }
         }
         variants

@@ -144,6 +144,7 @@ impl WellsAppView {
             .is_some_and(|n| n.pane_id == pane_id && n.message == message);
         if !repeat {
             self.state.status_banner = Some(message.clone());
+            self.record_inbox_input_dropped(pane_id, &message);
         }
         self.input_notice = Some(InputNotice {
             pane_id,

@@ -44,7 +44,11 @@ fn builtins_are_named_and_slot_based() {
     let review = builtin(BUILTIN_REVIEW).expect("review");
     assert!(review.docks.right.visible);
     assert!(review.docks.right.size > default_profile().docks.right.size);
-    assert_eq!(review.docks.bottom.panels, vec![PANEL_QUICK_REPLY]);
+    assert_eq!(
+        review.docks.bottom.panels,
+        vec![PANEL_QUICK_REPLY, "output"]
+    );
+    assert_eq!(review.docks.right.panels, vec!["inspector", "git", "inbox"]);
 }
 
 #[test]
@@ -220,7 +224,7 @@ fn toggle_panel_validates_ids_and_docks() {
         .toggle_panel("terminal", None)
         .expect_err("unknown");
     assert!(
-        err.contains("known: teams, inspector, quick_reply"),
+        err.contains("known: teams, inspector, quick_reply, spaces, agents, git, output, inbox"),
         "{err}"
     );
     let err = profiles

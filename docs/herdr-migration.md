@@ -71,7 +71,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `hc send (draft-safe)` | `wells deliver <t> <text> [--idempotency-key K]` | supported | Waits for the user's draft to go quiet, queues FIFO, deduplicates. | 03 |
 | `answer a blocked agent` | `wells reply <t> <text>` | supported | Returns the session to `working`. | 03 |
 | `status done` | `wells report --state done`, `wells wait <t> --state done` | supported | | 03 |
-| `herdr-app inbox toast (~/.config/herdr-app/inbox/*.json)` | none | unsupported | The daemon posts macOS notifications when a session turns `needs_you` or `error` (`done` with `WELLS_NOTIFY_ON_DONE=1`); there is no API for arbitrary toasts. | 03 |
+| `herdr-app inbox toast (~/.config/herdr-app/inbox/*.json)` | none | unsupported | The daemon posts macOS notifications when a session turns `needs_you` or `error` (`done` with `WELLS_NOTIFY_ON_DONE=1`), and Wells.app keeps them in its `inbox` panel (`wells desktop run inbox.open_latest`); there is no API for arbitrary toasts. | 03 |
 
 ## Recovery, files, machines and API
 

@@ -32,7 +32,7 @@ use crate::layout::{
     ClosePaneOutcome, DEFAULT_SPLIT_RATIO, NavDirection, PaneId, SplitAxis, SplitNode,
     WorkspaceLayout,
 };
-use crate::layout_profiles::{DockSlot, PANEL_INSPECTOR, PANEL_QUICK_REPLY, PANEL_TEAMS};
+use crate::layout_profiles::{DockSlot, PANEL_TEAMS};
 use crate::media::{
     ClipboardPayload, DEFAULT_STAGED_MEDIA_TTL, MAX_PASTED_IMAGE_BYTES, MediaPasteError,
     MediaPasteNotice, MediaPasteSource, PastedImageFormat, PendingMediaPaste, StagedMediaTracker,
@@ -61,16 +61,19 @@ use crate::theme::{ThemePalette, ThemePreset, remap_rendered_line};
 
 mod agents_panel;
 mod brand;
+mod builtin_panels;
 mod daemon_warning;
 mod desktop_control;
 #[cfg(test)]
 mod desktop_control_tests;
+mod dock_stack;
 mod extension_settings;
 #[cfg(test)]
 mod extension_tests;
 mod extensions_ui;
 #[cfg(test)]
 mod gui_regression;
+mod inbox_ui;
 mod inspector;
 mod launcher;
 mod layout_docks;
@@ -78,6 +81,9 @@ mod layout_settings;
 mod layout_sync;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod panel_tests;
+mod panel_views;
 mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
@@ -89,6 +95,7 @@ mod tabs;
 mod team_header;
 mod team_model;
 mod team_workspace;
+mod work_panels;
 
 use agents_panel::AgentsPanelState;
 use launcher::Launcher;
@@ -297,6 +304,7 @@ pub struct WellsAppView {
     layouts: layout_docks::LayoutUi,
     extensions: extensions_ui::ExtensionsUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
+    panels: builtin_panels::PanelsUi,
     redact_regions: desktop_control::RedactRegions,
     _poll_task: Task<()>,
     _activity_task: Task<()>,
@@ -318,6 +326,7 @@ impl WellsAppView {
             wells_core::extensions::resolve_extensions_dir(),
             &paths.state_dir,
         );
+        let inbox_path = crate::panels::inbox_path(&paths.state_dir);
         let mut view = Self::new_with_backend(
             paths,
             layout_path,
@@ -331,6 +340,7 @@ impl WellsAppView {
         view.enable_layout_sync();
         view.enable_layout_profiles(crate::layout_profiles::resolve_layouts_dir(), cx);
         view.enable_extensions(wells_core::extensions::HostConfig::new(extension_paths), cx);
+        view.enable_inbox(inbox_path);
         view
     }
 
@@ -626,6 +636,7 @@ impl WellsAppView {
             layouts,
             extensions: extensions_ui::ExtensionsUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
+            panels: builtin_panels::PanelsUi::default(),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
             _activity_task: activity_task,
@@ -1177,6 +1188,7 @@ impl WellsAppView {
     }
 
     fn dispatch_attention_alert(&mut self, alert: AttentionAlert) {
+        self.record_inbox_alert(&alert);
         let decision = evaluate_attention_dispatch(
             self.prefs_session.active(),
             alert.state,
@@ -1381,6 +1393,11 @@ impl WellsAppView {
                 BackendEvent::InputDropped { pane_id, message } => {
                     self.note_input_dropped(pane_id, message);
                 }
+                BackendEvent::OutputLoaded {
+                    request_id,
+                    target,
+                    result,
+                } => self.apply_output_loaded(request_id, &target, result),
                 BackendEvent::DaemonVersionChecked(warning) => {
                     self.state.daemon_version_warning = warning;
                 }
@@ -3919,6 +3936,9 @@ impl WellsAppView {
             ShortcutAction::TerminalDeleteWord => self.send_terminal_edit(b"\x17"),
             action if crate::layout_profiles::is_layout_action(action) => {
                 return self.dispatch_layout_palette_action(action);
+            }
+            action if builtin_panels::is_panel_action(action) => {
+                return self.dispatch_panel_palette_action(action);
             }
             ShortcutAction::ExtensionInvoke => {
                 self.open_settings();
@@ -7092,6 +7112,7 @@ impl Render for WellsAppView {
             self.apply_active_preferences(window);
         }
         self.ensure_pane_runtimes();
+        self.tick_panels(cx);
         self.split_bounds.borrow_mut().clear();
         self.tab_bounds.borrow_mut().clear();
         self.redact_regions.borrow_mut().clear();
@@ -7132,26 +7153,15 @@ impl Render for WellsAppView {
                                 .flex()
                                 .flex_col()
                                 .child(self.render_workspace_panes(cx))
-                                .when(self.bottom_dock_shows(PANEL_QUICK_REPLY), |column| {
-                                    column.child(self.render_quick_reply_bar(compact, cx))
-                                })
-                                .when(self.has_extension_panels(DockSlot::Bottom), |column| {
-                                    column.child(self.render_extension_dock(DockSlot::Bottom, cx))
+                                .when_some(self.render_bottom_dock(compact, cx), |column, dock| {
+                                    column.child(dock)
                                 }),
                         )
-                        .when(
-                            self.state.layout.inspector_open
-                                && (self.dock_holds(DockSlot::Right, PANEL_INSPECTOR)
-                                    || self.has_extension_panels(DockSlot::Right)),
-                            |row| {
+                        .when_some(
+                            self.render_side_dock(DockSlot::Right, compact, cx),
+                            |row, dock| {
                                 row.child(self.render_dock_handle(DockSlot::Right, cx))
-                                    .when(
-                                        self.dock_holds(DockSlot::Right, PANEL_INSPECTOR),
-                                        |row| row.child(self.render_inspector_panel(cx)),
-                                    )
-                                    .when(self.has_extension_panels(DockSlot::Right), |row| {
-                                        row.child(self.render_extension_dock(DockSlot::Right, cx))
-                                    })
+                                    .child(dock)
                             },
                         ),
                 )
@@ -7164,6 +7174,7 @@ impl Render for WellsAppView {
             &self.redact_regions,
         );
 
+        let left_dock = self.render_side_dock(DockSlot::Left, compact, cx);
         let ime_view = cx.entity();
         let ime_focus = self.focus_handle.clone();
         div()
@@ -7191,29 +7202,9 @@ impl Render for WellsAppView {
                 .absolute()
                 .inset_0(),
             )
-            .when(self.sidebar_shown(), |root| {
-                let space = self.state.layout.active_space();
-                let mounted: HashSet<String> = space.session_ids().into_iter().collect();
-                let sidebar_teams: Vec<_> = if space.scope().is_local() {
-                    space_scope::teams_in_space(
-                        team_model::teams(&self.state, &self.native_activity),
-                        space.default_cwd.as_deref(),
-                        &mounted,
-                    )
-                    .into_iter()
-                    .filter(|team| team.id.is_none() || team.running > 0)
-                    .collect()
-                } else {
-                    Vec::new()
-                };
-                root.child(self.render_team_sidebar(&sidebar_teams, compact, cx))
+            .when_some(left_dock, |root, dock| {
+                root.child(dock)
                     .child(self.render_dock_handle(DockSlot::Left, cx))
-            })
-            .when(self.has_extension_panels(DockSlot::Left), |root| {
-                root.child(self.render_extension_dock(DockSlot::Left, cx))
-                    .when(!self.sidebar_shown(), |root| {
-                        root.child(self.render_dock_handle(DockSlot::Left, cx))
-                    })
             })
             .child(
                 div()

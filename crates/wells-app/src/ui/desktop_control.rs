@@ -304,6 +304,7 @@ impl WellsAppView {
             sidebar_visible: self.sidebar_shown(),
             inspector_open: layout.inspector_open,
             layout: Some(self.layouts.profiles.active_name().to_owned()),
+            inbox_unread: Some(self.inbox_unread_count()),
             overlays: self.open_overlays(),
             daemon_connected: self.state.daemon_connected,
             machines: self.desktop_machine_links(),
@@ -354,6 +355,11 @@ impl WellsAppView {
         if crate::layout_profiles::is_layout_action(action) {
             return self
                 .run_layout_action(action, params)
+                .map(|result| result.map_err(action_failed));
+        }
+        if super::builtin_panels::is_panel_action(action) {
+            return self
+                .run_panel_action(action, params)
                 .map(|result| result.map_err(action_failed));
         }
         match action {

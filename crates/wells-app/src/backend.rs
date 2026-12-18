@@ -174,6 +174,15 @@ pub enum BackendCommand {
         /// Effective working directory (`worktree_path` if set, else `cwd`).
         cwd: String,
     },
+    /// Read the trailing rendered lines of a session for the Output panel (F49).
+    ReadOutput {
+        /// Correlates the reply with the panel request.
+        request_id: u64,
+        /// Session ID.
+        target: String,
+        /// Maximum trailing lines.
+        lines: usize,
+    },
     /// Forward raw terminal keystroke bytes to an attached pane via `session.input`.
     SendRawInput {
         /// Target pane identifier.
@@ -305,6 +314,12 @@ pub enum BackendEvent {
     InputDropped {
         pane_id: Option<PaneId>,
         message: String,
+    },
+    /// Reply to [`BackendCommand::ReadOutput`].
+    OutputLoaded {
+        request_id: u64,
+        target: String,
+        result: Result<String, String>,
     },
 }
 
@@ -1070,6 +1085,20 @@ async fn dispatch_command(
         }
         BackendCommand::RefreshInspector { session_id, cwd } => {
             spawn_refresh_inspector(config.paths.clone(), session_id, cwd, event_tx.clone());
+            Dispatch::Done
+        }
+        BackendCommand::ReadOutput {
+            request_id,
+            target,
+            lines,
+        } => {
+            spawn_read_output(
+                config.paths.clone(),
+                event_tx.clone(),
+                request_id,
+                target,
+                lines,
+            );
             Dispatch::Done
         }
         BackendCommand::ArchiveTeam { team_id } => {
@@ -2179,6 +2208,35 @@ fn spawn_refresh_history(paths: RuntimePaths, event_tx: std_mpsc::Sender<Backend
     });
 }
 
+fn spawn_read_output(
+    paths: RuntimePaths,
+    event_tx: std_mpsc::Sender<BackendEvent>,
+    request_id: u64,
+    target: String,
+    lines: usize,
+) {
+    tokio::spawn(async move {
+        let params = SessionReadParams {
+            target: target.clone(),
+            lines: Some(lines),
+            raw: false,
+        };
+        let result = match DaemonClient::connect(&paths.socket_path).await {
+            Ok(mut client) => client
+                .session_read(&params)
+                .await
+                .map(|read| read.content)
+                .map_err(|err| err.to_string()),
+            Err(err) => Err(format!("cannot reach the wells daemon: {err}")),
+        };
+        let _ = event_tx.send(BackendEvent::OutputLoaded {
+            request_id,
+            target,
+            result,
+        });
+    });
+}
+
 fn spawn_refresh_inspector(
     paths: RuntimePaths,
     session_id: String,
@@ -2585,6 +2643,9 @@ async fn wait_offline(
                     }
                     Some(BackendCommand::RefreshInspector { session_id, cwd }) => {
                         spawn_refresh_inspector(paths.clone(), session_id, cwd, event_tx.clone());
+                    }
+                    Some(BackendCommand::ReadOutput { request_id, target, lines }) => {
+                        spawn_read_output(paths.clone(), event_tx.clone(), request_id, target, lines);
                     }
                     Some(BackendCommand::ArchiveTeam { team_id }) => {
                         archive_team(paths, event_tx, &team_id);

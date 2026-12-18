@@ -22,7 +22,8 @@ pub use model::{
     parse_profile, validate_profile_name,
 };
 pub use panels::{
-    PANEL_INSPECTOR, PANEL_QUICK_REPLY, PANEL_TEAMS, PanelRegistry, PanelSpec, validate_panel_id,
+    BUILTIN_PANEL_IDS, PANEL_AGENTS, PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT,
+    PANEL_QUICK_REPLY, PANEL_SPACES, PANEL_TEAMS, PanelRegistry, PanelSpec, validate_panel_id,
 };
 pub use store::{
     DirScan, ENV_WELLS_LAYOUTS_DIR, ProfileStore, ScanDelta, UserEntry, resolve_layouts_dir,

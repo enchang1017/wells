@@ -16,10 +16,8 @@ use super::{ThemePalette, WellsAppView, with_hit_target};
 use crate::extension_panels::{
     layout_state, parse_extension_panel_id, sessions_state, sync_extension_panels,
 };
-use crate::layout_profiles::DockSlot;
 
 const EXTENSION_WATCH_INTERVAL: Duration = Duration::from_millis(500);
-const DOCK_PANEL_MIN_PX: f32 = 120.0;
 
 pub(super) type SharedHost = Arc<Mutex<ExtensionHost>>;
 
@@ -160,25 +158,11 @@ impl WellsAppView {
         result
     }
 
-    fn extension_panels_in(&self, slot: DockSlot) -> Vec<(String, &ExtensionView, &PanelDecl)> {
-        let dock = self.layouts.profiles.active().docks.get(slot);
-        let open = match slot {
-            DockSlot::Left => self.state.layout.sidebar_visible,
-            DockSlot::Right => self.state.layout.inspector_open,
-            DockSlot::Bottom => dock.visible,
-        };
-        if !open {
-            return Vec::new();
-        }
-        dock.panels
-            .iter()
-            .filter_map(|id| {
-                let (name, panel) = parse_extension_panel_id(id)?;
-                let view = self.extensions.views.iter().find(|v| v.name == name)?;
-                let decl = view.manifest.as_ref()?.panel(panel)?;
-                view.status.is_approved().then(|| (id.clone(), view, decl))
-            })
-            .collect()
+    pub(super) fn extension_panel(&self, id: &str) -> Option<(&ExtensionView, &PanelDecl)> {
+        let (name, panel) = parse_extension_panel_id(id)?;
+        let view = self.extensions.views.iter().find(|v| v.name == name)?;
+        let decl = view.manifest.as_ref()?.panel(panel)?;
+        view.status.is_approved().then_some((view, decl))
     }
 
     pub(super) fn extension_warning(&self) -> Option<String> {
@@ -200,34 +184,6 @@ impl WellsAppView {
             })
             .collect();
         (!problems.is_empty()).then(|| problems.join("; "))
-    }
-
-    pub(super) fn has_extension_panels(&self, slot: DockSlot) -> bool {
-        !self.extension_panels_in(slot).is_empty()
-    }
-
-    pub(super) fn render_extension_dock(&self, slot: DockSlot, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
-        let panels = self.extension_panels_in(slot);
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap_1()
-            .bg(rgb(chrome.bg_surface))
-            .border_color(rgb(chrome.border));
-        column = match slot {
-            DockSlot::Left => column.w(px(self.dock_size(slot))).h_full().border_r_1(),
-            DockSlot::Right => column.w(px(self.dock_size(slot))).h_full().border_l_1(),
-            DockSlot::Bottom => column
-                .w_full()
-                .h(px(self.dock_size(slot).max(DOCK_PANEL_MIN_PX)))
-                .border_t_1(),
-        };
-        for (id, view, decl) in panels {
-            column = column.child(self.render_extension_panel(&id, view, decl, cx));
-        }
-        column
     }
 }
 
@@ -258,7 +214,7 @@ fn dot(color: u32) -> Div {
 }
 
 impl WellsAppView {
-    fn render_extension_panel(
+    pub(super) fn render_extension_panel(
         &self,
         id: &str,
         view: &ExtensionView,

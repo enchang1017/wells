@@ -116,7 +116,7 @@ impl WellsAppView {
         self.save_layout();
     }
 
-    fn reveal_dock(&mut self, slot: DockSlot) {
+    pub(super) fn reveal_dock(&mut self, slot: DockSlot) {
         match slot {
             DockSlot::Left => self.state.layout.sidebar_visible = true,
             DockSlot::Right => {
@@ -178,7 +178,8 @@ impl WellsAppView {
     }
 
     pub(super) fn toggle_sidebar_dock(&mut self) {
-        if !self.dock_holds(DockSlot::Left, crate::layout_profiles::PANEL_TEAMS) {
+        let left = &self.layouts.profiles.active().docks.left.panels;
+        if !left.iter().any(|id| self.panel_renderable(id)) {
             self.state.status_banner = Some(format!(
                 "Layout “{}” has no Teams panel; run layout.toggle_panel panel=teams",
                 self.layouts.profiles.active_name()
@@ -208,11 +209,6 @@ impl WellsAppView {
     pub(super) fn sidebar_shown(&self) -> bool {
         self.state.layout.sidebar_visible
             && self.dock_holds(DockSlot::Left, crate::layout_profiles::PANEL_TEAMS)
-    }
-
-    pub(super) fn bottom_dock_shows(&self, panel: &str) -> bool {
-        let bottom = &self.layouts.profiles.active().docks.bottom;
-        bottom.visible && bottom.has_panel(panel)
     }
 
     pub(super) fn render_dock_handle(

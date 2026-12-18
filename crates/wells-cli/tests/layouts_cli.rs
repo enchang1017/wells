@@ -56,6 +56,7 @@ impl LayoutWindow {
             sidebar_visible: self.sidebar_visible,
             inspector_open: self.inspector_open,
             layout: Some(self.profiles.active_name().to_owned()),
+            inbox_unread: None,
             overlays: Vec::new(),
             daemon_connected: false,
             machines: Vec::new(),

@@ -242,6 +242,9 @@ pub struct DesktopSelection {
     /// Name of the active layout profile (F47).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
+    /// Unread notifications in the window's inbox panel (F49).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_unread: Option<usize>,
     pub overlays: Vec<String>,
     pub daemon_connected: bool,
     /// Remote machine links used by Spaces of this window.

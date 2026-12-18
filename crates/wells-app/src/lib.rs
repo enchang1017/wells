@@ -20,6 +20,7 @@ mod layout_scope;
 pub mod layout_sync;
 pub mod layout_sync_worker;
 pub mod media;
+pub mod panels;
 pub mod preferences;
 pub mod remote;
 pub mod shared_layout;

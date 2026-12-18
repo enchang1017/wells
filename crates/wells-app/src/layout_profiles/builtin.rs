@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use super::model::{DockConfig, Docks, LAYOUT_PROFILE_VERSION, LayoutProfile};
-use super::panels::{PANEL_INSPECTOR, PANEL_QUICK_REPLY, PANEL_TEAMS};
+use super::panels::{
+    PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT, PANEL_QUICK_REPLY, PANEL_TEAMS,
+};
 
 pub const BUILTIN_DEFAULT: &str = "Default";
 pub const BUILTIN_FOCUS: &str = "Focus";
@@ -12,6 +14,7 @@ pub const DEFAULT_LEFT_WIDTH: f32 = 252.0;
 pub const DEFAULT_RIGHT_WIDTH: f32 = 320.0;
 pub const DEFAULT_BOTTOM_HEIGHT: f32 = 120.0;
 const REVIEW_RIGHT_WIDTH: f32 = 440.0;
+const REVIEW_BOTTOM_HEIGHT: f32 = 180.0;
 
 fn profile(name: &str, left: bool, right: bool, right_width: f32) -> LayoutProfile {
     LayoutProfile {
@@ -28,6 +31,21 @@ fn profile(name: &str, left: bool, right: bool, right_width: f32) -> LayoutProfi
     }
 }
 
+fn review() -> LayoutProfile {
+    let mut review = profile(BUILTIN_REVIEW, true, true, REVIEW_RIGHT_WIDTH);
+    review.docks.right = DockConfig::new(
+        true,
+        REVIEW_RIGHT_WIDTH,
+        &[PANEL_INSPECTOR, PANEL_GIT, PANEL_INBOX],
+    );
+    review.docks.bottom = DockConfig::new(
+        true,
+        REVIEW_BOTTOM_HEIGHT,
+        &[PANEL_QUICK_REPLY, PANEL_OUTPUT],
+    );
+    review
+}
+
 #[must_use]
 pub fn builtin_profiles() -> &'static [LayoutProfile] {
     static PROFILES: OnceLock<Vec<LayoutProfile>> = OnceLock::new();
@@ -35,7 +53,7 @@ pub fn builtin_profiles() -> &'static [LayoutProfile] {
         vec![
             profile(BUILTIN_DEFAULT, true, false, DEFAULT_RIGHT_WIDTH),
             profile(BUILTIN_FOCUS, false, false, DEFAULT_RIGHT_WIDTH),
-            profile(BUILTIN_REVIEW, true, true, REVIEW_RIGHT_WIDTH),
+            review(),
         ]
     })
 }

@@ -3,6 +3,22 @@ use super::model::DockSlot;
 pub const PANEL_TEAMS: &str = "teams";
 pub const PANEL_INSPECTOR: &str = "inspector";
 pub const PANEL_QUICK_REPLY: &str = "quick_reply";
+pub const PANEL_SPACES: &str = "spaces";
+pub const PANEL_AGENTS: &str = "agents";
+pub const PANEL_GIT: &str = "git";
+pub const PANEL_OUTPUT: &str = "output";
+pub const PANEL_INBOX: &str = "inbox";
+
+pub const BUILTIN_PANEL_IDS: [&str; 8] = [
+    PANEL_TEAMS,
+    PANEL_INSPECTOR,
+    PANEL_QUICK_REPLY,
+    PANEL_SPACES,
+    PANEL_AGENTS,
+    PANEL_GIT,
+    PANEL_OUTPUT,
+    PANEL_INBOX,
+];
 
 const MAX_PANEL_ID_CHARS: usize = 64;
 
@@ -53,6 +69,23 @@ impl PanelRegistry {
                 PanelSpec::new(PANEL_TEAMS, "Teams", &[DockSlot::Left]),
                 PanelSpec::new(PANEL_INSPECTOR, "Agent Inspector", &[DockSlot::Right]),
                 PanelSpec::new(PANEL_QUICK_REPLY, "Quick Reply", &[DockSlot::Bottom]),
+                PanelSpec::new(PANEL_SPACES, "Spaces", &[DockSlot::Left, DockSlot::Right]),
+                PanelSpec::new(PANEL_AGENTS, "Agents", &[DockSlot::Left, DockSlot::Right]),
+                PanelSpec::new(
+                    PANEL_GIT,
+                    "Git Changes",
+                    &[DockSlot::Right, DockSlot::Left, DockSlot::Bottom],
+                ),
+                PanelSpec::new(
+                    PANEL_OUTPUT,
+                    "Output",
+                    &[DockSlot::Bottom, DockSlot::Right, DockSlot::Left],
+                ),
+                PanelSpec::new(
+                    PANEL_INBOX,
+                    "Notifications",
+                    &[DockSlot::Right, DockSlot::Left, DockSlot::Bottom],
+                ),
             ],
         }
     }
@@ -70,7 +103,7 @@ impl PanelRegistry {
     }
 
     pub fn unregister(&mut self, id: &str) -> Result<(), String> {
-        if [PANEL_TEAMS, PANEL_INSPECTOR, PANEL_QUICK_REPLY].contains(&id) {
+        if BUILTIN_PANEL_IDS.contains(&id) {
             return Err(format!("built-in panel `{id}` cannot be removed"));
         }
         let before = self.specs.len();

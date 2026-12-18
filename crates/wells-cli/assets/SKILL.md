@@ -245,6 +245,20 @@ wells desktop run layout.toggle_panel --param panel=quick_reply
 wells desktop run layout.reset
 ```
 
+Built-in panels besides `teams`, `inspector` and `quick_reply`: `spaces`
+(Space → tab → pane tree), `agents` (every agent, needs-you first), `git`
+(changed files of the focused folder, capped at 500), `output` (last 200
+lines of the focused or pinned session) and `inbox` (notifications with read
+state, kept in `<state>/inbox.json`). `Review` shows git, inbox and output.
+
+```bash
+wells desktop run panel.focus --param panel=inbox
+wells desktop run inbox.open_latest        # jump to the newest unread source
+wells desktop run inbox.mark_all_read
+wells desktop run inbox.clear
+wells desktop state --json                 # includes inbox_unread
+```
+
 ---
 
 ## 7. Notifications & Attention

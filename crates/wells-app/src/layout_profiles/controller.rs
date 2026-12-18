@@ -436,6 +436,20 @@ impl LayoutProfiles {
         )))
     }
 
+    pub fn show_dock(&mut self, slot: DockSlot) -> Result<LayoutChange, String> {
+        if self.active().docks.get(slot).visible {
+            return Ok(LayoutChange::new(format!("{} dock is visible", slot.id())));
+        }
+        let (file, mut profile, prefix) = self.editable()?;
+        profile.docks.get_mut(slot).visible = true;
+        self.store.write(&file, &profile)?;
+        Ok(LayoutChange::new(format!(
+            "{prefix}Showing the {} dock in “{}”",
+            slot.id(),
+            profile.name
+        )))
+    }
+
     pub fn reset(&mut self) -> Result<LayoutChange, String> {
         let file = match &self.active {
             Active::Builtin(name) => {
