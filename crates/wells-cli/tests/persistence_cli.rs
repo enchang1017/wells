@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use wells_test_harness::{MockDaemon, TestSandbox, kill_process_group, wait_until};
 
-const WELLS_VERSION: &str = env!("CARGO_PKG_VERSION");
+const WELLS_VERSION: &str = wells_core::BINARY_VERSION;
 
 fn wells_bin() -> &'static str {
     env!("CARGO_BIN_EXE_wells")

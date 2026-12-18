@@ -6,6 +6,7 @@
 pub mod address;
 pub mod attention;
 pub mod backend;
+pub mod daemon_version;
 pub mod keymap;
 pub mod launch;
 pub mod layout;

@@ -704,6 +704,8 @@ pub struct AppState {
     pub daemon_connected: bool,
     /// Transient status banner shown in the bottom bar.
     pub status_banner: Option<String>,
+    /// Persistent warning when the connected daemon is a different build than this app.
+    pub daemon_version_warning: Option<String>,
     /// `+ New Session` modal draft.
     pub new_session: NewSessionDraft,
     /// Draft text in the bottom quick-reply bar.
@@ -746,6 +748,7 @@ impl AppState {
             registry,
             daemon_connected: false,
             status_banner: None,
+            daemon_version_warning: None,
             new_session: NewSessionDraft::default(),
             quick_reply: String::new(),
             quick_reply_focused: false,

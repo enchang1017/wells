@@ -42,7 +42,7 @@ const EXIT_CODE_TIMEOUT: u8 = 124;
 
 /// `wells` — macOS-first persistent terminal runtime for AI coding agents.
 #[derive(Debug, Parser)]
-#[command(name = "wells", version, about)]
+#[command(name = "wells", version = wells_core::BINARY_VERSION, about)]
 struct Cli {
     /// Override the daemon Unix Domain Socket path (takes precedence over WELLS_SOCKET).
     #[arg(long, global = true, value_name = "PATH")]
@@ -1528,7 +1528,7 @@ fn main() -> ExitCode {
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",
-                env!("CARGO_PKG_VERSION"),
+                wells_core::BINARY_VERSION,
                 PROTOCOL_VERSION
             );
             ExitCode::SUCCESS
@@ -2737,8 +2737,8 @@ async fn handle_server_start(
 
         let status = ServerStatusResult {
             protocol_version: PROTOCOL_VERSION.to_owned(),
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
-            binary_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_version: wells_core::BINARY_VERSION.to_owned(),
+            binary_version: wells_core::BINARY_VERSION.to_owned(),
             pid: std::process::id(),
             uptime_ms: 0,
             session_count: 0,

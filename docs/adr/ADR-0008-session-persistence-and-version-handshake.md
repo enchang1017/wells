@@ -55,3 +55,7 @@
 - **Verification**:
   - Unit tests：原子 JSON 讀寫（round-trip、覆寫不殘留 temp 檔、不存在回 `None`、損毀檔報錯）、record 事件套用與上限截斷、target 解析（同名取最新）、重啟對帳、時間格式化、版本比對三種結果與警告文字。
   - Integration tests（`TestSandbox`）：真實 daemon 下 session 狀態轉換與結束後 `wells rm`，再 `wells server stop`，`wells logs` 仍依時間順序列出 spawned → status_changed → exited → removed 並含 exit code；`server.status` JSON 含 `binary_version`；以 harness `MockDaemon` 回報不同版本，驗證 CLI stderr 警告格式。
+
+## Amendment（2026-12-18）：build id 與 App 端檢查
+- `BINARY_VERSION` 改由 `wells-core/build.rs` 產生：`CARGO_PKG_VERSION` 加上 `+<git short sha>`（例：`0.1.0+000843ef14`）；可用環境變數 `WELLS_BUILD_ID` 覆寫，無 git 時退回純 `CARGO_PKG_VERSION`。原因：crate 版本長期維持 `0.1.0`，舊 daemon 與新 build 比對結果恆為 `Compatible`，握手形同虛設。`parse_semver_triple` 已忽略 `+build`，遠端機器的協定判斷不受影響。
+- Wells.app 每次連上 daemon 後呼叫 `server.status`，以 `wells_app::daemon_version::daemon_version_warning` 比對；不一致時在 tab bar 下方顯示常駐琥珀色警告並建議 `wells server stop --force` 後重開 Wells。重新連線時重新評估，一致即清除。不阻擋任何操作。

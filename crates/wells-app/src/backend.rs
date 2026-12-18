@@ -217,6 +217,8 @@ pub enum BackendCommand {
 pub enum BackendEvent {
     /// Daemon Unix socket connection state changed.
     Connected(bool),
+    /// Build comparison against the connected daemon (`None` when builds match).
+    DaemonVersionChecked(Option<String>),
     /// Full session list snapshot from `session.list`.
     SessionsReplaced(Vec<SessionInfo>),
     /// Incremental live event from `events.subscribe`.
@@ -610,6 +612,14 @@ async fn run_backend_loop(
         let _ = event_tx.send(BackendEvent::Connected(true));
         spawn_refresh_history(config.paths.clone(), event_tx.clone());
         let mut conn = conn;
+        match with_shutdown(&mut shutdown_rx, conn.rpc_client.status()).await {
+            Err(()) => break,
+            Ok(Ok(status)) => {
+                let warning = crate::daemon_version::daemon_version_warning(&status);
+                let _ = event_tx.send(BackendEvent::DaemonVersionChecked(warning));
+            }
+            Ok(Err(_)) => {}
+        }
 
         match with_shutdown(
             &mut shutdown_rx,

@@ -60,6 +60,7 @@ use crate::theme::{ThemePalette, ThemePreset, remap_rendered_line};
 
 mod agents_panel;
 mod brand;
+mod daemon_warning;
 #[cfg(test)]
 mod gui_regression;
 mod launcher;
@@ -1413,6 +1414,9 @@ impl WellsAppView {
                 }
                 BackendEvent::Banner(msg) => {
                     self.state.status_banner = Some(msg);
+                }
+                BackendEvent::DaemonVersionChecked(warning) => {
+                    self.state.daemon_version_warning = warning;
                 }
             }
         }
@@ -7639,6 +7643,10 @@ impl Render for WellsAppView {
                     .flex()
                     .flex_col()
                     .child(self.render_workspace_tabs_bar(compact, cx))
+                    .when_some(
+                        self.state.daemon_version_warning.clone(),
+                        |body, warning| body.child(self.render_daemon_version_warning(warning)),
+                    )
                     .child(terminal_or_team)
                     .when(!terminal_visible, |body| {
                         body.child(self.render_workspace_status(compact))

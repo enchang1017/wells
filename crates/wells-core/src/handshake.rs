@@ -2,8 +2,8 @@
 
 use wells_protocol::{PROTOCOL_VERSION, ServerStatusResult};
 
-/// Version of the running `wells` binary (workspace crate version).
-pub const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version of the running `wells` binary: crate version plus the git build id when known.
+pub const BINARY_VERSION: &str = env!("WELLS_BINARY_VERSION");
 
 /// Command suggested to replace a stale daemon with the current binary.
 pub const DAEMON_RESTART_HINT: &str = "wells server stop && wells server start";
