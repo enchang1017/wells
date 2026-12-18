@@ -1,11 +1,9 @@
 //! Project Spaces sidebar switcher and modal form (`F27`, ADR-0017).
 
-use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb,
-    rgba,
-};
+use gpui::{Context, Div, FontWeight, KeyDownEvent, MouseButton, div, prelude::*, px, rgb};
 use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
+use super::space_scope::{folder_name, resolve_space_folder};
 use super::team_workspace::button;
 use super::{PaneRuntime, WellsAppView, with_hit_target};
 use crate::backend::BackendCommand;
@@ -45,8 +43,8 @@ impl SpaceModalState {
         self.name.clear();
         self.default_cwd = suggested_cwd.unwrap_or_default();
         self.machine.clear();
-        self.focus = SpaceModalField::Name;
-        self.select_all = false;
+        self.focus = SpaceModalField::Cwd;
+        self.select_all = !self.default_cwd.is_empty();
         self.error = None;
     }
 
@@ -78,12 +76,12 @@ impl SpaceModalState {
         }
         self.select_all = false;
         self.focus = match (self.focus, reverse) {
-            (SpaceModalField::Name, false) => SpaceModalField::Cwd,
-            (SpaceModalField::Cwd, false) => SpaceModalField::Machine,
-            (SpaceModalField::Machine, false) => SpaceModalField::Name,
-            (SpaceModalField::Name, true) => SpaceModalField::Machine,
-            (SpaceModalField::Cwd, true) => SpaceModalField::Name,
-            (SpaceModalField::Machine, true) => SpaceModalField::Cwd,
+            (SpaceModalField::Cwd, false) => SpaceModalField::Name,
+            (SpaceModalField::Name, false) => SpaceModalField::Machine,
+            (SpaceModalField::Machine, false) => SpaceModalField::Cwd,
+            (SpaceModalField::Cwd, true) => SpaceModalField::Machine,
+            (SpaceModalField::Name, true) => SpaceModalField::Cwd,
+            (SpaceModalField::Machine, true) => SpaceModalField::Name,
         };
     }
 
@@ -193,22 +191,37 @@ impl WellsAppView {
         }
     }
 
-    pub(super) fn submit_space_modal(&mut self) {
-        let name = self.space_modal.name.trim().to_owned();
-        if name.is_empty() {
-            self.space_modal.error = Some("Space name cannot be empty.".to_owned());
-            return;
-        }
+    fn resolve_new_space_fields(&self) -> Result<(String, Option<String>, Option<String>), String> {
+        let machine = {
+            let trimmed = self.space_modal.machine.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let raw_folder = self.space_modal.default_cwd.trim();
+        let default_cwd = if machine.is_some() {
+            (!raw_folder.is_empty()).then(|| raw_folder.to_owned())
+        } else {
+            resolve_space_folder(raw_folder)?
+        };
+        let typed_name = self.space_modal.name.trim();
+        let name = if !typed_name.is_empty() {
+            typed_name.to_owned()
+        } else if let Some(folder) = default_cwd.as_deref() {
+            folder_name(folder)
+        } else {
+            return Err("Choose a folder for this Space.".to_owned());
+        };
+        Ok((name, machine, default_cwd))
+    }
 
+    pub(super) fn submit_space_modal(&mut self) {
         match self.space_modal.mode.clone() {
             SpaceModalMode::Create => {
-                let default_cwd = {
-                    let trimmed = self.space_modal.default_cwd.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                };
-                let machine = {
-                    let trimmed = self.space_modal.machine.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                let (name, machine, default_cwd) = match self.resolve_new_space_fields() {
+                    Ok(fields) => fields,
+                    Err(message) => {
+                        self.space_modal.error = Some(message);
+                        return;
+                    }
                 };
                 let prev_pane = self.state.layout.focused_pane_id();
                 let (cols, rows) = self
@@ -249,7 +262,8 @@ impl WellsAppView {
                 self.state.status_banner = Some(format!("Created space {name}"));
             }
             SpaceModalMode::Rename(id) => {
-                if self.state.layout.rename_space(&id, &name) {
+                let name = self.space_modal.name.trim().to_owned();
+                if !name.is_empty() && self.state.layout.rename_space(&id, &name) {
                     self.space_modal.close();
                     self.save_layout();
                     self.state.status_banner = Some(format!("Renamed space to {name}"));
@@ -296,252 +310,6 @@ impl WellsAppView {
         }
         cx.notify();
         true
-    }
-
-    pub(super) fn render_spaces_section(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
-        let summaries = self.state.space_summaries();
-        let space_count = summaries.len();
-        let active_idx = self.state.layout.active_space;
-        let can_move_up = active_idx > 0;
-        let can_move_down = active_idx + 1 < space_count;
-        let can_delete = space_count > 1;
-
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .border_b_1()
-            .border_color(rgb(chrome.border))
-            .bg(rgb(chrome.bg_surface))
-            .child(
-                div()
-                    .h(px(32.0))
-                    .flex_none()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(chrome.text_secondary))
-                            .child("Spaces"),
-                    )
-                    .child(
-                        button(
-                            chrome,
-                            "space-new-btn",
-                            if compact { "+" } else { "+ Space" },
-                        )
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.open_create_space_modal();
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("workspace-spaces-list")
-                    .max_h(px(136.0))
-                    .overflow_y_scroll()
-                    .px_2()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(summaries.into_iter().enumerate().map(|(idx, summary)| {
-                        let selector = format!("space-item-{idx}");
-                        let active = summary.active;
-                        let needs_you = summary.needs_you_count;
-                        let unread_done = summary.unread_done_count;
-                        let working = summary.working_count;
-                        let tab_count = summary.tab_count;
-                        let machine = summary.machine;
-
-                        with_hit_target(
-                            div()
-                                .id(SharedString::from(selector.clone()))
-                                .debug_selector({
-                                    let selector = selector.clone();
-                                    move || selector.clone()
-                                })
-                                .px_2()
-                                .py(px(4.0))
-                                .rounded_md()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .border_l_2()
-                                .border_color(rgb(if active {
-                                    chrome.accent
-                                } else {
-                                    chrome.bg_surface
-                                }))
-                                .when(active, |row| row.bg(rgb(chrome.bg_active)))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(chrome.bg_hover)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.focus_handle.focus(window, cx);
-                                    view.select_workspace_space(idx);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .min_w(px(0.0))
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_xs()
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(rgb(if active {
-                                            chrome.text_primary
-                                        } else {
-                                            chrome.text_secondary
-                                        }))
-                                        .child(summary.name),
-                                )
-                                .when_some(machine, |row, alias| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .px(px(4.0))
-                                            .py(px(1.0))
-                                            .rounded_sm()
-                                            .bg(rgb(chrome.bg_input))
-                                            .border_1()
-                                            .border_color(rgb(chrome.border))
-                                            .text_xs()
-                                            .text_color(rgb(chrome.accent))
-                                            .child(format!("@{alias}")),
-                                    )
-                                })
-                                .when(needs_you > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(rgba(0xF59E0B2A))
-                                            .border_1()
-                                            .border_color(rgb(chrome.accent_amber))
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(chrome.accent_amber))
-                                            .child(needs_you.to_string()),
-                                    )
-                                })
-                                .when(needs_you == 0 && unread_done > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(rgba(0x10B9812A))
-                                            .border_1()
-                                            .border_color(rgb(chrome.accent_emerald))
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(chrome.accent_emerald))
-                                            .child(unread_done.to_string()),
-                                    )
-                                })
-                                .when(needs_you == 0 && unread_done == 0 && working > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .size(px(6.0))
-                                            .rounded_full()
-                                            .bg(rgb(chrome.accent)),
-                                    )
-                                })
-                                .when(tab_count > 1, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .text_xs()
-                                            .text_color(rgb(chrome.text_muted))
-                                            .child(format!("{tab_count}")),
-                                    )
-                                }),
-                            selector,
-                        )
-                    })),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(rgb(chrome.border_subtle))
-                    .child(
-                        button(chrome, "space-rename-btn", "Rename")
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                view.open_rename_space_modal();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                button(chrome, "space-move-up-btn", "↑")
-                                    .when(!can_move_up, |b| b.text_color(rgb(chrome.text_muted)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.focus_handle.focus(window, cx);
-                                        view.move_active_space(-1);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                button(chrome, "space-move-down-btn", "↓")
-                                    .when(!can_move_down, |b| b.text_color(rgb(chrome.text_muted)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.focus_handle.focus(window, cx);
-                                        view.move_active_space(1);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                button(chrome, "space-delete-btn", "×")
-                                    .when(!can_delete, |b| b.text_color(rgb(chrome.text_muted)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.focus_handle.focus(window, cx);
-                                        view.delete_active_space();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
     }
 
     pub(super) fn render_space_modal(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -660,8 +428,10 @@ impl WellsAppView {
                             cx.notify();
                         }),
                     )),
-            )
-            .child(render_field(
+            );
+
+        if is_rename {
+            panel = panel.child(render_field(
                 "space-form-name",
                 "Space Name",
                 "e.g. Feature Dev, Debug Shell, Remote GPU",
@@ -669,15 +439,22 @@ impl WellsAppView {
                 SpaceModalField::Name,
                 cx,
             ));
-
-        if !is_rename {
+        } else {
             panel = panel
                 .child(render_field(
                     "space-form-cwd",
-                    "Default Folder (optional — multiple Spaces may share a folder)",
-                    "/path/to/repo",
+                    "Folder — the Space shows the teams working in it",
+                    "~/Dev/project",
                     &self.space_modal.default_cwd,
                     SpaceModalField::Cwd,
+                    cx,
+                ))
+                .child(render_field(
+                    "space-form-name",
+                    "Name (optional)",
+                    "Defaults to the folder name",
+                    &self.space_modal.name,
+                    SpaceModalField::Name,
                     cx,
                 ))
                 .child(render_field(

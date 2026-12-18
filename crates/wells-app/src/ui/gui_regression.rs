@@ -1357,25 +1357,46 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     });
     draw_frame(cx);
 
-    // Deleting the last remaining Space must be rejected cleanly.
-    click_target(cx, "space-delete-btn");
-    assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 1);
+    // Space 0 is scoped to `/tmp/proj-alpha`: Alpha shows, Beta and the solo shell do not.
+    require_bounds(cx, "space-switcher");
+    require_bounds(cx, &format!("sidebar-session-{LEAD_ID}"));
+    assert!(query_bounds(&format!("sidebar-session-{BETA_ID}")).is_none());
+    assert!(query_bounds(&format!("sidebar-session-{SOLO_ID}")).is_none());
 
-    // 1. Click "+ Space" -> opens modal -> rejects empty name -> creates Space 2 on same folder.
+    // The list is collapsed by default; a lone Space offers no delete or reorder actions.
+    assert!(query_bounds("space-new-btn").is_none());
+    click_target(cx, "space-switcher");
+    require_bounds(cx, "space-rename-btn");
+    assert!(query_bounds("space-delete-btn").is_none());
+    assert!(query_bounds("space-move-up-btn").is_none());
+    assert!(query_bounds("space-move-down-btn").is_none());
+
+    // 1. "+ New Space" -> folder first -> a missing folder is rejected -> a real folder names the Space.
     click_target(cx, "space-new-btn");
-    assert!(view.read_with(cx, |v, _| v.space_modal.open));
+    assert!(view.read_with(cx, |v, _| v.space_modal.open && !v.space_menu_open));
     require_bounds(cx, "space-modal");
     require_bounds(cx, "space-form-name");
     require_bounds(cx, "space-form-cwd");
     require_bounds(cx, "space-form-machine");
 
-    // Empty name is rejected and modal stays open; shortcuts must NOT leak to hidden PTY!
+    // Missing folder is rejected and modal stays open; shortcuts must NOT leak to hidden PTY!
+    view.update(cx, |v, cx| {
+        v.space_modal.default_cwd = "/definitely/missing/wells-space".to_owned();
+        cx.notify();
+    });
     click_target(cx, "space-form-submit");
     assert!(view.read_with(cx, |v, _| v.space_modal.open
         && v.space_modal.error.is_some()));
     assert!(view.read_with(cx, |v, _| !v.terminal_edit_target_available()));
 
-    // Type Space name and submit (default_cwd inherited `/tmp/proj-alpha`).
+    let debug_dir = sandbox.root_dir().join("debug-space");
+    std::fs::create_dir_all(&debug_dir).expect("create Space folder");
+    let debug_dir = debug_dir.canonicalize().expect("canonical Space folder");
+    view.update(cx, |v, cx| {
+        v.space_modal.default_cwd = debug_dir.to_str().unwrap().to_owned();
+        v.space_modal.focus = super::spaces::SpaceModalField::Name;
+        cx.notify();
+    });
     cx.simulate_input("Debug Space");
     draw_frame(cx);
     click_target(cx, "space-form-submit");
@@ -1389,12 +1410,11 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     );
     assert_eq!(
         view.read_with(cx, |v, _| v.state.layout.spaces[1].default_cwd.clone()),
-        Some("/tmp/proj-alpha".to_owned())
+        debug_dir.to_str().map(str::to_owned)
     );
     assert_ne!(
         view.read_with(cx, |v, _| v.state.layout.spaces[0].id.clone()),
         view.read_with(cx, |v, _| v.state.layout.spaces[1].id.clone()),
-        "two Spaces on the same folder must have distinct SpaceIds"
     );
 
     // Hidden Space 1's PTY must receive ZERO input while Space 2 is active!
@@ -1423,12 +1443,18 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
         Some(space2_pane)
     );
 
-    // Teams and Standalone sidebar rows remain completely intact across Space switches.
-    require_bounds(cx, &format!("sidebar-session-{LEAD_ID}"));
+    // The new Space lists only what lives in its folder or is mounted in it.
     require_bounds(cx, &format!("sidebar-session-{SOLO_ID}"));
+    assert!(query_bounds(&format!("sidebar-session-{LEAD_ID}")).is_none());
 
-    // 2. Rename Space 2 via click on Rename button -> reject empty -> save new name.
-    click_target(cx, "space-rename-btn");
+    // 2. Rename Space 2 by double-clicking the switcher -> reject empty -> save new name.
+    let switcher = require_bounds(cx, "space-switcher");
+    dispatch_mouse_click(
+        cx,
+        switcher.center().x.as_f32(),
+        switcher.center().y.as_f32(),
+        2,
+    );
     assert!(view.read_with(cx, |v, _| v.space_modal.open));
     cx.simulate_keystrokes("backspace");
     draw_frame(cx);
@@ -1447,6 +1473,7 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     );
 
     // 3. Reorder Space 2 up -> moves to index 0 while staying active -> move back down to index 1.
+    click_target(cx, "space-switcher");
     click_target(cx, "space-move-up-btn");
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 0);
     assert_eq!(
@@ -1505,6 +1532,7 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     assert_eq!(disk_two.layout.spaces[1].name, "Debug Renamed");
 
     // 6. Delete Space 2 -> detaches its pane without killing SOLO_ID daemon session!
+    click_target(cx, "space-switcher");
     click_target(cx, "space-delete-btn");
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 1);
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 0);
@@ -1513,7 +1541,7 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
         view.read_with(cx, |v, _| v.state.session_by_id(SOLO_ID).is_some()),
         "deleting a Space must never kill underlying daemon sessions"
     );
-    require_bounds(cx, &format!("sidebar-session-{SOLO_ID}"));
+    assert!(query_bounds(&format!("sidebar-session-{SOLO_ID}")).is_none());
 
     let disk_after_delete = WorkspaceLayout::load_from_path(&layout_path);
     assert!(disk_after_delete.persist);
@@ -1703,13 +1731,20 @@ fn gui_regression_tabs_rename_pin_move_and_pane_zoom_swap_equalize(cx: &mut Test
     assert!(view.read_with(cx, |v, _| !v.state.layout.active_tab().pinned));
 
     // 6. Create a second Space and move the active tab to it via Command Palette!
+    click_target(cx, "space-switcher");
     click_target(cx, "space-new-btn");
+    view.update(cx, |v, cx| {
+        v.space_modal.default_cwd = sandbox.root_dir().to_str().unwrap().to_owned();
+        v.space_modal.focus = super::spaces::SpaceModalField::Name;
+        cx.notify();
+    });
     cx.simulate_input("Ops Space");
     draw_frame(cx);
     click_target(cx, "space-form-submit");
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.spaces.len()), 2);
 
     // Switch back to Space 0, select Solo Tab, and move it into Ops Space.
+    click_target(cx, "space-switcher");
     click_target(cx, "space-item-0");
     let solo_idx = view.read_with(cx, |v, _| {
         v.state

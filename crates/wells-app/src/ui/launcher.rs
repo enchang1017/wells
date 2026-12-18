@@ -236,6 +236,7 @@ impl WellsAppView {
         let folder = preferred_team
             .as_deref()
             .and_then(|id| self.team_launch_folder(id))
+            .or_else(|| self.state.layout.active_space().default_cwd.clone())
             .or_else(|| self.state.focused_session_cwd())
             .or_else(|| std::env::var("HOME").ok())
             .unwrap_or_default();

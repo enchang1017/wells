@@ -1,0 +1,24 @@
+# ADR-0029: Space 綁定資料夾，側欄只列該資料夾的 Team（修訂 ADR-0017）
+
+- **Status**: Accepted
+- **Date**: 2026-12-19
+- **Related Features**: `F27`
+
+## Context
+ADR-0017 讓 Space 與 Team 完全正交：側欄 Teams 永遠列出全部 Team，Space 的 `default_cwd` 可選且不影響任何顯示。實際使用時切換 Space 側欄毫無變化，Space 失去意義；Space 區塊常駐「Rename ↑ ↓ ×」操作列，只有一個 Space 時仍佔三列且多數按鈕不可用；Team 底下再重複顯示完整路徑。
+
+## Decision
+1. **Space = 一個資料夾（專案）**：新建 Space 以資料夾為第一欄（展開 `~`、canonicalize，不存在即拒絕），名稱可留空，預設為資料夾名。遠端 machine 的 Space 不驗證本機路徑。
+2. **側欄依 Space 篩選**（`ui/space_scope.rs::teams_in_space`）：
+   - Space 有資料夾時，列出 `cwd` 位於該資料夾（含子資料夾）的 Team，以及任何成員目前掛在此 Space 分頁中的 Team。
+   - Standalone session 依自身 `cwd` 或是否掛在此 Space 篩選。
+   - 沒有資料夾的 Space（例如既有的 `Default`）顯示全部，作為總覽。
+   - ⌘P、Agents 面板與 attention 導航仍跨 Space 全域運作。
+3. **一個 Space 可有多個 Team**：不強制一對一，同一 repo 可同時存在多組任務。
+4. **側欄版面**：Space 切換器置於側欄頂端，顯示目前 Space 名稱與縮寫路徑（`~/Dev/wells`、遠端為 `@alias · path`），點擊展開清單與「+ New Space」，雙擊改名；改名、排序、關閉只出現在展開清單中目前 Space 那一列，且僅在可用時顯示。Team 路徑與 Space 資料夾相同時不再重複顯示。
+5. Teams 標題列的「Open Folder」改為「+ Agent」，launcher 預設使用目前 Space 的資料夾。
+
+## Consequences
+- **Positive**: 切換 Space 即切換專案脈絡；側欄只剩與目前專案相關的 Team；常駐操作列消失。
+- **Trade-offs**: 不在任何 Space 資料夾、也未掛載的 session 只會出現在無資料夾的 Space、⌘P 與 History；關閉 Space 後其 session 可能從其他資料夾 Space 的側欄消失（仍在執行）。
+- **Verification**: `space_scope` 單元測試（路徑包含、`~` 縮寫、資料夾解析）、`team_model` 篩選測試、GUI 回歸測試覆蓋切換器、資料夾驗證、雙擊改名、排序、關閉與側欄篩選。

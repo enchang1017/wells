@@ -64,6 +64,8 @@ mod daemon_warning;
 #[cfg(test)]
 mod gui_regression;
 mod launcher;
+mod space_scope;
+mod space_switcher;
 mod spaces;
 mod tabs;
 mod team_model;
@@ -266,6 +268,7 @@ pub struct WellsAppView {
     settings_keymap_scroll: ScrollHandle,
     settings_appearance_scroll: ScrollHandle,
     space_modal: SpaceModalState,
+    space_menu_open: bool,
     tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
@@ -567,6 +570,7 @@ impl WellsAppView {
             settings_keymap_scroll: ScrollHandle::new(),
             settings_appearance_scroll: ScrollHandle::new(),
             space_modal: SpaceModalState::default(),
+            space_menu_open: false,
             tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
@@ -7633,7 +7637,14 @@ impl Render for WellsAppView {
                 .inset_0(),
             )
             .when(self.state.layout.sidebar_visible, |root| {
-                root.child(self.render_team_sidebar(&teams, compact, cx))
+                let space = self.state.layout.active_space();
+                let mounted: HashSet<String> = space.session_ids().into_iter().collect();
+                let sidebar_teams = space_scope::teams_in_space(
+                    team_model::teams(&self.state, &self.native_activity),
+                    space.default_cwd.as_deref(),
+                    &mounted,
+                );
+                root.child(self.render_team_sidebar(&sidebar_teams, compact, cx))
             })
             .child(
                 div()

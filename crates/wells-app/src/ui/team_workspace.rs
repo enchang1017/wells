@@ -675,7 +675,7 @@ impl WellsAppView {
                     ),
                 "workspace-titlebar",
             ))
-            .child(self.render_spaces_section(compact, cx))
+            .child(self.render_space_switcher(cx))
             .child(
                 div()
                     .h(px(43.0))
@@ -698,8 +698,12 @@ impl WellsAppView {
                         button(
                             chrome,
                             "workspace-open-folder",
-                            if compact { "Folder" } else { "Open Folder" },
+                            if compact { "+" } else { "+ Agent" },
                         )
+                        .tooltip(|_, cx| {
+                            cx.new(|_| SimpleTooltip("Launch an agent in this Space's folder"))
+                                .into()
+                        })
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
                             view.open_launcher(None);
@@ -725,9 +729,9 @@ impl WellsAppView {
                                 .gap_2()
                                 .text_xs()
                                 .text_color(rgb(palette.text_secondary))
-                                .child("Open a folder to launch a session.")
+                                .child("No teams in this Space yet.")
                                 .child(
-                                    button(chrome, "workspace-empty-open-folder", "Open Folder")
+                                    button(chrome, "workspace-empty-open-folder", "+ Launch Agent")
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.focus_handle.focus(window, cx);
                                             view.open_launcher(None);
@@ -855,9 +859,9 @@ impl WellsAppView {
                                                 chrome.text_primary
                                             })),
                                     )
-                                    .when_some(team.cwd, |label, cwd| {
+                                    .when_some(self.team_folder_hint(team.cwd), |label, cwd| {
                                         label.child(
-                                            ellipsis(cwd.to_owned())
+                                            ellipsis(cwd)
                                                 .text_xs()
                                                 .text_color(rgb(chrome.text_muted)),
                                         )
@@ -2117,7 +2121,7 @@ fn modal(
         )
 }
 
-struct SimpleTooltip(&'static str);
+pub(super) struct SimpleTooltip(pub(super) &'static str);
 
 impl Render for SimpleTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

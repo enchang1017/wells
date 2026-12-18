@@ -40,3 +40,4 @@
 | [ADR-0026](./ADR-0026-cross-machine-file-workflows.md) | 跨機器檔案工作流：安全讀寫、預覽、精準替換與遠端附件暫存（F46） | Accepted | 2026-12-16 |
 | [ADR-0027](./ADR-0027-macos-distribution.md) | macOS distribution and update policy | Accepted | 2026-12-17 |
 | [ADR-0028](./ADR-0028-close-terminates-sessions.md) | 關閉即終止 session，移除背景預覽與收納（取代 ADR-0013 的 ⌘W detach、撤除 F29） | Accepted | 2026-12-18 |
+| [ADR-0029](./ADR-0029-space-scoped-to-folder.md) | Space 綁定資料夾，側欄只列該資料夾的 Team（修訂 ADR-0017） | Accepted | 2026-12-19 |

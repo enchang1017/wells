@@ -43,6 +43,7 @@ pub(super) struct Member<'a> {
     pub(super) destination: Destination,
     pub(super) parent: Option<Destination>,
     pub(super) title: String,
+    pub(super) cwd: Option<&'a str>,
     pub(super) role: &'a str,
     pub(super) is_lead: bool,
     pub(super) agent: AgentVisual,
@@ -154,6 +155,7 @@ pub(super) fn teams<'a>(
                     &session.cwd,
                     members.len() + 1,
                 ),
+                cwd: Some(session.cwd.as_str()),
                 role,
                 is_lead,
                 agent: agent.clone(),
@@ -184,6 +186,7 @@ pub(super) fn teams<'a>(
                         }),
                         parent: Some(destination.clone()),
                         title: item.id.clone(),
+                        cwd: None,
                         role: item.role.as_deref().unwrap_or_else(|| item.kind.label()),
                         is_lead: false,
                         agent: agent.clone(),
@@ -499,6 +502,55 @@ mod tests {
                 .any(|hit| { matches!(&hit.destination, Destination::Terminal(_)) })
         );
         assert!(search(&groups, "missing").is_empty());
+    }
+
+    #[test]
+    fn space_folder_scopes_teams_and_standalone_sessions() {
+        use super::super::space_scope::teams_in_space;
+
+        let at = |mut s: SessionInfo, cwd: &str| {
+            s.cwd = cwd.to_owned();
+            s
+        };
+        let mut state = AppState {
+            sessions: vec![
+                at(
+                    session("lead", Some("alpha"), TeamRole::Lead, None),
+                    "/w/app",
+                ),
+                at(
+                    session("other", Some("beta"), TeamRole::Lead, None),
+                    "/w/lib",
+                ),
+                at(
+                    session("shell-in", None, TeamRole::Solo, None),
+                    "/w/app/crates",
+                ),
+                at(session("shell-out", None, TeamRole::Solo, None), "/w/lib"),
+                at(session("pinned", None, TeamRole::Solo, None), "/elsewhere"),
+            ],
+            ..AppState::default()
+        };
+        let mut alpha = team("alpha", Some("lead"));
+        alpha.cwd = "/w/app".to_owned();
+        let mut beta = team("beta", Some("other"));
+        beta.cwd = "/w/lib".to_owned();
+        state.history.teams = vec![alpha, beta];
+        let activity = HashMap::new();
+        let mounted: std::collections::HashSet<String> = ["pinned".to_owned()].into();
+
+        let all = teams_in_space(teams(&state, &activity), None, &mounted);
+        assert_eq!(all.len(), 3);
+
+        let scoped = teams_in_space(teams(&state, &activity), Some("/w/app/"), &mounted);
+        let ids: Vec<_> = scoped.iter().map(|team| team.id).collect();
+        assert_eq!(ids, [Some("alpha"), None]);
+        let solo: Vec<_> = scoped[1]
+            .members
+            .iter()
+            .map(|member| member.title.as_str())
+            .collect();
+        assert_eq!(solo, ["shell-in", "pinned"]);
     }
 
     #[test]
