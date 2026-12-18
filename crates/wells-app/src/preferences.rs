@@ -155,7 +155,7 @@ pub struct AppPreferences {
     pub scroll_lines_per_tick: u8,
     /// Whether scroll direction follows macOS natural scrolling (`true` by default).
     pub natural_scroll: bool,
-    /// Active desktop & terminal theme preset (`Midnight` by default).
+    /// Active desktop & terminal theme preset (`Black Gold` by default).
     pub theme_id: ThemePreset,
     /// Master switch for alert sound chimes.
     pub sound_enabled: bool,
@@ -180,7 +180,7 @@ impl Default for AppPreferences {
             cell_width_scale: DEFAULT_CELL_WIDTH_SCALE,
             scroll_lines_per_tick: DEFAULT_SCROLL_LINES_PER_TICK,
             natural_scroll: true,
-            theme_id: ThemePreset::Midnight,
+            theme_id: ThemePreset::default(),
             sound_enabled: true,
             sound_preset: NotificationSound::Subtle,
             notifications_enabled: true,
@@ -558,7 +558,7 @@ impl AppPreferences {
                 None => {
                     details.push(format!(
                         "unknown {key} ({val}); fell back to {}",
-                        ThemePreset::Midnight.label()
+                        ThemePreset::default().label()
                     ));
                 }
             }
@@ -1131,7 +1131,7 @@ mod tests {
             MAX_SCROLL_LINES_PER_TICK
         );
         assert!(!partial.preferences.natural_scroll);
-        assert_eq!(partial.preferences.theme_id, ThemePreset::Midnight);
+        assert_eq!(partial.preferences.theme_id, ThemePreset::BlackGold);
         assert!(partial.preferences.sound_enabled);
         assert_eq!(partial.preferences.sound_preset, NotificationSound::Subtle);
         assert!(partial.preferences.notify_on_complete);
@@ -1143,6 +1143,23 @@ mod tests {
             std::fs::read_to_string(&partial_path).expect("partial untouched"),
             partial_bytes
         );
+    }
+
+    #[test]
+    fn new_and_missing_themes_use_black_gold_without_overriding_saved_choices() {
+        let load = |json: &str| {
+            AppPreferences::load_from_str(json, Path::new("preferences.json"))
+                .preferences
+                .theme_id
+        };
+        assert_eq!(AppPreferences::default().theme_id, ThemePreset::BlackGold);
+        assert_eq!(load(r#"{"font_size_px": 16}"#), ThemePreset::BlackGold);
+        assert_eq!(load(r#"{"theme": "default"}"#), ThemePreset::BlackGold);
+        assert_eq!(load(r#"{"theme": "dark"}"#), ThemePreset::Midnight);
+        for preset in ThemePreset::ALL {
+            let json = serde_json::json!({"preferences":{"theme_id":preset.id()}});
+            assert_eq!(load(&json.to_string()), preset);
+        }
     }
 
     #[test]
@@ -1164,7 +1181,7 @@ mod tests {
         assert!(session.is_dirty());
         assert_eq!(session.active().theme_id, ThemePreset::PaperLight);
         assert_eq!(session.active().font_size_px, 18.0);
-        assert_eq!(session.saved().theme_id, ThemePreset::Midnight);
+        assert_eq!(session.saved().theme_id, ThemePreset::BlackGold);
 
         // Cancel reverts cleanly back to saved.
         assert!(session.cancel());
@@ -1188,7 +1205,7 @@ mod tests {
         session.begin_edit();
         session.reset_draft_to_defaults();
         assert!(session.is_dirty());
-        assert_eq!(session.active().theme_id, ThemePreset::Midnight);
+        assert_eq!(session.active().theme_id, ThemePreset::BlackGold);
         assert_eq!(session.saved().theme_id, ThemePreset::Nord);
         assert!(session.cancel());
         assert_eq!(session.active().theme_id, ThemePreset::Nord);

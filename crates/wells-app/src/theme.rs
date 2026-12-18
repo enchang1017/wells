@@ -1,7 +1,7 @@
 //! High-contrast color themes and terminal ANSI palettes for `wells-app` (`F34`).
 //!
-//! [`ThemePreset::Midnight`] preserves the exact default colors used by the cold-slate
-//! desktop workspace so default rendering stays pixel-identical to established Metal baselines.
+//! Black Gold is the desktop default. Midnight remains the terminal engine’s source
+//! palette and the reference for the original Metal regression fixture.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,8 +34,7 @@ pub const MIDNIGHT_ANSI_16: [u32; 16] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
-    /// Default cold-slate dark theme (`#0D1117` canvas, sky-blue accent).
-    #[default]
+    /// Original cold-slate dark theme (`#0D1117` canvas, sky-blue accent).
     Midnight,
     /// Arctic bluish-slate Nord palette (`#2E3440` canvas, frost-cyan accent).
     Nord,
@@ -44,17 +43,18 @@ pub enum ThemePreset {
     /// Crisp high-contrast daylight theme (`#F8FAFC` canvas, deep slate ink).
     PaperLight,
     /// Charcoal canvas and warm gold accents inspired by the Wells icon.
+    #[default]
     BlackGold,
 }
 
 impl ThemePreset {
     /// Ordered list of all built-in theme presets shown in Settings.
     pub const ALL: [Self; 5] = [
+        Self::BlackGold,
         Self::Midnight,
         Self::Nord,
         Self::SolarizedDark,
         Self::PaperLight,
-        Self::BlackGold,
     ];
 
     /// Stable machine-readable identifier used in `preferences.json` and hit targets.
@@ -97,7 +97,8 @@ impl ThemePreset {
             .map(|ch| if ch == '-' || ch == ' ' { '_' } else { ch })
             .collect();
         match normalized.as_str() {
-            "midnight" | "default" | "dark" => Some(Self::Midnight),
+            "default" => Some(Self::default()),
+            "midnight" | "dark" => Some(Self::Midnight),
             "nord" => Some(Self::Nord),
             "solarized_dark" | "solarized" => Some(Self::SolarizedDark),
             "paper_light" | "paper" | "light" => Some(Self::PaperLight),
@@ -188,7 +189,7 @@ impl ThemePalette {
     }
 }
 
-/// Exact cold-slate default palette (`ThemePreset::Midnight`).
+/// Original cold-slate palette (`ThemePreset::Midnight`).
 pub const MIDNIGHT_PALETTE: ThemePalette = ThemePalette {
     bg_canvas: DEFAULT_BG_RGB, // #0D1117
     bg_surface: 0x0C1520,
@@ -218,11 +219,11 @@ pub const MIDNIGHT_PALETTE: ThemePalette = ThemePalette {
     ansi_16: MIDNIGHT_ANSI_16,
 };
 
-/// Warm charcoal, ivory and gold from the Wells icon and homepage.
+/// Ink black, ivory and gold inspired by the Wells icon.
 pub const BLACK_GOLD_PALETTE: ThemePalette = ThemePalette {
-    bg_canvas: 0x171918,
-    bg_surface: 0x1C1E1D,
-    bg_elevated: 0x262A29,
+    bg_canvas: 0x0E1010,
+    bg_surface: 0x121413,
+    bg_elevated: 0x191B1A,
     bg_hover: 0x343530,
     bg_active: 0x423929,
     bg_input: 0x121413,
@@ -236,10 +237,10 @@ pub const BLACK_GOLD_PALETTE: ThemePalette = ThemePalette {
     accent_red: 0xFF9187,
     accent_emerald: 0x8FD4AD,
     accent_gold: 0xFFDF8D,
-    terminal_bg: 0x171918,
+    terminal_bg: 0x0E1010,
     terminal_fg: 0xF5F1E9,
     cursor_bg: 0xF0DFB9,
-    cursor_fg: 0x171918,
+    cursor_fg: 0x0E1010,
     selection_bg: 0x57482D,
     search_match_bg: 0x684719,
     search_current_bg: 0xFFDF8D,
@@ -531,11 +532,19 @@ mod tests {
     #[test]
     fn black_gold_has_readable_highlights_and_keeps_terminal_color_roles() {
         let p = ThemePreset::BlackGold.palette();
+        assert_eq!(p.bg_canvas, 0x0E1010);
+        assert_eq!(p.terminal_bg, p.bg_canvas);
+        assert_eq!(p.cursor_fg, p.bg_canvas);
+        assert_eq!(p.bg_surface, 0x121413);
+        assert_eq!(p.bg_elevated, 0x191B1A);
+        assert_eq!(p.accent, 0xEAD6A8);
+        assert_eq!(p.terminal_fg, 0xF5F1E9);
         assert_eq!(
             ThemePreset::from_str_lossy("Black-Gold"),
             Some(ThemePreset::BlackGold)
         );
-        assert_eq!(ThemePreset::default(), ThemePreset::Midnight);
+        assert_eq!(ThemePreset::default(), ThemePreset::BlackGold);
+        assert_eq!(ThemePreset::ALL[0], ThemePreset::default());
         for (fg, bg) in [
             (p.accent, p.bg_active),
             (p.text_muted, p.bg_elevated),

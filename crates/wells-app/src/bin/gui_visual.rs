@@ -425,7 +425,9 @@ fn run_static_visual(mode: &'static str) {
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| WellsAppView::new(paths, None, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| WellsAppView::new_for_midnight_snapshot(paths, window, cx))
+            },
         );
         let failed = failed.clone();
         cx.spawn(async move |cx| {

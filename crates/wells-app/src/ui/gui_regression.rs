@@ -2664,7 +2664,7 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
     seed_populated_view(&view, vcx);
 
     let (base_font_size, base_line_h, base_char_w) = view.read_with(vcx, |v, _| {
-        assert_eq!(v.theme(), ThemePreset::Midnight.palette());
+        assert_eq!(v.theme(), ThemePreset::BlackGold.palette());
         (
             v.terminal_font_size,
             v.terminal_line_height,
@@ -2749,7 +2749,7 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
         assert!(!v.settings_open);
         assert!(!v.prefs_session.is_dirty());
         assert_eq!(v.prefs_session.active(), &AppPreferences::default());
-        assert_eq!(v.theme(), ThemePreset::Midnight.palette());
+        assert_eq!(v.theme(), ThemePreset::BlackGold.palette());
         assert_eq!(v.terminal_font_size, base_font_size);
         assert_eq!(v.terminal_line_height, base_line_h);
         assert!((v.terminal_char_width - base_char_w).abs() < 0.05);
@@ -2777,7 +2777,7 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
     click_target(vcx, "settings-prefs-reset");
     assert_eq!(
         view.read_with(vcx, |v, _| v.prefs_session.active().theme_id),
-        ThemePreset::Midnight
+        ThemePreset::BlackGold
     );
 
     click_target(vcx, "settings-theme-solarized_dark");
@@ -2843,6 +2843,8 @@ fn gui_regression_f64_black_gold_preview_cancel_and_save(cx: &mut TestAppContext
     use crate::theme::ThemePreset;
     let mut sandbox = TestSandbox::new().expect("test sandbox");
     let path = sandbox.state_dir().join("preferences-f64.json");
+    let saved = r#"{"theme_id":"midnight"}"#;
+    std::fs::write(&path, saved).expect("save existing Midnight preference");
     let (view, vcx) = open_test_view_with_preferences(
         cx,
         sandbox_paths(&sandbox),
@@ -2852,6 +2854,10 @@ fn gui_regression_f64_black_gold_preview_cancel_and_save(cx: &mut TestAppContext
     );
     seed_populated_view(&view, vcx);
     for (w, h, action) in [(720., 520., "cancel"), (1280., 820., "save")] {
+        assert_eq!(
+            view.read_with(vcx, |v, _| v.theme()),
+            ThemePreset::Midnight.palette()
+        );
         resize_window(vcx, w, h);
         vcx.simulate_keystrokes("cmd-,");
         draw_frame(vcx);
@@ -2861,14 +2867,14 @@ fn gui_regression_f64_black_gold_preview_cancel_and_save(cx: &mut TestAppContext
             view.read_with(vcx, |v, _| v.theme()),
             ThemePreset::BlackGold.palette()
         );
-        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         click_target(vcx, &format!("settings-prefs-{action}"));
         if action == "cancel" {
             assert_eq!(
                 view.read_with(vcx, |v, _| v.theme()),
                 ThemePreset::Midnight.palette()
             );
-            assert!(!path.exists());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         }
     }
     drop(view);
@@ -3322,7 +3328,7 @@ fn gui_regression_f34_corrupt_preferences_recovers_warns_and_preserves_file_unti
     // 1. Boots safely with defaults + non-fatal warning, leaving corrupt file untouched on disk.
     view.read_with(vcx, |v, _| {
         assert_eq!(v.prefs_session.active(), &AppPreferences::default());
-        assert_eq!(v.theme(), ThemePreset::Midnight.palette());
+        assert_eq!(v.theme(), ThemePreset::BlackGold.palette());
         assert!(v.preferences_warning.is_some());
     });
     assert_eq!(

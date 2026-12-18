@@ -301,6 +301,20 @@ impl WellsAppView {
         )
     }
 
+    /// Match the original Metal snapshot regardless of local preferences or app defaults.
+    #[cfg(feature = "gui-visual")]
+    pub fn new_for_midnight_snapshot(
+        paths: RuntimePaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let backend = AppBackend::start(paths.clone());
+        let mut view = Self::new_with_backend(paths, None, None, None, None, backend, window, cx);
+        view.prefs_session
+            .update_saved(|prefs| prefs.theme_id = ThemePreset::Midnight);
+        view
+    }
+
     #[cfg(test)]
     fn new_for_ui_test(
         paths: RuntimePaths,
