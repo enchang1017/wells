@@ -45,3 +45,7 @@
 - **Verification**:
   - Unit tests：TeamRecord/Recipe/Mailbox 原子讀寫、resume 指令生成、handoff payload 組裝、SKILL.md frontmatter 與 install target 路徑解析、多廠牌 hook merge、Stuck Detector 各種正常編譯 vs 真互動 prompt 案例。
   - Integration tests：`TestSandbox` 實測跨 session `team create -> spawn -> msg -> handoff -> stop -> team revive`、`wells history` / `wells resume`、`wells skill install --dir <tmp>`、`wells attention` + `wells reply` + 靜默卡死偵測端到端。
+
+## Amendment（2026-12-19）：App 加入 Team 時自動接任 Lead
+- Wells.app 以「加入現有 Team」啟動 session 時，若該 Team 沒有 `lead_session_id`，或記錄的 Lead 已不在 daemon 執行中 session 之列，新 session 以 `TeamRole::Lead` 啟動、不設 `parent_session_id`，並寫回 `TeamRecord.lead_session_id`；Lead 仍在執行時維持 Worker。
+- 無法取得 daemon session 清單時保守維持 Worker，不搶 Lead。CLI `wells team spawn` 行為不變，仍由 `--role` 決定。

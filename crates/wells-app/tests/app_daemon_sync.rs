@@ -1732,9 +1732,99 @@ async fn app_folder_launch_attaches_lead_and_joins_the_selected_same_folder_team
 
     let team = store.load(&team_id).unwrap().expect("launched team");
     assert_eq!(team.lead_session_id.as_ref(), Some(&lead.id));
-    assert_eq!(team.member_session_ids, [lead.id, worker.id]);
-    assert_eq!(store.load(&other.team_id).unwrap(), Some(other));
+    assert_eq!(
+        team.member_session_ids,
+        [lead.id.clone(), worker.id.clone()]
+    );
+    assert_eq!(store.load(&other.team_id).unwrap(), Some(other.clone()));
 
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect verification client");
+    rpc.session_kill(&SessionKillParams {
+        target: lead.id.to_string(),
+        grace_ms: Some(100),
+        force: true,
+    })
+    .await
+    .expect("kill team lead");
+    wait_until(
+        Duration::from_secs(3),
+        Duration::from_millis(20),
+        "lead exited",
+        || {
+            let socket = paths.socket_path.clone();
+            let lead_id = lead.id.clone();
+            async move {
+                let mut client = DaemonClient::connect(&socket).await.ok()?;
+                let listed = client
+                    .session_list(&SessionListParams {
+                        include_exited: false,
+                    })
+                    .await
+                    .ok()?;
+                (!listed.sessions.iter().any(|s| s.id == lead_id)).then_some(())
+            }
+        },
+    )
+    .await
+    .expect("lead exited");
+
+    send(
+        3,
+        request(
+            LaunchDestination::ExistingTeam(team_id.clone()),
+            running_command(),
+        ),
+    );
+    let successor = wait_for_launcher_event(&backend, "join team with dead lead", |event| {
+        if let BackendEvent::PaneSpawned {
+            pane_id: PaneId(3),
+            session,
+        } = event
+        {
+            return Some(session);
+        }
+        None
+    })
+    .await;
+    assert_eq!(successor.meta.team_id.as_deref(), Some(team_id.as_str()));
+    assert_eq!(successor.meta.role, TeamRole::Lead);
+    assert!(successor.meta.parent_session_id.is_none());
+    let team = store.load(&team_id).unwrap().expect("team after takeover");
+    assert_eq!(team.lead_session_id.as_ref(), Some(&successor.id));
+
+    send(
+        4,
+        request(
+            LaunchDestination::ExistingTeam(other.team_id.clone()),
+            running_command(),
+        ),
+    );
+    let first_member = wait_for_launcher_event(&backend, "join leaderless team", |event| {
+        if let BackendEvent::PaneSpawned {
+            pane_id: PaneId(4),
+            session,
+        } = event
+        {
+            return Some(session);
+        }
+        None
+    })
+    .await;
+    assert_eq!(first_member.meta.role, TeamRole::Lead);
+    let other_after = store.load(&other.team_id).unwrap().expect("other team");
+    assert_eq!(other_after.lead_session_id.as_ref(), Some(&first_member.id));
+
+    for session in [&worker, &successor, &first_member] {
+        let _ = rpc
+            .session_kill(&SessionKillParams {
+                target: session.id.to_string(),
+                grace_ms: Some(100),
+                force: true,
+            })
+            .await;
+    }
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero process leaks");

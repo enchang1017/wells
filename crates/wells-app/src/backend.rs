@@ -1115,7 +1115,8 @@ async fn dispatch_command(
                     )
                 }
                 BackendCommand::LaunchIntoPane { request, .. } => {
-                    match prepare_folder_launch(config, request.clone()) {
+                    let live = live_session_ids(conn).await;
+                    match prepare_folder_launch(config, request.clone(), &live) {
                         Ok((params, team)) => (params, team, None),
                         Err(message) => {
                             pane_spawn_failed(event_tx, pane_id, message);
@@ -1847,12 +1848,13 @@ struct PendingTeam {
     store: TeamStore,
     record: TeamRecord,
     is_new: bool,
+    becomes_lead: bool,
 }
 
 impl PendingTeam {
     fn add_member(self, session_id: SessionId) -> Result<TeamRecord, CoreError> {
         self.store
-            .add_member(&self.record.team_id, session_id, self.is_new)
+            .add_member(&self.record.team_id, session_id, self.becomes_lead)
     }
 
     fn remove_empty_new_team(self) {
@@ -1928,9 +1930,38 @@ fn find_launch_folder(
     Ok(LaunchFolder { cwd, teams })
 }
 
+async fn live_session_ids(conn: &mut ConnectedSession) -> Option<HashSet<String>> {
+    let listed = conn
+        .rpc_client
+        .session_list(&SessionListParams {
+            include_exited: false,
+        })
+        .await
+        .ok()?;
+    Some(
+        listed
+            .sessions
+            .into_iter()
+            .filter(|session| !session.process.is_exited())
+            .map(|session| session.id.as_str().to_owned())
+            .collect(),
+    )
+}
+
+fn joining_session_takes_lead(record: &TeamRecord, live: Option<&HashSet<String>>) -> bool {
+    let Some(live) = live else {
+        return false;
+    };
+    record
+        .lead_session_id
+        .as_ref()
+        .is_none_or(|lead| !live.contains(lead.as_str()))
+}
+
 fn prepare_folder_launch(
     config: &AppBackendConfig,
     request: FolderLaunch,
+    live: &Option<HashSet<String>>,
 ) -> Result<(SessionSpawnParams, Option<PendingTeam>), String> {
     let cwd = canonical_launch_dir(&request.cwd)?;
     let mut params = SessionSpawnParams {
@@ -1967,20 +1998,26 @@ fn prepare_folder_launch(
         }
         LaunchDestination::Standalone => unreachable!("standalone launch was already prepared"),
     };
+    let becomes_lead = is_new || joining_session_takes_lead(&record, live.as_ref());
     params.team_id = Some(record.team_id.clone());
     params.team_name = Some(record.name.clone());
-    params.role = Some(if is_new {
+    params.role = Some(if becomes_lead {
         TeamRole::Lead
     } else {
         TeamRole::Worker
     });
-    params.parent_session_id = record.lead_session_id.clone();
+    params.parent_session_id = if becomes_lead {
+        None
+    } else {
+        record.lead_session_id.clone()
+    };
     Ok((
         params,
         Some(PendingTeam {
             store,
             record,
             is_new,
+            becomes_lead,
         }),
     ))
 }
@@ -2572,6 +2609,50 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn team_with_lead(lead: Option<&str>) -> TeamRecord {
+        TeamRecord {
+            schema_version: 1,
+            team_id: "wells-123456".to_owned(),
+            name: "wells".to_owned(),
+            lead_session_id: lead.map(SessionId::new),
+            member_session_ids: lead.map(SessionId::new).into_iter().collect(),
+            cwd: "/tmp/repo".to_owned(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            notes: None,
+        }
+    }
+
+    fn live(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn joining_takes_lead_only_when_recorded_lead_is_not_running() {
+        let running = live(&["lead0001", "work0001"]);
+        assert!(!joining_session_takes_lead(
+            &team_with_lead(Some("lead0001")),
+            Some(&running)
+        ));
+        assert!(joining_session_takes_lead(
+            &team_with_lead(Some("dead0001")),
+            Some(&running)
+        ));
+        assert!(joining_session_takes_lead(
+            &team_with_lead(None),
+            Some(&running)
+        ));
+    }
+
+    #[test]
+    fn joining_keeps_worker_role_when_live_sessions_are_unknown() {
+        assert!(!joining_session_takes_lead(
+            &team_with_lead(Some("dead0001")),
+            None
+        ));
+        assert!(!joining_session_takes_lead(&team_with_lead(None), None));
+    }
 
     #[test]
     fn resolve_wells_cli_binary_prefers_sibling_then_env_then_path() {
