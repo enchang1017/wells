@@ -789,6 +789,16 @@ impl SessionManager {
         (total, running)
     }
 
+    /// Normalizes a requested parent and maps a name, short address, or ID prefix of a known
+    /// session to its canonical ID; unknown values are kept verbatim.
+    pub fn canonical_parent_id(&self, raw: Option<SessionId>) -> Option<SessionId> {
+        let requested = normalize_opt_string(raw.map(|sid| sid.0))?;
+        Some(
+            self.resolve_target(&requested)
+                .unwrap_or_else(|_| SessionId::new(requested)),
+        )
+    }
+
     /// Resolves `target` by short address, exact name, exact ID, or unique ID prefix
     /// (with optional `local:` prefix), preferring live sessions over exited ones on name match.
     pub fn resolve_target(&self, target: &str) -> Result<SessionId, JsonRpcError> {
@@ -866,9 +876,7 @@ impl SessionManager {
         let role = params.role.unwrap_or_default();
         let team_id = normalize_opt_string(params.team_id);
         let team_name = normalize_opt_string(params.team_name);
-        let parent_session_id = params
-            .parent_session_id
-            .and_then(|sid| normalize_opt_string(Some(sid.0)).map(SessionId::new));
+        let parent_session_id = self.canonical_parent_id(params.parent_session_id);
         let agent_session_hash = normalize_opt_string(params.agent_session_hash);
         let task_summary = normalize_opt_string(params.task_summary);
         let worktree_path = normalize_opt_string(params.worktree_path);
@@ -2252,9 +2260,7 @@ impl SessionManager {
         let entry = self.lookup_entry(&params.target)?;
         let team_id = normalize_opt_string(params.team_id);
         let team_name = normalize_opt_string(params.team_name);
-        let parent_session_id = params
-            .parent_session_id
-            .and_then(|sid| normalize_opt_string(Some(sid.0)).map(SessionId::new));
+        let parent_session_id = self.canonical_parent_id(params.parent_session_id);
         let agent_session_hash = normalize_opt_string(params.agent_session_hash);
         let task_summary = normalize_opt_string(params.task_summary);
         let worktree_path = normalize_opt_string(params.worktree_path);
@@ -6972,5 +6978,31 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = dispatcher.await;
+    }
+
+    #[test]
+    fn canonical_parent_id_resolves_names_and_addresses_and_keeps_unknown_values() {
+        let mgr = SessionManager::new(PathBuf::from("/tmp/wells-unit-parent.sock"));
+        let lead = mgr.insert_test_session(
+            "lead0001",
+            Some("lead"),
+            ProcessState::Running { pid: 1000 },
+            AgentState::Working,
+        );
+        assert_eq!(
+            mgr.canonical_parent_id(Some("lead".into())),
+            Some(lead.clone())
+        );
+        assert_eq!(
+            mgr.canonical_parent_id(Some("t1".into())),
+            Some(lead.clone())
+        );
+        assert_eq!(mgr.canonical_parent_id(Some(" lead00 ".into())), Some(lead));
+        assert_eq!(
+            mgr.canonical_parent_id(Some("remote-parent".into())),
+            Some(SessionId::new("remote-parent"))
+        );
+        assert_eq!(mgr.canonical_parent_id(Some("  ".into())), None);
+        assert_eq!(mgr.canonical_parent_id(None), None);
     }
 }

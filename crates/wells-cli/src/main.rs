@@ -3,6 +3,8 @@ mod attention;
 mod desktop;
 mod desktop_capture;
 mod desktop_output;
+#[cfg(test)]
+mod doc_lint;
 mod files;
 mod hooks;
 mod launchd;

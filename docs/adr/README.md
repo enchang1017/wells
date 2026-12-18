@@ -43,3 +43,4 @@
 | [ADR-0029](./ADR-0029-space-scoped-to-folder.md) | Space 綁定資料夾，側欄只列該資料夾的 Team（修訂 ADR-0017） | Accepted | 2026-12-19 |
 | [ADR-0030](./ADR-0030-daemon-hosted-shared-layout.md) | Daemon 託管的共享版面、樂觀並行與三方合併（F40） | Accepted | 2026-12-19 |
 | [ADR-0031](./ADR-0031-desktop-control-endpoint.md) | 桌面控制端點、`wells desktop` 自動化與遮蔽截圖（F41） | Accepted | 2026-12-19 |
+| [ADR-0032](./ADR-0032-skill-workflows-and-herdr-compat.md) | Wells Skill 工作流擴充、Herdr 對照驗證與文件防漂移（F42） | Accepted | 2026-12-19 |

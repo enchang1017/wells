@@ -324,4 +324,51 @@ mod tests {
         assert_eq!(space.params[0].name, "name");
         assert!(space.params[0].required);
     }
+
+    fn documented_action_ids(markdown: &str) -> Vec<String> {
+        markdown
+            .lines()
+            .filter_map(|line| line.split_once("wells desktop run ").map(|(_, rest)| rest))
+            .flat_map(|rest| {
+                rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                    .filter(|word| word.contains('.') && !word.ends_with('.'))
+                    .filter(|word| word.starts_with(|c: char| c.is_ascii_lowercase()))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|word| !word.ends_with(".png") && !word.ends_with(".md"))
+            .collect()
+    }
+
+    #[test]
+    fn action_ids_in_skill_and_migration_docs_exist_in_the_registry() {
+        let docs = [
+            include_str!("../../wells-cli/assets/SKILL.md"),
+            include_str!("../../../docs/herdr-migration.md"),
+        ];
+        let ids: Vec<String> = docs
+            .iter()
+            .flat_map(|md| documented_action_ids(md))
+            .collect();
+        assert!(
+            ids.len() >= 10,
+            "expected documented action ids, got {ids:?}"
+        );
+        let unknown: Vec<&String> = ids
+            .iter()
+            .filter(|id| crate::keymap::ActionRegistry::by_id(id).is_none())
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "documented action ids missing from ActionRegistry: {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn documented_action_ids_ignore_prose_and_paths() {
+        let ids = documented_action_ids(
+            "wells desktop run tab.new\nsee `wells desktop run pane.grow_split`, `pane.shrink_split` in Wells.app.\nwells desktop screenshot /tmp/a.png",
+        );
+        assert_eq!(ids, vec!["tab.new", "pane.grow_split", "pane.shrink_split"]);
+    }
 }

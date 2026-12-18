@@ -4,8 +4,9 @@ description: >-
   Orchestrate persistent macOS PTY sessions and cross-agent coding teams
   (Claude Code, Codex, Grok, Antigravity, Gemini, Cursor, OpenCode) via the
   `wells` CLI. Use when acting as a Team Lead or Worker to spawn isolated
-  worktree agents, wait without polling, read screens, hand off context,
-  escalate to humans (`needs_you`), preserve session hashes, and revive
+  worktree agents, supervise child sessions, wait without polling, read
+  screens, hand off context, escalate to humans (`needs_you`), arrange the
+  Wells.app layout, clean up sessions, preserve session hashes, and revive
   historical sessions or full teams.
 ---
 
@@ -157,34 +158,158 @@ keep `agent_session_hash` up to date.
 
 ---
 
-## 5. Discovery, Setup & Clean Teardown
+## 5. Sub-Agents: Spawn, Supervise, Collect
+
+Every session gets `WELLS_SESSION_ID`, `WELLS_SESSION_ADDRESS` (short address
+such as `t3`) and, for children, `WELLS_PARENT_SESSION_ID`. A session started
+from inside another session becomes its child automatically; `--parent` accepts
+a name, short address, or ID, and `--no-parent` opts out.
 
 ```bash
-# Machine-readable OpenRPC 1.3.2 schema for all daemon JSON-RPC methods
-wells schema
-wells schema --compact
+# Start a child with its task as the first message (put the task in the launch, not a later send)
+wells run --bg --name fix-test --cwd /path/to/repo --task "Fix x.rs test" --json -- claude "Fix the failing test in x.rs. Report with: wells send \"\$WELLS_PARENT_SESSION_ID\" \"<result>\""
+wells run --bg --name build --parent "$WELLS_SESSION_ID" --json -- cargo build
 
-# Inspect registered coding-agent adapters and resume templates
-wells agents ls --json
+# Or launch from a template (`<cwd>/.wells/templates/<name>.md` or `~/.config/wells/templates/`)
+wells template ls --json
+wells template show reviewer --task "Review src/x.rs"
+wells template run reviewer "Review src/x.rs only" --bg --name review --json   # check first_message.sent
 
-# Install or verify this skill and multi-agent hooks
-wells skill status --json
-wells skill install --target all
-wells hooks install claude
-wells hooks test --json
+# Wait for all children of a parent (exit 0 done, 1 a child failed, 2 needs you, 3 output matched, 124 timeout)
+wells supervise --parent "$WELLS_SESSION_ID" --timeout-ms 600000 --json
+# Return on the first child that finishes or needs you
+wells supervise --parent "$WELLS_SESSION_ID" --any --json
+# Wait for output such as a server becoming ready
+wells supervise web --match "listening on" --timeout-ms 60000
+wells supervise web --match-regex "ready in [0-9]+ms" --timeout-ms 60000
+# Periodic progress while waiting
+wells supervise build test --report-interval-ms 30000 --timeout-ms 900000 --json
 
-# Clean up finished or stuck sessions (SIGTERM -> grace -> SIGKILL, zero orphans)
-wells kill <target>
-wells rm <target>
-wells rm --force <target>
+# Stop supervised children and get proof they are gone
+wells supervise-cancel --interrupt --json
+```
+
+Children report back with `wells send "$WELLS_PARENT_SESSION_ID" "<result>"`.
+Wells also notifies the parent when a child exits or needs you, through the
+draft-safe delivery queue; turn that off with `wells parent-notify --off`.
+Children never end with their parent, so clean them up explicitly (section 8).
+
+Use `wells deliver` instead of `wells send` for automated messages to a session a
+person may be typing in: it waits for the draft to go quiet, queues FIFO,
+deduplicates by `--idempotency-key`, and refuses blocked sessions unless
+`--allow-while-blocked`.
+
+```bash
+wells deliver review "Also check error handling" --idempotency-key review-2 --json
+wells deliver-cancel review
 ```
 
 ---
 
-## 6. Agent Operating Rules
+## 6. Layout: Spaces, Tabs, Splits and the Desktop App
+
+The daemon hosts one shared layout (Spaces, tabs, split trees and which session
+each pane shows) for every client: two Wells windows or app processes see the
+same Spaces and tabs, while focus, zoom, and the selected tab stay per client.
+Agents read and change the layout by driving the running Wells.app; these
+commands exit 3 when the app is not running and 4 when it has no open window.
+
+```bash
+wells desktop windows --json                 # windows with ids, bounds, active Space/tab
+wells desktop state --json                   # Space, tab, focused pane/session, overlays
+wells desktop actions --available --json     # action ids that can run right now
+wells desktop run tab.new
+wells desktop run pane.split_right
+wells desktop run pane.split_down
+wells desktop run pane.focus_left
+wells desktop run pane.equalize_splits
+wells desktop run space.new --param name=api
+wells desktop run tab.rename --param title=review
+wells desktop run session.new --param cwd=/path/to/repo   # prefills the launcher, does not start an agent
+wells desktop screenshot /tmp/wells.png --redact           # masks terminal and session content
+wells desktop diagnose --json                # daemon connection, desktop sockets, recent UI errors
+```
+
+`pane.close` and `tab.close` terminate the sessions in them. Sessions do not
+appear in a pane because of labels; open a tab or pane and pick the session.
+
+---
+
+## 7. Notifications & Attention
+
+- The daemon posts a macOS notification when a session turns `needs_you`
+  (blocked) or `error`; set `WELLS_NOTIFY_ON_DONE=1` to also notify on `done`.
+  `WELLS_DISABLE_NOTIFICATIONS=1` silences them (tests, CI).
+- `wells report --state needs_you --message "..." --choice y --choice n` puts
+  the session in the Needs You inbox with suggested replies.
+- `wells attention --json` lists sessions waiting for a person, oldest first;
+  `wells attention --team <team>` narrows it.
+- `wells reply <target> "<text>"` answers and moves the session back to working.
+- `wells events --json --target <target>` streams status changes as NDJSON.
+- Never answer a permission prompt for the user: read the screen, then ask.
+
+---
+
+## 8. Cleanup
+
+```bash
+wells kill <target>                 # SIGTERM -> grace -> SIGKILL on the process group
+wells kill <target> --force         # SIGKILL now
+wells rm <target>                   # remove an exited session from the registry
+wells rm --force <target>           # kill and remove in one step
+wells kill --all                    # end every running session on this daemon (yours and the user's)
+wells ls --running --json           # confirm what is still alive
+```
+
+Only kill or remove sessions you started. Prefer `wells kill <target>` over
+`--all`. Teams: when the last member of a team exits, Wells.app archives the
+team (it disappears from the sidebar and `wells team ls`; History can revive
+it). Without the app running, the team stays listed until revived or used again.
+
+---
+
+## 9. Structured API Reference
+
+- `wells schema` prints the daemon's OpenRPC 1.3.2 document (`--compact` for one
+  line). It covers every JSON-RPC method on the daemon socket, including
+  `session.spawn`, `session.supervise`, `session.deliver`, `layout.get`,
+  `layout.update {base_revision, document}` (conflict error `-32007` returns the
+  current revision) and `layout.watch {since_revision, timeout_ms}`.
+- The desktop app serves its own NDJSON JSON-RPC socket per process
+  (`desktop-<pid>.sock` next to the daemon socket) with `desktop.ping`,
+  `desktop.windows`, `desktop.state`, `desktop.actions`,
+  `desktop.run_action {action_id, params}`, `desktop.capture {redact}` and
+  `desktop.diagnostics`; the CLI's `desktop` subcommands wrap all of them. Errors:
+  `-32020` no window, `-32021` window not found, `-32022` unknown action,
+  `-32023` action unavailable, `-32024` invalid params, `-32025` window
+  unresponsive, `-32026` action failed.
+- Targets accept a short address (`t3`), a name, an exact ID, or a unique ID
+  prefix, optionally prefixed with `<machine>:`.
+- Migrating from Herdr (`hc`)? See `docs/herdr-migration.md` in the Wells repo
+  for the command map and known gaps.
+
+---
+
+## 10. Discovery & Setup
+
+```bash
+wells schema
+wells schema --compact
+wells agents ls --json
+wells skill status --json
+wells skill install --target all
+wells hooks install claude
+wells hooks test --json
+wells server status
+```
+
+---
+
+## 11. Agent Operating Rules
 
 1. **Always prefer `--worktree`** when spawning parallel workers in a git repo.
-2. **Always use `wells wait`** instead of polling loops.
-3. **Escalate early with `wells report --state needs_you --message "..."`** when blocked on human judgment or permissions.
-4. **Always parse `--json`** output rather than scraping human tables.
-5. **Clean up temporary sessions** with `wells kill` / `wells rm` once their results are collected.
+2. **Always use `wells wait` / `wells supervise`** instead of polling loops.
+3. **Put the task in the launch** (`wells run ... -- <agent> "<task>"` or `wells template run`), not in a later send.
+4. **Escalate early with `wells report --state needs_you --message "..."`** when blocked on human judgment or permissions.
+5. **Always parse `--json`** output rather than scraping human tables.
+6. **Clean up sessions you started** with `wells kill` / `wells rm` once their results are collected; never touch the user's sessions.
