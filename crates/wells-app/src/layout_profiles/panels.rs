@@ -69,6 +69,18 @@ impl PanelRegistry {
         Ok(())
     }
 
+    pub fn unregister(&mut self, id: &str) -> Result<(), String> {
+        if [PANEL_TEAMS, PANEL_INSPECTOR, PANEL_QUICK_REPLY].contains(&id) {
+            return Err(format!("built-in panel `{id}` cannot be removed"));
+        }
+        let before = self.specs.len();
+        self.specs.retain(|spec| spec.id != id);
+        if self.specs.len() == before {
+            return Err(format!("panel `{id}` is not registered"));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&PanelSpec> {
         self.specs.iter().find(|spec| spec.id == id)

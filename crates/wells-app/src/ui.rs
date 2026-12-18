@@ -65,6 +65,10 @@ mod daemon_warning;
 mod desktop_control;
 #[cfg(test)]
 mod desktop_control_tests;
+mod extension_settings;
+#[cfg(test)]
+mod extension_tests;
+mod extensions_ui;
 #[cfg(test)]
 mod gui_regression;
 mod inspector;
@@ -291,6 +295,7 @@ pub struct WellsAppView {
     input_notice: Option<remote_ui::InputNotice>,
     desktop_control: Option<desktop_control::DesktopControlState>,
     layouts: layout_docks::LayoutUi,
+    extensions: extensions_ui::ExtensionsUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
     redact_regions: desktop_control::RedactRegions,
     _poll_task: Task<()>,
@@ -309,6 +314,10 @@ impl WellsAppView {
         let backend = AppBackend::start(paths.clone());
         let keymap_path = resolve_keymap_path();
         let preferences_path = resolve_preferences_path();
+        let extension_paths = wells_core::extensions::ExtensionPaths::new(
+            wells_core::extensions::resolve_extensions_dir(),
+            &paths.state_dir,
+        );
         let mut view = Self::new_with_backend(
             paths,
             layout_path,
@@ -321,6 +330,7 @@ impl WellsAppView {
         );
         view.enable_layout_sync();
         view.enable_layout_profiles(crate::layout_profiles::resolve_layouts_dir(), cx);
+        view.enable_extensions(wells_core::extensions::HostConfig::new(extension_paths), cx);
         view
     }
 
@@ -614,6 +624,7 @@ impl WellsAppView {
             input_notice: None,
             desktop_control: None,
             layouts,
+            extensions: extensions_ui::ExtensionsUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
@@ -1861,7 +1872,8 @@ impl WellsAppView {
                             view.state.layout.compact_mode = !view.state.layout.compact_mode;
                         },
                     ))
-                    .child(self.render_layout_settings(cx));
+                    .child(self.render_layout_settings(cx))
+                    .child(self.render_extension_settings(cx));
                 if let Some(warning) = &self.preferences_warning {
                     modal = modal.child(with_hit_target(
                         div()
@@ -3907,6 +3919,14 @@ impl WellsAppView {
             ShortcutAction::TerminalDeleteWord => self.send_terminal_edit(b"\x17"),
             action if crate::layout_profiles::is_layout_action(action) => {
                 return self.dispatch_layout_palette_action(action);
+            }
+            ShortcutAction::ExtensionInvoke => {
+                self.open_settings();
+                self.settings_tab = SettingsTab::Workspace;
+                self.state.status_banner = Some(
+                    "Use an extension panel button or wells desktop run extension.invoke"
+                        .to_owned(),
+                );
             }
             _ => return false,
         }
@@ -7114,14 +7134,24 @@ impl Render for WellsAppView {
                                 .child(self.render_workspace_panes(cx))
                                 .when(self.bottom_dock_shows(PANEL_QUICK_REPLY), |column| {
                                     column.child(self.render_quick_reply_bar(compact, cx))
+                                })
+                                .when(self.has_extension_panels(DockSlot::Bottom), |column| {
+                                    column.child(self.render_extension_dock(DockSlot::Bottom, cx))
                                 }),
                         )
                         .when(
                             self.state.layout.inspector_open
-                                && self.dock_holds(DockSlot::Right, PANEL_INSPECTOR),
+                                && (self.dock_holds(DockSlot::Right, PANEL_INSPECTOR)
+                                    || self.has_extension_panels(DockSlot::Right)),
                             |row| {
                                 row.child(self.render_dock_handle(DockSlot::Right, cx))
-                                    .child(self.render_inspector_panel(cx))
+                                    .when(
+                                        self.dock_holds(DockSlot::Right, PANEL_INSPECTOR),
+                                        |row| row.child(self.render_inspector_panel(cx)),
+                                    )
+                                    .when(self.has_extension_panels(DockSlot::Right), |row| {
+                                        row.child(self.render_extension_dock(DockSlot::Right, cx))
+                                    })
                             },
                         ),
                 )
@@ -7178,6 +7208,12 @@ impl Render for WellsAppView {
                 };
                 root.child(self.render_team_sidebar(&sidebar_teams, compact, cx))
                     .child(self.render_dock_handle(DockSlot::Left, cx))
+            })
+            .when(self.has_extension_panels(DockSlot::Left), |root| {
+                root.child(self.render_extension_dock(DockSlot::Left, cx))
+                    .when(!self.sidebar_shown(), |root| {
+                        root.child(self.render_dock_handle(DockSlot::Left, cx))
+                    })
             })
             .child(
                 div()

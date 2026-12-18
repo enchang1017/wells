@@ -129,6 +129,7 @@ pub enum ShortcutAction {
     LayoutTogglePanel,
     LayoutResize,
     LayoutDelete,
+    ExtensionInvoke,
 }
 
 impl ShortcutAction {
@@ -667,6 +668,26 @@ const PARAM_LAYOUT_DELETE: &[ActionParamSpec] = &[ActionParamSpec {
     description: "User layout to delete",
     required: true,
 }];
+const PARAM_EXTENSION_INVOKE: &[ActionParamSpec] = &[
+    ActionParamSpec {
+        name: "extension",
+        kind: "string",
+        description: "Extension name (folder under the extensions directory)",
+        required: true,
+    },
+    ActionParamSpec {
+        name: "action",
+        kind: "string",
+        description: "Action id declared in the extension manifest",
+        required: true,
+    },
+    ActionParamSpec {
+        name: "panel",
+        kind: "string",
+        description: "Panel id passed to the extension with the invocation",
+        required: false,
+    },
+];
 const PARAM_LAYOUT_TOGGLE_PANEL: &[ActionParamSpec] = &[
     ActionParamSpec {
         name: "panel",
@@ -1349,6 +1370,16 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         default_aliases: &[],
     },
     RawActionSpec {
+        id: "extension.invoke",
+        action: ShortcutAction::ExtensionInvoke,
+        title: "Invoke Extension Action",
+        description: "Send an action to a running, approved extension",
+        context: ActionContext::Workspace,
+        params: PARAM_EXTENSION_INVOKE,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
         id: "app.hide",
         action: ShortcutAction::Hide,
         title: "Hide Wells",
@@ -2021,6 +2052,7 @@ mod tests {
             ShortcutAction::LayoutTogglePanel,
             ShortcutAction::LayoutResize,
             ShortcutAction::LayoutDelete,
+            ShortcutAction::ExtensionInvoke,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2085,7 +2117,8 @@ mod tests {
                 | ShortcutAction::LayoutReset
                 | ShortcutAction::LayoutTogglePanel
                 | ShortcutAction::LayoutResize
-                | ShortcutAction::LayoutDelete => {}
+                | ShortcutAction::LayoutDelete
+                | ShortcutAction::ExtensionInvoke => {}
             }
         }
         variants

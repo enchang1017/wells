@@ -5,6 +5,7 @@ mod desktop_capture;
 mod desktop_output;
 #[cfg(test)]
 mod doc_lint;
+mod extensions;
 mod files;
 mod hooks;
 mod launchd;
@@ -627,6 +628,12 @@ enum Commands {
     Desktop {
         #[command(subcommand)]
         action: desktop::DesktopCommand,
+    },
+
+    /// Inspect, approve and revoke sandboxed extensions and read their logs.
+    Ext {
+        #[command(subcommand)]
+        action: extensions::ExtCommand,
     },
 
     /// Manage session metadata (such as binding a vendor-native session hash).
@@ -1496,6 +1503,7 @@ fn main() -> ExitCode {
         },
         Some(Commands::Machine { action }) => machine::run_machine_command(cli.socket, action),
         Some(Commands::Desktop { action }) => desktop::run_desktop_command(cli.socket, action),
+        Some(Commands::Ext { action }) => extensions::run_ext_command(action),
         Some(Commands::Transport { action }) => transport::run_transport_command(action),
         Some(Commands::Exec {
             machine,

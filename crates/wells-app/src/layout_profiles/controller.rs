@@ -97,6 +97,12 @@ impl LayoutProfiles {
         Ok(())
     }
 
+    pub fn unregister_panel(&mut self, id: &str) -> Result<(), String> {
+        self.registry.unregister(id)?;
+        self.store.reparse_all(&self.registry);
+        Ok(())
+    }
+
     #[must_use]
     pub fn dir(&self) -> Option<PathBuf> {
         self.store.dir().map(PathBuf::from)

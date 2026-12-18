@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "hello",
+  "version": "1.0.0",
+  "description": "Minimal sandboxed panel that counts refreshes",
+  "entry": { "path": "main.sh" },
+  "panels": [
+    { "id": "hello", "title": "Hello", "docks": ["right", "bottom", "left"] }
+  ],
+  "actions": [
+    { "id": "refresh", "title": "Refresh" },
+    { "id": "reset", "title": "Reset" }
+  ],
+  "permissions": {
+    "network": false,
+    "files": { "read": [], "write": [] },
+    "process": false,
+    "state": []
+  }
+}

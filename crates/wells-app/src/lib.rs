@@ -9,6 +9,7 @@ pub mod backend;
 pub mod daemon_version;
 pub mod desktop_actions;
 pub mod desktop_diagnostics;
+pub mod extension_panels;
 pub mod keymap;
 pub mod launch;
 pub mod layout;

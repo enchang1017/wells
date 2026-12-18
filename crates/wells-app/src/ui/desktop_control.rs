@@ -386,6 +386,15 @@ impl WellsAppView {
                 self.recompute_terminal_search(true, true);
                 Some(Ok(()))
             }
+            ShortcutAction::ExtensionInvoke => {
+                let extension = params.get("extension")?;
+                let action_id = params.get("action")?;
+                let panel = params.get("panel").map(String::as_str);
+                Some(
+                    self.invoke_extension_action(extension, action_id, panel)
+                        .map_err(|err| action_failed(format!("extension.invoke: {err}"))),
+                )
+            }
             ShortcutAction::NewSession => {
                 let cwd = params.get("cwd")?;
                 self.open_launcher(None);
@@ -444,6 +453,7 @@ impl WellsAppView {
                 self.preferences_warning.as_ref().map(|w| w.summary.clone()),
             ),
             ("layouts", self.layouts.warning()),
+            ("extensions", self.extension_warning()),
             ("space_dialog", self.space_modal.error.clone()),
             (
                 "media_paste",

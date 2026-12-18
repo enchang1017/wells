@@ -8,6 +8,7 @@ pub mod client;
 pub mod delivery;
 pub mod desktop_control;
 pub mod error;
+pub mod extensions;
 pub mod files;
 pub mod handshake;
 pub mod keys;
