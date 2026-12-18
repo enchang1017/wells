@@ -177,10 +177,10 @@ Use the current stable Rust toolchain. This build was tested with Rust 1.100.1. 
 ```bash
 git clone https://github.com/enchang1017/wells.git
 cd wells
-cargo install --locked --path crates/wells-cli
-./scripts/bundle-macos-app.sh
-cp -R target/release/Wells.app /Applications/
+./scripts/install-local.sh
 ```
+
+`install-local.sh` pulls, installs the `wells` CLI with `cargo install`, bundles Wells.app, replaces `/Applications/Wells.app` (quitting a running copy first), restarts the daemon when it is a different build, and reopens the app. Run the same command to update. Restarting the daemon stops running sessions, so the script asks first; pass `--yes` to skip the question, `--no-pull` to build the current checkout as is, or `--no-open` to leave the app closed.
 
 The following commands are optional. Run only the integrations you want to enable.
 
