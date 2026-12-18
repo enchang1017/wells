@@ -30,11 +30,11 @@ use wells_core::{
 use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, DeliveryStatus, EventsNotification, EventsSubscribeParams,
     PROTOCOL_VERSION, ProcessState, ServerStatusResult, SessionDeliverCancelParams,
-    SessionDeliverParams, SessionId, SessionKillParams, SessionLabelParams,
-    SessionParentNotifyParams, SessionPreserveParams, SessionReadParams, SessionRecoverParams,
-    SessionRemoveParams, SessionReportParams, SessionSendParams, SessionSpawnParams,
-    SessionSuperviseCancelParams, SessionUpdateMetaParams, SessionWaitParams, TeamRole,
-    WaitCondition, error_code,
+    SessionDeliverParams, SessionId, SessionInfo, SessionKillParams, SessionLabelParams,
+    SessionListParams, SessionParentNotifyParams, SessionPreserveParams, SessionReadParams,
+    SessionRecoverParams, SessionRemoveParams, SessionReportParams, SessionSendParams,
+    SessionSpawnParams, SessionSuperviseCancelParams, SessionUpdateMetaParams, SessionWaitParams,
+    TeamRole, WaitCondition, error_code,
 };
 
 /// Standard POSIX exit code returned by `wells wait` when `--timeout` elapses.
@@ -555,7 +555,12 @@ enum Commands {
     /// Terminate a running session's process group (SIGTERM -> grace -> SIGKILL).
     Kill {
         /// Session name, exact ID, or unique ID prefix.
-        target: String,
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        target: Option<String>,
+
+        /// Terminate every running session on the local daemon.
+        #[arg(long)]
+        all: bool,
 
         /// Grace period in milliseconds between SIGTERM and SIGKILL (default 2000).
         #[arg(long, value_name = "MS")]
@@ -1370,17 +1375,23 @@ fn main() -> ExitCode {
         }
         Some(Commands::Kill {
             target,
+            all,
             grace_ms,
             force,
             json,
-        }) => machine::run_routed_client_command(
-            cli.socket,
-            autostart,
-            target,
-            move |resolved| async move {
-                handle_kill(resolved.paths, resolved.session, grace_ms, force, json).await
-            },
-        ),
+        }) => match target {
+            Some(target) if !all => machine::run_routed_client_command(
+                cli.socket,
+                autostart,
+                target,
+                move |resolved| async move {
+                    handle_kill(resolved.paths, resolved.session, grace_ms, force, json).await
+                },
+            ),
+            _ => run_client_command(cli.socket, false, move |paths| async move {
+                handle_kill_all(paths, grace_ms, force, json).await
+            }),
+        },
         Some(Commands::Rm {
             target,
             force,
@@ -2582,6 +2593,97 @@ async fn handle_kill(
     ExitCode::SUCCESS
 }
 
+fn kill_all_order(sessions: Vec<SessionInfo>, own_id: Option<&str>) -> Vec<SessionInfo> {
+    let (own, mut others): (Vec<_>, Vec<_>) = sessions
+        .into_iter()
+        .filter(|session| !session.process.is_exited())
+        .partition(|session| Some(session.id.as_str()) == own_id);
+    others.extend(own);
+    others
+}
+
+async fn handle_kill_all(
+    paths: RuntimePaths,
+    grace_ms: Option<u64>,
+    force: bool,
+    as_json: bool,
+) -> ExitCode {
+    let timeout_ms = if force {
+        5_000
+    } else {
+        grace_ms
+            .unwrap_or(DEFAULT_KILL_GRACE_MS)
+            .saturating_add(5_000)
+    };
+    let mut client = match DaemonClient::connect(&paths.socket_path).await {
+        Ok(client) => client.with_timeout(Duration::from_millis(timeout_ms)),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sessions = match client
+        .session_list(&SessionListParams {
+            include_exited: false,
+        })
+        .await
+    {
+        Ok(res) => res.sessions,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let own_id = std::env::var("WELLS_SESSION_ID").ok();
+    let targets = kill_all_order(sessions, own_id.as_deref());
+
+    let mut killed = Vec::new();
+    let mut failed = Vec::new();
+    for session in targets {
+        let id = session.id.to_string();
+        match client
+            .session_kill(&SessionKillParams {
+                target: id.clone(),
+                grace_ms,
+                force,
+            })
+            .await
+        {
+            Ok(res) => {
+                if !as_json {
+                    let label = match &res.session.name {
+                        Some(name) => format!("{id} ({name})"),
+                        None => id.clone(),
+                    };
+                    println!("killed session {label}");
+                }
+                killed.push(res);
+            }
+            Err(err) => {
+                eprintln!("error: failed to kill session {id}: {err}");
+                failed.push(json!({ "session_id": id, "error": err.to_string() }));
+            }
+        }
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "killed": killed, "failed": failed }))
+                .expect("kill --all JSON serialization")
+        );
+    } else if killed.is_empty() && failed.is_empty() {
+        println!("no running sessions");
+    } else {
+        println!("killed {} session(s)", killed.len());
+    }
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 async fn handle_rm(paths: RuntimePaths, target: String, force: bool, as_json: bool) -> ExitCode {
     let timeout = if force {
         Duration::from_millis(DEFAULT_KILL_GRACE_MS.saturating_add(5_000))
@@ -3321,12 +3423,27 @@ mod tests {
         assert!(matches!(
             kill.command,
             Some(Commands::Kill {
-                target,
+                target: Some(target),
+                all: false,
                 grace_ms: Some(250),
                 force: true,
                 json: true
             }) if target == "worker-1"
         ));
+
+        let kill_all =
+            Cli::try_parse_from(["wells", "kill", "--all", "--force"]).expect("parse kill --all");
+        assert!(matches!(
+            kill_all.command,
+            Some(Commands::Kill {
+                target: None,
+                all: true,
+                force: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["wells", "kill"]).is_err());
+        assert!(Cli::try_parse_from(["wells", "kill", "worker-1", "--all"]).is_err());
 
         let rm = Cli::try_parse_from(["wells", "rm", "worker-1", "--force", "--json"])
             .expect("parse rm");

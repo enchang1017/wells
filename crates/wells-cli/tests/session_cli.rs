@@ -395,3 +395,58 @@ async fn rm_refuses_running_session_without_force_and_succeeds_with_force_or_aft
 
     stop_daemon_and_assert_clean(&mut sandbox);
 }
+
+#[tokio::test]
+async fn kill_all_terminates_every_running_session() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    start_daemon_and_track(&mut sandbox);
+
+    let mut pids = Vec::new();
+    for name in ["sleeper-a", "sleeper-b"] {
+        let out = sandbox
+            .command(wells_bin())
+            .args([
+                "run", "--bg", "--name", name, "--json", "--", "/bin/sh", "-c", "sleep 30",
+            ])
+            .output()
+            .expect("spawn sleeper");
+        assert!(out.status.success());
+        let json: Value = serde_json::from_slice(&out.stdout).expect("spawn JSON");
+        let pid = json["session"]["process"]["pid"].as_u64().expect("pid") as u32;
+        sandbox.track_pgid(pid);
+        pids.push(pid);
+    }
+
+    let kill_out = sandbox
+        .command(wells_bin())
+        .args(["kill", "--all", "--force", "--json"])
+        .output()
+        .expect("wells kill --all");
+    assert!(
+        kill_out.status.success(),
+        "wells kill --all failed: stderr={}",
+        String::from_utf8_lossy(&kill_out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&kill_out.stdout).expect("kill --all JSON");
+    assert_eq!(json["killed"].as_array().map(Vec::len), Some(2));
+    assert_eq!(json["failed"].as_array().map(Vec::len), Some(0));
+    for pid in pids {
+        assert!(
+            !is_process_alive(pid),
+            "pid {pid} must be dead after kill --all"
+        );
+    }
+
+    let again = sandbox
+        .command(wells_bin())
+        .args(["kill", "--all"])
+        .output()
+        .expect("wells kill --all with nothing running");
+    assert!(again.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&again.stdout).trim(),
+        "no running sessions"
+    );
+
+    stop_daemon_and_assert_clean(&mut sandbox);
+}
