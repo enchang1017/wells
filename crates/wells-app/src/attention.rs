@@ -741,7 +741,7 @@ pub fn collect_global_agents(
                     AgentLocation::Mounted {
                         space_id: space.id.clone(),
                         space_index,
-                        space_name: space.name.clone(),
+                        space_name: space.display_name(),
                         tab_index,
                         pane_id,
                     },

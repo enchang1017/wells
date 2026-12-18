@@ -318,10 +318,10 @@ impl WellsAppView {
                 if &space.id == active_space_id {
                     continue;
                 }
-                let title = format!("Move Tab to Space · {}", space.name);
+                let title = format!("Move Tab to Space · {}", space.display_name());
                 let detail = format!(
                     "Workspace · Move active tab into space {} (keep sessions alive) · (space_id: string)",
-                    space.name
+                    space.display_name()
                 );
                 if query_matches(&terms, &title, &detail) {
                     results.push(PaletteResult {
@@ -472,7 +472,7 @@ impl WellsAppView {
                     })
                     .unwrap_or_else(|| "Empty workspace tab".to_owned());
                 if multi_space {
-                    detail = format!("{} · {detail}", space.name);
+                    detail = format!("{} · {detail}", space.display_name());
                 }
                 if query_matches(&terms, &label, &detail) {
                     let target = tab

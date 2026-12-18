@@ -841,7 +841,7 @@ impl AppState {
                     .unread_done_count_for(space_sids.iter().map(String::as_str));
                 SpaceSummary {
                     id: space.id.clone(),
-                    name: space.name.clone(),
+                    name: space.display_name(),
                     machine: space.machine.clone(),
                     default_cwd: space.default_cwd.clone(),
                     tab_count: space.tabs.len(),
@@ -2355,7 +2355,7 @@ mod tests {
         assert_eq!(summaries.len(), 3);
 
         // Space 1 rollup: 2 tabs, 4 panes, 1 Needs You (deduped, exited excluded), 1 Working.
-        assert_eq!(summaries[0].name, "Default");
+        assert_eq!(summaries[0].name, crate::layout::ALL_FOLDERS_SPACE_NAME);
         assert_eq!(summaries[0].tab_count, 2);
         assert_eq!(summaries[0].pane_count, 4);
         assert_eq!(summaries[0].needs_you_count, 1);

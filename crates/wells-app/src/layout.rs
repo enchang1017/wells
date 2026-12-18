@@ -214,7 +214,8 @@ pub struct WorkspaceTab {
 pub struct WorkspaceSpace {
     /// Stable Space identifier.
     pub id: SpaceId,
-    /// Human-readable Space name.
+    /// Custom Space name; empty means the name follows the folder (see [`Self::display_name`]).
+    #[serde(default)]
     pub name: String,
     /// Optional remote machine alias (`None` = local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,7 +312,7 @@ impl Default for WorkspaceLayout {
         Self {
             spaces: vec![WorkspaceSpace {
                 id: SpaceId::new("space-1"),
-                name: "Default".to_owned(),
+                name: String::new(),
                 machine: None,
                 default_cwd: None,
                 tabs: vec![WorkspaceTab {
@@ -446,7 +447,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
                 };
                 let default_space = WorkspaceSpace {
                     id: SpaceId::new("space-1"),
-                    name: "Default".to_owned(),
+                    name: String::new(),
                     machine: None,
                     default_cwd: None,
                     tabs,
@@ -1109,7 +1110,27 @@ impl WorkspaceTab {
     }
 }
 
+/// Display name of a Space with no custom name and no folder: it shows every team.
+pub const ALL_FOLDERS_SPACE_NAME: &str = "All";
+
+const LEGACY_DEFAULT_SPACE_NAME: &str = "Default";
+
 impl WorkspaceSpace {
+    /// Custom name, else the folder's last path component, else [`ALL_FOLDERS_SPACE_NAME`].
+    pub fn display_name(&self) -> String {
+        let custom = self.name.trim();
+        if !custom.is_empty() {
+            return custom.to_owned();
+        }
+        self.default_cwd
+            .as_deref()
+            .map(|cwd| cwd.trim_end_matches('/'))
+            .and_then(|cwd| std::path::Path::new(cwd).file_name())
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| ALL_FOLDERS_SPACE_NAME.to_owned())
+    }
+
     /// Returns a reference to this Space's currently active [`WorkspaceTab`].
     pub fn active_tab(&self) -> &WorkspaceTab {
         let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
@@ -1314,7 +1335,7 @@ impl WorkspaceLayout {
             self.next_tab_id = tab_id.saturating_add(1);
             self.spaces.push(WorkspaceSpace {
                 id: space_id,
-                name: "Default".to_owned(),
+                name: String::new(),
                 machine: None,
                 default_cwd: None,
                 tabs: vec![WorkspaceTab {
@@ -1362,7 +1383,7 @@ impl WorkspaceLayout {
         self.next_tab_id = max_tab_id;
         self.next_pane_id = max_pane_id;
 
-        for (space_idx, space) in self.spaces.iter_mut().enumerate() {
+        for space in self.spaces.iter_mut() {
             let trimmed_id = space.id.as_str().trim().to_owned();
             if trimmed_id.is_empty() || !seen_spaces.insert(trimmed_id.clone()) {
                 let mut candidate;
@@ -1380,12 +1401,8 @@ impl WorkspaceLayout {
             }
 
             let trimmed_name = space.name.trim();
-            if trimmed_name.is_empty() {
-                space.name = if space_idx == 0 {
-                    "Default".to_owned()
-                } else {
-                    format!("Space {}", space_idx + 1)
-                };
+            if trimmed_name == LEGACY_DEFAULT_SPACE_NAME && space.default_cwd.is_none() {
+                space.name.clear();
             } else if trimmed_name.len() != space.name.len() {
                 space.name = trimmed_name.to_owned();
             }
@@ -1571,14 +1588,7 @@ impl WorkspaceLayout {
         let tab_id = self.alloc_tab_id();
         let pane_id = self.alloc_pane_id();
         let raw_name = name.into();
-        let clean_name = {
-            let trimmed = raw_name.trim();
-            if trimmed.is_empty() {
-                format!("Space {}", self.spaces.len() + 1)
-            } else {
-                trimmed.to_owned()
-            }
-        };
+        let clean_name = raw_name.trim().to_owned();
         let clean_machine = machine
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
@@ -1627,12 +1637,9 @@ impl WorkspaceLayout {
         true
     }
 
-    /// Renames the Space with `id`. Rejects empty or whitespace-only names (`false`).
+    /// Renames the Space with `id`; an empty name reverts to the folder-derived name.
     pub fn rename_space(&mut self, id: &SpaceId, new_name: &str) -> bool {
         let trimmed = new_name.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
         let Some(space) = self.spaces.iter_mut().find(|space| &space.id == id) else {
             return false;
         };
@@ -2666,7 +2673,10 @@ mod tests {
         assert!(loaded.persist);
         assert_eq!(loaded.layout.spaces.len(), 1);
         assert_eq!(loaded.layout.active_space().id, SpaceId::new("space-1"));
-        assert_eq!(loaded.layout.active_space().name, "Default");
+        assert_eq!(
+            loaded.layout.active_space().display_name(),
+            ALL_FOLDERS_SPACE_NAME
+        );
         assert_eq!(loaded.layout.tabs().len(), 1);
         assert_eq!(loaded.layout.pane_ids(), vec![PaneId(1), PaneId(2)]);
         assert_eq!(loaded.layout.focused_pane_id(), PaneId(2));
@@ -2782,11 +2792,30 @@ mod tests {
     }
 
     #[test]
+    fn space_names_follow_the_folder_and_legacy_default_is_migrated() {
+        let mut layout = WorkspaceLayout::default();
+        assert_eq!(layout.active_space().display_name(), ALL_FOLDERS_SPACE_NAME);
+        let (space, _) = layout.create_space("", None, Some("/Users/a/Dev/wells/".into()));
+        assert_eq!(space.name, "");
+        assert_eq!(space.display_name(), "wells");
+
+        let legacy = r#"{"spaces":[{"id":"space-1","name":"Default","tabs":[{"id":1,"root":{"kind":"leaf","pane_id":1},"focused_pane":1}]},{"id":"space-2","name":"Default","default_cwd":"/w/app","tabs":[{"id":2,"root":{"kind":"leaf","pane_id":2},"focused_pane":2}]}]}"#;
+        let dir = std::env::temp_dir().join(format!("wells-space-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layout.json");
+        fs::write(&path, legacy).unwrap();
+        let loaded = WorkspaceLayout::load_from_path(&path).layout;
+        assert_eq!(loaded.spaces[0].display_name(), ALL_FOLDERS_SPACE_NAME);
+        assert_eq!(loaded.spaces[1].display_name(), "Default");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn spaces_same_cwd_and_remote_machine_use_stable_ids() {
         let mut layout = WorkspaceLayout::default();
         assert_eq!(layout.spaces.len(), 1);
         assert_eq!(layout.active_space().id, SpaceId::new("space-1"));
-        assert_eq!(layout.active_space().name, "Default");
+        assert_eq!(layout.active_space().display_name(), ALL_FOLDERS_SPACE_NAME);
         assert_eq!(layout.active_space().machine, None);
 
         let shared_cwd = "/work/wells".to_owned();
@@ -2865,9 +2894,13 @@ mod tests {
             (sp.id.clone(), p)
         };
 
-        // Rename rejects empty / whitespace-only names and unknown SpaceId.
-        assert!(!layout.rename_space(&s2, ""));
-        assert!(!layout.rename_space(&s2, "   \t "));
+        assert_eq!(layout.spaces[1].display_name(), "Alpha");
+        assert!(layout.rename_space(&s2, ""));
+        assert_eq!(layout.spaces[1].display_name(), "a");
+
+        // Empty names revert to the folder-derived name; unknown SpaceIds are rejected.
+        assert!(layout.rename_space(&s2, "   \t "));
+        assert_eq!(layout.spaces[1].name, "");
         assert!(!layout.rename_space(&SpaceId::new("missing"), "Valid"));
         assert!(layout.rename_space(&s2, "  Alpha Renamed  "));
         assert_eq!(layout.spaces[1].name, "Alpha Renamed");
@@ -2990,7 +3023,7 @@ mod tests {
         assert_eq!(layout.spaces.len(), 1);
         assert_eq!(layout.active_space, 0);
         assert_eq!(layout.active_space().id, SpaceId::new("space-1"));
-        assert_eq!(layout.active_space().name, "Default");
+        assert_eq!(layout.active_space().display_name(), ALL_FOLDERS_SPACE_NAME);
         assert_eq!(layout.active_space().machine, None);
         assert_eq!(layout.tabs().len(), 2);
         assert_eq!(layout.active_tab_index(), 1);

@@ -1,7 +1,7 @@
 //! Scopes the sidebar team tree to the active Space's folder (ADR-0029).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::team_model::{Destination, Member, Surface, Team};
 
@@ -100,14 +100,6 @@ fn abbreviate_home(path: &str, home: &str) -> String {
     }
 }
 
-pub(super) fn folder_name(path: &str) -> String {
-    Path::new(path.trim_end_matches('/'))
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| path.to_owned())
-}
-
 pub(super) fn resolve_space_folder(raw: &str) -> Result<Option<String>, String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -152,12 +144,6 @@ mod tests {
         assert_eq!(abbreviate_home("/Users/a", "/Users/a/"), "~");
         assert_eq!(abbreviate_home("/Users/ab/x", "/Users/a"), "/Users/ab/x");
         assert_eq!(abbreviate_home("/opt/x", ""), "/opt/x");
-    }
-
-    #[test]
-    fn folder_name_uses_last_component() {
-        assert_eq!(folder_name("/Users/a/Dev/wells/"), "wells");
-        assert_eq!(folder_name("/"), "/");
     }
 
     #[test]

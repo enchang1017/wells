@@ -323,7 +323,7 @@ impl WellsAppView {
             .spaces
             .iter()
             .find(|s| &s.id == target_space_id)
-            .map(|s| s.name.clone())
+            .map(|s| s.display_name())
             .unwrap_or_else(|| target_space_id.as_str().to_owned());
         match self.state.layout.move_tab_to_space(tab_id, target_space_id) {
             MoveTabOutcome::Moved {

@@ -12,11 +12,12 @@ ADR-0017 讓 Space 與 Team 完全正交：側欄 Teams 永遠列出全部 Team�
 2. **側欄依 Space 篩選**（`ui/space_scope.rs::teams_in_space`）：
    - Space 有資料夾時，列出 `cwd` 位於該資料夾（含子資料夾）的 Team，以及任何成員目前掛在此 Space 分頁中的 Team。
    - Standalone session 依自身 `cwd` 或是否掛在此 Space 篩選。
-   - 沒有資料夾的 Space（例如既有的 `Default`）顯示全部，作為總覽。
+   - 沒有資料夾的 Space（顯示為 `All`）顯示全部，作為總覽。
    - ⌘P、Agents 面板與 attention 導航仍跨 Space 全域運作。
-3. **一個 Space 可有多個 Team**：不強制一對一，同一 repo 可同時存在多組任務。
-4. **側欄版面**：Space 切換器置於側欄頂端，顯示目前 Space 名稱與縮寫路徑（`~/Dev/wells`、遠端為 `@alias · path`），點擊展開清單與「+ New Space」，雙擊改名；改名、排序、關閉只出現在展開清單中目前 Space 那一列，且僅在可用時顯示。Team 路徑與 Space 資料夾相同時不再重複顯示。
-5. Teams 標題列的「Open Folder」改為「+ Agent」，launcher 預設使用目前 Space 的資料夾。
+3. **自動命名**：`WorkspaceSpace.name` 只存自訂名稱，空字串代表自動；`display_name()` 依序取自訂名稱、資料夾最後一層、`All`（無資料夾的 Space）。改名時清空即回到自動名稱。舊 `layout.json` 中沒有資料夾、名為 `Default` 的 Space 載入時清成自動，因此顯示為 `All`，不再出現 `Default`。
+4. **一個 Space 可有多個 Team**：不強制一對一，同一 repo 可同時存在多組任務。
+5. **側欄版面**：Space 切換器置於側欄頂端，顯示目前 Space 名稱與縮寫路徑（`~/Dev/wells`、遠端為 `@alias · path`），點擊展開清單與「+ New Space」，雙擊改名；改名、排序、關閉只出現在展開清單中目前 Space 那一列，且僅在可用時顯示。Team 路徑與 Space 資料夾相同時不再重複顯示。
+6. Teams 標題列的「Open Folder」改為「+ Agent」，launcher 預設使用目前 Space 的資料夾。
 
 ## Consequences
 - **Positive**: 切換 Space 即切換專案脈絡；側欄只剩與目前專案相關的 Team；常駐操作列消失。

@@ -1447,21 +1447,29 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
     require_bounds(cx, &format!("sidebar-session-{SOLO_ID}"));
     assert!(query_bounds(&format!("sidebar-session-{LEAD_ID}")).is_none());
 
-    // 2. Rename Space 2 by double-clicking the switcher -> reject empty -> save new name.
+    // 2. Rename by double-clicking the switcher: clearing the name reverts to the folder name.
     let switcher = require_bounds(cx, "space-switcher");
-    dispatch_mouse_click(
-        cx,
-        switcher.center().x.as_f32(),
-        switcher.center().y.as_f32(),
-        2,
-    );
+    let double_click_switcher = |cx: &mut VisualTestContext| {
+        dispatch_mouse_click(
+            cx,
+            switcher.center().x.as_f32(),
+            switcher.center().y.as_f32(),
+            2,
+        );
+    };
+    double_click_switcher(cx);
     assert!(view.read_with(cx, |v, _| v.space_modal.open));
     cx.simulate_keystrokes("backspace");
     draw_frame(cx);
     click_target(cx, "space-form-submit");
-    assert!(view.read_with(cx, |v, _| v.space_modal.open
-        && v.space_modal.error.is_some()));
+    assert!(view.read_with(cx, |v, _| !v.space_modal.open));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state.layout.active_space().display_name()),
+        "debug-space"
+    );
 
+    double_click_switcher(cx);
+    assert!(view.read_with(cx, |v, _| v.space_modal.open));
     cx.simulate_input("Debug Renamed");
     draw_frame(cx);
     cx.simulate_keystrokes("enter");
@@ -1481,15 +1489,15 @@ fn gui_regression_spaces_crud_reorder_isolation_and_goto(cx: &mut TestAppContext
         "Debug Renamed"
     );
     assert_eq!(
-        view.read_with(cx, |v, _| v.state.layout.spaces[1].name.clone()),
-        "Default"
+        view.read_with(cx, |v, _| v.state.layout.spaces[1].display_name()),
+        "proj-alpha"
     );
 
     click_target(cx, "space-move-down-btn");
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.active_space), 1);
     assert_eq!(
-        view.read_with(cx, |v, _| v.state.layout.spaces[0].name.clone()),
-        "Default"
+        view.read_with(cx, |v, _| v.state.layout.spaces[0].display_name()),
+        "proj-alpha"
     );
     assert_eq!(
         view.read_with(cx, |v, _| v.state.layout.spaces[1].name.clone()),

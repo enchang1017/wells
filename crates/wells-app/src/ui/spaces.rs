@@ -3,7 +3,7 @@
 use gpui::{Context, Div, FontWeight, KeyDownEvent, MouseButton, div, prelude::*, px, rgb};
 use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
-use super::space_scope::{folder_name, resolve_space_folder};
+use super::space_scope::resolve_space_folder;
 use super::team_workspace::button;
 use super::{PaneRuntime, WellsAppView, with_hit_target};
 use crate::backend::BackendCommand;
@@ -171,7 +171,7 @@ impl WellsAppView {
     pub(super) fn delete_active_space(&mut self) {
         let active = self.state.layout.active_space();
         let id = active.id.clone();
-        let name = active.name.clone();
+        let name = active.display_name();
         match self.state.layout.delete_space(&id) {
             CloseSpaceOutcome::ClosedSpace { detached, .. } => {
                 self.dragging_split = None;
@@ -202,14 +202,10 @@ impl WellsAppView {
         } else {
             resolve_space_folder(raw_folder)?
         };
-        let typed_name = self.space_modal.name.trim();
-        let name = if !typed_name.is_empty() {
-            typed_name.to_owned()
-        } else if let Some(folder) = default_cwd.as_deref() {
-            folder_name(folder)
-        } else {
+        let name = self.space_modal.name.trim().to_owned();
+        if name.is_empty() && default_cwd.is_none() {
             return Err("Choose a folder for this Space.".to_owned());
-        };
+        }
         Ok((name, machine, default_cwd))
     }
 
@@ -259,16 +255,17 @@ impl WellsAppView {
                         rows,
                     });
                 }
-                self.state.status_banner = Some(format!("Created space {name}"));
+                let label = self.state.layout.active_space().display_name();
+                self.state.status_banner = Some(format!("Created space {label}"));
             }
             SpaceModalMode::Rename(id) => {
-                let name = self.space_modal.name.trim().to_owned();
-                if !name.is_empty() && self.state.layout.rename_space(&id, &name) {
+                if self.state.layout.rename_space(&id, &self.space_modal.name) {
+                    let name = self.state.layout.active_space().display_name();
                     self.space_modal.close();
                     self.save_layout();
                     self.state.status_banner = Some(format!("Renamed space to {name}"));
                 } else {
-                    self.space_modal.error = Some("Space name cannot be empty.".to_owned());
+                    self.space_modal.error = Some("This Space no longer exists.".to_owned());
                 }
             }
         }
@@ -434,7 +431,7 @@ impl WellsAppView {
             panel = panel.child(render_field(
                 "space-form-name",
                 "Space Name",
-                "e.g. Feature Dev, Debug Shell, Remote GPU",
+                "Leave empty to use the folder name",
                 &self.space_modal.name,
                 SpaceModalField::Name,
                 cx,

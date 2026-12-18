@@ -10,7 +10,7 @@ use super::team_workspace::{SimpleTooltip, button};
 use super::{ThemePalette, WellsAppView, with_hit_target};
 use crate::state::SpaceSummary;
 
-const ALL_FOLDERS_LABEL: &str = "All folders";
+const ALL_FOLDERS_LABEL: &str = "Every folder";
 
 fn folder_label(summary: &SpaceSummary) -> String {
     let folder = summary
