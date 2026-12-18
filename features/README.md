@@ -74,6 +74,7 @@
 | **F60** | 關閉窗格同步側欄 | Phase 6 | F54 | `done` | [F60-sidebar-close.md](./F60-sidebar-close.md) |
 | **F61** | 原生設定面板 | Phase 6 | F54 | `done` | [F61-settings.md](./F61-settings.md) |
 | **F62** | 全介面 GUI 互動點擊、快捷鍵與原生 Metal 畫面回歸測試 | Phase 6 | F26, F60, F61 | `done` | [F62-gui-e2e-click-shortcut-regression.md](./F62-gui-e2e-click-shortcut-regression.md) |
+| **F63** | Midnight 靜態首頁 | Design | F25 | `done` | [F63-home.md](./F63-home.md) |
 
 ---
 
