@@ -447,9 +447,7 @@ fn gui_regression_header_buttons_and_titlebar_double_click(cx: &mut TestAppConte
     for selector in [
         "workspace-search",
         "workspace-settings",
-        "ws-tab-new-btn",
-        "split-right",
-        "split-down",
+        "space-new-btn",
         "terminal-inspector",
     ] {
         // Ensure overlays are closed before measuring header button bounds.
@@ -578,13 +576,17 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
         2
     );
 
-    // Click Split Right & Split Down header buttons too.
-    click_target(cx, "split-right");
+    // The header keeps only Inspector; splits come from the keyboard.
+    assert!(query_bounds("split-right").is_none());
+    assert!(query_bounds("split-down").is_none());
+    cx.simulate_keystrokes("cmd-d");
+    draw_frame(cx);
     assert_eq!(
         view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
         3
     );
-    click_target(cx, "split-down");
+    cx.simulate_keystrokes("cmd-shift-d");
+    draw_frame(cx);
     assert_eq!(
         view.read_with(cx, |v, _| v.state.layout.active_tab().pane_count()),
         4
@@ -600,7 +602,7 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
         );
     }
 
-    // New Tab via Cmd+T and via "+" header button.
+    // New Tab via Cmd+T (twice; the header no longer has a "+" button).
     cx.simulate_keystrokes("cmd-t");
     draw_frame(cx);
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 2);
@@ -609,7 +611,9 @@ fn gui_regression_splits_tabs_navigation_and_close(cx: &mut TestAppContext) {
         1
     );
 
-    click_target(cx, "ws-tab-new-btn");
+    assert!(query_bounds("ws-tab-new-btn").is_none());
+    cx.simulate_keystrokes("cmd-t");
+    draw_frame(cx);
     assert_eq!(view.read_with(cx, |v, _| v.state.layout.tabs().len()), 3);
     assert_eq!(
         view.read_with(cx, |v, _| v.state.layout.active_tab_index()),

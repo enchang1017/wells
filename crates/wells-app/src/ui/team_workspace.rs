@@ -35,6 +35,24 @@ static SEARCH_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
         include_bytes!("../../../../assets/ui/search.svg").to_vec(),
     ))
 });
+pub(super) static INSPECTOR_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../../../assets/ui/inspector.svg").to_vec(),
+    ))
+});
+static DASHBOARD_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../../../assets/ui/dashboard.svg").to_vec(),
+    ))
+});
+static WORKFLOW_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../../../assets/ui/workflow.svg").to_vec(),
+    ))
+});
 static SETTINGS_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
@@ -876,8 +894,12 @@ impl WellsAppView {
                                 row.child(status_dot(chrome.accent_emerald))
                             }),
                     )
+                    .child(self.render_pin(id, "Dashboard", Surface::Dashboard(id.to_owned()), cx))
+                    .child(self.render_pin(id, "Workflow", Surface::Workflow(id.to_owned()), cx))
                     .child(
                         button(chrome, format!("team-add-{id}"), "+")
+                            .size(px(26.0))
+                            .justify_center()
                             .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Add teammate")).into())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
@@ -889,15 +911,6 @@ impl WellsAppView {
             if !expanded {
                 return group;
             }
-            group = group.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .px_1()
-                    .pb_1()
-                    .child(self.render_pin(id, "Dashboard", Surface::Dashboard(id.to_owned()), cx))
-                    .child(self.render_pin(id, "Workflow", Surface::Workflow(id.to_owned()), cx)),
-            );
         } else {
             group = group.child(
                 div()
@@ -1020,20 +1033,29 @@ impl WellsAppView {
         let chrome = self.workspace_chrome();
         let selected = self.surface == surface;
         let destination = Destination::Surface(surface);
-        button(chrome, format!("team-{title}-{id}"), title)
-            .flex_1()
-            .justify_center()
-            .border_1()
-            .border_color(rgb(chrome.border))
-            .when(selected, |item| {
-                item.bg(rgb(chrome.bg_active))
-                    .text_color(rgb(chrome.accent))
-            })
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.focus_handle.focus(window, cx);
-                view.select_destination(&destination);
-                cx.notify();
-            }))
+        let icon = if title == "Dashboard" {
+            DASHBOARD_ICON.clone()
+        } else {
+            WORKFLOW_ICON.clone()
+        };
+        button(
+            chrome,
+            format!("team-{title}-{id}"),
+            img(icon).size(px(15.0)),
+        )
+        .size(px(26.0))
+        .justify_center()
+        .tooltip(move |_, cx| cx.new(|_| SimpleTooltip(title)).into())
+        .when(selected, |item| {
+            item.bg(rgb(chrome.bg_active))
+                .border_1()
+                .border_color(rgb(chrome.accent))
+        })
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.focus_handle.focus(window, cx);
+            view.select_destination(&destination);
+            cx.notify();
+        }))
     }
 
     pub(super) fn render_palette(

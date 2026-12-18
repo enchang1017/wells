@@ -23,3 +23,8 @@ ADR-0017 讓 Space 與 Team 完全正交：側欄 Teams 永遠列出全部 Team�
 - **Positive**: 切換 Space 即切換專案脈絡；側欄只剩與目前專案相關的 Team；常駐操作列消失。
 - **Trade-offs**: 不在任何 Space 資料夾、也未掛載的 session 只會出現在無資料夾的 Space、⌘P 與 History；關閉 Space 後其 session 可能從其他資料夾 Space 的側欄消失（仍在執行）。
 - **Verification**: `space_scope` 單元測試（路徑包含、`~` 縮寫、資料夾解析）、`team_model` 篩選測試、GUI 回歸測試覆蓋頂端 Space 標籤、資料夾驗證、雙擊改名、拖曳排序、關閉與側欄篩選。
+
+## Amendment（2026-12-19）：Team 自動關閉與精簡操作
+- **最後一個成員結束即關閉 Team**：App 觀察到某 Team 在 daemon 中的成員全部結束（含 ⌘W 關閉後終止），即呼叫 `TeamStore::archive_team` 封存。封存的 Team 不再出現在側欄、launcher 與 `wells team ls`，仍可從 History 復活；`add_member`、`replace_member`（加入、復活）會自動解除封存。側欄另外隱藏沒有任何執行中成員的 Team（例如建立後從未成功啟動的空 Team），但不封存它，以免與正在啟動的 launcher 競爭。
+- **Dashboard / Workflow 改為圖示**：移到 Team 標題列（名稱右側，與 `+` 並排），以 tooltip 說明，不再佔一整列，多個 Team 時也能快速切換檢視。
+- **頂端右側只留 Inspector 圖示**：移除 `+` 新分頁、Split Right、Split Down 按鈕；對應功能保留在 ⌘T、⌘D、⌘⇧D 與 ⌘⇧P 動作面板。

@@ -269,6 +269,7 @@ pub struct WellsAppView {
     settings_appearance_scroll: ScrollHandle,
     space_modal: SpaceModalState,
     dragging_space: Option<usize>,
+    archive_requested: HashSet<String>,
     tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
     native_activity: HashMap<String, Vec<NativeActivity>>,
@@ -571,6 +572,7 @@ impl WellsAppView {
             settings_appearance_scroll: ScrollHandle::new(),
             space_modal: SpaceModalState::default(),
             dragging_space: None,
+            archive_requested: HashSet::new(),
             tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
             native_activity: HashMap::new(),
@@ -1189,6 +1191,14 @@ impl WellsAppView {
             && !self.state.banner_reply_focused
     }
 
+    fn request_team_archives(&mut self) {
+        for team_id in self.state.teams_to_archive() {
+            if self.archive_requested.insert(team_id.clone()) {
+                self.backend.send(BackendCommand::ArchiveTeam { team_id });
+            }
+        }
+    }
+
     fn drain_backend_events(&mut self) -> bool {
         let mut changed = false;
         while let Some(event) = self.backend.try_recv() {
@@ -1423,6 +1433,9 @@ impl WellsAppView {
                     self.state.daemon_version_warning = warning;
                 }
             }
+        }
+        if changed {
+            self.request_team_archives();
         }
         changed
     }
@@ -4185,7 +4198,7 @@ impl WellsAppView {
         }
     }
 
-    fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_workspace_tabs_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = self.workspace_chrome();
         let palette = self.theme();
         let active_tab_idx = self.state.layout.active_tab_index();
@@ -4442,49 +4455,21 @@ impl WellsAppView {
                     .children(workspace_tabs),
                 "terminal-tabs",
             ))
-            .child(
-                button(chrome, "ws-tab-new-btn", "+")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .debug_selector(|| "ws-tab-new-btn".to_owned())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.open_new_tab();
-                        cx.notify();
-                    })),
-            )
             .when(self.surface.is_terminal(), |row| {
+                let open = self.state.layout.inspector_open;
                 row.child(
                     button(
                         chrome,
-                        "split-right",
-                        if compact { "Split →" } else { "Split Right" },
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.split_focused_pane(SplitAxis::Horizontal);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    button(
-                        chrome,
-                        "split-down",
-                        if compact { "Split ↓" } else { "Split Down" },
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.split_focused_pane(SplitAxis::Vertical);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    button(
-                        chrome,
                         "terminal-inspector",
-                        if compact { "Info" } else { "Inspector" },
+                        gpui::img(team_workspace::INSPECTOR_ICON.clone()).size(px(16.0)),
                     )
+                    .size(px(28.0))
+                    .justify_center()
+                    .when(open, |b| b.bg(rgb(chrome.bg_active)))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| team_workspace::SimpleTooltip("Inspector"))
+                            .into()
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
@@ -7641,11 +7626,14 @@ impl Render for WellsAppView {
             .when(self.state.layout.sidebar_visible, |root| {
                 let space = self.state.layout.active_space();
                 let mounted: HashSet<String> = space.session_ids().into_iter().collect();
-                let sidebar_teams = space_scope::teams_in_space(
+                let sidebar_teams: Vec<_> = space_scope::teams_in_space(
                     team_model::teams(&self.state, &self.native_activity),
                     space.default_cwd.as_deref(),
                     &mounted,
-                );
+                )
+                .into_iter()
+                .filter(|team| team.id.is_none() || team.running > 0)
+                .collect();
                 root.child(self.render_team_sidebar(&sidebar_teams, compact, cx))
             })
             .child(
@@ -7655,7 +7643,7 @@ impl Render for WellsAppView {
                     .min_h(px(0.0))
                     .flex()
                     .flex_col()
-                    .child(self.render_workspace_tabs_bar(compact, cx))
+                    .child(self.render_workspace_tabs_bar(cx))
                     .when_some(
                         self.state.daemon_version_warning.clone(),
                         |body, warning| body.child(self.render_daemon_version_warning(warning)),
@@ -7890,8 +7878,8 @@ mod tests {
         });
         let tab_bounds = cx.debug_bounds("ws-tab-pill").expect("tab pill bounds");
         let plus_bounds = cx
-            .debug_bounds("ws-tab-new-btn")
-            .expect("new tab button bounds");
+            .debug_bounds("terminal-inspector")
+            .expect("inspector button bounds");
         TITLEBAR_DOUBLE_CLICK_DISPATCHES.with(|count| count.set(0));
         dispatch_mouse_down(
             cx,

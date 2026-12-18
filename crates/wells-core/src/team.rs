@@ -410,6 +410,7 @@ impl TeamStore {
         if set_as_lead {
             record.lead_session_id = Some(session_id);
         }
+        record.archived_at_ms = None;
         self.save(&record)?;
         Ok(record)
     }
@@ -427,7 +428,20 @@ impl TeamStore {
             target: team_id.to_owned(),
         })?;
         record.replace_member(old_id, new_id, preserve_lead);
+        record.archived_at_ms = None;
         self.save(&record)?;
+        Ok(record)
+    }
+
+    /// Marks `team_id` archived (idempotent): hidden from active lists, still revivable from history.
+    pub fn archive_team(&self, team_id: &str) -> Result<TeamRecord, CoreError> {
+        let mut record = self.load(team_id)?.ok_or_else(|| CoreError::TeamNotFound {
+            target: team_id.to_owned(),
+        })?;
+        if record.archived_at_ms.is_none() {
+            record.archived_at_ms = Some(now_epoch_ms());
+            self.save(&record)?;
+        }
         Ok(record)
     }
 
@@ -1450,6 +1464,38 @@ mod tests {
             let err = validate_team_id(bad).expect_err(&format!("must reject {bad:?}"));
             assert!(matches!(err, CoreError::UnsafeTeamId { .. }), "got {err:?}");
         }
+    }
+
+    #[test]
+    fn archive_team_hides_it_from_active_lists_and_is_idempotent() {
+        let tmp = TempDir::new("team-archive");
+        let store = TeamStore::open_at(tmp.path()).expect("open TeamStore");
+        let team = store
+            .create_team("Gone", "/tmp/project", None, None)
+            .expect("create team");
+        let archived = store.archive_team(&team.team_id).expect("archive");
+        let stamp = archived.archived_at_ms.expect("archived timestamp");
+        assert!(store.list_teams(false).unwrap().is_empty());
+        assert_eq!(store.list_teams(true).unwrap().len(), 1);
+        let again = store.archive_team(&team.team_id).expect("archive again");
+        assert_eq!(again.archived_at_ms, Some(stamp));
+        assert!(store.archive_team("missing-000000").is_err());
+        let revived = store
+            .replace_member(
+                &team.team_id,
+                &SessionId::new("old00001"),
+                SessionId::new("new00001"),
+                true,
+            )
+            .expect("revive member");
+        assert!(!revived.is_archived());
+        store
+            .archive_team(&team.team_id)
+            .expect("archive once more");
+        let joined = store
+            .add_member(&team.team_id, SessionId::new("join0001"), false)
+            .expect("join");
+        assert!(!joined.is_archived());
     }
 
     #[test]

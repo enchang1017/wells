@@ -785,6 +785,24 @@ impl AppState {
     /// Computes per-Space status rollups (`Needs You`, `Working`, and unread counts from
     /// [`Self::attention`]) across all tabs, split panes, and unpaned child subagents belonging
     /// to mounted sessions in each Space, keeping Spaces strictly orthogonal to Team membership.
+    /// Active teams that have members in this daemon but none still running.
+    pub fn teams_to_archive(&self) -> Vec<String> {
+        self.history
+            .teams
+            .iter()
+            .filter(|record| record.archived_at_ms.is_none())
+            .filter(|record| {
+                let mut members = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.meta.team_id.as_deref() == Some(record.team_id.as_str()))
+                    .peekable();
+                members.peek().is_some() && members.all(|s| s.process.is_exited())
+            })
+            .map(|record| record.team_id.clone())
+            .collect()
+    }
+
     pub fn space_summaries(&self) -> Vec<SpaceSummary> {
         let mounted = self.layout.mounted_session_ids();
         let mut unpaned_children: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1604,6 +1622,41 @@ mod tests {
             },
             meta: SessionMeta::default(),
         }
+    }
+
+    #[test]
+    fn teams_close_only_after_every_known_member_exited() {
+        let record = |id: &str, archived: Option<u64>| TeamRecord {
+            schema_version: 1,
+            team_id: id.into(),
+            name: id.into(),
+            lead_session_id: None,
+            member_session_ids: Vec::new(),
+            cwd: "/w".into(),
+            created_at_ms: 0,
+            archived_at_ms: archived,
+            notes: None,
+        };
+        let member = |id: &str, team: &str, exited: bool| {
+            let mut s = mk_session(id, AgentState::Idle, exited, 1, 1);
+            s.meta.team_id = Some(team.into());
+            s
+        };
+        let mut state = AppState::default();
+        state.history.teams = vec![
+            record("done", None),
+            record("live", None),
+            record("fresh", None),
+            record("old", Some(5)),
+        ];
+        state.sessions = vec![
+            member("a", "done", true),
+            member("b", "done", true),
+            member("c", "live", true),
+            member("d", "live", false),
+            member("e", "old", true),
+        ];
+        assert_eq!(state.teams_to_archive(), ["done".to_owned()]);
     }
 
     #[allow(clippy::too_many_arguments)]

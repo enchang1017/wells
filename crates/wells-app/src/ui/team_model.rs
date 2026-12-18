@@ -99,6 +99,9 @@ pub(super) fn teams<'a>(
     let mut result = Vec::with_capacity(groups.len());
     for (id, sessions) in groups {
         let record = id.and_then(|id| state.history.teams.iter().find(|team| team.team_id == id));
+        if record.is_some_and(|record| record.archived_at_ms.is_some()) {
+            continue;
+        }
         let name = record
             .map(|record| record.name.as_str())
             .or_else(|| sessions.iter().find_map(|s| s.meta.team_name.as_deref()))

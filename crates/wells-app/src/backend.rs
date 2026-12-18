@@ -109,6 +109,8 @@ pub enum BackendCommand {
         cwd: String,
         preferred_team: Option<String>,
     },
+    /// Archive a team whose members have all exited.
+    ArchiveTeam { team_id: String },
     /// Start a folder session and attach its pane.
     LaunchIntoPane {
         pane_id: PaneId,
@@ -1005,6 +1007,10 @@ async fn dispatch_command(
             spawn_refresh_inspector(config.paths.clone(), session_id, cwd, event_tx.clone());
             Dispatch::Done
         }
+        BackendCommand::ArchiveTeam { team_id } => {
+            archive_team(&config.paths, event_tx, &team_id);
+            Dispatch::Done
+        }
         BackendCommand::InspectLaunchFolder {
             request_id,
             cwd,
@@ -1851,6 +1857,24 @@ async fn handle_revive_team(
     Dispatch::Done
 }
 
+fn archive_team(paths: &RuntimePaths, event_tx: &std_mpsc::Sender<BackendEvent>, team_id: &str) {
+    let result = TeamStore::open(paths).and_then(|store| store.archive_team(team_id));
+    match result {
+        Ok(record) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!(
+                "Closed team {} (last member exited)",
+                record.name
+            )));
+            spawn_refresh_history(paths.clone(), event_tx.clone());
+        }
+        Err(err) => {
+            let _ = event_tx.send(BackendEvent::Banner(format!(
+                "Could not close team {team_id}: {err}"
+            )));
+        }
+    }
+}
+
 struct PendingTeam {
     store: TeamStore,
     record: TeamRecord,
@@ -2490,6 +2514,9 @@ async fn wait_offline(
                     Some(BackendCommand::RefreshInspector { session_id, cwd }) => {
                         spawn_refresh_inspector(paths.clone(), session_id, cwd, event_tx.clone());
                     }
+                    Some(BackendCommand::ArchiveTeam { team_id }) => {
+                        archive_team(paths, event_tx, &team_id);
+                    }
                     Some(BackendCommand::InspectLaunchFolder { request_id, cwd, preferred_team }) => {
                         inspect_launch_folder(paths.clone(), event_tx.clone(), request_id, cwd, preferred_team);
                     }
@@ -2537,6 +2564,7 @@ fn accept_offline(
         | BackendCommand::Remove { .. } => queued.push_back(cmd),
         BackendCommand::RefreshHistory
         | BackendCommand::RefreshInspector { .. }
+        | BackendCommand::ArchiveTeam { .. }
         | BackendCommand::InspectLaunchFolder { .. }
         | BackendCommand::LaunchIntoPane { .. }
         | BackendCommand::SendRawInput { .. }
