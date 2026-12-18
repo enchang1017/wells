@@ -43,15 +43,18 @@ pub enum ThemePreset {
     SolarizedDark,
     /// Crisp high-contrast daylight theme (`#F8FAFC` canvas, deep slate ink).
     PaperLight,
+    /// Charcoal canvas and warm gold accents inspired by the Wells icon.
+    BlackGold,
 }
 
 impl ThemePreset {
     /// Ordered list of all built-in theme presets shown in Settings.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Midnight,
         Self::Nord,
         Self::SolarizedDark,
         Self::PaperLight,
+        Self::BlackGold,
     ];
 
     /// Stable machine-readable identifier used in `preferences.json` and hit targets.
@@ -62,6 +65,7 @@ impl ThemePreset {
             Self::Nord => "nord",
             Self::SolarizedDark => "solarized_dark",
             Self::PaperLight => "paper_light",
+            Self::BlackGold => "black_gold",
         }
     }
 
@@ -73,6 +77,7 @@ impl ThemePreset {
             Self::Nord => "Nord",
             Self::SolarizedDark => "Solarized Dark",
             Self::PaperLight => "Paper Light",
+            Self::BlackGold => "Black Gold",
         }
     }
 
@@ -96,6 +101,7 @@ impl ThemePreset {
             "nord" => Some(Self::Nord),
             "solarized_dark" | "solarized" => Some(Self::SolarizedDark),
             "paper_light" | "paper" | "light" => Some(Self::PaperLight),
+            "black_gold" => Some(Self::BlackGold),
             _ => None,
         }
     }
@@ -108,6 +114,7 @@ impl ThemePreset {
             Self::Nord => NORD_PALETTE,
             Self::SolarizedDark => SOLARIZED_DARK_PALETTE,
             Self::PaperLight => PAPER_LIGHT_PALETTE,
+            Self::BlackGold => BLACK_GOLD_PALETTE,
         }
     }
 }
@@ -169,6 +176,18 @@ pub struct ThemePalette {
     pub ansi_16: [u32; 16],
 }
 
+impl ThemePalette {
+    /// Translucent action backgrounds use a deeper sky blue than text in legacy chrome.
+    pub(crate) fn sky_tint(&self, alpha: u8) -> u32 {
+        let color = if self.accent == MIDNIGHT_PALETTE.accent {
+            0x38BDF8
+        } else {
+            self.accent
+        };
+        (color << 8) | u32::from(alpha)
+    }
+}
+
 /// Exact cold-slate default palette (`ThemePreset::Midnight`).
 pub const MIDNIGHT_PALETTE: ThemePalette = ThemePalette {
     bg_canvas: DEFAULT_BG_RGB, // #0D1117
@@ -197,6 +216,39 @@ pub const MIDNIGHT_PALETTE: ThemePalette = ThemePalette {
     search_current_fg: SEARCH_CURRENT_FG_RGB,
     overlay_scrim: 0x05080ECC,
     ansi_16: MIDNIGHT_ANSI_16,
+};
+
+/// Warm charcoal, ivory and gold from the Wells icon and homepage.
+pub const BLACK_GOLD_PALETTE: ThemePalette = ThemePalette {
+    bg_canvas: 0x171918,
+    bg_surface: 0x1C1E1D,
+    bg_elevated: 0x262A29,
+    bg_hover: 0x343530,
+    bg_active: 0x423929,
+    bg_input: 0x121413,
+    border: 0x494B47,
+    border_subtle: 0x353835,
+    text_primary: 0xF5F1E9,
+    text_secondary: 0xC7C7BF,
+    text_muted: 0xABA99F,
+    accent: 0xEAD6A8,
+    accent_amber: 0xFFB65B,
+    accent_red: 0xFF9187,
+    accent_emerald: 0x8FD4AD,
+    accent_gold: 0xFFDF8D,
+    terminal_bg: 0x171918,
+    terminal_fg: 0xF5F1E9,
+    cursor_bg: 0xF0DFB9,
+    cursor_fg: 0x171918,
+    selection_bg: 0x57482D,
+    search_match_bg: 0x684719,
+    search_current_bg: 0xFFDF8D,
+    search_current_fg: 0x171918,
+    overlay_scrim: 0x0F100FCC,
+    ansi_16: [
+        0x62665F, 0xFF9187, 0x8FD4AD, 0xEAC578, 0x93BDEA, 0xD6A9DE, 0x85D0CE, 0xD9D6CF, 0xABA99F,
+        0xFFB0A4, 0xB0E8C2, 0xFFDF8D, 0xB9D8FA, 0xEFC9FA, 0xAAF0ED, 0xFFF7E6,
+    ],
 };
 
 /// Arctic frost dark palette (`ThemePreset::Nord`).
@@ -474,6 +526,26 @@ mod tests {
                 "duplicate terminal_bg for {preset:?}"
             );
         }
+    }
+
+    #[test]
+    fn black_gold_has_readable_highlights_and_keeps_terminal_color_roles() {
+        let p = ThemePreset::BlackGold.palette();
+        assert_eq!(
+            ThemePreset::from_str_lossy("Black-Gold"),
+            Some(ThemePreset::BlackGold)
+        );
+        assert_eq!(ThemePreset::default(), ThemePreset::Midnight);
+        for (fg, bg) in [
+            (p.accent, p.bg_active),
+            (p.text_muted, p.bg_elevated),
+            (p.terminal_fg, p.selection_bg),
+            (p.terminal_fg, p.search_match_bg),
+        ] {
+            assert!(contrast_ratio(fg, bg) >= 4.5);
+        }
+        assert_eq!(remap_terminal_color(MIDNIGHT_ANSI_16[3], &p), p.ansi_16[3]);
+        assert_eq!(remap_terminal_color(0x123456, &p), 0x123456);
     }
 
     #[test]

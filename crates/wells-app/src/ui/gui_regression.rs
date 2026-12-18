@@ -2839,6 +2839,50 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
 }
 
 #[gpui::test]
+fn gui_regression_f64_black_gold_preview_cancel_and_save(cx: &mut TestAppContext) {
+    use crate::theme::ThemePreset;
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let path = sandbox.state_dir().join("preferences-f64.json");
+    let (view, vcx) = open_test_view_with_preferences(
+        cx,
+        sandbox_paths(&sandbox),
+        None,
+        None,
+        Some(path.clone()),
+    );
+    seed_populated_view(&view, vcx);
+    for (w, h, action) in [(720., 520., "cancel"), (1280., 820., "save")] {
+        resize_window(vcx, w, h);
+        vcx.simulate_keystrokes("cmd-,");
+        draw_frame(vcx);
+        click_target(vcx, "settings-tab-appearance");
+        click_target(vcx, "settings-theme-black_gold");
+        assert_eq!(
+            view.read_with(vcx, |v, _| v.theme()),
+            ThemePreset::BlackGold.palette()
+        );
+        assert!(!path.exists());
+        click_target(vcx, &format!("settings-prefs-{action}"));
+        if action == "cancel" {
+            assert_eq!(
+                view.read_with(vcx, |v, _| v.theme()),
+                ThemePreset::Midnight.palette()
+            );
+            assert!(!path.exists());
+        }
+    }
+    drop(view);
+    let (restarted, vcx) =
+        open_test_view_with_preferences(cx, sandbox_paths(&sandbox), None, None, Some(path));
+    assert_eq!(
+        restarted.read_with(vcx, |v, _| v.theme()),
+        ThemePreset::BlackGold.palette()
+    );
+    drop(restarted);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
 fn gui_regression_f29_peek_pin_close_preserves_input_and_never_kills_process(
     cx: &mut TestAppContext,
 ) {

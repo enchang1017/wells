@@ -9,10 +9,7 @@ use gpui::{
 
 use super::team_model::{self, Destination, Surface, Team};
 use super::{
-    COLOR_ACCENT_AMBER, COLOR_ACCENT_EMERALD, COLOR_ACCENT_SKY, COLOR_BG_BASE,
-    COLOR_BG_CARD_ACTIVE, COLOR_BG_CARD_HOVER, COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR,
-    COLOR_BORDER, COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
-    WellsAppView, brand, format_wait_duration, now_epoch_ms, titlebar_drag_container,
+    COLOR_BG_BASE, WellsAppView, brand, format_wait_duration, now_epoch_ms, titlebar_drag_container,
 };
 use crate::keymap::{
     ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, ShortcutAction, action_matches_terms,
@@ -669,6 +666,7 @@ impl WellsAppView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.workspace_chrome();
         let palette = self.theme();
         div()
             .w(px(if compact { 220.0 } else { SIDEBAR_WIDTH }))
@@ -698,22 +696,27 @@ impl WellsAppView {
                             .items_center()
                             .gap_1()
                             .child(
-                                button("workspace-search", img(SEARCH_ICON.clone()).size(px(16.0)))
-                                    .size(px(28.0))
-                                    .justify_center()
-                                    .debug_selector(|| "workspace-search".into())
-                                    .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Go to · ⌘P")).into())
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|view, _, window, cx| {
+                                button(
+                                    chrome,
+                                    "workspace-search",
+                                    img(SEARCH_ICON.clone()).size(px(16.0)),
+                                )
+                                .size(px(28.0))
+                                .justify_center()
+                                .debug_selector(|| "workspace-search".into())
+                                .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Go to · ⌘P")).into())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
                                         view.focus_handle.focus(window, cx);
                                         view.toggle_palette();
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 button(
+                                    chrome,
                                     "workspace-settings",
                                     img(SETTINGS_ICON.clone()).size(px(16.0)),
                                 )
@@ -754,6 +757,7 @@ impl WellsAppView {
                     .child(self.render_agents_button(cx))
                     .child(
                         button(
+                            chrome,
                             "workspace-open-folder",
                             if compact { "Folder" } else { "Open Folder" },
                         )
@@ -787,13 +791,12 @@ impl WellsAppView {
                                 .text_color(rgb(palette.text_secondary))
                                 .child("Open a folder to launch a session.")
                                 .child(
-                                    button("workspace-empty-open-folder", "Open Folder").on_click(
-                                        cx.listener(|view, _, window, cx| {
+                                    button(chrome, "workspace-empty-open-folder", "Open Folder")
+                                        .on_click(cx.listener(|view, _, window, cx| {
                                             view.focus_handle.focus(window, cx);
                                             view.open_launcher(None);
                                             cx.notify();
-                                        }),
-                                    ),
+                                        })),
                                 ),
                         )
                     }),
@@ -807,7 +810,7 @@ impl WellsAppView {
                     .border_t_1()
                     .border_color(rgb(palette.border))
                     .child(
-                        button("workspace-skill", "Wells Skill").on_click(cx.listener(
+                        button(chrome, "workspace-skill", "Wells Skill").on_click(cx.listener(
                             |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
                                 view.close_overlays();
@@ -816,19 +819,18 @@ impl WellsAppView {
                             },
                         )),
                     )
-                    .child(
-                        button("workspace-history", "History  ⌘Y").on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                view.toggle_history_drawer();
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .child(button(chrome, "workspace-history", "History  ⌘Y").on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.focus_handle.focus(window, cx);
+                            view.toggle_history_drawer();
+                            cx.notify();
+                        }),
+                    )),
             )
     }
 
     fn render_sidebar_background_jobs(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let chrome = self.workspace_chrome();
         let jobs = collect_background_jobs(&self.state);
         if jobs.is_empty() {
             return None;
@@ -844,14 +846,14 @@ impl WellsAppView {
             let selector = format!("sidebar-bg-job-{sid}");
             let active = peeked_id == Some(sid.as_str());
             let status_color = if !job.running {
-                COLOR_TEXT_MUTED
+                chrome.text_muted
             } else {
                 match job.status {
-                    wells_protocol::AgentState::Blocked => COLOR_ACCENT_AMBER,
+                    wells_protocol::AgentState::Blocked => chrome.accent_amber,
                     wells_protocol::AgentState::Error => 0xF87171,
-                    wells_protocol::AgentState::Working => COLOR_ACCENT_SKY,
-                    wells_protocol::AgentState::Done => COLOR_ACCENT_EMERALD,
-                    wells_protocol::AgentState::Idle => COLOR_TEXT_SECONDARY,
+                    wells_protocol::AgentState::Working => chrome.accent,
+                    wells_protocol::AgentState::Done => chrome.accent_emerald,
+                    wells_protocol::AgentState::Idle => chrome.text_secondary,
                 }
             };
             super::with_hit_target(
@@ -870,13 +872,13 @@ impl WellsAppView {
                     .gap_2()
                     .border_l_1()
                     .border_color(rgb(if active {
-                        COLOR_ACCENT_SKY
+                        chrome.accent
                     } else {
-                        COLOR_BG_SIDEBAR
+                        chrome.bg_surface
                     }))
-                    .when(active, |row| row.bg(rgb(COLOR_BG_CARD_ACTIVE)))
+                    .when(active, |row| row.bg(rgb(chrome.bg_active)))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                    .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
@@ -900,9 +902,9 @@ impl WellsAppView {
                                     (None, false) => "Background".to_owned(),
                                 };
                                 col.child(ellipsis(meta).text_xs().text_color(rgb(if job.parked {
-                                    COLOR_ACCENT_AMBER
+                                    chrome.accent_amber
                                 } else {
-                                    COLOR_TEXT_MUTED
+                                    chrome.text_muted
                                 })))
                             }),
                     )
@@ -921,7 +923,7 @@ impl WellsAppView {
                 .pb_2()
                 .mb_2()
                 .border_t_1()
-                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                .border_color(rgb(chrome.border_subtle))
                 .child(
                     div()
                         .px_2()
@@ -933,13 +935,13 @@ impl WellsAppView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(chrome.text_secondary))
                                 .child("Background & Parked"),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .child("Peek"),
                         ),
                 )
@@ -949,6 +951,7 @@ impl WellsAppView {
     }
 
     fn render_team_group(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         let team_title = team.name.to_owned();
         let sidebar_branches =
             team_model::branches_matching(&team.members, |member| match &member.destination {
@@ -962,7 +965,7 @@ impl WellsAppView {
             .pb_2()
             .mb_2()
             .border_b_1()
-            .border_color(rgb(COLOR_BORDER_SUBTLE));
+            .border_color(rgb(chrome.border_subtle));
         if let Some(id) = team.id {
             let expanded = !self.folded_teams.contains(id);
             let toggle_id = id.to_owned();
@@ -997,7 +1000,7 @@ impl WellsAppView {
                             .py_1()
                             .rounded_md()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                            .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
                                 if !view.folded_teams.remove(&toggle_id) {
@@ -1010,7 +1013,7 @@ impl WellsAppView {
                                     .w(px(12.0))
                                     .flex_none()
                                     .text_sm()
-                                    .text_color(rgb(COLOR_TEXT_MUTED))
+                                    .text_color(rgb(chrome.text_muted))
                                     .child(if expanded { "▾" } else { "▸" }),
                             )
                             .child(
@@ -1032,28 +1035,28 @@ impl WellsAppView {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(if selected {
-                                                COLOR_ACCENT_SKY
+                                                chrome.accent
                                             } else {
-                                                COLOR_TEXT_PRIMARY
+                                                chrome.text_primary
                                             })),
                                     )
                                     .when_some(team.cwd, |label, cwd| {
                                         label.child(
                                             ellipsis(cwd.to_owned())
                                                 .text_xs()
-                                                .text_color(rgb(COLOR_TEXT_MUTED)),
+                                                .text_color(rgb(chrome.text_muted)),
                                         )
                                     }),
                             )
                             .when(team.needs_attention > 0, |row| {
-                                row.child(status_dot(COLOR_ACCENT_AMBER))
+                                row.child(status_dot(chrome.accent_amber))
                             })
                             .when(team.needs_attention == 0 && team_unread_done, |row| {
-                                row.child(status_dot(COLOR_ACCENT_EMERALD))
+                                row.child(status_dot(chrome.accent_emerald))
                             }),
                     )
                     .child(
-                        button(format!("team-add-{id}"), "+")
+                        button(chrome, format!("team-add-{id}"), "+")
                             .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Add teammate")).into())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
@@ -1081,7 +1084,7 @@ impl WellsAppView {
                     .py_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .text_color(rgb(chrome.text_secondary))
                     .child(team.name.to_owned()),
             );
         }
@@ -1124,15 +1127,15 @@ impl WellsAppView {
                     .gap_2()
                     .border_l_1()
                     .border_color(rgb(if selected {
-                        COLOR_ACCENT_SKY
+                        chrome.accent
                     } else if branch.parent.is_some() {
-                        COLOR_BORDER
+                        chrome.border
                     } else {
-                        COLOR_BG_SIDEBAR
+                        chrome.bg_surface
                     }))
-                    .when(selected, |row| row.bg(rgb(COLOR_BG_CARD_ACTIVE)))
+                    .when(selected, |row| row.bg(rgb(chrome.bg_active)))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                    .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
                         view.select_destination(&choice);
@@ -1153,7 +1156,7 @@ impl WellsAppView {
                                     member.role.to_owned()
                                 })
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                .text_color(rgb(chrome.text_secondary)),
                             ),
                     )
                     .child(
@@ -1169,7 +1172,7 @@ impl WellsAppView {
                                         .rounded_full()
                                         .bg(gpui::rgba(0x10B9812A))
                                         .text_xs()
-                                        .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                        .text_color(rgb(chrome.accent_emerald))
                                         .child("New"),
                                 )
                             })
@@ -1193,16 +1196,17 @@ impl WellsAppView {
         surface: Surface,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let selected = self.surface == surface;
         let destination = Destination::Surface(surface);
-        button(format!("team-{title}-{id}"), title)
+        button(chrome, format!("team-{title}-{id}"), title)
             .flex_1()
             .justify_center()
             .border_1()
-            .border_color(rgb(COLOR_BORDER))
+            .border_color(rgb(chrome.border))
             .when(selected, |item| {
-                item.bg(rgb(COLOR_BG_CARD_ACTIVE))
-                    .text_color(rgb(COLOR_ACCENT_SKY))
+                item.bg(rgb(chrome.bg_active))
+                    .text_color(rgb(chrome.accent))
             })
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus_handle.focus(window, cx);
@@ -1216,10 +1220,12 @@ impl WellsAppView {
         teams: &[Team<'_>],
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let results = self.palette_results(teams);
         let selected = self.palette.selected.min(results.len().saturating_sub(1));
         let empty = results.is_empty();
         modal(
+            chrome,
             "workspace-palette",
             if self.palette.mode == PaletteMode::Actions {
                 "Actions"
@@ -1238,10 +1244,10 @@ impl WellsAppView {
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(rgb(COLOR_BG_INPUT))
+                .bg(rgb(chrome.bg_input))
                 .border_1()
-                .border_color(rgb(COLOR_ACCENT_SKY))
-                .child(div().text_sm().text_color(rgb(COLOR_ACCENT_SKY)).child(
+                .border_color(rgb(chrome.accent))
+                .child(div().text_sm().text_color(rgb(chrome.accent)).child(
                     if self.palette.mode == PaletteMode::Actions {
                         "Actions"
                     } else {
@@ -1260,12 +1266,12 @@ impl WellsAppView {
                     })
                     .text_sm()
                     .text_color(rgb(if self.palette.query.is_empty() {
-                        COLOR_TEXT_MUTED
+                        chrome.text_muted
                     } else {
-                        COLOR_TEXT_PRIMARY
+                        chrome.text_primary
                     }))
                     .when(self.palette.select_all, |input| {
-                        input.bg(rgb(COLOR_BG_CARD_ACTIVE))
+                        input.bg(rgb(chrome.bg_active))
                     }),
                 ),
             "workspace-palette-input",
@@ -1283,7 +1289,7 @@ impl WellsAppView {
                         div()
                             .p_3()
                             .text_sm()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child(if self.palette.mode == PaletteMode::Actions {
                                 "No actions match this search. Try a verb or shortcut."
                             } else {
@@ -1306,8 +1312,8 @@ impl WellsAppView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(selected == index, |item| item.bg(rgb(COLOR_BG_CARD_ACTIVE)))
-                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                            .when(selected == index, |item| item.bg(rgb(chrome.bg_active)))
+                            .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
                                 view.execute_palette_target(&target, window, cx);
@@ -1327,14 +1333,14 @@ impl WellsAppView {
                                     .child(
                                         ellipsis(hit.detail)
                                             .text_xs()
-                                            .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                            .text_color(rgb(chrome.text_secondary)),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                    .text_color(rgb(chrome.accent))
                                     .child(hit.badge),
                             ),
                         format!("workspace-palette-result-{index}"),
@@ -1344,38 +1350,39 @@ impl WellsAppView {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(COLOR_TEXT_MUTED))
+                .text_color(rgb(chrome.text_muted))
                 .child("↑ ↓ Navigate    ↵ Open    Esc Close    > / ⌘⇧P / ⌘/ Actions    ⌘Y History"),
         )
     }
 
     pub(super) fn render_skill_guide(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        modal("workspace-skill-modal", "Wells Skill", cx, |view| view.skill_open = false)
+        let chrome = self.workspace_chrome();
+        modal(chrome, "workspace-skill-modal", "Wells Skill", cx, |view| view.skill_open = false)
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .text_color(rgb(chrome.text_secondary))
                     .child("Use Wells Skill to let independent CLI sessions coordinate, delegate, and report progress. Teams and terminal sessions work without the skill."),
             )
             .child(
                 self.apply_mono_font(div())
-                    .p_3().text_sm().rounded_md().bg(rgb(COLOR_BG_INPUT))
+                    .p_3().text_sm().rounded_md().bg(rgb(chrome.bg_input))
                     .child("wells skill print"),
             )
             .child(
-                div().text_sm().text_color(rgb(COLOR_TEXT_SECONDARY))
+                div().text_sm().text_color(rgb(chrome.text_secondary))
                     .child("Run wells hooks print claude to review the hooks, then wells hooks install claude to enable provider activity. Open the owning terminal to interact with a provider-managed agent."),
             )
             .child(
                 div().flex().gap_2()
                     .child(
-                        button("workspace-skill-copy", "Copy Skill command")
+                        button(chrome, "workspace-skill-copy", "Copy Skill command")
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("wells skill print".to_owned()));
                             })),
                     )
                     .child(
-                        button("workspace-hooks-copy", "Copy hooks command")
+                        button(chrome, "workspace-hooks-copy", "Copy hooks command")
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string("wells hooks print claude".to_owned()));
                             })),
@@ -1384,6 +1391,7 @@ impl WellsAppView {
     }
 
     pub(super) fn render_team_surface(&self, teams: &[Team<'_>], cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         match &self.surface {
             Surface::Dashboard(id) | Surface::Workflow(id) => {
                 let team = teams.iter().find(|team| team.id == Some(id));
@@ -1406,7 +1414,7 @@ impl WellsAppView {
                         })
                     })
                     .when(team.is_none(), |body| {
-                        body.child(empty_surface("This team has no sessions."))
+                        body.child(empty_surface(chrome, "This team has no sessions."))
                     })
             }
             Surface::Activity { owner, .. } => {
@@ -1444,29 +1452,36 @@ impl WellsAppView {
                                         .text_lg()
                                         .font_weight(FontWeight::SEMIBOLD),
                                 )
-                                .child(detail_row("Role", member.role.to_owned()))
-                                .child(detail_row("State", member.state.to_owned()))
+                                .child(detail_row(chrome, "Role", member.role.to_owned()))
+                                .child(detail_row(chrome, "State", member.state.to_owned()))
                                 .child(detail_row(
+                                    chrome,
                                     "Model",
                                     member.model.unwrap_or("Unavailable").to_owned(),
                                 ))
                                 .child(detail_row(
+                                    chrome,
                                     "Task",
                                     member.task.unwrap_or("Unavailable").to_owned(),
                                 ))
-                                .child(detail_row("Started", time_since(member.started_ms)))
-                                .child(detail_row("Last reported", time_since(member.updated_ms)))
+                                .child(detail_row(chrome, "Started", time_since(member.started_ms)))
+                                .child(detail_row(
+                                    chrome,
+                                    "Last reported",
+                                    time_since(member.updated_ms),
+                                ))
                             })
                             .when(item.is_none(), |body| {
                                 body.child(
                                     div()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .text_color(rgb(chrome.text_secondary))
                                         .child("This activity is no longer available."),
                                 )
                             })
                             .when_some(owner_name, |body, title| {
                                 body.child(
                                     button(
+                                        chrome,
                                         "activity-open-owner",
                                         format!("Open terminal · {title}"),
                                     )
@@ -1492,6 +1507,7 @@ impl WellsAppView {
         name: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.workspace_chrome();
         div()
             .h(px(53.0))
             .flex_none()
@@ -1500,7 +1516,7 @@ impl WellsAppView {
             .items_center()
             .justify_between()
             .border_b_1()
-            .border_color(rgb(COLOR_BORDER_SUBTLE))
+            .border_color(rgb(chrome.border_subtle))
             .child(
                 div()
                     .min_w(px(0.0))
@@ -1516,22 +1532,23 @@ impl WellsAppView {
                         header.child(
                             ellipsis(name)
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                .text_color(rgb(chrome.text_secondary)),
                         )
                     }),
             )
             .child(
-                button("close-workspace-surface", "Back to Terminal").on_click(cx.listener(
-                    |view, _, window, cx| {
+                button(chrome, "close-workspace-surface", "Back to Terminal").on_click(
+                    cx.listener(|view, _, window, cx| {
                         view.focus_handle.focus(window, cx);
                         view.show_terminal();
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
     }
 
     pub(super) fn render_workspace_status(&self, compact: bool) -> Div {
+        let chrome = self.workspace_chrome();
         let connected = self.state.daemon_connected;
         div()
             .flex_none()
@@ -1542,14 +1559,14 @@ impl WellsAppView {
             .justify_between()
             .gap_2()
             .border_t_1()
-            .border_color(rgb(COLOR_BORDER))
-            .bg(rgb(COLOR_BG_SIDEBAR))
+            .border_color(rgb(chrome.border))
+            .bg(rgb(chrome.bg_surface))
             .when_some(self.state.status_banner.clone(), |row, text| {
                 row.child(
                     ellipsis(text)
                         .flex_1()
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                        .text_color(rgb(chrome.text_secondary)),
                 )
             })
             .child(
@@ -1559,20 +1576,21 @@ impl WellsAppView {
                     .items_center()
                     .gap_1()
                     .child(status_dot(if connected {
-                        COLOR_ACCENT_EMERALD
+                        chrome.accent_emerald
                     } else {
-                        COLOR_ACCENT_AMBER
+                        chrome.accent_amber
                     }))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child(if connected { "Live" } else { "Reconnecting" }),
                     ),
             )
     }
 
     fn render_dashboard(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         if team.members.is_empty() {
             return self.render_empty_team_state(team, cx);
         }
@@ -1609,24 +1627,27 @@ impl WellsAppView {
                         .flex_wrap()
                         .gap_2()
                         .child(metric(
+                            chrome,
                             "Live terminals",
                             live_count(team.running),
-                            COLOR_ACCENT_SKY,
+                            chrome.accent,
                         ))
                         .child(metric(
+                            chrome,
                             "Needs attention",
                             live_count(team.needs_attention),
-                            COLOR_ACCENT_AMBER,
+                            chrome.accent_amber,
                         ))
-                        .child(metric("Lead", lead, COLOR_TEXT_PRIMARY))
+                        .child(metric(chrome, "Lead", lead, chrome.text_primary))
                         .child(metric(
+                            chrome,
                             "Native activity",
                             if native_count == 0 {
                                 "Unavailable".to_owned()
                             } else {
                                 native_count.to_string()
                             },
-                            COLOR_ACCENT_EMERALD,
+                            chrome.accent_emerald,
                         )),
                 )
                 .child(
@@ -1636,8 +1657,8 @@ impl WellsAppView {
                         .min_w(px(0.0))
                         .rounded_lg()
                         .border_1()
-                        .border_color(rgb(COLOR_BORDER))
-                        .bg(rgb(COLOR_BG_SIDEBAR))
+                        .border_color(rgb(chrome.border))
+                        .bg(rgb(chrome.bg_surface))
                         .child(
                             div()
                                 .flex()
@@ -1646,7 +1667,7 @@ impl WellsAppView {
                                 .gap_3()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(chrome.text_secondary))
                                 .child(div().flex_1().min_w(px(0.0)).child("Member"))
                                 .child(div().flex_1().min_w(px(0.0)).child("Task"))
                                 .child(div().w(px(86.0)).child("State"))
@@ -1670,9 +1691,9 @@ impl WellsAppView {
                                         .px_3()
                                         .py_2()
                                         .border_t_1()
-                                        .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                        .border_color(rgb(chrome.border_subtle))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                        .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.focus_handle.focus(window, cx);
                                             view.select_destination(&target);
@@ -1714,7 +1735,7 @@ impl WellsAppView {
                                                                 member.role.to_owned()
                                                             })
                                                             .text_xs()
-                                                            .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                                            .text_color(rgb(chrome.text_secondary)),
                                                         ),
                                                 ),
                                         )
@@ -1725,7 +1746,7 @@ impl WellsAppView {
                                                 .flex()
                                                 .flex_col()
                                                 .text_xs()
-                                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                                .text_color(rgb(chrome.text_secondary))
                                                 .child(ellipsis(
                                                     member
                                                         .task
@@ -1750,13 +1771,13 @@ impl WellsAppView {
                                             ))
                                             .w(px(DASHBOARD_TIMING_WIDTH))
                                             .text_xs()
-                                            .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                            .text_color(rgb(chrome.text_secondary)),
                                         )
                                         .child(
                                             ellipsis(time_since(member.updated_ms))
                                                 .w(px(DASHBOARD_TIMING_WIDTH))
                                                 .text_xs()
-                                                .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                                .text_color(rgb(chrome.text_secondary)),
                                         )
                                 }),
                         ),
@@ -1764,13 +1785,14 @@ impl WellsAppView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .text_color(rgb(chrome.text_secondary))
                         .child("Token usage and cost are unavailable."),
                 ),
         )
     }
 
     fn render_workflow(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         let graph = graph_layout(&team_model::branches(&team.members));
         if graph.is_empty() {
             return self.render_empty_team_state(team, cx);
@@ -1813,18 +1835,18 @@ impl WellsAppView {
                                 .py_2()
                                 .rounded_lg()
                                 .bg(rgb(if member.is_lead {
-                                    COLOR_BG_CARD_ACTIVE
+                                    chrome.bg_active
                                 } else {
-                                    COLOR_BG_ELEVATED
+                                    chrome.bg_elevated
                                 }))
                                 .border_1()
                                 .border_color(rgb(if member.is_lead {
-                                    COLOR_ACCENT_SKY
+                                    chrome.accent
                                 } else {
-                                    COLOR_BORDER
+                                    chrome.border
                                 }))
                                 .cursor_pointer()
-                                .hover(|s| s.border_color(rgb(COLOR_ACCENT_SKY)))
+                                .hover(move |s| s.border_color(rgb(chrome.accent)))
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.focus_handle.focus(window, cx);
                                     view.select_destination(&target);
@@ -1854,7 +1876,7 @@ impl WellsAppView {
                                 .child(
                                     ellipsis(member.task.unwrap_or("Task unavailable").to_owned())
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                        .text_color(rgb(chrome.text_secondary)),
                                 )
                                 .child(
                                     ellipsis(format!("{} · {}", member.role, member.state))
@@ -1867,7 +1889,7 @@ impl WellsAppView {
                                         time_since(member.updated_ms)
                                     ))
                                     .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY)),
+                                    .text_color(rgb(chrome.text_secondary)),
                                 )
                         })),
                 ),
@@ -1875,6 +1897,7 @@ impl WellsAppView {
     }
 
     fn render_empty_team_state(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         let team_id = team.id.map(str::to_owned);
         div()
             .flex_1()
@@ -1891,9 +1914,9 @@ impl WellsAppView {
                     .items_center()
                     .gap_3()
                     .rounded_lg()
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .bg(rgb(chrome.bg_elevated))
                     .border_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(chrome.border))
                     .child(
                         div()
                             .text_sm()
@@ -1903,17 +1926,17 @@ impl WellsAppView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child("Add a session to start using this workspace."),
                     )
                     .child(
-                        button("empty-team-add-session", "Add Session").on_click(cx.listener(
-                            move |view, _, window, cx| {
+                        button(chrome, "empty-team-add-session", "Add Session").on_click(
+                            cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
                                 view.open_launcher(team_id.clone());
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
     }
@@ -2117,7 +2140,7 @@ fn time_since(timestamp: Option<u64>) -> String {
     )
 }
 
-fn detail_row(label: &'static str, value: String) -> Div {
+fn detail_row(chrome: super::ThemePalette, label: &'static str, value: String) -> Div {
     div()
         .max_w(px(520.0))
         .flex()
@@ -2126,24 +2149,24 @@ fn detail_row(label: &'static str, value: String) -> Div {
             div()
                 .w(px(120.0))
                 .flex_none()
-                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                .text_color(rgb(chrome.text_secondary))
                 .child(label),
         )
         .child(ellipsis(value).flex_1())
 }
 
-fn empty_surface(text: &'static str) -> Div {
+fn empty_surface(chrome: super::ThemePalette, text: &'static str) -> Div {
     div()
         .flex_1()
         .flex()
         .items_center()
         .justify_center()
         .text_sm()
-        .text_color(rgb(COLOR_TEXT_SECONDARY))
+        .text_color(rgb(chrome.text_secondary))
         .child(text)
 }
 
-fn metric(label: &'static str, value: String, color: u32) -> Div {
+fn metric(chrome: super::ThemePalette, label: &'static str, value: String, color: u32) -> Div {
     div()
         .w(px(146.0))
         .p_3()
@@ -2151,13 +2174,13 @@ fn metric(label: &'static str, value: String, color: u32) -> Div {
         .flex_col()
         .gap_1()
         .rounded_lg()
-        .bg(rgb(COLOR_BG_ELEVATED))
+        .bg(rgb(chrome.bg_elevated))
         .border_1()
-        .border_color(rgb(COLOR_BORDER))
+        .border_color(rgb(chrome.border))
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                .text_color(rgb(chrome.text_secondary))
                 .child(label),
         )
         .child(
@@ -2168,7 +2191,11 @@ fn metric(label: &'static str, value: String, color: u32) -> Div {
         )
 }
 
-pub(super) fn button(id: impl Into<SharedString>, label: impl IntoElement) -> gpui::Stateful<Div> {
+pub(super) fn button(
+    chrome: super::ThemePalette,
+    id: impl Into<SharedString>,
+    label: impl IntoElement,
+) -> gpui::Stateful<Div> {
     let id: SharedString = id.into();
     let selector = id.clone();
     let target = id.to_string();
@@ -2183,11 +2210,11 @@ pub(super) fn button(id: impl Into<SharedString>, label: impl IntoElement) -> gp
             .px_2()
             .py_1()
             .text_xs()
-            .text_color(rgb(COLOR_TEXT_SECONDARY))
+            .text_color(rgb(chrome.text_secondary))
             .cursor_pointer()
-            .hover(|item| {
-                item.bg(rgb(COLOR_BG_CARD_HOVER))
-                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+            .hover(move |item| {
+                item.bg(rgb(chrome.bg_hover))
+                    .text_color(rgb(chrome.text_primary))
             })
             .child(label),
         target,
@@ -2195,6 +2222,7 @@ pub(super) fn button(id: impl Into<SharedString>, label: impl IntoElement) -> gp
 }
 
 pub(super) fn setting_row(
+    chrome: super::ThemePalette,
     id: &'static str,
     label: &'static str,
     checked: bool,
@@ -2202,6 +2230,7 @@ pub(super) fn setting_row(
     update: fn(&mut WellsAppView),
 ) -> gpui::Stateful<Div> {
     button(
+        chrome,
         id,
         format!("{}  {}", if checked { "✓" } else { "○" }, label),
     )
@@ -2232,17 +2261,19 @@ fn ellipsis(text: String) -> Div {
 }
 
 fn modal(
+    chrome: super::ThemePalette,
     id: &'static str,
     title: &'static str,
     cx: &mut Context<WellsAppView>,
     close: fn(&mut WellsAppView),
 ) -> gpui::Stateful<Div> {
-    let close_button =
-        button(format!("{id}-close"), "Close").on_click(cx.listener(move |view, _, window, cx| {
+    let close_button = button(chrome, format!("{id}-close"), "Close").on_click(cx.listener(
+        move |view, _, window, cx| {
             close(view);
             view.focus_handle.focus(window, cx);
             cx.notify();
-        }));
+        },
+    ));
     // Callers append their content to this panel. The shared overlay builder in
     // ui.rs supplies the click barrier around every workspace modal.
     div()
@@ -2256,9 +2287,9 @@ fn modal(
         .flex_col()
         .gap_3()
         .rounded_lg()
-        .bg(rgb(COLOR_BG_ELEVATED))
+        .bg(rgb(chrome.bg_elevated))
         .border_1()
-        .border_color(rgb(COLOR_BORDER))
+        .border_color(rgb(chrome.border))
         .shadow_lg()
         .child(
             div()

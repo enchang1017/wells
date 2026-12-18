@@ -49,14 +49,13 @@ use crate::state::{
     note_live_pane,
 };
 use crate::terminal::{
-    DEFAULT_BG_RGB, DEFAULT_FG_RGB, DetectedLink, ENV_WELLS_FONT_FAMILY, ImeCompositionState,
-    LinkKind, SelectionMode, TERMINAL_FONT_ZOOM_STEP_PX, TERMINAL_PADDING_PX, TermCellPos,
-    TermSelection, TerminalGrid, TerminalSearchState, apply_search_highlights,
-    apply_selection_to_line, clamp_terminal_font_size, compute_scroll_offset_for_line,
-    compute_scrollbar_thumb, encode_keystroke_with_shift, encode_mouse_wheel,
-    encode_paste_for_mode, extract_selected_text, fit_terminal_cells_with_metrics, link_at_column,
-    pixel_to_cell, resolve_link_target, segment_line_for_cell_grid, select_terminal_fonts,
-    terminal_metrics_for_preferences,
+    DEFAULT_BG_RGB, DetectedLink, ENV_WELLS_FONT_FAMILY, ImeCompositionState, LinkKind,
+    SelectionMode, TERMINAL_FONT_ZOOM_STEP_PX, TERMINAL_PADDING_PX, TermCellPos, TermSelection,
+    TerminalGrid, TerminalSearchState, apply_search_highlights, apply_selection_to_line,
+    clamp_terminal_font_size, compute_scroll_offset_for_line, compute_scrollbar_thumb,
+    encode_keystroke_with_shift, encode_mouse_wheel, encode_paste_for_mode, extract_selected_text,
+    fit_terminal_cells_with_metrics, link_at_column, pixel_to_cell, resolve_link_target,
+    segment_line_for_cell_grid, select_terminal_fonts, terminal_metrics_for_preferences,
 };
 use crate::theme::{ThemePalette, ThemePreset, remap_rendered_line};
 
@@ -133,13 +132,6 @@ pub(super) fn with_hit_target<E: ParentElement>(el: E, _selector: impl Into<Stri
 
 // Cold slate team workspace palette.
 const COLOR_BG_BASE: u32 = DEFAULT_BG_RGB; // #0D1117
-const COLOR_BG_SIDEBAR: u32 = 0x0C1520;
-const COLOR_BG_ELEVATED: u32 = 0x101B29;
-const COLOR_BG_CARD_HOVER: u32 = 0x1B2433;
-const COLOR_BG_CARD_ACTIVE: u32 = 0x143043;
-const COLOR_BG_INPUT: u32 = 0x0F1520;
-const COLOR_BORDER: u32 = 0x212836;
-const COLOR_BORDER_SUBTLE: u32 = 0x1B2230;
 
 const COLOR_ACCENT_SKY: u32 = 0x66D6FF;
 const COLOR_ACCENT_AMBER: u32 = 0xF59E0B;
@@ -147,7 +139,6 @@ const COLOR_ACCENT_RED: u32 = 0xF87171;
 const COLOR_ACCENT_EMERALD: u32 = 0x34D399;
 const COLOR_ACCENT_GOLD: u32 = 0xFBBF24;
 
-const COLOR_TEXT_PRIMARY: u32 = DEFAULT_FG_RGB; // #E6EDF3
 const COLOR_TEXT_SECONDARY: u32 = 0x98AABC;
 const COLOR_TEXT_MUTED: u32 = 0x6E7681;
 
@@ -629,6 +620,14 @@ impl WellsAppView {
 
     pub(super) fn theme(&self) -> ThemePalette {
         self.prefs_session.active().theme_id.palette()
+    }
+
+    // Previously fixed Midnight controls retain their original colors for existing presets.
+    fn workspace_chrome(&self) -> ThemePalette {
+        match self.prefs_session.active().theme_id {
+            ThemePreset::BlackGold => self.theme(),
+            _ => ThemePreset::Midnight.palette(),
+        }
     }
 
     fn apply_mono_font<E: Styled>(&self, mut el: E) -> E {
@@ -1625,6 +1624,7 @@ impl WellsAppView {
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let palette = self.theme();
         let sidebar = self.state.layout.sidebar_visible;
         let inspector = self.state.layout.inspector_open;
@@ -1683,7 +1683,7 @@ impl WellsAppView {
                             .child("Settings"),
                     )
                     .child(
-                        button("settings-close", "Close · Esc")
+                        button(chrome, "settings-close", "Close · Esc")
                             .text_color(rgb(palette.text_secondary))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.cancel_preferences_and_close(window);
@@ -1701,7 +1701,7 @@ impl WellsAppView {
                     .border_b_1()
                     .border_color(rgb(palette.border_subtle))
                     .child(
-                        button("settings-tab-workspace", "Workspace")
+                        button(chrome, "settings-tab-workspace", "Workspace")
                             .text_color(rgb(if active_tab == SettingsTab::Workspace {
                                 palette.accent
                             } else {
@@ -1718,7 +1718,7 @@ impl WellsAppView {
                             })),
                     )
                     .child(
-                        button("settings-tab-appearance", appearance_tab_label)
+                        button(chrome, "settings-tab-appearance", appearance_tab_label)
                             .text_color(rgb(if active_tab == SettingsTab::Appearance {
                                 palette.accent
                             } else if has_prefs_warning {
@@ -1737,7 +1737,7 @@ impl WellsAppView {
                             })),
                     )
                     .child(
-                        button("settings-tab-shortcuts", shortcuts_tab_label)
+                        button(chrome, "settings-tab-shortcuts", shortcuts_tab_label)
                             .text_color(rgb(if active_tab == SettingsTab::Shortcuts {
                                 palette.accent
                             } else if conflict_count > 0 || has_keymap_warning {
@@ -1766,6 +1766,7 @@ impl WellsAppView {
                             .child("Workspace"),
                     )
                     .child(team_workspace::setting_row(
+                        chrome,
                         "settings-sidebar",
                         "Show team sidebar",
                         sidebar,
@@ -1775,6 +1776,7 @@ impl WellsAppView {
                         },
                     ))
                     .child(team_workspace::setting_row(
+                        chrome,
                         "settings-inspector",
                         "Show agent inspector",
                         inspector,
@@ -1782,6 +1784,7 @@ impl WellsAppView {
                         |view| view.toggle_inspector(),
                     ))
                     .child(team_workspace::setting_row(
+                        chrome,
                         "settings-compact",
                         "Compact controls",
                         compact,
@@ -1874,6 +1877,7 @@ impl WellsAppView {
                     let btn_id = format!("settings-theme-{}", preset.id());
                     theme_row = theme_row.child(
                         button(
+                            chrome,
                             btn_id,
                             div()
                                 .flex()
@@ -1925,7 +1929,7 @@ impl WellsAppView {
                     };
                     let target_family = preset.to_owned();
                     font_row = font_row.child(
-                        button(format!("settings-font-preset-{idx}"), short_label)
+                        button(chrome, format!("settings-font-preset-{idx}"), short_label)
                             .border_1()
                             .border_color(rgb(if selected {
                                 palette.accent
@@ -1981,7 +1985,7 @@ impl WellsAppView {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    button(dec_id, "−")
+                                    button(chrome, dec_id, "−")
                                         .border_1()
                                         .border_color(rgb(palette.border))
                                         .text_color(rgb(palette.text_primary))
@@ -2003,7 +2007,7 @@ impl WellsAppView {
                                         .child(value_text),
                                 )
                                 .child(
-                                    button(inc_id, "+")
+                                    button(chrome, inc_id, "+")
                                         .border_1()
                                         .border_color(rgb(palette.border))
                                         .text_color(rgb(palette.text_primary))
@@ -2024,6 +2028,7 @@ impl WellsAppView {
                                    mutate: fn(&mut AppPreferences),
                                    cx: &mut Context<Self>| {
                     button(
+                        chrome,
                         id,
                         format!("{}  {}", if checked { "✓" } else { "○" }, label),
                     )
@@ -2056,7 +2061,7 @@ impl WellsAppView {
                     let selected = draft.sound_preset == preset;
                     let btn_id = format!("settings-sound-{}", preset.id());
                     sound_presets = sound_presets.child(
-                        button(btn_id, preset.label())
+                        button(chrome, btn_id, preset.label())
                             .border_1()
                             .border_color(rgb(if selected {
                                 palette.accent
@@ -2283,7 +2288,7 @@ impl WellsAppView {
                             .gap_2()
                             .min_w(px(0.0))
                             .child(
-                                button("settings-prefs-reset", "Reset Defaults")
+                                button(chrome, "settings-prefs-reset", "Reset Defaults")
                                     .border_1()
                                     .border_color(rgb(palette.border))
                                     .text_color(rgb(palette.text_secondary))
@@ -2316,7 +2321,7 @@ impl WellsAppView {
                             .items_center()
                             .gap_2()
                             .child(
-                                button("settings-prefs-cancel", "Cancel")
+                                button(chrome, "settings-prefs-cancel", "Cancel")
                                     .border_1()
                                     .border_color(rgb(palette.border))
                                     .text_color(rgb(palette.text_secondary))
@@ -2330,7 +2335,7 @@ impl WellsAppView {
                                     })),
                             )
                             .child(
-                                button("settings-prefs-save", "Save")
+                                button(chrome, "settings-prefs-save", "Save")
                                     .bg(rgb(palette.accent))
                                     .text_color(rgb(palette.cursor_fg))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2361,9 +2366,9 @@ impl WellsAppView {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_AMBER))
+                            .border_color(rgb(chrome.accent_amber))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -2371,13 +2376,13 @@ impl WellsAppView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_ACCENT_AMBER))
+                                    .text_color(rgb(chrome.accent_amber))
                                     .child(warning.summary.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .text_color(rgb(chrome.text_secondary))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -2408,9 +2413,9 @@ impl WellsAppView {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_RED))
+                            .border_color(rgb(chrome.accent_red))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -2418,7 +2423,7 @@ impl WellsAppView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_ACCENT_RED))
+                                    .text_color(rgb(chrome.accent_red))
                                     .child(format!(
                                         "Shortcut conflict detected ({} overlapping chord{})",
                                         conflicts.len(),
@@ -2428,7 +2433,7 @@ impl WellsAppView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .text_color(rgb(chrome.text_secondary))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -2453,17 +2458,17 @@ impl WellsAppView {
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgb(COLOR_BG_INPUT))
+                                .bg(rgb(chrome.bg_input))
                                 .border_1()
-                                .border_color(rgb(COLOR_BORDER))
+                                .border_color(rgb(chrome.border))
                                 .text_xs()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .text_color(rgb(if filter_text.is_empty() {
-                                    COLOR_TEXT_MUTED
+                                    chrome.text_muted
                                 } else {
-                                    COLOR_TEXT_PRIMARY
+                                    chrome.text_primary
                                 }))
                                 .child(if filter_text.is_empty() {
                                     "Filter shortcuts by action, context, or key…".to_owned()
@@ -2473,9 +2478,9 @@ impl WellsAppView {
                             "settings-keymap-filter",
                         ))
                         .child(
-                            button("settings-keymap-reset", "Reset Defaults")
+                            button(chrome, "settings-keymap-reset", "Reset Defaults")
                                 .border_1()
-                                .border_color(rgb(COLOR_BORDER))
+                                .border_color(rgb(chrome.border))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.reset_all_keymaps();
@@ -2502,7 +2507,7 @@ impl WellsAppView {
                         div()
                             .p_2()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child("No shortcuts match this filter."),
                     );
                 } else {
@@ -2525,26 +2530,31 @@ impl WellsAppView {
                         };
 
                         let mut controls = div().flex_none().flex().items_center().gap_1().child(
-                            button(format!("settings-shortcut-bind-{action_id}"), bind_label)
-                                .border_1()
-                                .border_color(rgb(if is_recording {
-                                    COLOR_ACCENT_SKY
-                                } else if is_conflict {
-                                    COLOR_ACCENT_RED
-                                } else {
-                                    COLOR_BORDER
-                                }))
-                                .text_color(rgb(if is_recording {
-                                    COLOR_ACCENT_SKY
-                                } else if is_conflict {
-                                    COLOR_ACCENT_RED
-                                } else if badge.is_some() {
-                                    COLOR_TEXT_PRIMARY
-                                } else {
-                                    COLOR_TEXT_MUTED
-                                }))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |view, _, _, cx| {
+                            button(
+                                chrome,
+                                format!("settings-shortcut-bind-{action_id}"),
+                                bind_label,
+                            )
+                            .border_1()
+                            .border_color(rgb(if is_recording {
+                                chrome.accent
+                            } else if is_conflict {
+                                chrome.accent_red
+                            } else {
+                                chrome.border
+                            }))
+                            .text_color(rgb(if is_recording {
+                                chrome.accent
+                            } else if is_conflict {
+                                chrome.accent_red
+                            } else if badge.is_some() {
+                                chrome.text_primary
+                            } else {
+                                chrome.text_muted
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
                                     view.settings_recording_action =
                                         if view.settings_recording_action == Some(action_id) {
                                             None
@@ -2552,25 +2562,30 @@ impl WellsAppView {
                                             Some(action_id)
                                         };
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         );
 
                         if badge.is_some() && !is_recording {
                             controls = controls.child(
-                                button(format!("settings-shortcut-unbind-{action_id}"), "×")
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                button(
+                                    chrome,
+                                    format!("settings-shortcut-unbind-{action_id}"),
+                                    "×",
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
                                         view.set_action_binding(action_id, None);
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             );
                         }
 
                         if is_custom && !is_recording {
                             controls = controls.child(
-                                button(format!("settings-shortcut-reset-{action_id}"), "↺")
+                                button(chrome, format!("settings-shortcut-reset-{action_id}"), "↺")
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
@@ -2592,15 +2607,15 @@ impl WellsAppView {
                                 .py_1()
                                 .rounded_md()
                                 .bg(rgb(if is_recording {
-                                    COLOR_BG_CARD_ACTIVE
+                                    chrome.bg_active
                                 } else {
-                                    COLOR_BG_INPUT
+                                    chrome.bg_input
                                 }))
                                 .border_1()
                                 .border_color(rgb(if is_conflict {
-                                    COLOR_ACCENT_RED
+                                    chrome.accent_red
                                 } else {
-                                    COLOR_BORDER_SUBTLE
+                                    chrome.border_subtle
                                 }))
                                 .flex()
                                 .items_center()
@@ -2621,7 +2636,7 @@ impl WellsAppView {
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                                        .text_color(rgb(chrome.text_primary))
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
                                                         .text_ellipsis()
@@ -2632,9 +2647,9 @@ impl WellsAppView {
                                                         .flex_none()
                                                         .px_1()
                                                         .rounded_sm()
-                                                        .bg(rgb(COLOR_BG_BASE))
+                                                        .bg(rgb(chrome.bg_canvas))
                                                         .text_xs()
-                                                        .text_color(rgb(COLOR_TEXT_MUTED))
+                                                        .text_color(rgb(chrome.text_muted))
                                                         .child(spec.context.label()),
                                                 )
                                                 .when(is_custom, |title_row| {
@@ -2642,7 +2657,7 @@ impl WellsAppView {
                                                         div()
                                                             .flex_none()
                                                             .text_xs()
-                                                            .text_color(rgb(COLOR_ACCENT_SKY))
+                                                            .text_color(rgb(chrome.accent))
                                                             .child("Custom"),
                                                     )
                                                 })
@@ -2652,7 +2667,7 @@ impl WellsAppView {
                                                             .flex_none()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(COLOR_ACCENT_RED))
+                                                            .text_color(rgb(chrome.accent_red))
                                                             .child("Conflict"),
                                                     )
                                                 }),
@@ -2660,7 +2675,7 @@ impl WellsAppView {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                                .text_color(rgb(chrome.text_secondary))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
@@ -2683,7 +2698,7 @@ impl WellsAppView {
                 modal = modal.child(list).child(
                     div()
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_MUTED))
+                        .text_color(rgb(chrome.text_muted))
                         .child(footer),
                 );
             }
@@ -4186,6 +4201,7 @@ impl WellsAppView {
     }
 
     fn render_workspace_tabs_bar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let chrome = self.workspace_chrome();
         let palette = self.theme();
         let active_tab_idx = self.state.layout.active_tab_index();
         let tab_count = self.state.layout.tabs().len();
@@ -4309,7 +4325,7 @@ impl WellsAppView {
                                 .debug_selector(move || format!("ws-tab-pin-{idx}"))
                                 .flex_none()
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_SKY))
+                                .text_color(rgb(chrome.accent))
                                 .child("★"),
                         )
                     })
@@ -4320,7 +4336,7 @@ impl WellsAppView {
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
-                                .bg(rgb(COLOR_ACCENT_AMBER)),
+                                .bg(rgb(chrome.accent_amber)),
                         )
                     })
                     .when(!tab_needs_you && tab_unread_done, |pill| {
@@ -4330,7 +4346,7 @@ impl WellsAppView {
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
-                                .bg(rgb(COLOR_ACCENT_EMERALD)),
+                                .bg(rgb(chrome.accent_emerald)),
                         )
                     })
                     .when_some(agent_visual, |pill, vis| {
@@ -4358,9 +4374,9 @@ impl WellsAppView {
                                 .flex_none()
                                 .text_xs()
                                 .text_color(rgb(if is_zoomed {
-                                    COLOR_ACCENT_SKY
+                                    chrome.accent
                                 } else {
-                                    COLOR_TEXT_MUTED
+                                    chrome.text_muted
                                 }))
                                 .child(if is_zoomed {
                                     format!("· {pane_count}Z")
@@ -4381,11 +4397,11 @@ impl WellsAppView {
                                 .px(px(3.0))
                                 .rounded_sm()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(rgb(COLOR_BG_INPUT))
-                                        .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .hover(move |s| {
+                                    s.bg(rgb(chrome.bg_input))
+                                        .text_color(rgb(chrome.text_primary))
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -4420,7 +4436,7 @@ impl WellsAppView {
             .border_color(rgb(palette.border))
             .when(!self.state.layout.sidebar_visible, |bar| {
                 bar.child(
-                    button("workspace-show-sidebar", "Teams")
+                    button(chrome, "workspace-show-sidebar", "Teams")
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
@@ -4444,7 +4460,7 @@ impl WellsAppView {
                 "terminal-tabs",
             ))
             .child(
-                button("ws-tab-new-btn", "+")
+                button(chrome, "ws-tab-new-btn", "+")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .debug_selector(|| "ws-tab-new-btn".to_owned())
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -4455,14 +4471,14 @@ impl WellsAppView {
             )
             .when(bg_jobs_count > 0, |bar| {
                 bar.child(
-                    button("ws-bg-jobs-btn", format!("Bg ({bg_jobs_count})"))
+                    button(chrome, "ws-bg-jobs-btn", format!("Bg ({bg_jobs_count})"))
                         .border_1()
                         .border_color(rgb(if peek_open {
-                            COLOR_ACCENT_SKY
+                            chrome.accent
                         } else {
-                            COLOR_BORDER
+                            chrome.border
                         }))
-                        .text_color(rgb(COLOR_ACCENT_SKY))
+                        .text_color(rgb(chrome.accent))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
                             cx.stop_propagation();
@@ -4474,19 +4490,24 @@ impl WellsAppView {
             })
             .when(parked_count > 0, |bar| {
                 bar.child(
-                    button("ws-parked-tabs-btn", format!("Parked ({parked_count})"))
-                        .text_color(rgb(COLOR_ACCENT_SKY))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.open_parked_tabs_palette();
-                            cx.notify();
-                        })),
+                    button(
+                        chrome,
+                        "ws-parked-tabs-btn",
+                        format!("Parked ({parked_count})"),
+                    )
+                    .text_color(rgb(chrome.accent))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.open_parked_tabs_palette();
+                        cx.notify();
+                    })),
                 )
             })
             .when(self.surface.is_terminal(), |row| {
                 row.child(
                     button(
+                        chrome,
                         "split-right",
                         if compact { "Split →" } else { "Split Right" },
                     )
@@ -4498,16 +4519,21 @@ impl WellsAppView {
                     })),
                 )
                 .child(
-                    button("split-down", if compact { "Split ↓" } else { "Split Down" })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.split_focused_pane(SplitAxis::Vertical);
-                            cx.notify();
-                        })),
+                    button(
+                        chrome,
+                        "split-down",
+                        if compact { "Split ↓" } else { "Split Down" },
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.focus_handle.focus(window, cx);
+                        view.split_focused_pane(SplitAxis::Vertical);
+                        cx.notify();
+                    })),
                 )
                 .child(
                     button(
+                        chrome,
                         "terminal-inspector",
                         if compact { "Info" } else { "Inspector" },
                     )
@@ -4527,6 +4553,7 @@ impl WellsAppView {
         total: usize,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.workspace_chrome();
         let now_ms = now_epoch_ms();
         let waited = format_wait_duration(item.since_ms, now_ms);
         let focus_id = item.session_id.clone();
@@ -4565,12 +4592,12 @@ impl WellsAppView {
                         .rounded_sm()
                         .bg(rgba(0xF59E0B2A))
                         .border_1()
-                        .border_color(rgb(COLOR_ACCENT_AMBER))
+                        .border_color(rgb(chrome.accent_amber))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(COLOR_ACCENT_AMBER))
+                        .text_color(rgb(chrome.accent_amber))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xF59E0B44)))
+                        .hover(move |s| s.bg(rgba(0xF59E0B44)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
                             view.state.mark_session_read(&target);
@@ -4618,10 +4645,10 @@ impl WellsAppView {
                             .px_2()
                             .py(px(2.0))
                             .rounded_full()
-                            .bg(rgb(COLOR_ACCENT_AMBER))
+                            .bg(rgb(chrome.accent_amber))
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(COLOR_BG_BASE))
+                            .text_color(rgb(chrome.bg_canvas))
                             .child("NEEDS YOU"),
                     )
                     .when(total > 1, |row| {
@@ -4633,11 +4660,11 @@ impl WellsAppView {
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded_sm()
-                                .bg(rgb(COLOR_BG_INPUT))
+                                .bg(rgb(chrome.bg_input))
                                 .border_1()
                                 .border_color(rgba(0xF59E0B66))
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_AMBER))
+                                .text_color(rgb(chrome.accent_amber))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.focus_handle.focus(window, cx);
@@ -4653,7 +4680,7 @@ impl WellsAppView {
                             .flex_none()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .text_color(rgb(chrome.text_primary))
                             .child(item.display_name),
                     )
                     .when_some(item.team_name, |row, team| {
@@ -4662,11 +4689,11 @@ impl WellsAppView {
                                 .flex_none()
                                 .px_1()
                                 .rounded_sm()
-                                .bg(rgb(COLOR_BG_INPUT))
+                                .bg(rgb(chrome.bg_input))
                                 .border_1()
-                                .border_color(rgb(COLOR_BORDER))
+                                .border_color(rgb(chrome.border))
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(chrome.text_secondary))
                                 .child(team),
                         )
                     })
@@ -4675,7 +4702,7 @@ impl WellsAppView {
                             .min_w(px(0.0))
                             .flex_1()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .text_color(rgb(chrome.text_primary))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -4691,7 +4718,7 @@ impl WellsAppView {
                                 .border_1()
                                 .border_color(rgba(0xF59E0B55))
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_AMBER))
+                                .text_color(rgb(chrome.accent_amber))
                                 .child("inferred"),
                         )
                     })
@@ -4699,7 +4726,7 @@ impl WellsAppView {
                         self.apply_mono_font(div())
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(COLOR_ACCENT_AMBER))
+                            .text_color(rgb(chrome.accent_amber))
                             .child(waited),
                     ),
             )
@@ -4717,14 +4744,14 @@ impl WellsAppView {
                             .px_2()
                             .py(px(2.0))
                             .rounded_sm()
-                            .bg(rgb(COLOR_BG_ELEVATED))
+                            .bg(rgb(chrome.bg_elevated))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_SKY))
+                            .border_color(rgb(chrome.accent))
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(COLOR_ACCENT_SKY))
+                            .text_color(rgb(chrome.accent))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                            .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);
                                 view.state.clear_text_focus();
@@ -4743,20 +4770,20 @@ impl WellsAppView {
                             .h(px(24.0))
                             .px_2()
                             .rounded_sm()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
                             .border_color(if focused {
-                                rgb(COLOR_ACCENT_AMBER)
+                                rgb(chrome.accent_amber)
                             } else {
-                                rgb(COLOR_BORDER)
+                                rgb(chrome.border)
                             })
                             .flex()
                             .items_center()
                             .text_xs()
                             .text_color(if has_draft {
-                                rgb(COLOR_TEXT_PRIMARY)
+                                rgb(chrome.text_primary)
                             } else {
-                                rgb(COLOR_TEXT_MUTED)
+                                rgb(chrome.text_muted)
                             })
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -4778,22 +4805,22 @@ impl WellsAppView {
                             .py(px(2.0))
                             .rounded_sm()
                             .bg(if has_draft {
-                                rgb(COLOR_ACCENT_AMBER)
+                                rgb(chrome.accent_amber)
                             } else {
-                                rgb(COLOR_BG_INPUT)
+                                rgb(chrome.bg_input)
                             })
                             .border_1()
                             .border_color(if has_draft {
-                                rgb(COLOR_ACCENT_AMBER)
+                                rgb(chrome.accent_amber)
                             } else {
-                                rgb(COLOR_BORDER)
+                                rgb(chrome.border)
                             })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if has_draft {
-                                rgb(COLOR_BG_BASE)
+                                rgb(chrome.bg_canvas)
                             } else {
-                                rgb(COLOR_TEXT_MUTED)
+                                rgb(chrome.text_muted)
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -4808,6 +4835,7 @@ impl WellsAppView {
     }
 
     fn render_terminal_search_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let query_text = self.term_search.query.clone();
         let preedit = self.ime.marked_text.clone();
         let counter = self.term_search.counter_label();
@@ -4828,9 +4856,9 @@ impl WellsAppView {
                 .px_2()
                 .py(px(4.0))
                 .rounded_md()
-                .bg(rgb(COLOR_BG_ELEVATED))
+                .bg(rgb(chrome.bg_elevated))
                 .border_1()
-                .border_color(rgb(COLOR_ACCENT_SKY))
+                .border_color(rgb(chrome.accent))
                 .shadow_md()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4844,9 +4872,9 @@ impl WellsAppView {
                         .px_2()
                         .py(px(2.0))
                         .rounded_sm()
-                        .bg(rgb(COLOR_BG_INPUT))
+                        .bg(rgb(chrome.bg_input))
                         .border_1()
-                        .border_color(rgb(COLOR_BORDER))
+                        .border_color(rgb(chrome.border))
                         .text_xs()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -4855,21 +4883,21 @@ impl WellsAppView {
                         .items_center()
                         .child(if query_text.is_empty() && preedit.is_empty() {
                             div()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .child("Find in terminal...")
                         } else {
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .text_color(rgb(chrome.text_primary))
                                 .child(query_text)
                                 .when(!preedit.is_empty(), |row| {
                                     row.child(
                                         div()
                                             .border_b_1()
-                                            .border_color(rgb(COLOR_ACCENT_SKY))
-                                            .text_color(rgb(COLOR_ACCENT_SKY))
+                                            .border_color(rgb(chrome.accent))
+                                            .text_color(rgb(chrome.accent))
                                             .child(preedit),
                                     )
                                 })
@@ -4882,9 +4910,9 @@ impl WellsAppView {
                         .px_1()
                         .text_xs()
                         .text_color(rgb(if has_matches {
-                            COLOR_TEXT_SECONDARY
+                            chrome.text_secondary
                         } else {
-                            COLOR_TEXT_MUTED
+                            chrome.text_muted
                         }))
                         .child(counter),
                 )
@@ -4897,24 +4925,24 @@ impl WellsAppView {
                         .rounded_sm()
                         .border_1()
                         .border_color(rgb(if case_active {
-                            COLOR_ACCENT_SKY
+                            chrome.accent
                         } else {
-                            COLOR_BORDER_SUBTLE
+                            chrome.border_subtle
                         }))
                         .bg(if case_active {
-                            rgba(0x66D6FF26)
+                            rgba((chrome.accent << 8) | 0x26)
                         } else {
                             rgba(0x00000000)
                         })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(if case_active {
-                            COLOR_ACCENT_SKY
+                            chrome.accent
                         } else {
-                            COLOR_TEXT_SECONDARY
+                            chrome.text_secondary
                         }))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                        .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
                             cx.stop_propagation();
@@ -4933,11 +4961,11 @@ impl WellsAppView {
                         .py(px(2.0))
                         .rounded_sm()
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .text_color(rgb(chrome.text_secondary))
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        .hover(move |s| {
+                            s.bg(rgb(chrome.bg_hover))
+                                .text_color(rgb(chrome.text_primary))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -4957,11 +4985,11 @@ impl WellsAppView {
                         .py(px(2.0))
                         .rounded_sm()
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .text_color(rgb(chrome.text_secondary))
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        .hover(move |s| {
+                            s.bg(rgb(chrome.bg_hover))
+                                .text_color(rgb(chrome.text_primary))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -4981,11 +5009,11 @@ impl WellsAppView {
                         .py(px(2.0))
                         .rounded_sm()
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_MUTED))
+                        .text_color(rgb(chrome.text_muted))
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        .hover(move |s| {
+                            s.bg(rgb(chrome.bg_hover))
+                                .text_color(rgb(chrome.text_primary))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -5005,6 +5033,7 @@ impl WellsAppView {
         pending: &PendingMediaPaste,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let badge = pending.source_badge();
         let summary = pending.summary_title();
         let target_label = format!("→ {}", pending.target.display_label);
@@ -5034,9 +5063,9 @@ impl WellsAppView {
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(rgb(COLOR_BG_ELEVATED))
+                .bg(rgb(chrome.bg_elevated))
                 .border_1()
-                .border_color(rgb(COLOR_ACCENT_SKY))
+                .border_color(rgb(chrome.accent))
                 .shadow_md()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5064,12 +5093,12 @@ impl WellsAppView {
                                         .px(px(6.0))
                                         .py(px(1.0))
                                         .rounded_sm()
-                                        .bg(rgba(0x66D6FF26))
+                                        .bg(rgba((chrome.accent << 8) | 0x26))
                                         .border_1()
-                                        .border_color(rgb(COLOR_ACCENT_SKY))
+                                        .border_color(rgb(chrome.accent))
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .text_color(rgb(chrome.accent))
                                         .child(badge),
                                 )
                                 .child(
@@ -5078,7 +5107,7 @@ impl WellsAppView {
                                         .min_w(px(0.0))
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                        .text_color(rgb(chrome.text_primary))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -5090,7 +5119,7 @@ impl WellsAppView {
                                 .flex_none()
                                 .max_w(px(180.0))
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -5100,7 +5129,7 @@ impl WellsAppView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .text_color(rgb(chrome.text_secondary))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -5111,11 +5140,11 @@ impl WellsAppView {
                         .px_2()
                         .py(px(3.0))
                         .rounded_sm()
-                        .bg(rgb(COLOR_BG_INPUT))
+                        .bg(rgb(chrome.bg_input))
                         .border_1()
-                        .border_color(rgb(COLOR_BORDER))
+                        .border_color(rgb(chrome.border))
                         .text_xs()
-                        .text_color(rgb(COLOR_ACCENT_SKY))
+                        .text_color(rgb(chrome.accent))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -5133,7 +5162,7 @@ impl WellsAppView {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -5154,13 +5183,13 @@ impl WellsAppView {
                                         .py(px(3.0))
                                         .rounded_sm()
                                         .border_1()
-                                        .border_color(rgb(COLOR_BORDER))
+                                        .border_color(rgb(chrome.border))
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .text_color(rgb(chrome.text_secondary))
                                         .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                        .hover(move |s| {
+                                            s.bg(rgb(chrome.bg_hover))
+                                                .text_color(rgb(chrome.text_primary))
                                         })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
@@ -5181,14 +5210,14 @@ impl WellsAppView {
                                         .px_3()
                                         .py(px(3.0))
                                         .rounded_sm()
-                                        .bg(rgba(0x66D6FF26))
+                                        .bg(rgba((chrome.accent << 8) | 0x26))
                                         .border_1()
-                                        .border_color(rgb(COLOR_ACCENT_SKY))
+                                        .border_color(rgb(chrome.accent))
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .text_color(rgb(chrome.accent))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(0x66D6FF3D)))
+                                        .hover(move |s| s.bg(rgba((chrome.accent << 8) | 0x3D)))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
@@ -5212,6 +5241,7 @@ impl WellsAppView {
         notice: &MediaPasteNotice,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let title = notice.title.clone();
         let detail = notice.detail.clone();
 
@@ -5232,9 +5262,9 @@ impl WellsAppView {
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(rgb(COLOR_BG_ELEVATED))
+                .bg(rgb(chrome.bg_elevated))
                 .border_1()
-                .border_color(rgb(COLOR_ACCENT_RED))
+                .border_color(rgb(chrome.accent_red))
                 .shadow_md()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5251,7 +5281,7 @@ impl WellsAppView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_ACCENT_RED))
+                                .text_color(rgb(chrome.accent_red))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -5260,7 +5290,7 @@ impl WellsAppView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(chrome.text_secondary))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -5276,13 +5306,13 @@ impl WellsAppView {
                         .py(px(3.0))
                         .rounded_sm()
                         .border_1()
-                        .border_color(rgb(COLOR_BORDER))
+                        .border_color(rgb(chrome.border))
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .text_color(rgb(chrome.text_secondary))
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                        .hover(move |s| {
+                            s.bg(rgb(chrome.bg_hover))
+                                .text_color(rgb(chrome.text_primary))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -5306,6 +5336,7 @@ impl WellsAppView {
         is_zoomed: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let palette = self.theme();
         let is_focused = self.state.layout.focused_pane_id() == pane_id
             && !self.state.quick_reply_focused
@@ -5366,14 +5397,14 @@ impl WellsAppView {
                     .px_2()
                     .py(px(1.0))
                     .rounded_full()
-                    .bg(rgba(0x66D6FF26))
+                    .bg(rgba((chrome.accent << 8) | 0x26))
                     .border_1()
-                    .border_color(rgb(COLOR_ACCENT_SKY))
+                    .border_color(rgb(chrome.accent))
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(COLOR_ACCENT_SKY))
+                    .text_color(rgb(chrome.accent))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0x66D6FF3D)))
+                    .hover(move |s| s.bg(rgba((chrome.accent << 8) | 0x3D)))
                     .tooltip(|_, cx| {
                         cx.new(|_| TextTooltip("Click or press ⌘⇧↩ to restore split panes".into()))
                             .into()
@@ -5402,12 +5433,9 @@ impl WellsAppView {
                     .py(px(1.0))
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .text_color(rgb(chrome.text_muted))
                     .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(rgb(COLOR_BG_CARD_HOVER))
-                            .text_color(rgb(COLOR_ACCENT_SKY))
-                    })
+                    .hover(move |s| s.bg(rgb(chrome.bg_hover)).text_color(rgb(chrome.accent)))
                     .tooltip(|_, cx| cx.new(|_| TextTooltip("Zoom pane (⌘⇧↩)".into())).into())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -5436,9 +5464,9 @@ impl WellsAppView {
                         .py(px(1.0))
                         .rounded_sm()
                         .text_xs()
-                        .text_color(rgb(COLOR_ACCENT_RED))
+                        .text_color(rgb(chrome.accent_red))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xF8717126)))
+                        .hover(move |s| s.bg(rgba(0xF8717126)))
                         .tooltip(|_, cx| {
                             cx.new(|_| {
                                 TextTooltip("Kill session — terminate PTY process (⌘⌥W)".into())
@@ -5469,11 +5497,11 @@ impl WellsAppView {
                     .py(px(1.0))
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .text_color(rgb(chrome.text_muted))
                     .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(rgb(COLOR_BG_CARD_HOVER))
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                    .hover(move |s| {
+                        s.bg(rgb(chrome.bg_hover))
+                            .text_color(rgb(chrome.text_primary))
                     })
                     .tooltip(|_, cx| {
                         cx.new(|_| {
@@ -5531,7 +5559,7 @@ impl WellsAppView {
                                     .text_ellipsis()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                    .text_color(rgb(chrome.text_primary))
                                     .child(display_name),
                             )
                             .when(!single_pane && is_lead, |row| {
@@ -5543,7 +5571,7 @@ impl WellsAppView {
                                         .flex_none()
                                         .px_2()
                                         .rounded_full()
-                                        .bg(rgb(COLOR_BG_INPUT))
+                                        .bg(rgb(chrome.bg_input))
                                         .border_1()
                                         .border_color(rgb(state_color))
                                         .text_xs()
@@ -5572,14 +5600,14 @@ impl WellsAppView {
                                         .px_2()
                                         .py(px(1.0))
                                         .rounded_full()
-                                        .bg(rgba(0x38BDF824))
+                                        .bg(rgba(chrome.sky_tint(0x24)))
                                         .border_1()
-                                        .border_color(rgba(0x38BDF877))
+                                        .border_color(rgba(chrome.sky_tint(0x77)))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .text_color(rgb(chrome.accent))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(0x38BDF838)))
+                                        .hover(move |s| s.bg(rgba(chrome.sky_tint(0x38))))
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             cx.stop_propagation();
                                             view.focus_handle.focus(window, cx);
@@ -5605,14 +5633,14 @@ impl WellsAppView {
                                         .px_2()
                                         .py(px(1.0))
                                         .rounded_full()
-                                        .bg(rgba(0x38BDF81F))
+                                        .bg(rgba(chrome.sky_tint(0x1F)))
                                         .border_1()
-                                        .border_color(rgba(0x38BDF866))
+                                        .border_color(rgba(chrome.sky_tint(0x66)))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(COLOR_ACCENT_SKY))
+                                        .text_color(rgb(chrome.accent))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(0x38BDF833)))
+                                        .hover(move |s| s.bg(rgba(chrome.sky_tint(0x33))))
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             cx.stop_propagation();
                                             view.focus_handle.focus(window, cx);
@@ -5629,9 +5657,9 @@ impl WellsAppView {
                                     div()
                                         .text_xs()
                                         .text_color(if is_attached {
-                                            rgb(COLOR_ACCENT_EMERALD)
+                                            rgb(chrome.accent_emerald)
                                         } else {
-                                            rgb(COLOR_TEXT_MUTED)
+                                            rgb(chrome.text_muted)
                                         })
                                         .child(if is_attached { "● LIVE" } else { "○ IDLE" }),
                                 )
@@ -5649,14 +5677,14 @@ impl WellsAppView {
                 .justify_between()
                 .h(px(32.0))
                 .px_3()
-                .bg(rgb(COLOR_BG_ELEVATED))
+                .bg(rgb(chrome.bg_elevated))
                 .border_b_1()
-                .border_color(rgb(COLOR_BORDER))
+                .border_color(rgb(chrome.border))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(COLOR_TEXT_MUTED))
+                        .text_color(rgb(chrome.text_muted))
                         .child(if is_spawning {
                             format!("Pane {pane_number} — Starting shell...")
                         } else {
@@ -5841,7 +5869,7 @@ impl WellsAppView {
                                     .w(px(4.0))
                                     .h(px(thumb_h))
                                     .rounded_full()
-                                    .bg(rgba(0x98AABC66)),
+                                    .bg(rgba((chrome.text_secondary << 8) | 0x66)),
                             ),
                     )
                 })
@@ -5858,10 +5886,10 @@ impl WellsAppView {
                             .rounded_sm()
                             .bg(rgb(0x1E293B))
                             .border_b_2()
-                            .border_color(rgb(COLOR_ACCENT_SKY))
+                            .border_color(rgb(chrome.accent))
                             .text_size(px(font_px))
                             .line_height(line_h)
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .text_color(rgb(chrome.text_primary))
                             .whitespace_nowrap()
                             .child(preedit),
                     )
@@ -5960,10 +5988,10 @@ impl WellsAppView {
             })
             .rounded_md()
             .overflow_hidden()
-            .drag_over::<ExternalPaths>(|style, _, _, _| {
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style
-                    .border_color(rgb(COLOR_ACCENT_SKY))
-                    .bg(rgba(0x66D6FF14))
+                    .border_color(rgb(chrome.accent))
+                    .bg(rgba((chrome.accent << 8) | 0x14))
             })
             .on_drop::<ExternalPaths>(cx.listener(
                 move |view, paths: &ExternalPaths, window, cx| {
@@ -6007,6 +6035,7 @@ impl WellsAppView {
         can_close_pane: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.workspace_chrome();
         match node {
             SplitNode::Leaf { pane_id, .. } => {
                 let num = pane_numbers.get(pane_id).copied().unwrap_or(1);
@@ -6059,11 +6088,11 @@ impl WellsAppView {
                         .rounded_full()
                         .cursor(CursorStyle::ResizeColumn)
                         .bg(if is_dragging {
-                            rgb(COLOR_ACCENT_SKY)
+                            rgb(chrome.accent)
                         } else {
-                            rgba(0x212836AA)
+                            rgba((chrome.border << 8) | 0xAA)
                         })
-                        .hover(|s| s.bg(rgb(COLOR_ACCENT_SKY)))
+                        .hover(move |s| s.bg(rgb(chrome.accent)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -6095,11 +6124,11 @@ impl WellsAppView {
                         .rounded_full()
                         .cursor(CursorStyle::ResizeRow)
                         .bg(if is_dragging {
-                            rgb(COLOR_ACCENT_SKY)
+                            rgb(chrome.accent)
                         } else {
-                            rgba(0x212836AA)
+                            rgba((chrome.border << 8) | 0xAA)
                         })
-                        .hover(|s| s.bg(rgb(COLOR_ACCENT_SKY)))
+                        .hover(move |s| s.bg(rgb(chrome.accent)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -6212,6 +6241,7 @@ impl WellsAppView {
     }
 
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         let vm = self.state.inspector_view_model();
 
         with_hit_target(
@@ -6222,9 +6252,9 @@ impl WellsAppView {
                 .flex_none()
                 .w(px(INSPECTOR_WIDTH))
                 .h_full()
-                .bg(rgb(COLOR_BG_SIDEBAR))
+                .bg(rgb(chrome.bg_surface))
                 .border_l_1()
-                .border_color(rgb(COLOR_BORDER))
+                .border_color(rgb(chrome.border))
                 .child(
                     div()
                         .flex()
@@ -6233,14 +6263,14 @@ impl WellsAppView {
                         .justify_between()
                         .h(px(34.0))
                         .px_3()
-                        .bg(rgb(COLOR_BG_ELEVATED))
+                        .bg(rgb(chrome.bg_elevated))
                         .border_b_1()
-                        .border_color(rgb(COLOR_BORDER))
+                        .border_color(rgb(chrome.border))
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .text_color(rgb(chrome.text_primary))
                                 .child("AGENT INSPECTOR"),
                         )
                         .child(
@@ -6256,13 +6286,13 @@ impl WellsAppView {
                                         .px_2()
                                         .py(px(1.0))
                                         .rounded_sm()
-                                        .bg(rgb(COLOR_BG_INPUT))
+                                        .bg(rgb(chrome.bg_input))
                                         .border_1()
-                                        .border_color(rgb(COLOR_BORDER))
+                                        .border_color(rgb(chrome.border))
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .text_color(rgb(chrome.text_secondary))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                        .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                                         .on_click(cx.listener(|view, _, _window, cx| {
                                             view.request_inspector_refresh(true);
                                             cx.notify();
@@ -6277,13 +6307,13 @@ impl WellsAppView {
                                         .px_2()
                                         .py(px(1.0))
                                         .rounded_sm()
-                                        .bg(rgb(COLOR_BG_INPUT))
+                                        .bg(rgb(chrome.bg_input))
                                         .border_1()
-                                        .border_color(rgb(COLOR_BORDER))
+                                        .border_color(rgb(chrome.border))
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .text_color(rgb(chrome.text_secondary))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                        .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                                         .on_click(cx.listener(|view, _, _window, cx| {
                                             view.toggle_inspector();
                                             cx.notify();
@@ -6309,9 +6339,9 @@ impl WellsAppView {
                                 .p_3()
                                 .rounded_md()
                                 .border_1()
-                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .border_color(rgb(chrome.border_subtle))
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .child("Select a session to inspect identity, session hash, resume command, git status, and timeline."),
                         }),
                 ),
@@ -6320,6 +6350,7 @@ impl WellsAppView {
     }
 
     fn render_inspector_body(&self, vm: InspectorViewModel, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         let copy_cmd = vm.resume_command.clone();
         let copy_session_id = vm.session_id.clone();
         let launch_command = self
@@ -6351,9 +6382,9 @@ impl WellsAppView {
                     format!("{} dirty", git.dirty_count)
                 };
                 let dirty_color = if git.dirty_count == 0 {
-                    COLOR_ACCENT_EMERALD
+                    chrome.accent_emerald
                 } else {
-                    COLOR_ACCENT_AMBER
+                    chrome.accent_amber
                 };
                 let preview_lines: Vec<String> = git
                     .short_status
@@ -6375,7 +6406,7 @@ impl WellsAppView {
                             .child(
                                 self.apply_mono_font(div())
                                     .text_xs()
-                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                    .text_color(rgb(chrome.accent))
                                     .child(format!("⎇ {branch_label}")),
                             )
                             .child(
@@ -6391,18 +6422,18 @@ impl WellsAppView {
                             self.apply_mono_font(div())
                                 .p_2()
                                 .rounded_sm()
-                                .bg(rgb(COLOR_BG_INPUT))
+                                .bg(rgb(chrome.bg_input))
                                 .border_1()
-                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .border_color(rgb(chrome.border_subtle))
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(chrome.text_secondary))
                                 .child(preview_lines.join("\n")),
                         )
                     })
             }
             None => div()
                 .text_xs()
-                .text_color(rgb(COLOR_TEXT_MUTED))
+                .text_color(rgb(chrome.text_muted))
                 .child("No git repository summary"),
         };
 
@@ -6419,21 +6450,21 @@ impl WellsAppView {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(COLOR_BG_INPUT))
+                    .bg(rgb(chrome.bg_input))
                     .border_1()
-                    .border_color(rgb(COLOR_BORDER_SUBTLE))
+                    .border_color(rgb(chrome.border_subtle))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .text_color(rgb(chrome.text_primary))
                             .child(entry.label.clone()),
                     )
                     .when_some(entry.detail.clone(), |row, detail| {
                         row.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -6452,9 +6483,9 @@ impl WellsAppView {
                 div()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .bg(rgb(chrome.bg_elevated))
                     .border_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(chrome.border))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -6489,7 +6520,7 @@ impl WellsAppView {
                                             })
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                            .text_color(rgb(chrome.text_primary))
                                             .child(vm.display_name.clone()),
                                     ),
                             )
@@ -6504,11 +6535,11 @@ impl WellsAppView {
                             .items_center()
                             .justify_between()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child(format!("{} · {}", vm.agent.display_name, role_label))
                             .child(
                                 self.apply_mono_font(div())
-                                    .text_color(rgb(COLOR_TEXT_MUTED))
+                                    .text_color(rgb(chrome.text_muted))
                                     .child(short_session_id(&vm.session_id)),
                             ),
                     )
@@ -6516,7 +6547,7 @@ impl WellsAppView {
                         card.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_SKY))
+                                .text_color(rgb(chrome.accent))
                                 .child(format!("Team: {team}")),
                         )
                     })
@@ -6524,7 +6555,7 @@ impl WellsAppView {
                         card.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                .text_color(rgb(chrome.text_secondary))
                                 .child(summary),
                         )
                     }),
@@ -6534,9 +6565,9 @@ impl WellsAppView {
                 div()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .bg(rgb(chrome.bg_elevated))
                     .border_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(chrome.border))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -6550,7 +6581,7 @@ impl WellsAppView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .text_color(rgb(chrome.text_secondary))
                                     .child("SESSION HASH & RESUME"),
                             )
                             .child(
@@ -6559,14 +6590,14 @@ impl WellsAppView {
                                     .px_2()
                                     .py(px(2.0))
                                     .rounded_sm()
-                                    .bg(rgba(0x38BDF824))
+                                    .bg(rgba(chrome.sky_tint(0x24)))
                                     .border_1()
-                                    .border_color(rgb(COLOR_ACCENT_SKY))
+                                    .border_color(rgb(chrome.accent))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                    .text_color(rgb(chrome.accent))
                                     .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
+                                    .hover(move |s| s.opacity(0.9))
                                     .on_click(cx.listener(move |view, _, _window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy_cmd.clone(),
@@ -6586,18 +6617,21 @@ impl WellsAppView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .text_color(rgb(chrome.text_secondary))
                                     .child("SESSION ID"),
                             )
-                            .child(button("inspector-copy-session-id", "Copy ID").on_click(
-                                cx.listener(move |view, _, _window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_session_id.clone(),
-                                    ));
-                                    view.state.status_banner = Some("Copied session ID".to_owned());
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                button(chrome, "inspector-copy-session-id", "Copy ID").on_click(
+                                    cx.listener(move |view, _, _window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_session_id.clone(),
+                                        ));
+                                        view.state.status_banner =
+                                            Some("Copied session ID".to_owned());
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
                     )
                     .child(
                         self.apply_mono_font(
@@ -6609,11 +6643,11 @@ impl WellsAppView {
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
-                                .bg(rgb(COLOR_BG_INPUT))
+                                .bg(rgb(chrome.bg_input))
                                 .border_1()
-                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .border_color(rgb(chrome.border_subtle))
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .text_color(rgb(chrome.text_primary))
                                 .child(div().whitespace_nowrap().child(vm.session_id.clone())),
                         ),
                     )
@@ -6621,9 +6655,9 @@ impl WellsAppView {
                         self.apply_mono_font(div())
                             .text_xs()
                             .text_color(if vm.agent_session_hash.is_some() {
-                                rgb(COLOR_ACCENT_EMERALD)
+                                rgb(chrome.accent_emerald)
                             } else {
-                                rgb(COLOR_TEXT_MUTED)
+                                rgb(chrome.text_muted)
                             })
                             .child(
                                 vm.agent_session_hash.clone().unwrap_or_else(|| {
@@ -6639,20 +6673,19 @@ impl WellsAppView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                    .text_color(rgb(chrome.text_secondary))
                                     .child("LAUNCH EXECUTABLE"),
                             )
                             .child(
-                                button("inspector-copy-launch-executable", "Copy Path").on_click(
-                                    cx.listener(move |view, _, _window, cx| {
+                                button(chrome, "inspector-copy-launch-executable", "Copy Path")
+                                    .on_click(cx.listener(move |view, _, _window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy_launch_command.clone(),
                                         ));
                                         view.state.status_banner =
                                             Some("Copied launch executable".to_owned());
                                         cx.notify();
-                                    }),
-                                ),
+                                    })),
                             ),
                     )
                     .child(
@@ -6665,11 +6698,11 @@ impl WellsAppView {
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
-                                .bg(rgb(COLOR_BG_INPUT))
+                                .bg(rgb(chrome.bg_input))
                                 .border_1()
-                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .border_color(rgb(chrome.border_subtle))
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                .text_color(rgb(chrome.text_primary))
                                 .child(div().whitespace_nowrap().child(launch_command)),
                         ),
                     )
@@ -6677,11 +6710,11 @@ impl WellsAppView {
                         self.apply_mono_font(div())
                             .p_2()
                             .rounded_sm()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                            .border_color(rgb(chrome.border_subtle))
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .text_color(rgb(chrome.text_primary))
                             .child(vm.resume_command.clone()),
                     ),
             )
@@ -6690,9 +6723,9 @@ impl WellsAppView {
                 div()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .bg(rgb(chrome.bg_elevated))
                     .border_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(chrome.border))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -6700,20 +6733,20 @@ impl WellsAppView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child("WORKSPACE & GIT"),
                     )
                     .child(
                         self.apply_mono_font(div())
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .text_color(rgb(chrome.text_primary))
                             .child(vm.cwd.clone()),
                     )
                     .when_some(vm.worktree_path.clone(), |sec, wt| {
                         sec.child(
                             self.apply_mono_font(div())
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_AMBER))
+                                .text_color(rgb(chrome.accent_amber))
                                 .child(format!("worktree: {wt}")),
                         )
                     })
@@ -6734,12 +6767,12 @@ impl WellsAppView {
                             .rounded_md()
                             .bg(rgba(0x34D39922))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_EMERALD))
+                            .border_color(rgb(chrome.accent_emerald))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_ACCENT_EMERALD))
+                            .text_color(rgb(chrome.accent_emerald))
                             .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
+                            .hover(move |s| s.opacity(0.9))
                             .on_click(cx.listener(move |view, _, _window, cx| {
                                 view.backend.send(BackendCommand::ReviveSession {
                                     session_id: revive_id.clone(),
@@ -6757,14 +6790,14 @@ impl WellsAppView {
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgba(0x66D6FF22))
+                                .bg(rgba((chrome.accent << 8) | 0x22))
                                 .border_1()
-                                .border_color(rgb(COLOR_ACCENT_SKY))
+                                .border_color(rgb(chrome.accent))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_ACCENT_SKY))
+                                .text_color(rgb(chrome.accent))
                                 .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
+                                .hover(move |s| s.opacity(0.9))
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.focus_handle.focus(window, cx);
                                     view.open_adopt_launcher(session_id.clone(), cwd.clone());
@@ -6784,12 +6817,12 @@ impl WellsAppView {
                                 .rounded_md()
                                 .bg(rgba(0xFBBF2422))
                                 .border_1()
-                                .border_color(rgb(COLOR_ACCENT_GOLD))
+                                .border_color(rgb(chrome.accent_gold))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_ACCENT_GOLD))
+                                .text_color(rgb(chrome.accent_gold))
                                 .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
+                                .hover(move |s| s.opacity(0.9))
                                 .on_click(cx.listener(move |view, _, _window, cx| {
                                     view.backend.send(BackendCommand::PromoteLead {
                                         team_id: tid.clone(),
@@ -6808,12 +6841,12 @@ impl WellsAppView {
                             .rounded_md()
                             .bg(rgba(0xF8717122))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_RED))
+                            .border_color(rgb(chrome.accent_red))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_ACCENT_RED))
+                            .text_color(rgb(chrome.accent_red))
                             .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
+                            .hover(move |s| s.opacity(0.9))
                             .on_click(cx.listener(move |view, _, _window, cx| {
                                 if running {
                                     view.send_kill_session(kill_id.clone());
@@ -6838,14 +6871,14 @@ impl WellsAppView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child(format!("STATUS TIMELINE ({})", vm.timeline.len())),
                     )
                     .when(timeline_rows.is_empty(), |col| {
                         col.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .child("No persisted audit events yet."),
                         )
                     })
@@ -6854,6 +6887,7 @@ impl WellsAppView {
     }
 
     fn render_history_drawer(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let drawer = &self.state.history;
         let active_tab = drawer.tab;
         let query_display = if drawer.query.is_empty() {
@@ -6897,9 +6931,9 @@ impl WellsAppView {
                         div()
                             .p_2()
                             .rounded_md()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_BORDER))
+                            .border_color(rgb(chrome.border))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -6923,7 +6957,7 @@ impl WellsAppView {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                                    .text_color(rgb(chrome.text_primary))
                                                     .child(title),
                                             )
                                             .when(rec.meta.role == TeamRole::Lead, |row| {
@@ -6934,11 +6968,11 @@ impl WellsAppView {
                                                     div()
                                                         .px_1()
                                                         .rounded_sm()
-                                                        .bg(rgb(COLOR_BG_ELEVATED))
+                                                        .bg(rgb(chrome.bg_elevated))
                                                         .border_1()
-                                                        .border_color(rgb(COLOR_BORDER))
+                                                        .border_color(rgb(chrome.border))
                                                         .text_xs()
-                                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                                        .text_color(rgb(chrome.text_secondary))
                                                         .child(t),
                                                 )
                                             })
@@ -6949,7 +6983,7 @@ impl WellsAppView {
                                                         .rounded_sm()
                                                         .bg(rgba(0x34D39922))
                                                         .text_xs()
-                                                        .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                                        .text_color(rgb(chrome.accent_emerald))
                                                         .child("LIVE"),
                                                 )
                                             }),
@@ -6961,12 +6995,12 @@ impl WellsAppView {
                                             .items_center()
                                             .gap_2()
                                             .text_xs()
-                                            .text_color(rgb(COLOR_TEXT_MUTED))
+                                            .text_color(rgb(chrome.text_muted))
                                             .child(rec.cwd.clone())
                                             .when_some(hash_preview, |row, hp| {
                                                 row.child(
                                                     div()
-                                                        .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                                        .text_color(rgb(chrome.accent_emerald))
                                                         .child(hp),
                                                 )
                                             }),
@@ -6983,12 +7017,12 @@ impl WellsAppView {
                                     .rounded_md()
                                     .bg(rgba(0x34D39924))
                                     .border_1()
-                                    .border_color(rgb(COLOR_ACCENT_EMERALD))
+                                    .border_color(rgb(chrome.accent_emerald))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                    .text_color(rgb(chrome.accent_emerald))
                                     .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
+                                    .hover(move |s| s.opacity(0.9))
                                     .on_click(cx.listener(move |view, _, _window, cx| {
                                         cx.stop_propagation();
                                         view.backend.send(BackendCommand::ReviveSession {
@@ -7014,9 +7048,9 @@ impl WellsAppView {
                         div()
                             .p_2()
                             .rounded_md()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_BORDER))
+                            .border_color(rgb(chrome.border))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -7039,32 +7073,32 @@ impl WellsAppView {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                                    .text_color(rgb(chrome.text_primary))
                                                     .child(team.name.clone()),
                                             )
                                             .child(
                                                 div()
                                                     .px_1()
                                                     .rounded_sm()
-                                                    .bg(rgb(COLOR_BG_ELEVATED))
+                                                    .bg(rgb(chrome.bg_elevated))
                                                     .border_1()
-                                                    .border_color(rgb(COLOR_BORDER))
+                                                    .border_color(rgb(chrome.border))
                                                     .text_xs()
-                                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                                    .text_color(rgb(chrome.accent))
                                                     .child(format!("{member_count} members")),
                                             ),
                                     )
                                     .child(
                                         self.apply_mono_font(div())
                                             .text_xs()
-                                            .text_color(rgb(COLOR_TEXT_MUTED))
+                                            .text_color(rgb(chrome.text_muted))
                                             .child(team.cwd.clone()),
                                     )
                                     .when_some(team.notes.clone(), |col, notes| {
                                         col.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                                .text_color(rgb(chrome.text_secondary))
                                                 .child(notes),
                                         )
                                     }),
@@ -7078,14 +7112,14 @@ impl WellsAppView {
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
-                                    .bg(rgba(0x38BDF824))
+                                    .bg(rgba(chrome.sky_tint(0x24)))
                                     .border_1()
-                                    .border_color(rgb(COLOR_ACCENT_SKY))
+                                    .border_color(rgb(chrome.accent))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                    .text_color(rgb(chrome.accent))
                                     .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
+                                    .hover(move |s| s.opacity(0.9))
                                     .on_click(cx.listener(move |view, _, _window, cx| {
                                         cx.stop_propagation();
                                         view.backend.send(BackendCommand::ReviveTeam {
@@ -7106,7 +7140,7 @@ impl WellsAppView {
             .id("history-drawer-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x05080ECC))
+            .bg(rgba(chrome.overlay_scrim))
             .occlude()
             .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
             .flex()
@@ -7124,9 +7158,9 @@ impl WellsAppView {
                     .w(px(620.0))
                     .max_w_full()
                     .h_full()
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .bg(rgb(chrome.bg_elevated))
                     .border_l_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(chrome.border))
                     .shadow_lg()
                     .flex()
                     .flex_col()
@@ -7143,7 +7177,7 @@ impl WellsAppView {
                             .px_4()
                             .py_3()
                             .border_b_1()
-                            .border_color(rgb(COLOR_BORDER))
+                            .border_color(rgb(chrome.border))
                             .child(
                                 div()
                                     .flex()
@@ -7153,13 +7187,13 @@ impl WellsAppView {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                            .text_color(rgb(chrome.text_primary))
                                             .child("Agent History & Team Revive"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(COLOR_TEXT_MUTED))
+                                            .text_color(rgb(chrome.text_muted))
                                             .child("Tab switch · Type to filter · Esc close"),
                                     ),
                             )
@@ -7176,11 +7210,11 @@ impl WellsAppView {
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
-                                            .bg(rgb(COLOR_BG_INPUT))
+                                            .bg(rgb(chrome.bg_input))
                                             .border_1()
-                                            .border_color(rgb(COLOR_BORDER))
+                                            .border_color(rgb(chrome.border))
                                             .text_xs()
-                                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                            .text_color(rgb(chrome.text_secondary))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|view, _, _window, cx| {
                                                 cx.stop_propagation();
@@ -7198,11 +7232,11 @@ impl WellsAppView {
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
-                                            .bg(rgb(COLOR_BG_INPUT))
+                                            .bg(rgb(chrome.bg_input))
                                             .border_1()
-                                            .border_color(rgb(COLOR_BORDER))
+                                            .border_color(rgb(chrome.border))
                                             .text_xs()
-                                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                            .text_color(rgb(chrome.text_secondary))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 cx.stop_propagation();
@@ -7223,7 +7257,7 @@ impl WellsAppView {
                             .gap_2()
                             .p_3()
                             .border_b_1()
-                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                            .border_color(rgb(chrome.border_subtle))
                             .child(div().flex().flex_row().items_center().gap_2().children(
                                 HistoryTab::ALL.into_iter().map(|tab| {
                                     let selected = tab == active_tab;
@@ -7246,14 +7280,14 @@ impl WellsAppView {
                                             .rounded_md()
                                             .border_1()
                                             .border_color(if selected {
-                                                rgb(COLOR_ACCENT_SKY)
+                                                rgb(chrome.accent)
                                             } else {
-                                                rgb(COLOR_BORDER)
+                                                rgb(chrome.border)
                                             })
                                             .bg(if selected {
-                                                rgb(COLOR_BG_CARD_ACTIVE)
+                                                rgb(chrome.bg_active)
                                             } else {
-                                                rgb(COLOR_BG_INPUT)
+                                                rgb(chrome.bg_input)
                                             })
                                             .text_xs()
                                             .font_weight(if selected {
@@ -7262,9 +7296,9 @@ impl WellsAppView {
                                                 FontWeight::NORMAL
                                             })
                                             .text_color(if selected {
-                                                rgb(COLOR_ACCENT_SKY)
+                                                rgb(chrome.accent)
                                             } else {
-                                                rgb(COLOR_TEXT_SECONDARY)
+                                                rgb(chrome.text_secondary)
                                             })
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |view, _, _window, cx| {
@@ -7284,12 +7318,12 @@ impl WellsAppView {
                                     .h(px(32.0))
                                     .px_3()
                                     .rounded_md()
-                                    .bg(rgb(COLOR_BG_INPUT))
+                                    .bg(rgb(chrome.bg_input))
                                     .border_1()
                                     .border_color(if drawer.search_focused {
-                                        rgb(COLOR_ACCENT_SKY)
+                                        rgb(chrome.accent)
                                     } else {
-                                        rgb(COLOR_BORDER)
+                                        rgb(chrome.border)
                                     })
                                     .flex()
                                     .items_center()
@@ -7298,9 +7332,9 @@ impl WellsAppView {
                                     .text_ellipsis()
                                     .text_xs()
                                     .text_color(if drawer.query.is_empty() {
-                                        rgb(COLOR_TEXT_MUTED)
+                                        rgb(chrome.text_muted)
                                     } else {
-                                        rgb(COLOR_TEXT_PRIMARY)
+                                        rgb(chrome.text_primary)
                                     })
                                     .cursor_text()
                                     .on_click(cx.listener(|view, _, _window, cx| {
@@ -7327,7 +7361,7 @@ impl WellsAppView {
                                 list.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_MUTED))
+                                        .text_color(rgb(chrome.text_muted))
                                         .child("Loading persisted history..."),
                                 )
                             })
@@ -7337,9 +7371,9 @@ impl WellsAppView {
                                         .p_4()
                                         .rounded_md()
                                         .border_1()
-                                        .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                        .border_color(rgb(chrome.border_subtle))
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_MUTED))
+                                        .text_color(rgb(chrome.text_muted))
                                         .child("No matching historical records."),
                                 )
                             })
@@ -7352,10 +7386,10 @@ impl WellsAppView {
                                 .px_4()
                                 .py_2()
                                 .border_t_1()
-                                .border_color(rgb(COLOR_BORDER))
-                                .bg(rgb(COLOR_BG_SIDEBAR))
+                                .border_color(rgb(chrome.border))
+                                .bg(rgb(chrome.bg_surface))
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                .text_color(rgb(chrome.accent_emerald))
                                 .child(banner),
                         )
                     }),
@@ -7364,6 +7398,7 @@ impl WellsAppView {
     }
 
     fn render_quick_reply_bar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         let focused = self.state.quick_reply_focused;
         let has_text = !self.state.quick_reply.is_empty();
         let display = if has_text {
@@ -7386,9 +7421,9 @@ impl WellsAppView {
             .gap_2()
             .h(px(44.0))
             .px_3()
-            .bg(rgb(COLOR_BG_ELEVATED))
+            .bg(rgb(chrome.bg_elevated))
             .border_t_1()
-            .border_color(rgb(COLOR_BORDER))
+            .border_color(rgb(chrome.border))
             .child(with_hit_target(
                 self.apply_mono_font(div())
                     .id("quick-reply-input")
@@ -7398,12 +7433,12 @@ impl WellsAppView {
                     .h(px(28.0))
                     .px_3()
                     .rounded_md()
-                    .bg(rgb(COLOR_BG_INPUT))
+                    .bg(rgb(chrome.bg_input))
                     .border_1()
                     .border_color(if focused {
-                        rgb(COLOR_ACCENT_SKY)
+                        rgb(chrome.accent)
                     } else {
-                        rgb(COLOR_BORDER)
+                        rgb(chrome.border)
                     })
                     .flex()
                     .items_center()
@@ -7412,9 +7447,9 @@ impl WellsAppView {
                     .text_ellipsis()
                     .text_xs()
                     .text_color(if has_text {
-                        rgb(COLOR_TEXT_PRIMARY)
+                        rgb(chrome.text_primary)
                     } else {
-                        rgb(COLOR_TEXT_MUTED)
+                        rgb(chrome.text_muted)
                     })
                     .cursor_text()
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -7435,22 +7470,22 @@ impl WellsAppView {
                     .py_1()
                     .rounded_md()
                     .bg(if has_text {
-                        rgb(COLOR_ACCENT_SKY)
+                        rgb(chrome.accent)
                     } else {
-                        rgb(COLOR_BG_INPUT)
+                        rgb(chrome.bg_input)
                     })
                     .border_1()
                     .border_color(if has_text {
-                        rgb(COLOR_ACCENT_SKY)
+                        rgb(chrome.accent)
                     } else {
-                        rgb(COLOR_BORDER)
+                        rgb(chrome.border)
                     })
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if has_text {
-                        rgb(COLOR_BG_BASE)
+                        rgb(chrome.bg_canvas)
                     } else {
-                        rgb(COLOR_TEXT_MUTED)
+                        rgb(chrome.text_muted)
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -7466,7 +7501,7 @@ impl WellsAppView {
                     div()
                         .max_w(px(if compact { 110.0 } else { 280.0 }))
                         .text_xs()
-                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                        .text_color(rgb(chrome.text_secondary))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()

@@ -12,12 +12,7 @@ use gpui::{
 use wells_protocol::AgentState;
 
 use super::team_model::Destination;
-use super::{
-    COLOR_ACCENT_AMBER, COLOR_ACCENT_EMERALD, COLOR_ACCENT_RED, COLOR_ACCENT_SKY, COLOR_BG_BASE,
-    COLOR_BG_CARD_ACTIVE, COLOR_BG_CARD_HOVER, COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BORDER,
-    COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
-    INSPECTOR_WIDTH, WellsAppView, brand, with_hit_target,
-};
+use super::{INSPECTOR_WIDTH, WellsAppView, brand, with_hit_target};
 use crate::backend::BackendCommand;
 use crate::layout::{PaneId, SplitAxis};
 use crate::peek::{
@@ -268,6 +263,7 @@ impl WellsAppView {
         window_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let palette = self.theme();
         let sidebar_w = if self.state.layout.sidebar_visible {
             252.0
@@ -319,15 +315,15 @@ impl WellsAppView {
             None => "Unknown",
         };
         let status_color = match session {
-            Some(s) if s.process.is_exited() => COLOR_TEXT_MUTED,
+            Some(s) if s.process.is_exited() => chrome.text_muted,
             Some(s) => match s.status.state {
-                AgentState::Blocked => COLOR_ACCENT_AMBER,
-                AgentState::Error => COLOR_ACCENT_RED,
-                AgentState::Working => COLOR_ACCENT_SKY,
-                AgentState::Done => COLOR_ACCENT_EMERALD,
-                AgentState::Idle => COLOR_TEXT_SECONDARY,
+                AgentState::Blocked => chrome.accent_amber,
+                AgentState::Error => chrome.accent_red,
+                AgentState::Working => chrome.accent,
+                AgentState::Done => chrome.accent_emerald,
+                AgentState::Idle => chrome.text_secondary,
             },
-            None => COLOR_TEXT_MUTED,
+            None => chrome.text_muted,
         };
 
         let is_pinned = self.peek.pinned;
@@ -376,12 +372,12 @@ impl WellsAppView {
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded_sm()
-                                .bg(rgba(0x66D6FF22))
+                                .bg(rgba((chrome.accent << 8) | 0x22))
                                 .border_1()
-                                .border_color(rgba(0x66D6FF66))
+                                .border_color(rgba((chrome.accent << 8) | 0x66))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(COLOR_ACCENT_SKY))
+                                .text_color(rgb(chrome.accent))
                                 .child(addr),
                         )
                     })
@@ -418,7 +414,7 @@ impl WellsAppView {
                                 .border_1()
                                 .border_color(rgba(0xF59E0B66))
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_AMBER))
+                                .text_color(rgb(chrome.accent_amber))
                                 .child("Parked"),
                         )
                     }),
@@ -438,15 +434,15 @@ impl WellsAppView {
                             .py(px(2.0))
                             .rounded_sm()
                             .bg(rgb(if is_pinned {
-                                COLOR_BG_CARD_ACTIVE
+                                chrome.bg_active
                             } else {
-                                COLOR_BG_INPUT
+                                chrome.bg_input
                             }))
                             .border_1()
                             .border_color(rgb(if is_pinned {
-                                COLOR_ACCENT_SKY
+                                chrome.accent
                             } else {
-                                COLOR_BORDER
+                                chrome.border
                             }))
                             .text_xs()
                             .font_weight(if is_pinned {
@@ -455,12 +451,12 @@ impl WellsAppView {
                                 FontWeight::MEDIUM
                             })
                             .text_color(rgb(if is_pinned {
-                                COLOR_ACCENT_SKY
+                                chrome.accent
                             } else {
-                                COLOR_TEXT_SECONDARY
+                                chrome.text_secondary
                             }))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(COLOR_BG_CARD_HOVER)))
+                            .hover(move |s| s.bg(rgb(chrome.bg_hover)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 cx.stop_propagation();
@@ -478,15 +474,15 @@ impl WellsAppView {
                             .px_2()
                             .py(px(2.0))
                             .rounded_sm()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_BORDER))
+                            .border_color(rgb(chrome.border))
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                    .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .hover(move |s| {
+                                s.bg(rgb(chrome.bg_hover))
+                                    .text_color(rgb(chrome.text_primary))
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -512,7 +508,7 @@ impl WellsAppView {
             .py(px(4.0))
             .bg(rgb(palette.bg_elevated))
             .border_b_1()
-            .border_color(rgb(COLOR_BORDER_SUBTLE))
+            .border_color(rgb(chrome.border_subtle))
             .child(
                 div()
                     .flex_1()
@@ -521,7 +517,7 @@ impl WellsAppView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_xs()
-                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .text_color(rgb(chrome.text_muted))
                     .child(if cwd.is_empty() {
                         "Read-only preview".to_owned()
                     } else {
@@ -555,21 +551,21 @@ impl WellsAppView {
                                     .py(px(1.0))
                                     .rounded_sm()
                                     .bg(rgb(if active {
-                                        COLOR_BG_CARD_ACTIVE
+                                        chrome.bg_active
                                     } else {
-                                        COLOR_BG_INPUT
+                                        chrome.bg_input
                                     }))
                                     .border_1()
                                     .border_color(rgb(if active {
-                                        COLOR_ACCENT_SKY
+                                        chrome.accent
                                     } else {
-                                        COLOR_BORDER
+                                        chrome.border
                                     }))
                                     .text_xs()
                                     .text_color(rgb(if active {
-                                        COLOR_ACCENT_SKY
+                                        chrome.accent
                                     } else {
-                                        COLOR_TEXT_SECONDARY
+                                        chrome.text_secondary
                                     }))
                                     .cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -607,19 +603,19 @@ impl WellsAppView {
                 .text_xs()
                 .text_color(rgb(palette.text_primary))
                 .when_some(self.peek.error.clone(), |body, err| {
-                    body.child(div().text_color(rgb(COLOR_ACCENT_RED)).child(err))
+                    body.child(div().text_color(rgb(chrome.accent_red)).child(err))
                 })
                 .when(self.peek.error.is_none() && self.peek.loading, |body| {
                     body.child(
                         div()
-                            .text_color(rgb(COLOR_TEXT_MUTED))
+                            .text_color(rgb(chrome.text_muted))
                             .child("Loading read-only preview..."),
                     )
                 })
                 .when(
                     self.peek.error.is_none() && !self.peek.loading && self.peek.lines.is_empty(),
                     |body| {
-                        body.child(div().text_color(rgb(COLOR_TEXT_MUTED)).child(if running {
+                        body.child(div().text_color(rgb(chrome.text_muted)).child(if running {
                             "No output captured yet (session running in background)."
                         } else {
                             "No output captured."
@@ -669,27 +665,27 @@ impl WellsAppView {
                     .py(px(3.0))
                     .rounded_sm()
                     .bg(rgb(if is_parked && !is_mounted {
-                        COLOR_BG_CARD_ACTIVE
+                        chrome.bg_active
                     } else {
-                        COLOR_BG_INPUT
+                        chrome.bg_input
                     }))
                     .border_1()
                     .border_color(rgb(if is_parked && !is_mounted {
-                        COLOR_ACCENT_AMBER
+                        chrome.accent_amber
                     } else {
-                        COLOR_BORDER
+                        chrome.border
                     }))
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(if is_parked && !is_mounted {
-                        COLOR_ACCENT_AMBER
+                        chrome.accent_amber
                     } else {
-                        COLOR_TEXT_SECONDARY
+                        chrome.text_secondary
                     }))
                     .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(rgb(COLOR_BG_CARD_HOVER))
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                    .hover(move |s| {
+                        s.bg(rgb(chrome.bg_hover))
+                            .text_color(rgb(chrome.text_primary))
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -717,16 +713,15 @@ impl WellsAppView {
                             .px_2()
                             .py(px(3.0))
                             .rounded_sm()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_BORDER))
+                            .border_color(rgb(chrome.border))
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(COLOR_TEXT_PRIMARY))
+                            .text_color(rgb(chrome.text_primary))
                             .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(COLOR_BG_CARD_HOVER))
-                                    .border_color(rgb(COLOR_ACCENT_SKY))
+                            .hover(move |s| {
+                                s.bg(rgb(chrome.bg_hover)).border_color(rgb(chrome.accent))
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -745,14 +740,14 @@ impl WellsAppView {
                             .px_2()
                             .py(px(3.0))
                             .rounded_sm()
-                            .bg(rgb(COLOR_ACCENT_SKY))
+                            .bg(rgb(chrome.accent))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_SKY))
+                            .border_color(rgb(chrome.accent))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_BG_BASE))
+                            .text_color(rgb(chrome.bg_canvas))
                             .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
+                            .hover(move |s| s.opacity(0.9))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 cx.stop_propagation();
@@ -778,12 +773,12 @@ impl WellsAppView {
                 .flex_col()
                 .rounded_lg()
                 .overflow_hidden()
-                .bg(rgb(COLOR_BG_ELEVATED))
+                .bg(rgb(chrome.bg_elevated))
                 .border_1()
                 .border_color(rgb(if is_pinned {
-                    COLOR_ACCENT_SKY
+                    chrome.accent
                 } else {
-                    COLOR_BORDER
+                    chrome.border
                 }))
                 .shadow_lg()
                 .occlude()

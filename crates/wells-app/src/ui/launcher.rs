@@ -567,6 +567,7 @@ impl WellsAppView {
     }
 
     pub(super) fn render_launcher(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let launcher = &self.launcher;
         let adopting = launcher.adopt_session_id.is_some();
         let pending = launcher.pending_pane.is_some() || launcher.pending_adoption;
@@ -614,9 +615,9 @@ impl WellsAppView {
                     .overflow_y_scroll()
                     .p_4()
                     .rounded_lg()
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .bg(rgb(chrome.bg_elevated))
                     .border_1()
-                    .border_color(rgb(COLOR_BORDER))
+                    .border_color(rgb(chrome.border))
                     .shadow_lg()
                     .flex()
                     .flex_col()
@@ -648,7 +649,7 @@ impl WellsAppView {
                                     cx,
                                 ))
                                 .child(
-                                    launcher_button("launcher-browse", false)
+                                    launcher_button(chrome, "launcher-browse", false)
                                         .h(px(33.))
                                         .child("Browse…")
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -702,7 +703,7 @@ impl WellsAppView {
                         form.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .text_color(rgb(chrome.text_muted))
                                 .child("Checking folder…"),
                         )
                     })
@@ -710,7 +711,7 @@ impl WellsAppView {
                         form.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(COLOR_ACCENT_RED))
+                                .text_color(rgb(chrome.accent_red))
                                 .child(message.clone()),
                         )
                     })
@@ -720,7 +721,7 @@ impl WellsAppView {
                             .justify_end()
                             .gap_2()
                             .child(
-                                launcher_button("launcher-cancel", false)
+                                launcher_button(chrome, "launcher-cancel", false)
                                     .child("Cancel")
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         if view.launcher.pending_pane.is_none()
@@ -733,7 +734,7 @@ impl WellsAppView {
                                     })),
                             )
                             .child(
-                                launcher_button("launcher-submit", can_submit)
+                                launcher_button(chrome, "launcher-submit", can_submit)
                                     .child(action)
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.submit_launcher();
@@ -753,6 +754,7 @@ impl WellsAppView {
         placeholder: &str,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.workspace_chrome();
         let focused = self.launcher.field == field;
         let selected = focused && self.launcher.select_all && !value.is_empty();
         let display = if value.is_empty() {
@@ -775,7 +777,7 @@ impl WellsAppView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .text_color(rgb(chrome.text_secondary))
                     .child(title),
             )
             .child(
@@ -791,19 +793,19 @@ impl WellsAppView {
                     .text_xs()
                     .border_1()
                     .border_color(rgb(if focused {
-                        COLOR_ACCENT_SKY
+                        chrome.accent
                     } else {
-                        COLOR_BORDER
+                        chrome.border
                     }))
                     .bg(rgb(if selected {
-                        COLOR_BG_CARD_ACTIVE
+                        chrome.bg_active
                     } else {
-                        COLOR_BG_INPUT
+                        chrome.bg_input
                     }))
                     .text_color(rgb(if value.is_empty() {
-                        COLOR_TEXT_MUTED
+                        chrome.text_muted
                     } else {
-                        COLOR_TEXT_PRIMARY
+                        chrome.text_primary
                     }))
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -825,6 +827,7 @@ impl WellsAppView {
         adopting: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.workspace_chrome();
         div()
             .flex()
             .flex_col()
@@ -832,7 +835,7 @@ impl WellsAppView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .text_color(rgb(chrome.text_secondary))
                     .child("Team"),
             )
             .child(
@@ -875,7 +878,8 @@ impl WellsAppView {
         destination: Destination,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        launcher_button(id, self.launcher.destination == destination)
+        let chrome = self.workspace_chrome();
+        launcher_button(chrome, id, self.launcher.destination == destination)
             .child(label)
             .on_click(cx.listener(move |view, _, _, cx| {
                 if view.launcher.pending_pane.is_none() {
@@ -898,6 +902,7 @@ impl WellsAppView {
     }
 
     fn render_launcher_agents(&self, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         div()
             .flex()
             .flex_col()
@@ -905,7 +910,7 @@ impl WellsAppView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .text_color(rgb(chrome.text_secondary))
                     .child("CLI"),
             )
             .child(
@@ -917,6 +922,7 @@ impl WellsAppView {
                         let kind = adapter.kind.clone();
                         let label = adapter.display_name.clone();
                         launcher_button(
+                            chrome,
                             ElementId::Name(format!("launcher-agent-{}", kind.as_str()).into()),
                             self.launcher.agent.as_ref() == Some(&kind),
                         )
@@ -936,22 +942,30 @@ impl WellsAppView {
                         }))
                     }))
                     .child(
-                        launcher_button("launcher-agent-custom", self.launcher.agent.is_none())
-                            .child("Custom Command")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if view.launcher.pending_pane.is_none() {
-                                    view.launcher.agent = None;
-                                    view.launcher.error = None;
-                                    view.launcher.focus(LauncherField::Command);
-                                    cx.notify();
-                                }
-                            })),
+                        launcher_button(
+                            chrome,
+                            "launcher-agent-custom",
+                            self.launcher.agent.is_none(),
+                        )
+                        .child("Custom Command")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view.launcher.pending_pane.is_none() {
+                                view.launcher.agent = None;
+                                view.launcher.error = None;
+                                view.launcher.focus(LauncherField::Command);
+                                cx.notify();
+                            }
+                        })),
                     ),
             )
     }
 }
 
-fn launcher_button(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+fn launcher_button(
+    chrome: ThemePalette,
+    id: impl Into<ElementId>,
+    selected: bool,
+) -> Stateful<Div> {
     let id: ElementId = id.into();
     let selector = match &id {
         ElementId::Name(name) => Some(name.to_string()),
@@ -974,19 +988,19 @@ fn launcher_button(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .cursor_pointer()
         .text_xs()
         .border_color(rgb(if selected {
-            COLOR_ACCENT_SKY
+            chrome.accent
         } else {
-            COLOR_BORDER
+            chrome.border
         }))
         .bg(rgb(if selected {
-            COLOR_BG_CARD_ACTIVE
+            chrome.bg_active
         } else {
-            COLOR_BG_INPUT
+            chrome.bg_input
         }))
         .text_color(rgb(if selected {
-            COLOR_ACCENT_SKY
+            chrome.accent
         } else {
-            COLOR_TEXT_PRIMARY
+            chrome.text_primary
         }))
 }
 

@@ -3,11 +3,7 @@
 use gpui::{Context, Div, FontWeight, KeyDownEvent, MouseButton, Window, div, prelude::*, px, rgb};
 
 use super::team_workspace::button;
-use super::{
-    COLOR_ACCENT_SKY, COLOR_BG_BASE, COLOR_BG_CARD_ACTIVE, COLOR_BG_ELEVATED, COLOR_BG_INPUT,
-    COLOR_BORDER, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, WellsAppView,
-    with_hit_target,
-};
+use super::{WellsAppView, with_hit_target};
 use crate::backend::BackendCommand;
 use crate::layout::{
     ClosePaneOutcome, MoveTabOutcome, NavDirection, PaneId, ParkTabOutcome, SpaceId,
@@ -121,6 +117,7 @@ impl WellsAppView {
     }
 
     pub(super) fn render_tab_rename_modal(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let value = &self.tab_rename_modal.title;
         let selected_all = self.tab_rename_modal.select_all && !value.is_empty();
         let display = if value.is_empty() {
@@ -140,9 +137,9 @@ impl WellsAppView {
             .flex_col()
             .gap_3()
             .rounded_lg()
-            .bg(rgb(COLOR_BG_ELEVATED))
+            .bg(rgb(chrome.bg_elevated))
             .border_1()
-            .border_color(rgb(COLOR_BORDER))
+            .border_color(rgb(chrome.border))
             .shadow_lg()
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
@@ -156,15 +153,13 @@ impl WellsAppView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Rename Tab"),
                     )
-                    .child(
-                        button("tab-rename-cancel", "Close · Esc").on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.tab_rename_modal.close();
-                                view.focus_handle.focus(window, cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .child(button(chrome, "tab-rename-cancel", "Close · Esc").on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.tab_rename_modal.close();
+                            view.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -174,7 +169,7 @@ impl WellsAppView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                            .text_color(rgb(chrome.text_secondary))
                             .child("Tab Title (leave blank for automatic title)"),
                     )
                     .child(with_hit_target(
@@ -184,9 +179,9 @@ impl WellsAppView {
                             .h(px(32.0))
                             .px_3()
                             .rounded_md()
-                            .bg(rgb(COLOR_BG_INPUT))
+                            .bg(rgb(chrome.bg_input))
                             .border_1()
-                            .border_color(rgb(COLOR_ACCENT_SKY))
+                            .border_color(rgb(chrome.accent))
                             .flex()
                             .items_center()
                             .overflow_hidden()
@@ -194,11 +189,11 @@ impl WellsAppView {
                             .text_ellipsis()
                             .text_xs()
                             .text_color(rgb(if value.is_empty() {
-                                COLOR_TEXT_MUTED
+                                chrome.text_muted
                             } else {
-                                COLOR_TEXT_PRIMARY
+                                chrome.text_primary
                             }))
-                            .when(selected_all, |box_el| box_el.bg(rgb(COLOR_BG_CARD_ACTIVE)))
+                            .when(selected_all, |box_el| box_el.bg(rgb(chrome.bg_active)))
                             .cursor_text()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(display),
@@ -214,7 +209,7 @@ impl WellsAppView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(COLOR_TEXT_MUTED))
+                            .text_color(rgb(chrome.text_muted))
                             .child("Enter Save · Esc Cancel"),
                     )
                     .child(with_hit_target(
@@ -224,12 +219,12 @@ impl WellsAppView {
                             .px_3()
                             .py_1()
                             .rounded_md()
-                            .bg(rgb(COLOR_ACCENT_SKY))
+                            .bg(rgb(chrome.accent))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_BG_BASE))
+                            .text_color(rgb(chrome.bg_canvas))
                             .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
+                            .hover(move |s| s.opacity(0.9))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.focus_handle.focus(window, cx);

@@ -3,10 +3,7 @@ use std::collections::{HashMap, HashSet};
 use super::team_model::{self, Destination, Member, Surface, Team};
 use super::team_workspace::readable_team_label;
 use super::{
-    COLOR_ACCENT_AMBER, COLOR_ACCENT_EMERALD, COLOR_ACCENT_SKY, COLOR_BG_CARD_ACTIVE,
-    COLOR_BG_CARD_HOVER, COLOR_BG_ELEVATED, COLOR_BG_INPUT, COLOR_BG_SIDEBAR, COLOR_BORDER,
-    COLOR_BORDER_SUBTLE, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, WellsAppView,
-    format_wait_duration, now_epoch_ms, workspace_overlay,
+    COLOR_ACCENT_AMBER, WellsAppView, format_wait_duration, now_epoch_ms, workspace_overlay,
 };
 use crate::attention::{
     AgentLocation, AgentStatusFilter, UnreadReason, collect_global_agents, count_matching_agents,
@@ -131,6 +128,7 @@ impl WellsAppView {
     }
 
     pub(super) fn render_agents_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let needs_reply = self
             .state
             .sessions
@@ -143,25 +141,25 @@ impl WellsAppView {
         let unread_done = self.state.attention.unread_done_count();
         let count = needs_reply + unread_done;
         let accent = if needs_reply > 0 {
-            COLOR_ACCENT_AMBER
+            chrome.accent_amber
         } else if unread_done > 0 {
-            COLOR_ACCENT_EMERALD
+            chrome.accent_emerald
         } else {
-            COLOR_TEXT_SECONDARY
+            chrome.text_secondary
         };
         let badge_bg = if needs_reply > 0 {
             rgba(0xF59E0B2A)
         } else if unread_done > 0 {
             rgba(0x10B9812A)
         } else {
-            rgb(COLOR_BG_INPUT)
+            rgb(chrome.bg_input)
         };
         let badge_text = if needs_reply > 0 {
-            COLOR_ACCENT_AMBER
+            chrome.accent_amber
         } else if unread_done > 0 {
-            COLOR_ACCENT_EMERALD
+            chrome.accent_emerald
         } else {
-            COLOR_TEXT_MUTED
+            chrome.text_muted
         };
         super::with_hit_target(
             div()
@@ -178,7 +176,7 @@ impl WellsAppView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(accent))
                 .cursor_pointer()
-                .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                .hover(move |row| row.bg(rgb(chrome.bg_hover)))
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus_handle.focus(window, cx);
                     view.toggle_agents_panel();
@@ -203,6 +201,7 @@ impl WellsAppView {
         teams: &[Team<'_>],
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         let queue = self.state.needs_you_queue();
         let roster = collect_global_agents(&self.state, &self.state.attention);
         let native_subagent_count = teams
@@ -267,8 +266,8 @@ impl WellsAppView {
                     .min_h(px(0.0))
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(COLOR_BORDER))
-                    .bg(rgb(COLOR_BG_ELEVATED))
+                    .border_color(rgb(chrome.border))
+                    .bg(rgb(chrome.bg_elevated))
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -280,7 +279,7 @@ impl WellsAppView {
                             .px_4()
                             .py_3()
                             .border_b_1()
-                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                            .border_color(rgb(chrome.border_subtle))
                             .child(
                                 div()
                                     .flex()
@@ -305,7 +304,7 @@ impl WellsAppView {
                                                     .whitespace_nowrap()
                                                     .text_ellipsis()
                                                     .text_xs()
-                                                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                                    .text_color(rgb(chrome.text_secondary))
                                                     .child(format!(
                                                         "{total} agents · {} · ⌘] Next · ⌘[ Prev · ⌘⇧J Attention",
                                                         if self.state.daemon_connected {
@@ -325,9 +324,9 @@ impl WellsAppView {
                                             .py_1()
                                             .rounded_md()
                                             .text_sm()
-                                            .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                            .text_color(rgb(chrome.text_secondary))
                                             .cursor_pointer()
-                                            .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                                            .hover(move |row| row.bg(rgb(chrome.bg_hover)))
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.agents_panel.open = false;
                                                 view.focus_handle.focus(window, cx);
@@ -405,7 +404,7 @@ impl WellsAppView {
                                     div()
                                         .p_5()
                                         .text_sm()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .text_color(rgb(chrome.text_secondary))
                                         .child(match current_filter {
                                             AgentStatusFilter::All => {
                                                 "No agents are available."
@@ -439,6 +438,7 @@ impl WellsAppView {
         filter: AgentStatusFilter,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         super::with_hit_target(
             div()
                 .id(id)
@@ -449,20 +449,20 @@ impl WellsAppView {
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(if selected {
-                    COLOR_ACCENT_SKY
+                    chrome.accent
                 } else {
-                    COLOR_BORDER
+                    chrome.border
                 }))
                 .bg(if selected {
-                    rgb(COLOR_BG_CARD_ACTIVE)
+                    rgb(chrome.bg_active)
                 } else {
-                    rgb(COLOR_BG_INPUT)
+                    rgb(chrome.bg_input)
                 })
                 .text_xs()
                 .text_color(rgb(if selected {
-                    COLOR_TEXT_PRIMARY
+                    chrome.text_primary
                 } else {
-                    COLOR_TEXT_SECONDARY
+                    chrome.text_secondary
                 }))
                 .cursor_pointer()
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -482,6 +482,7 @@ impl WellsAppView {
         delta: isize,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let chrome = self.workspace_chrome();
         super::with_hit_target(
             div()
                 .id(id)
@@ -491,13 +492,13 @@ impl WellsAppView {
                 .py(px(3.0))
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(COLOR_BORDER))
-                .bg(rgb(COLOR_BG_INPUT))
+                .border_color(rgb(chrome.border))
+                .bg(rgb(chrome.bg_input))
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                .text_color(rgb(chrome.text_primary))
                 .cursor_pointer()
-                .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                .hover(move |row| row.bg(rgb(chrome.bg_hover)))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.focus_handle.focus(window, cx);
                     let filter = view.agents_panel.filter;
@@ -516,20 +517,21 @@ impl WellsAppView {
         selected_index: usize,
         cx: &mut Context<Self>,
     ) -> Div {
+        let chrome = self.workspace_chrome();
         div()
             .flex()
             .flex_col()
             .rounded_md()
             .border_1()
-            .border_color(rgb(COLOR_BORDER_SUBTLE))
-            .bg(rgb(COLOR_BG_SIDEBAR))
+            .border_color(rgb(chrome.border_subtle))
+            .bg(rgb(chrome.bg_surface))
             .child(
                 div()
                     .px_3()
                     .py_2()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(COLOR_TEXT_SECONDARY))
+                    .text_color(rgb(chrome.text_secondary))
                     .child(format!("{} · {}", section.title, section.entries.len())),
             )
             .children(section.entries.iter().enumerate().map(|(index, entry)| {
@@ -548,12 +550,12 @@ impl WellsAppView {
                         .px_3()
                         .py_2()
                         .border_t_1()
-                        .border_color(rgb(COLOR_BORDER_SUBTLE))
+                        .border_color(rgb(chrome.border_subtle))
                         .when(offset + index == selected_index, |row| {
-                            row.bg(rgb(COLOR_BG_CARD_ACTIVE))
+                            row.bg(rgb(chrome.bg_active))
                         })
                         .cursor_pointer()
-                        .hover(|row| row.bg(rgb(COLOR_BG_CARD_HOVER)))
+                        .hover(move |row| row.bg(rgb(chrome.bg_hover)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
                             view.activate_agents_panel_destination(&destination);
@@ -588,7 +590,7 @@ impl WellsAppView {
                                                 .text_ellipsis()
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(COLOR_TEXT_PRIMARY))
+                                                .text_color(rgb(chrome.text_primary))
                                                 .child(entry.title.clone()),
                                         )
                                         .when(entry.is_subagent, |row| {
@@ -598,11 +600,11 @@ impl WellsAppView {
                                                     .px(px(5.0))
                                                     .py(px(1.0))
                                                     .rounded_sm()
-                                                    .bg(rgb(COLOR_BG_INPUT))
+                                                    .bg(rgb(chrome.bg_input))
                                                     .border_1()
-                                                    .border_color(rgb(COLOR_BORDER))
+                                                    .border_color(rgb(chrome.border))
                                                     .text_xs()
-                                                    .text_color(rgb(COLOR_ACCENT_SKY))
+                                                    .text_color(rgb(chrome.accent))
                                                     .child("Subagent"),
                                             )
                                         })
@@ -617,7 +619,7 @@ impl WellsAppView {
                                                         .rounded_full()
                                                         .bg(rgba(0x10B9812A))
                                                         .text_xs()
-                                                        .text_color(rgb(COLOR_ACCENT_EMERALD))
+                                                        .text_color(rgb(chrome.accent_emerald))
                                                         .child("Unread"),
                                                 )
                                             },
@@ -627,7 +629,7 @@ impl WellsAppView {
                                                 div()
                                                     .flex_none()
                                                     .text_xs()
-                                                    .text_color(rgb(COLOR_TEXT_MUTED))
+                                                    .text_color(rgb(chrome.text_muted))
                                                     .child(loc),
                                             )
                                         })
@@ -642,20 +644,20 @@ impl WellsAppView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(COLOR_TEXT_SECONDARY))
+                                        .text_color(rgb(chrome.text_secondary))
                                         .child(entry.detail.clone()),
                                 )
                                 .when_some(entry.reason.clone(), |body, reason| {
                                     body.child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(COLOR_ACCENT_AMBER))
+                                            .text_color(rgb(chrome.accent_amber))
                                             .child(reason),
                                     )
                                 })
                                 .when_some(entry.wait_since_ms, |body, since| {
                                     body.child(
-                                        div().text_xs().text_color(rgb(COLOR_TEXT_MUTED)).child(
+                                        div().text_xs().text_color(rgb(chrome.text_muted)).child(
                                             format!(
                                                 "Waiting {}",
                                                 format_wait_duration(since, now_epoch_ms())
