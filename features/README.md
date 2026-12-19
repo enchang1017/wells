@@ -77,6 +77,7 @@
 | **F63** | Midnight 靜態首頁 | Design | F25 | `done` | [F63-home.md](./F63-home.md) |
 | **F64** | Black Gold 黑金主題 | Design | F34, F61 | `done` | [F64-black-gold.md](./F64-black-gold.md) |
 | **F65** | Black Gold 墨黑底色 | Design | F64 | `done` | [F65-ink-black.md](./F65-ink-black.md) |
+| **F66** | 完整 Git 工作台 | Phase 11 | F56 | `done` | [F66-git-workbench.md](./F66-git-workbench.md) |
 
 ---
 
@@ -193,6 +194,7 @@ flowchart LR
     F36 --> F58
     F48 --> F58
     F56 --> F58
+    F56 --> F66
     F39 --> F59
     F49 --> F59
 ```

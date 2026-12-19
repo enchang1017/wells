@@ -123,6 +123,7 @@ impl WellsAppView {
     pub(super) fn selected_team_id(&self) -> Option<&str> {
         let session_id = match &self.surface {
             Surface::Dashboard(id) | Surface::Workflow(id) => return Some(id),
+            Surface::Git(id) => return Some(id.as_str()).filter(|id| !id.is_empty()),
             Surface::Activity { owner, .. } => owner,
             Surface::Terminal => self.state.layout.active_session_id()?,
         };
@@ -156,7 +157,7 @@ impl WellsAppView {
             }
             Destination::Surface(surface) => {
                 self.record_recent_destination(target.clone());
-                if let Surface::Dashboard(id) | Surface::Workflow(id) = surface {
+                if let Surface::Dashboard(id) | Surface::Workflow(id) | Surface::Git(id) = surface {
                     self.folded_teams.remove(id);
                 }
                 self.surface = surface.clone();
@@ -393,7 +394,9 @@ impl WellsAppView {
             for destination in &self.recent_destinations {
                 if matches!(
                     destination,
-                    Destination::Surface(Surface::Dashboard(_) | Surface::Workflow(_))
+                    Destination::Surface(
+                        Surface::Dashboard(_) | Surface::Workflow(_) | Surface::Git(_)
+                    )
                 ) {
                     continue;
                 }
@@ -607,6 +610,15 @@ impl WellsAppView {
                 let team = teams.iter().find(|team| team.id == Some(id.as_str()))?;
                 Some(PaletteResult {
                     title: format!("Workflow · {}", readable_team_label(team, teams)),
+                    detail: team.cwd.unwrap_or_default().to_owned(),
+                    badge: "View".to_owned(),
+                    target: PaletteTarget::Destination(destination.clone()),
+                })
+            }
+            Destination::Surface(Surface::Git(id)) => {
+                let team = teams.iter().find(|team| team.id == Some(id.as_str()))?;
+                Some(PaletteResult {
+                    title: format!("Git · {}", readable_team_label(team, teams)),
                     detail: team.cwd.unwrap_or_default().to_owned(),
                     badge: "View".to_owned(),
                     target: PaletteTarget::Destination(destination.clone()),
@@ -1145,6 +1157,19 @@ impl WellsAppView {
                         body.child(empty_surface(chrome, "This team has no sessions."))
                     })
             }
+            Surface::Git(id) => {
+                let name = teams
+                    .iter()
+                    .find(|team| team.id == Some(id.as_str()))
+                    .map(|team| team.name.to_owned());
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.render_surface_header("Git", name, cx))
+                    .child(self.render_git_workbench(cx))
+            }
             Surface::Activity { owner, .. } => {
                 let destination = Destination::Surface(self.surface.clone());
                 let item = teams
@@ -1265,13 +1290,20 @@ impl WellsAppView {
                     }),
             )
             .child(
-                button(chrome, "close-workspace-surface", "Back to Terminal").on_click(
-                    cx.listener(|view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.show_terminal();
-                        cx.notify();
-                    }),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.render_top_tools(cx))
+                    .child(
+                        button(chrome, "close-workspace-surface", "Back to Terminal").on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.focus_handle.focus(window, cx);
+                                view.show_terminal();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
     }
 

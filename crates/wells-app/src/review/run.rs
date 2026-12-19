@@ -9,6 +9,9 @@ use crate::panels::git_changes::{
 
 pub const GIT_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const FORGE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const OP_TIMEOUT: Duration = Duration::from_secs(60);
+pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const GIT_REPO_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_INDEX_FILE",
@@ -25,6 +28,9 @@ pub struct ReviewOptions {
     pub env: Vec<(String, String)>,
     pub git_timeout: Duration,
     pub forge_timeout: Duration,
+    pub op_timeout: Duration,
+    pub commit_timeout: Duration,
+    pub network_timeout: Duration,
 }
 
 impl Default for ReviewOptions {
@@ -35,6 +41,9 @@ impl Default for ReviewOptions {
             env: Vec::new(),
             git_timeout: GIT_STEP_TIMEOUT,
             forge_timeout: FORGE_TIMEOUT,
+            op_timeout: OP_TIMEOUT,
+            commit_timeout: COMMIT_TIMEOUT,
+            network_timeout: NETWORK_TIMEOUT,
         }
     }
 }
@@ -62,20 +71,50 @@ impl ReviewOptions {
     }
 
     pub(crate) fn git_command(&self, dir: &std::path::Path) -> Command {
-        let mut command = Command::new(&self.git);
-        command
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "core.quotepath=off"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C");
-        for var in GIT_REPO_ENV {
-            command.env_remove(var);
-        }
+        let mut command = base_git_command(Command::new(&self.git), dir);
+        command.env("GIT_OPTIONAL_LOCKS", "0");
         command.envs(self.env.iter().map(|(k, v)| (k, v)));
         command
     }
+
+    #[must_use]
+    pub fn resolve_git(&self) -> PathBuf {
+        if self.git.components().count() > 1 {
+            return self.git.clone();
+        }
+        let name = self.git.to_string_lossy();
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        find_executable(&self.search_path, &name)
+            .or_else(|| find_executable(&inherited, &name))
+            .unwrap_or_else(|| self.git.clone())
+    }
+
+    /// `git -C dir` for operations that write: login `PATH` (hooks, credential helpers),
+    /// no prompts and no editor.
+    #[must_use]
+    pub fn write_git_command(&self, dir: &std::path::Path) -> Command {
+        let mut command = base_git_command(Command::new(self.resolve_git()), dir);
+        command
+            .env("PATH", &self.search_path)
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true");
+        command.envs(self.env.iter().map(|(k, v)| (k, v)));
+        command
+    }
+}
+
+fn base_git_command(mut command: Command, dir: &std::path::Path) -> Command {
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.quotepath=off"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    for var in GIT_REPO_ENV {
+        command.env_remove(var);
+    }
+    command
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

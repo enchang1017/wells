@@ -26,6 +26,7 @@ pub mod stub_exec;
 
 pub use asserts::{
     MACOS_SUN_PATH_LIMIT, assert_valid_macos_socket_path, wait_for_file, wait_until,
+    wait_until_blocking,
 };
 pub use fake_http::{FakeHttpServer, FakeResponse, RecordedRequest, percent_decode};
 pub use fake_jira::{FAKE_JIRA_ME, FAKE_JIRA_TOKEN, FakeJira, JiraKnobs, write_fake_security};

@@ -71,6 +71,7 @@ mod extension_settings;
 #[cfg(test)]
 mod extension_tests;
 mod extensions_ui;
+mod git_view;
 #[cfg(test)]
 mod gui_regression;
 mod inbox_ui;
@@ -3671,6 +3672,10 @@ impl WellsAppView {
             self.issues_insert(text);
             return;
         }
+        if self.git_text_focus().is_some() {
+            self.git_view_insert(text);
+            return;
+        }
         if self.launcher.open {
             self.launcher_edit(Some(&single_line));
             return;
@@ -3976,6 +3981,9 @@ impl WellsAppView {
             action if issues_ui::is_issue_action(action) => {
                 return self.dispatch_issue_palette_action(action, cx);
             }
+            action if git_view::is_git_view_action(action) => {
+                return self.dispatch_git_view_palette_action(action, cx);
+            }
             ShortcutAction::ExtensionInvoke => {
                 self.open_settings();
                 self.settings_tab = SettingsTab::Workspace;
@@ -4025,6 +4033,9 @@ impl WellsAppView {
             return;
         }
         if self.handle_issues_key(event, cx) {
+            return;
+        }
+        if self.handle_git_view_key(event, cx) {
             return;
         }
 
@@ -4593,6 +4604,7 @@ impl WellsAppView {
                     .children(workspace_tabs),
                 "terminal-tabs",
             ))
+            .child(self.render_top_tools(cx))
             .when(self.surface.is_terminal(), |row| {
                 let open = self.state.layout.inspector_open;
                 row.child(

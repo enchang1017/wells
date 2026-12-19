@@ -635,7 +635,7 @@ impl WellsAppView {
         Ok(message)
     }
 
-    fn jira_config_site(&self) -> Option<String> {
+    pub(super) fn jira_config_site(&self) -> Option<String> {
         let dir = self.panels.issues.env.config_dir.as_ref()?;
         Some(wells_core::jira::load_config(dir).ok()??.base_url)
     }

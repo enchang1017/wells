@@ -94,6 +94,7 @@ fn surface_parts(surface: &Surface) -> (&'static str, Option<String>) {
         Surface::Terminal => ("terminal", None),
         Surface::Dashboard(team) => ("dashboard", Some(team.clone())),
         Surface::Workflow(team) => ("workflow", Some(team.clone())),
+        Surface::Git(team) => ("git", Some(team.clone()).filter(|t| !t.is_empty())),
         Surface::Activity { owner, .. } => ("activity", Some(owner.clone())),
     }
 }
@@ -378,6 +379,11 @@ impl WellsAppView {
         if super::issues_ui::is_issue_action(action) {
             return self
                 .run_issue_action(action, params, cx)
+                .map(|result| result.map_err(action_failed));
+        }
+        if super::git_view::is_git_view_action(action) {
+            return self
+                .run_git_view_action(action, params, cx)
                 .map(|result| result.map_err(action_failed));
         }
         match action {

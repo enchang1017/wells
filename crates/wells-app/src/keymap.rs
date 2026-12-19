@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result};
+
+mod git_actions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -137,6 +139,22 @@ pub enum ShortcutAction {
     GitOpenInEditor,
     GitShowDiff,
     GitOpenPr,
+    GitOpenView,
+    GitStage,
+    GitUnstage,
+    GitDiscard,
+    GitCommit,
+    GitSwitchBranch,
+    GitCreateBranch,
+    GitDeleteBranch,
+    GitStash,
+    GitStashApply,
+    GitStashPop,
+    GitStashDrop,
+    GitFetch,
+    GitPull,
+    GitPush,
+    GitCreatePr,
     IssuesOpen,
     IssuesStart,
     IssuesOpenInBrowser,
@@ -1560,6 +1578,7 @@ impl ActionRegistry {
             .get_or_init(|| {
                 RAW_ACTION_SPECS
                     .iter()
+                    .chain(git_actions::GIT_ACTION_SPECS)
                     .map(|raw| ActionSpec {
                         id: raw.id,
                         action: raw.action,
@@ -2206,6 +2225,22 @@ mod tests {
             ShortcutAction::GitOpenInEditor,
             ShortcutAction::GitShowDiff,
             ShortcutAction::GitOpenPr,
+            ShortcutAction::GitOpenView,
+            ShortcutAction::GitStage,
+            ShortcutAction::GitUnstage,
+            ShortcutAction::GitDiscard,
+            ShortcutAction::GitCommit,
+            ShortcutAction::GitSwitchBranch,
+            ShortcutAction::GitCreateBranch,
+            ShortcutAction::GitDeleteBranch,
+            ShortcutAction::GitStash,
+            ShortcutAction::GitStashApply,
+            ShortcutAction::GitStashPop,
+            ShortcutAction::GitStashDrop,
+            ShortcutAction::GitFetch,
+            ShortcutAction::GitPull,
+            ShortcutAction::GitPush,
+            ShortcutAction::GitCreatePr,
             ShortcutAction::IssuesOpen,
             ShortcutAction::IssuesStart,
             ShortcutAction::IssuesOpenInBrowser,
@@ -2282,6 +2317,22 @@ mod tests {
                 | ShortcutAction::GitOpenInEditor
                 | ShortcutAction::GitShowDiff
                 | ShortcutAction::GitOpenPr
+                | ShortcutAction::GitOpenView
+                | ShortcutAction::GitStage
+                | ShortcutAction::GitUnstage
+                | ShortcutAction::GitDiscard
+                | ShortcutAction::GitCommit
+                | ShortcutAction::GitSwitchBranch
+                | ShortcutAction::GitCreateBranch
+                | ShortcutAction::GitDeleteBranch
+                | ShortcutAction::GitStash
+                | ShortcutAction::GitStashApply
+                | ShortcutAction::GitStashPop
+                | ShortcutAction::GitStashDrop
+                | ShortcutAction::GitFetch
+                | ShortcutAction::GitPull
+                | ShortcutAction::GitPush
+                | ShortcutAction::GitCreatePr
                 | ShortcutAction::IssuesOpen
                 | ShortcutAction::IssuesStart
                 | ShortcutAction::IssuesOpenInBrowser => {}

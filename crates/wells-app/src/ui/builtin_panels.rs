@@ -23,6 +23,7 @@ pub(super) struct PanelsUi {
     pub(super) inbox: InboxUi,
     pub(super) review: ReviewUi,
     pub(super) issues: IssuesUi,
+    pub(super) workbench: super::git_view::GitWorkbench,
 }
 
 impl PanelsUi {
@@ -174,9 +175,13 @@ impl WellsAppView {
     /// Per-frame refresh: starts background loads for visible panels and samples inbox sources.
     pub(super) fn tick_panels(&mut self, cx: &mut Context<Self>) {
         self.sample_inbox_sources();
+        self.refresh_git_panel(false, cx);
+        self.refresh_jira_availability();
         if self.panel_visible(crate::layout_profiles::PANEL_GIT) {
-            self.refresh_git_panel(false, cx);
             self.refresh_review(false, cx);
+        }
+        if self.git_view_open() {
+            self.refresh_git_workbench(false, cx);
         }
         if self.panel_visible(crate::layout_profiles::PANEL_TEAMS) {
             self.refresh_sidebar_branches(cx);

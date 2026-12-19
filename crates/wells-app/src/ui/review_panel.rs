@@ -52,17 +52,27 @@ impl WellsAppView {
         if let Some(label) = self.review_source_label() {
             source = source.child(line("git-source", label, chrome.text_secondary));
         }
-        source = source.child(
-            stop_mouse(button(chrome, "git-open-editor", "Open ⌘⇧E")).on_click(cx.listener(
-                |view, _, _, cx| {
-                    if let Err(err) = view.open_in_editor(None) {
-                        view.state.status_banner = Some(err);
-                    }
-                    cx.notify();
-                },
-            )),
+        let full_view = stop_mouse(button(
+            chrome,
+            "git-open-full-view",
+            "Open full Git view ⌘⇧G",
+        ))
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.open_git_view();
+            cx.notify();
+        }));
+        let editor = stop_mouse(button(chrome, "git-open-editor", "Open ⌘⇧E")).on_click(
+            cx.listener(|view, _, _, cx| {
+                if let Err(err) = view.open_in_editor(None) {
+                    view.state.status_banner = Some(err);
+                }
+                cx.notify();
+            }),
         );
-        rows = rows.child(source);
+        source = source.child(editor);
+        rows = rows
+            .child(source)
+            .child(div().flex().px_1().child(full_view));
         if let Some(branch) = self.review_branch() {
             let text = format!("{} · {}", branch.label(), branch.tracking());
             rows = rows.child(line("git-branch", text, chrome.text_secondary));

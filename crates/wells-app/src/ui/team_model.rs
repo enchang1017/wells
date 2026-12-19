@@ -12,6 +12,7 @@ pub(super) enum Surface {
     Terminal,
     Dashboard(String),
     Workflow(String),
+    Git(String),
     Activity {
         owner: String,
         item: ActivityKey,
@@ -360,6 +361,7 @@ pub(super) fn search(teams: &[Team<'_>], query: &str) -> Vec<Hit> {
                 (team.name, "Team", Surface::Dashboard(id.to_owned())),
                 ("Dashboard", "View", Surface::Dashboard(id.to_owned())),
                 ("Workflow", "View", Surface::Workflow(id.to_owned())),
+                ("Git", "View", Surface::Git(id.to_owned())),
             ] {
                 if let Some(score) = relevance(&terms, title, &detail) {
                     hits.push((

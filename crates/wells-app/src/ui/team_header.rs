@@ -1,4 +1,4 @@
-//! Sidebar team header: name, folder, add button and the Dashboard / Workflow switcher.
+//! Sidebar team header: name, folder, add button and the Dashboard / Workflow / Git switcher.
 
 use gpui::{
     Context, Div, FontWeight, Image, SharedString, Stateful, div, img, prelude::*, px, rgb,
@@ -54,6 +54,15 @@ impl WellsAppView {
                     "Workflow",
                     WORKFLOW_ICON.clone(),
                     Surface::Workflow(id.to_owned()),
+                    true,
+                    cx,
+                ))
+                .child(self.render_view_segment(
+                    chrome,
+                    id,
+                    "Git",
+                    super::git_view::GIT_ICON.clone(),
+                    Surface::Git(id.to_owned()),
                     true,
                     cx,
                 )),

@@ -13,6 +13,7 @@ fn options_with(bin: &Path, git: Option<PathBuf>) -> ReviewOptions {
         env: Vec::new(),
         git_timeout: Duration::from_secs(2),
         forge_timeout: Duration::from_secs(2),
+        ..ReviewOptions::default()
     }
 }
 

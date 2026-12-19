@@ -180,6 +180,14 @@ fn validate_kind(kind: &str, value: &str) -> Result<String, String> {
         "path" if !(trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")) => {
             Err(format!("expected an absolute path, got `{trimmed}`"))
         }
+        "bool" => match trimmed {
+            "true" | "false" => Ok(trimmed.to_owned()),
+            _ => Err(format!("expected true or false, got `{trimmed}`")),
+        },
+        "int" => match trimmed.parse::<usize>() {
+            Ok(value) if value <= 10_000 => Ok(value.to_string()),
+            _ => Err(format!("expected a non-negative integer, got `{trimmed}`")),
+        },
         "dock" => crate::layout_profiles::DockSlot::parse(trimmed)
             .map(|slot| slot.id().to_owned())
             .ok_or_else(|| format!("expected left, right or bottom, got `{trimmed}`")),
@@ -401,6 +409,45 @@ mod tests {
             unknown.is_empty(),
             "documented action ids missing from ActionRegistry: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn git_workbench_actions_validate_bool_and_int_params() {
+        let env = ActionEnvironment::default();
+        let params = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let commit = prepare_action("git.commit", &params(&[("amend", "true")]), &env);
+        assert_eq!(commit.expect("amend").params["amend"], "true");
+        let bad = prepare_action("git.commit", &params(&[("amend", "yes")]), &env);
+        assert!(bad.expect_err("bool").message.contains("true or false"));
+        let pop = prepare_action("git.stash_pop", &params(&[("index", "02")]), &env);
+        assert_eq!(pop.expect("index").params["index"], "2");
+        assert!(prepare_action("git.stash_pop", &params(&[("index", "-1")]), &env).is_err());
+        assert!(prepare_action("git.switch_branch", &BTreeMap::new(), &env).is_err());
+        let open = ActionRegistry::by_id("git.open_view").expect("open view");
+        assert_eq!(
+            open.default_chord
+                .as_ref()
+                .map(crate::keymap::KeyChord::to_config_string)
+                .as_deref(),
+            Some("cmd+shift+g")
+        );
+        for id in [
+            "git.push",
+            "git.create_pr",
+            "git.discard",
+            "git.delete_branch",
+            "git.stash_drop",
+        ] {
+            assert!(
+                ActionRegistry::by_id(id).is_some_and(|s| s.description.contains("app")),
+                "{id}"
+            );
+        }
     }
 
     #[test]

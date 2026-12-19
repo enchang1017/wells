@@ -259,12 +259,12 @@ wells desktop run inbox.clear
 wells desktop state --json                 # includes inbox_unread
 ```
 
-Review (read-only; Wells never pushes, creates PRs or stores tokens). ⌘⇧E
-opens the focused session's folder (else the Space folder) in `code`,
-`cursor` or `zed` (Finder otherwise) and shows the `git` panel: change
+Review. ⌘⇧E opens the focused session's folder (else the Space folder) in
+`code`, `cursor` or `zed` (Finder otherwise) and shows the `git` panel: change
 source, branch with ↑ahead ↓behind, worktrees, PR/MR and CI through the
 installed `gh` or `glab` (missing CLI or login is explained, not an error),
 and a unified diff of the clicked file. Sidebar teams show `main ↑2 ↓1`.
+Wells stores no tokens.
 
 ```bash
 wells desktop run git.open_in_editor                     # same as ⌘⇧E
@@ -272,6 +272,36 @@ wells desktop run git.open_in_editor --param path=/path/to/repo
 wells desktop run git.show_diff --param file=README.md
 wells desktop run git.open_pr                            # opens the PR/MR in the browser
 wells desktop state --json                               # git_branch and review
+```
+
+Git workbench (F66). ⌘⇧G, the team header's `Git` tab, the top-right git
+icon (badge = changed files) or "Open full Git view" in the `git` panel show
+a full-page view: Staged / Changes with per-file and per-hunk stage, unstage
+and discard, a commit box (⌘↩, amend; hooks always run and their output is
+shown; long hooks can be cancelled), branches (switch, create from HEAD or a
+commit, delete with `-d`, `-D` only after a second confirm), a log with a
+graph lane column (300 commits, Load more), stashes, and Fetch, Pull
+(`--ff-only`), Push and Create PR buttons. Nothing touches a remote on its
+own. Push and PR/MR creation always show a preview and run only when the
+person clicks Confirm in the app; `wells desktop run git.push` and
+`git.create_pr` only open that preview. Discard, branch delete and stash
+drop also wait for a Confirm click. Git never prompts for passwords; on an
+auth failure run the same git command once in a terminal.
+
+```bash
+wells desktop run git.open_view                          # same as ⌘⇧G
+wells desktop run git.stage --param file=README.md      # omit file to stage everything
+wells desktop run git.unstage
+wells desktop run git.commit --param message="Fix the parser"
+wells desktop run git.commit --param amend=true          # keeps the last message unless one is given
+wells desktop run git.switch_branch --param branch=origin/feature
+wells desktop run git.create_branch --param name=AB-12-login
+wells desktop run git.stash --param message=wip
+wells desktop run git.stash_pop --param index=0
+wells desktop run git.fetch
+wells desktop run git.pull                               # fast-forward only
+wells desktop run git.push                               # preview; Confirm in the app
+wells desktop run git.create_pr                          # form; Confirm in the app
 ```
 
 Issues (Jira; F58). ⌘⇧J opens the picker: your open issues, text or key
