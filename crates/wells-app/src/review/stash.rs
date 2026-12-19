@@ -28,10 +28,19 @@ pub struct StashEntry {
     pub index: usize,
     pub name: String,
     pub message: String,
+    pub sha: String,
+    pub base: String,
 }
 
 fn parse_entry(line: &str) -> Option<StashEntry> {
-    let (name, message) = line.split_once(FIELD)?;
+    let mut fields = line.split(FIELD);
+    let name = fields.next()?;
+    let message = fields.next()?;
+    let sha = fields.next().unwrap_or_default().trim();
+    let base = fields
+        .next()
+        .and_then(|p| p.split_whitespace().next())
+        .unwrap_or_default();
     let index = name
         .strip_prefix("stash@{")?
         .strip_suffix('}')?
@@ -41,6 +50,8 @@ fn parse_entry(line: &str) -> Option<StashEntry> {
         index,
         name: name.to_owned(),
         message: message.to_owned(),
+        sha: sha.to_owned(),
+        base: base.to_owned(),
     })
 }
 
@@ -56,7 +67,7 @@ pub fn parse_stash_list(raw: &str) -> Vec<StashEntry> {
 pub fn load_stashes(root: &Path, options: &ReviewOptions) -> Result<Vec<StashEntry>, String> {
     let out = git_query(
         root,
-        &["stash", "list", "--format=%gd%x1f%gs"],
+        &["stash", "list", "--format=%gd%x1f%gs%x1f%H%x1f%P"],
         options,
         512 * 1024,
     )?;

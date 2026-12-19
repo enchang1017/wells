@@ -1,12 +1,14 @@
 use std::path::Path;
 
 use super::branch::BranchStatus;
+use super::refs::split_remote_ref;
 use super::run::{ReviewOptions, git_query};
 
 pub const PUSH_PREVIEW_MAX: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushPreview {
+    pub source: String,
     pub remote: String,
     pub branch: String,
     pub remote_branch: String,
@@ -24,7 +26,7 @@ impl PushPreview {
             args.push("--set-upstream".to_owned());
         }
         args.push(self.remote.clone());
-        args.push(format!("HEAD:refs/heads/{}", self.remote_branch));
+        args.push(format!("{}:refs/heads/{}", self.source, self.remote_branch));
         args
     }
 
@@ -84,16 +86,6 @@ fn config_value(root: &Path, key: &str, options: &ReviewOptions) -> Option<Strin
         .filter(|v| !v.is_empty())
 }
 
-fn split_upstream<'a>(upstream: &'a str, remotes: &[String]) -> Option<(&'a str, &'a str)> {
-    remotes
-        .iter()
-        .filter_map(|remote| {
-            let rest = upstream.strip_prefix(remote.as_str())?.strip_prefix('/')?;
-            Some((&upstream[..remote.len()], rest))
-        })
-        .max_by_key(|(remote, _)| remote.len())
-}
-
 fn pending_commits(
     root: &Path,
     range: &[String],
@@ -110,6 +102,54 @@ fn pending_commits(
     Ok((commits, more))
 }
 
+struct PushTarget<'a> {
+    name: &'a str,
+    source: String,
+    upstream: Option<&'a str>,
+}
+
+fn preview_for(
+    root: &Path,
+    target: &PushTarget<'_>,
+    options: &ReviewOptions,
+) -> Result<PushPreview, String> {
+    let remotes = list_remotes(root, options)?;
+    let tracked = target
+        .upstream
+        .and_then(|up| split_remote_ref(up, &remotes).map(|(r, b)| (r, b, up)));
+    let (remote, remote_branch, set_upstream, range) = match tracked {
+        Some((remote, upstream_branch, upstream)) => (
+            remote.to_owned(),
+            upstream_branch.to_owned(),
+            false,
+            vec![format!("refs/remotes/{upstream}..{}", target.source)],
+        ),
+        None => {
+            let push_default = config_value(root, "remote.pushDefault", options);
+            let remote = choose_push_remote(&remotes, None, push_default.as_deref())?;
+            let not = format!("--remotes={remote}");
+            let range = vec![target.source.clone(), "--not".to_owned(), not];
+            (remote, target.name.to_owned(), true, range)
+        }
+    };
+    let (commits, more) = pending_commits(root, &range, options)?;
+    if commits.is_empty() && !set_upstream {
+        return Err(format!(
+            "Nothing to push: {} is up to date with {remote}/{remote_branch}",
+            target.name
+        ));
+    }
+    Ok(PushPreview {
+        source: target.source.clone(),
+        remote,
+        branch: target.name.to_owned(),
+        remote_branch,
+        set_upstream,
+        commits,
+        more,
+    })
+}
+
 /// What `git push` would do for the checked-out branch, for the confirm dialog. Blocking.
 pub fn build_push_preview(
     root: &Path,
@@ -118,44 +158,32 @@ pub fn build_push_preview(
 ) -> Result<PushPreview, String> {
     let head = branch
         .head
-        .clone()
+        .as_deref()
         .ok_or("Detached HEAD: switch to a branch before pushing")?;
     if !branch.has_commits {
         return Err(format!("Nothing to push: {head} has no commits yet"));
     }
-    let remotes = list_remotes(root, options)?;
-    let tracked = branch
-        .upstream
-        .as_deref()
-        .and_then(|up| split_upstream(up, &remotes));
-    let (remote, remote_branch, set_upstream, range) = match tracked {
-        Some((remote, upstream_branch)) => (
-            remote.to_owned(),
-            upstream_branch.to_owned(),
-            false,
-            vec!["@{upstream}..HEAD".to_owned()],
-        ),
-        None => {
-            let push_default = config_value(root, "remote.pushDefault", options);
-            let remote = choose_push_remote(&remotes, None, push_default.as_deref())?;
-            let range = ["HEAD", "--not", &format!("--remotes={remote}")].map(str::to_owned);
-            (remote, head.clone(), true, range.to_vec())
-        }
+    let target = PushTarget {
+        name: head,
+        source: "HEAD".to_owned(),
+        upstream: branch.upstream.as_deref(),
     };
-    let (commits, more) = pending_commits(root, &range, options)?;
-    if commits.is_empty() && !set_upstream {
-        return Err(format!(
-            "Nothing to push: {head} is up to date with {remote}/{remote_branch}"
-        ));
-    }
-    Ok(PushPreview {
-        remote,
-        branch: head,
-        remote_branch,
-        set_upstream,
-        commits,
-        more,
-    })
+    preview_for(root, &target, options)
+}
+
+/// What `git push` would do for any local branch (set its upstream when it has none). Blocking.
+pub fn build_branch_push_preview(
+    root: &Path,
+    name: &str,
+    upstream: Option<&str>,
+    options: &ReviewOptions,
+) -> Result<PushPreview, String> {
+    let target = PushTarget {
+        name,
+        source: format!("refs/heads/{name}"),
+        upstream,
+    };
+    preview_for(root, &target, options)
 }
 
 /// `git pull` that never merges or rebases: fast-forward only.

@@ -6,7 +6,7 @@ use gpui::{
 
 use super::super::team_workspace::{TextTooltip, button};
 use super::super::{WellsAppView, with_hit_target};
-use super::render::stop;
+use super::widgets::stop;
 
 pub(in crate::ui) static GIT_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(

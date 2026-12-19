@@ -1,6 +1,6 @@
 # ADR-0039: 完整 Git 工作台：整頁視圖、可取消的寫入操作、遠端寫入只能在 App 內確認（F66）
 
-- **Status**: Accepted
+- **Status**: Accepted（畫面版面由 [ADR-0040](./ADR-0040-git-graph-view.md) 取代：分頁改為 commit graph 單一畫面，graph lane 不再有 8 條上限，並支援 merge／rebase／cherry-pick／revert 與解衝突；`GIT_EDITOR` 改為 `:`）
 - **Date**: 2026-12-20
 - **Related Features**: `F66`（建立在 `F56`／ADR-0037 受限執行器、分支追蹤與差異之上；沿用 `F58`／ADR-0038「寫入先預覽、經點擊確認」的規則與分支 Jira key 偵測；`F41`／ADR-0031 桌面控制端點）
 

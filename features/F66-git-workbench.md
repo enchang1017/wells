@@ -3,6 +3,7 @@
 - **Status**: `done`
 - **Dependencies**: F56
 - **ADR**: [ADR-0039](../docs/adr/ADR-0039-git-workbench.md)
+- **後續**: [F67](./F67-git-graph-view.md)／[ADR-0040](../docs/adr/ADR-0040-git-graph-view.md) 以 commit graph 單一畫面取代本項的 Changes／Branches／History／Stashes 分頁，並補上 merge／rebase／衝突處理；本項的 `GitOp`、確認規則與期限沿用。
 
 > 需求原以「F62」提出；`F62` 已是「全介面 GUI 互動點擊、快捷鍵與原生 Metal 畫面回歸測試」（done），故改用下一個可用編號 `F66`。
 

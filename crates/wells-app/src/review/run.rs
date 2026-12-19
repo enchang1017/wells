@@ -97,8 +97,8 @@ impl ReviewOptions {
         command
             .env("PATH", &self.search_path)
             .env("GCM_INTERACTIVE", "never")
-            .env("GIT_EDITOR", "true")
-            .env("GIT_SEQUENCE_EDITOR", "true");
+            .env("GIT_EDITOR", ":")
+            .env("GIT_SEQUENCE_EDITOR", ":");
         command.envs(self.env.iter().map(|(k, v)| (k, v)));
         command
     }

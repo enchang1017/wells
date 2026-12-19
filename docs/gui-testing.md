@@ -43,6 +43,21 @@ Default output directory is `/tmp/wells-gui-e2e`. The runner:
    - `07-narrow-responsive.png` — Narrow responsive layout (`720×520`)
 4. Shuts down the isolated daemon, removes its `/tmp/w-e2e-*` sandbox directory, and exits non-zero if any step or cleanup check fails.
 
+## Git view capture (`git`)
+
+`./scripts/gui-visual.sh git [out-dir]` (default `/tmp/wells-git-visual`) runs `wells-git-visual`: it seeds two repositories under `/tmp/w-gv-*` with a sandbox `GIT_CONFIG_GLOBAL` (branches, merges, an octopus merge, annotated and lightweight tags, a local bare `origin`, a stash, a dirty tree, and a second repository stopped in a merge conflict), opens a `1440×900` Metal window that never starts a daemon, and saves:
+
+- `01-graph-overview.png` — graph, WIP row, ref pills and sidebar
+- `02-commit-selected.png` — a selected merge commit and its details
+- `03-wip-staging.png` — the staging area and commit box
+- `04-diff-unified.png` / `05-diff-split.png` — a working-tree diff with hunk buttons, unified and side by side
+- `06-context-menu.png` — a commit's right-click menu
+- `07-search.png` — search with the current match selected
+- `08-commit-diff-split.png` — a commit's file diff side by side
+- `09-conflict-banner.png` — the merge-conflict banner and resolution actions
+
+The sandbox is removed on exit. Run it with a scratch `HOME`, `WELLS_STATE_DIR`, `WELLS_LOG_DIR`, `WELLS_SOCKET` and `WELLS_CONFIG_DIR` to keep it away from personal state.
+
 ## Static Native Baseline Comparison (`native` / `update`)
 
 On macOS, run `./scripts/gui-visual.sh native` to compare a disconnected empty workspace against `crates/wells-app/tests/gui-baselines/workspace-empty.png` (mismatches write `/tmp/wells-f26-visual-diff.png`). To intentionally refresh that baseline after reviewing UI changes, run `./scripts/gui-visual.sh update`.

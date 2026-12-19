@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::branches::{create_branch_args, delete_branch_args};
 use super::commit::{CommitRequest, commit_args, summary_line};
 use super::exec::{CancelToken, run_cancellable};
+use super::history_op::HistoryOp;
 use super::outcome::{OpKind, OpReport, report_failure};
 use super::pr::{PrDraft, create_pull_request};
 use super::remote_ops::{PushPreview, fetch_args, pull_args};
@@ -31,6 +32,7 @@ pub enum GitOp {
     Pull,
     Push(PushPreview),
     CreatePr(PrDraft),
+    History(HistoryOp),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +42,7 @@ pub struct Step {
 }
 
 impl Step {
-    fn git(args: Vec<String>) -> Self {
+    pub(super) fn git(args: Vec<String>) -> Self {
         Self { args, stdin: None }
     }
 
@@ -69,18 +71,25 @@ impl GitOp {
             Self::Pull => OpKind::Pull,
             Self::Push(_) => OpKind::Push,
             Self::CreatePr(_) => OpKind::CreatePr,
+            Self::History(op) => op.kind(),
         }
     }
 
     /// Operations that change a remote; they only run after an in-app confirm click.
     #[must_use]
     pub const fn writes_remote(&self) -> bool {
-        matches!(self, Self::Push(_) | Self::CreatePr(_))
+        match self {
+            Self::History(op) => op.writes_remote(),
+            other => matches!(other, Self::Push(_) | Self::CreatePr(_)),
+        }
     }
 
     /// Operations that lose work or write a remote and therefore need a confirm.
     #[must_use]
     pub const fn needs_confirm(&self) -> bool {
+        if let Self::History(op) = self {
+            return op.needs_confirm();
+        }
         matches!(
             self,
             Self::Discard(_)
@@ -116,13 +125,14 @@ impl GitOp {
             Self::Pull => "Pull (fast-forward only)".to_owned(),
             Self::Push(preview) => format!("Push {} to {}", preview.branch, preview.target()),
             Self::CreatePr(draft) => format!("Create {}", draft.noun()),
+            Self::History(op) => op.label(),
         }
     }
 
     #[must_use]
     pub fn timeout(&self, options: &ReviewOptions) -> Duration {
         match self.kind() {
-            OpKind::Commit => options.commit_timeout,
+            kind if kind.runs_hooks() => options.commit_timeout,
             kind if kind.is_network() => options.network_timeout,
             _ => options.op_timeout,
         }
@@ -153,6 +163,7 @@ impl GitOp {
             Self::Pull => vec![Step::git(pull_args())],
             Self::Push(preview) => vec![Step::git(preview.args())],
             Self::CreatePr(_) => Vec::new(),
+            Self::History(op) => op.steps(),
         }
     }
 }

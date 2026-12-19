@@ -1,227 +1,15 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualContext, VisualTestContext, px, size};
-use wells_core::{
-    RuntimePaths, SessionRecord, TEAM_RECORD_SCHEMA_VERSION, TeamRecord, pid_path_for_socket,
-};
-use wells_protocol::desktop::{DesktopCall, DesktopRunActionParams, DesktopSelection};
-use wells_protocol::{
-    AgentState, AgentStatus, DEFAULT_COLS, DEFAULT_ROWS, ProcessState, SessionId, SessionInfo,
-    SessionMeta, TeamRole,
-};
-use wells_test_harness::{TestSandbox, write_script};
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use wells_test_harness::write_script;
 
-use super::super::{HIT_TARGETS, WellsAppView};
+use super::super::WellsAppView;
 use super::Pending;
+use super::test_support::{
+    Fixture, add_team, bounds, click, index_of, menu_entry, pending, report, right_click, row_of,
+    run, selection, settle, use_folder,
+};
 use crate::review::{ChangeKind, FailureKind};
-
-const RECORD_ARGS: &str = "printf '%s\\n' \"$@\" >> \"${0%/*}/$(/usr/bin/basename \"$0\").args\"";
-
-struct Fixture {
-    sandbox: TestSandbox,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        Self {
-            sandbox: TestSandbox::new().expect("sandbox"),
-        }
-    }
-
-    fn bin(&self) -> PathBuf {
-        self.sandbox.state_dir().join("review-bin")
-    }
-
-    fn fake(&self, name: &str, body: &str) {
-        write_script(&self.bin(), name, &format!("{RECORD_ARGS}\n{body}")).expect(name);
-    }
-
-    fn recorded(&self, name: &str) -> String {
-        std::fs::read_to_string(self.bin().join(format!("{name}.args"))).unwrap_or_default()
-    }
-
-    fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let output = self
-            .sandbox
-            .git_command(dir)
-            .expect("git command")
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(output.status.success(), "git {args:?}: {output:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    }
-
-    fn repo(&self, name: &str) -> PathBuf {
-        let repo = self.sandbox.root_dir().join(name);
-        std::fs::create_dir_all(&repo).expect("repo");
-        self.git(&repo, &["init", "-q", "-b", "main"]);
-        let body: String = (0..30).map(|i| format!("line {i}\n")).collect();
-        std::fs::write(repo.join("a.txt"), body).expect("a");
-        self.git(&repo, &["add", "-A"]);
-        self.git(&repo, &["commit", "-q", "-m", "seed"]);
-        repo
-    }
-
-    fn open<'a>(
-        &self,
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<WellsAppView>, &'a mut VisualTestContext) {
-        let paths = RuntimePaths {
-            socket_path: self.sandbox.socket_path().to_path_buf(),
-            pid_path: pid_path_for_socket(self.sandbox.socket_path()),
-            state_dir: self.sandbox.state_dir().to_path_buf(),
-            log_dir: self.sandbox.log_dir().to_path_buf(),
-        };
-        let layout_path = Some(self.sandbox.root_dir().join("layout.json"));
-        let dir = self.sandbox.root_dir().join("layouts");
-        std::fs::create_dir_all(self.bin()).expect("bin");
-        let env = self.sandbox.isolated_git_env().expect("git env");
-        let (view, vcx) = cx.add_window_view(|window, cx| {
-            let mut view = WellsAppView::new_for_ui_test(paths, layout_path, window, cx);
-            view.enable_layout_profiles(Some(dir), cx);
-            view.panels.review.options.env.clone_from(&env);
-            view.panels.git.options.env = env;
-            view
-        });
-        let handle = vcx.window_handle();
-        vcx.simulate_window_resize(handle, size(px(1500.0), px(950.0)));
-        settle(vcx);
-        (view, vcx)
-    }
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
-    });
-}
-
-fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..4 {
-        draw(cx);
-        cx.run_until_parked();
-    }
-    draw(cx);
-}
-
-fn bounds(selector: &str) -> Option<Bounds<Pixels>> {
-    HIT_TARGETS.with(|targets| targets.borrow().get(selector).copied())
-}
-
-fn click(cx: &mut VisualTestContext, selector: &str) {
-    draw(cx);
-    let target = bounds(selector).unwrap_or_else(|| panic!("`{selector}` is not rendered"));
-    cx.simulate_click(target.center(), gpui::Modifiers::none());
-    settle(cx);
-}
-
-fn run(
-    view: &Entity<WellsAppView>,
-    cx: &mut VisualTestContext,
-    action_id: &str,
-    params: &[(&str, &str)],
-) -> Result<serde_json::Value, wells_protocol::JsonRpcError> {
-    let params: BTreeMap<String, String> = params
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect();
-    let call = DesktopCall::RunAction(DesktopRunActionParams {
-        window: None,
-        action_id: action_id.to_owned(),
-        params,
-    });
-    let reply = view.update_in(cx, |v, window, cx| v.answer_desktop_call(&call, window, cx));
-    settle(cx);
-    reply
-}
-
-fn selection(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> DesktopSelection {
-    let value = view
-        .update_in(cx, |v, window, cx| {
-            v.answer_desktop_call(&DesktopCall::State, window, cx)
-        })
-        .expect("state");
-    serde_json::from_value(value).expect("selection")
-}
-
-fn use_folder(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, dir: &Path) {
-    view.update(cx, |v, _| {
-        v.state.layout.spaces[0].default_cwd = Some(dir.display().to_string());
-    });
-}
-
-fn index_of(
-    view: &Entity<WellsAppView>,
-    cx: &mut VisualTestContext,
-    staged: bool,
-    path: &str,
-) -> usize {
-    view.read_with(cx, |v, _| {
-        let status = v.panels.workbench.status()?;
-        let list = if staged {
-            &status.staged
-        } else {
-            &status.unstaged
-        };
-        list.iter().position(|c| c.path == path)
-    })
-    .unwrap_or_else(|| panic!("{path} is not listed (staged={staged})"))
-}
-
-fn report(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> crate::review::OpReport {
-    view.read_with(cx, |v, _| v.panels.workbench.report.clone())
-        .expect("an operation report")
-}
-
-fn pending(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Option<Pending> {
-    view.read_with(cx, |v, _| v.panels.workbench.pending.clone())
-}
-
-fn add_team(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, cwd: &str) {
-    let member = SessionInfo {
-        id: SessionId::new("s-git"),
-        address: None,
-        name: Some("builder".to_owned()),
-        labels: BTreeMap::new(),
-        command: vec!["/bin/sh".to_owned()],
-        cwd: cwd.to_owned(),
-        cols: DEFAULT_COLS,
-        rows: DEFAULT_ROWS,
-        created_at_ms: 1_000,
-        process: ProcessState::Running { pid: 1 },
-        status: AgentStatus {
-            state: AgentState::Working,
-            updated_at_ms: 2_000,
-            ..AgentStatus::default()
-        },
-        meta: SessionMeta {
-            team_id: Some("team-g".to_owned()),
-            team_name: Some("Git Team".to_owned()),
-            role: TeamRole::Lead,
-            ..SessionMeta::default()
-        },
-    };
-    let team = TeamRecord {
-        schema_version: TEAM_RECORD_SCHEMA_VERSION,
-        team_id: "team-g".to_owned(),
-        name: "Git Team".to_owned(),
-        lead_session_id: Some(SessionId::new("s-git")),
-        member_session_ids: vec![SessionId::new("s-git")],
-        cwd: cwd.to_owned(),
-        created_at_ms: 1_000,
-        archived_at_ms: None,
-        notes: None,
-    };
-    view.update(cx, |v, _| {
-        v.state.daemon_connected = true;
-        let record = SessionRecord::from_spawn(&member, member.created_at_ms);
-        v.state.apply_sessions(vec![member]);
-        v.state.history.apply_loaded(vec![record], vec![team]);
-    });
-    settle(cx);
-}
 
 fn check_git_segment(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, repo: &Path) {
     assert!(
@@ -248,7 +36,12 @@ fn check_git_segment(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, re
         "badge counts changed files"
     );
     assert_eq!(view.read_with(cx, |v, _| v.changed_file_count()), Some(2));
-    assert!(bounds("git-change-0").is_some() && bounds("git-commit").is_some());
+    assert!(bounds("git-row-0").is_some(), "the WIP row tops the graph");
+    assert!(
+        bounds("git-change-0").is_some() && bounds("git-commit").is_some(),
+        "the dirty tree selects the WIP row and shows the staging area"
+    );
+    assert!(bounds("git-sidebar").is_some() && bounds("git-detail").is_some());
 }
 
 fn check_toggles(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) {
@@ -301,6 +94,10 @@ fn stage_file_and_hunk(
     let a = index_of(view, cx, false, "a.txt");
     click(cx, &format!("git-change-{a}"));
     assert!(
+        bounds("git-diff-back").is_some(),
+        "the diff replaces the graph"
+    );
+    assert!(
         bounds("git-hunk-1").is_some(),
         "two hunks with stage buttons"
     );
@@ -318,7 +115,7 @@ fn commit_with_cmd_enter(
     cx: &mut VisualTestContext,
     repo: &Path,
 ) {
-    click(cx, "git-message");
+    click(cx, "git-summary");
     cx.simulate_input("Stage pieces");
     cx.simulate_keystrokes("enter");
     cx.simulate_input("body line");
@@ -328,7 +125,7 @@ fn commit_with_cmd_enter(
     assert!(done.ok && done.message.contains("Stage pieces"), "{done:?}");
     assert_eq!(
         fixture.git(repo, &["log", "-1", "--format=%B"]),
-        "Stage pieces\nbody line"
+        "Stage pieces\n\nbody line"
     );
     assert!(
         fixture
@@ -336,7 +133,10 @@ fn commit_with_cmd_enter(
             .contains("line 1 top"),
         "first hunk stays unstaged"
     );
-    assert!(view.read_with(cx, |v, _| v.panels.workbench.message.is_empty()));
+    assert!(
+        view.read_with(cx, |v, _| v.panels.workbench.summary.is_empty()
+            && v.panels.workbench.description.is_empty())
+    );
 }
 
 fn hook_failure_amend_and_unstage_all(
@@ -365,15 +165,12 @@ fn hook_failure_amend_and_unstage_all(
         fixture.git(repo, &["log", "--format=%s"]).lines().count(),
         2
     );
-
     let err = run(view, cx, "git.commit", &[("message", " ")]).expect_err("blank");
     assert!(err.message.contains("must not be empty"), "{}", err.message);
+    click(cx, "git-diff-back");
+    click(cx, "git-row-0");
     click(cx, "git-amend");
     assert!(view.read_with(cx, |v, _| v.panels.workbench.amend));
-    let staged = view.read_with(cx, |v, _| {
-        v.panels.workbench.status().map(|s| s.staged.len())
-    });
-    assert_eq!(staged, Some(1));
     click(cx, "git-unstage-all");
     assert!(view.read_with(cx, |v, _| {
         v.panels
@@ -484,6 +281,7 @@ fn confirm_discard(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, repo
         std::fs::read_to_string(repo.join("docs.txt")).expect("kept"),
         "changed\n"
     );
+    click(cx, "git-row-0");
     let d = index_of(view, cx, false, "docs.txt");
     click(cx, &format!("git-discard-{d}"));
     click(cx, "git-confirm");
@@ -517,10 +315,9 @@ fn history_and_branch_from_commit(
     cx: &mut VisualTestContext,
     repo: &Path,
 ) {
-    click(cx, "git-tab-history");
-    assert!(bounds("git-commit-row-1").is_some());
-    click(cx, "git-commit-row-0");
-    click(cx, "git-commit-file-0");
+    let second = row_of(view, cx, "second");
+    click(cx, &format!("git-row-{second}"));
+    click(cx, "git-file-0");
     let diff = view.read_with(cx, |v, _| {
         v.panels
             .workbench
@@ -532,8 +329,12 @@ fn history_and_branch_from_commit(
         diff.and_then(Result::ok)
             .is_some_and(|p| p.hunks[0].lines == ["+b"])
     );
-    click(cx, "git-branch-from-1");
-    assert!(view.read_with(cx, |v, _| v.panels.workbench.branch_start.is_some()));
+    click(cx, "git-diff-back");
+    let seed = row_of(view, cx, "seed");
+    right_click(cx, &format!("git-row-{seed}"));
+    let entry = menu_entry(view, cx, "Create branch here…");
+    click(cx, &entry);
+    assert!(bounds("git-prompt").is_some());
     cx.simulate_input("topic");
     cx.simulate_keystrokes("enter");
     settle(cx);
@@ -576,19 +377,25 @@ fn stash_and_drop(
     repo: &Path,
 ) {
     std::fs::write(repo.join("a.txt"), "wip\n").expect("wip");
-    click(cx, "git-tab-stashes");
-    click(cx, "git-stash-message");
-    cx.simulate_input("half done");
-    click(cx, "git-stash-push");
-    assert!(fixture.git(repo, &["stash", "list"]).contains("half done"));
-    click(cx, "git-stash-drop-0");
-    assert!(matches!(pending(view, cx), Some(Pending::DropStash(_))));
+    view.update(cx, |v, cx| v.reload_git_workbench(cx));
+    settle(cx);
+    click(cx, "git-stash");
+    assert!(
+        fixture
+            .git(repo, &["stash", "list"])
+            .contains("WIP on main")
+    );
+    assert!(bounds("git-side-stash-0").is_some(), "the sidebar lists it");
+    right_click(cx, "git-side-stash-0");
+    let entry = menu_entry(view, cx, "Drop…");
+    click(cx, &entry);
+    assert!(matches!(pending(view, cx), Some(Pending::Op { .. })));
     click(cx, "git-confirm");
     assert!(fixture.git(repo, &["stash", "list"]).is_empty());
 }
 
 #[gpui::test]
-fn branches_history_and_stashes_tabs_drive_real_git(cx: &mut TestAppContext) {
+fn history_branches_and_stashes_drive_real_git(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let repo = fixture.repo("tabs");
     std::fs::write(repo.join("b.txt"), "b\n").expect("b");

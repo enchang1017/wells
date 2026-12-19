@@ -112,32 +112,22 @@ fn patch_args_pin_prefixes_and_disable_external_diff() {
 }
 
 #[test]
-fn graph_lanes_branch_merge_and_stay_bounded() {
-    let linear = [commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])];
-    assert_eq!(graph_rows(&linear), ["●", "●", "●"]);
-
+fn graph_lanes_follow_log_commits_without_a_lane_cap() {
     let merged = [
         commit("m", &["b", "x"]),
         commit("x", &["a"]),
         commit("b", &["a"]),
         commit("a", &[]),
     ];
-    assert_eq!(graph_rows(&merged), ["◆", "│ ●", "● │", "● ╯"]);
-
-    let joined = [commit("t", &["a"]), commit("u", &["a"]), commit("a", &[])];
-    assert_eq!(graph_rows(&joined), ["●", "│ ●", "● ╯"]);
-
-    let wide: Vec<LogCommit> = (0..12u8)
-        .map(|i| commit(&char::from(b'a' + i).to_string(), &["z"]))
-        .chain([commit("z", &[])])
-        .collect();
-    let rows = graph_rows(&wide);
-    assert!(
-        rows.iter()
-            .all(|r| r.chars().filter(|c| *c != ' ').count() <= GRAPH_MAX_LANES + 1)
+    let graph = layout_graph(
+        merged
+            .iter()
+            .map(|c| (c.sha.as_str(), c.parents.as_slice())),
+        false,
     );
-    assert!(rows[11].ends_with('●'));
-    assert!(rows[12].ends_with('…'));
+    let lanes: Vec<usize> = graph.rows.iter().map(|r| r.lane).collect();
+    assert_eq!(lanes, [0, 1, 0, 0]);
+    assert!(graph.rows[0].merge && !graph.rows[1].merge);
 }
 
 #[test]
@@ -284,6 +274,7 @@ fn push_preview_picks_a_remote_and_never_forces() {
     );
     assert!(choose_push_remote(&remotes(&["a", "b"]), None, None).is_err());
     let preview = PushPreview {
+        source: "HEAD".into(),
         remote: "origin".into(),
         branch: "feat".into(),
         remote_branch: "feat".into(),
@@ -299,15 +290,19 @@ fn push_preview_picks_a_remote_and_never_forces() {
     assert_eq!(pull_args(), ["pull", "--ff-only", "--no-rebase"]);
 }
 
-fn every_op() -> Vec<GitOp> {
-    let preview = PushPreview {
+fn main_preview() -> PushPreview {
+    PushPreview {
+        source: "HEAD".into(),
         remote: "origin".into(),
         branch: "main".into(),
         remote_branch: "main".into(),
         set_upstream: false,
         commits: Vec::new(),
         more: false,
-    };
+    }
+}
+
+fn every_op() -> Vec<GitOp> {
     vec![
         GitOp::Stage(vec!["a".into()]),
         GitOp::StageAll,
@@ -346,7 +341,7 @@ fn every_op() -> Vec<GitOp> {
         },
         GitOp::Fetch,
         GitOp::Pull,
-        GitOp::Push(preview),
+        GitOp::Push(main_preview()),
     ]
 }
 

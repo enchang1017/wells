@@ -1162,13 +1162,7 @@ impl WellsAppView {
                     .iter()
                     .find(|team| team.id == Some(id.as_str()))
                     .map(|team| team.name.to_owned());
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(self.render_surface_header("Git", name, cx))
-                    .child(self.render_git_workbench(cx))
+                self.render_git_workbench(name, cx)
             }
             Surface::Activity { owner, .. } => {
                 let destination = Destination::Surface(self.surface.clone());

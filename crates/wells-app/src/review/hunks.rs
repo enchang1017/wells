@@ -129,6 +129,7 @@ pub enum PatchSource {
     Staged,
     Untracked,
     Commit(String),
+    Range(String),
 }
 
 const DIFF_FLAGS: [&str; 5] = [
@@ -150,6 +151,7 @@ pub fn patch_args(source: &PatchSource, path: &str) -> Vec<String> {
         PatchSource::Commit(sha) => {
             args.extend(["show", "--format=", "--diff-merges=first-parent", sha].map(str::to_owned))
         }
+        PatchSource::Range(range) => args.extend(["diff".to_owned(), range.clone()]),
     }
     args.extend(DIFF_FLAGS.iter().map(|flag| (*flag).to_owned()));
     if *source == PatchSource::Untracked {

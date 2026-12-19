@@ -34,6 +34,17 @@ pub enum OpKind {
     Pull,
     Push,
     CreatePr,
+    Tag,
+    PushTag,
+    CherryPick,
+    Revert,
+    Reset,
+    Merge,
+    Rebase,
+    Rename,
+    DeleteRemote,
+    Sequence,
+    Resolve,
 }
 
 impl OpKind {
@@ -52,12 +63,45 @@ impl OpKind {
             Self::Pull => "pull",
             Self::Push => "push",
             Self::CreatePr => "pr create",
+            Self::Tag => "tag",
+            Self::PushTag => "push (tag)",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Reset => "reset",
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::Rename => "branch -m",
+            Self::DeleteRemote => "push --delete",
+            Self::Sequence => "continue",
+            Self::Resolve => "add",
         }
     }
 
     #[must_use]
     pub const fn is_network(self) -> bool {
-        matches!(self, Self::Fetch | Self::Pull | Self::Push | Self::CreatePr)
+        matches!(
+            self,
+            Self::Fetch
+                | Self::Pull
+                | Self::Push
+                | Self::CreatePr
+                | Self::PushTag
+                | Self::DeleteRemote
+        )
+    }
+
+    /// Operations that may create commits and so run hooks; they get the long deadline.
+    #[must_use]
+    pub const fn runs_hooks(self) -> bool {
+        matches!(
+            self,
+            Self::Commit
+                | Self::CherryPick
+                | Self::Revert
+                | Self::Merge
+                | Self::Rebase
+                | Self::Sequence
+        )
     }
 }
 
@@ -139,7 +183,7 @@ pub fn classify_failure(op: OpKind, output: &str) -> FailureKind {
     if has_any(&text, NOT_FF) {
         return FailureKind::NotFastForward;
     }
-    if op == OpKind::Push && has_any(&text, REJECTED) {
+    if matches!(op, OpKind::Push | OpKind::PushTag) && has_any(&text, REJECTED) {
         return FailureKind::Rejected;
     }
     if has_any(&text, LOCAL_CHANGES) {
@@ -181,7 +225,7 @@ pub fn explain(kind: FailureKind, op: OpKind, detail: &str) -> String {
         FailureKind::NotFastForward => "Can't fast-forward: the branch and its upstream have diverged. Merge or rebase in a terminal (Wells only pulls with --ff-only)".to_owned(),
         FailureKind::Rejected => "The remote rejected the push because it has commits you don't have. Pull first; Wells never force-pushes".to_owned(),
         FailureKind::LocalChanges => "Your local changes would be overwritten. Commit, stash or discard them first".to_owned(),
-        FailureKind::Conflict => format!("git {verb} stopped with conflicts; resolve them in the editor"),
+        FailureKind::Conflict => format!("git {verb} stopped with conflicts: resolve the files in the banner, then Continue or Abort"),
         FailureKind::NotMerged => "The branch is not fully merged. Force delete (git branch -D) only if you no longer need its commits".to_owned(),
         FailureKind::NoUpstream => "This branch has no upstream: push it first".to_owned(),
         FailureKind::NothingToCommit => "Nothing to commit: stage changes first".to_owned(),

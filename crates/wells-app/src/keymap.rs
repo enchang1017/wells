@@ -155,6 +155,27 @@ pub enum ShortcutAction {
     GitPull,
     GitPush,
     GitCreatePr,
+    GitSelectCommit,
+    GitCheckoutCommit,
+    GitCreateTag,
+    GitDeleteTag,
+    GitPushTag,
+    GitCherryPick,
+    GitRevert,
+    GitReset,
+    GitUndoCommit,
+    GitMerge,
+    GitRebase,
+    GitRenameBranch,
+    GitDeleteRemoteBranch,
+    GitPullRebase,
+    GitFetchAll,
+    GitContinue,
+    GitAbort,
+    GitSkip,
+    GitResolve,
+    GitLogScope,
+    GitSearch,
     IssuesOpen,
     IssuesStart,
     IssuesOpenInBrowser,
@@ -2241,6 +2262,27 @@ mod tests {
             ShortcutAction::GitPull,
             ShortcutAction::GitPush,
             ShortcutAction::GitCreatePr,
+            ShortcutAction::GitSelectCommit,
+            ShortcutAction::GitCheckoutCommit,
+            ShortcutAction::GitCreateTag,
+            ShortcutAction::GitDeleteTag,
+            ShortcutAction::GitPushTag,
+            ShortcutAction::GitCherryPick,
+            ShortcutAction::GitRevert,
+            ShortcutAction::GitReset,
+            ShortcutAction::GitUndoCommit,
+            ShortcutAction::GitMerge,
+            ShortcutAction::GitRebase,
+            ShortcutAction::GitRenameBranch,
+            ShortcutAction::GitDeleteRemoteBranch,
+            ShortcutAction::GitPullRebase,
+            ShortcutAction::GitFetchAll,
+            ShortcutAction::GitContinue,
+            ShortcutAction::GitAbort,
+            ShortcutAction::GitSkip,
+            ShortcutAction::GitResolve,
+            ShortcutAction::GitLogScope,
+            ShortcutAction::GitSearch,
             ShortcutAction::IssuesOpen,
             ShortcutAction::IssuesStart,
             ShortcutAction::IssuesOpenInBrowser,
@@ -2333,6 +2375,27 @@ mod tests {
                 | ShortcutAction::GitPull
                 | ShortcutAction::GitPush
                 | ShortcutAction::GitCreatePr
+                | ShortcutAction::GitSelectCommit
+                | ShortcutAction::GitCheckoutCommit
+                | ShortcutAction::GitCreateTag
+                | ShortcutAction::GitDeleteTag
+                | ShortcutAction::GitPushTag
+                | ShortcutAction::GitCherryPick
+                | ShortcutAction::GitRevert
+                | ShortcutAction::GitReset
+                | ShortcutAction::GitUndoCommit
+                | ShortcutAction::GitMerge
+                | ShortcutAction::GitRebase
+                | ShortcutAction::GitRenameBranch
+                | ShortcutAction::GitDeleteRemoteBranch
+                | ShortcutAction::GitPullRebase
+                | ShortcutAction::GitFetchAll
+                | ShortcutAction::GitContinue
+                | ShortcutAction::GitAbort
+                | ShortcutAction::GitSkip
+                | ShortcutAction::GitResolve
+                | ShortcutAction::GitLogScope
+                | ShortcutAction::GitSearch
                 | ShortcutAction::IssuesOpen
                 | ShortcutAction::IssuesStart
                 | ShortcutAction::IssuesOpenInBrowser => {}

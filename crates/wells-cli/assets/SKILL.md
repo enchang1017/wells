@@ -274,19 +274,29 @@ wells desktop run git.open_pr                            # opens the PR/MR in th
 wells desktop state --json                               # git_branch and review
 ```
 
-Git workbench (F66). ⌘⇧G, the team header's `Git` tab, the top-right git
-icon (badge = changed files) or "Open full Git view" in the `git` panel show
-a full-page view: Staged / Changes with per-file and per-hunk stage, unstage
-and discard, a commit box (⌘↩, amend; hooks always run and their output is
-shown; long hooks can be cancelled), branches (switch, create from HEAD or a
-commit, delete with `-d`, `-D` only after a second confirm), a log with a
-graph lane column (300 commits, Load more), stashes, and Fetch, Pull
-(`--ff-only`), Push and Create PR buttons. Nothing touches a remote on its
-own. Push and PR/MR creation always show a preview and run only when the
-person clicks Confirm in the app; `wells desktop run git.push` and
-`git.create_pr` only open that preview. Discard, branch delete and stash
-drop also wait for a Confirm click. Git never prompts for passwords; on an
-auth failure run the same git command once in a terminal.
+Git view (F66, graph-first since F67). ⌘⇧G, the team header's `Git` tab,
+the top-right git icon (badge = changed files) or "Open full Git view" in the
+`git` panel show one screen: a ref sidebar (local branches with ↑↓ and HEAD,
+remote branches by remote, tags, stashes, worktrees, a filter box), a commit
+graph for every branch or the current one (colored lanes, ref pills, a WIP
+row when the tree is dirty, ⌘F or `/` search, ↑/↓ to move, ↩ to open, Esc to
+back out) and a detail panel (the WIP row stages per file or hunk and commits
+with summary + description, amend and ⌘↩; a commit shows author, date, full
+sha, parents and changed files; a file opens its diff in place of the graph,
+unified or side by side). Right-click a commit, branch, stash or tag for
+checkout, branch/tag here, cherry-pick, revert, reset, merge, rebase, rename,
+push, compare and delete. A stopped merge, rebase, cherry-pick or revert shows
+a banner with Continue / Abort / Skip; conflicted files offer Ours, Theirs,
+Resolved and Editor. The toolbar has Undo (last commit, only when unpushed),
+Pull ▾ (fast-forward only, rebase, fetch all), Push, Fetch, Branch, Stash,
+Pop and Open/Create PR with the PR state. Nothing touches a remote on its
+own. Push, PR/MR creation, tag push and remote branch deletion always show a
+preview and run only when the person clicks Confirm in the app; `wells
+desktop run` only opens that dialog. Discard, branch and tag delete, stash
+drop, every reset, undo, detached checkout, rebase, Use ours/theirs and Abort
+or Skip also wait for a Confirm click; a hard reset needs a second click.
+Wells never force-pushes and git never prompts for passwords; on an auth
+failure run the same git command once in a terminal.
 
 ```bash
 wells desktop run git.open_view                          # same as ⌘⇧G
@@ -302,6 +312,27 @@ wells desktop run git.fetch
 wells desktop run git.pull                               # fast-forward only
 wells desktop run git.push                               # preview; Confirm in the app
 wells desktop run git.create_pr                          # form; Confirm in the app
+wells desktop run git.select_commit --param sha=1a2b3c4
+wells desktop run git.log_scope --param scope=current    # or all
+wells desktop run git.search --param query=parser
+wells desktop run git.cherry_pick --param sha=1a2b3c4
+wells desktop run git.revert --param sha=1a2b3c4
+wells desktop run git.merge --param branch=feature
+wells desktop run git.rebase --param onto=main           # Confirm in the app
+wells desktop run git.reset --param sha=1a2b3c4 --param mode=soft   # Confirm in the app
+wells desktop run git.undo_commit                        # Confirm in the app
+wells desktop run git.checkout_commit --param sha=1a2b3c4           # Confirm in the app
+wells desktop run git.create_tag --param name=v2
+wells desktop run git.push_tag --param name=v2         # Confirm in the app
+wells desktop run git.delete_tag --param name=v2       # Confirm in the app
+wells desktop run git.rename_branch --param name=old --param new_name=new
+wells desktop run git.delete_remote_branch --param branch=origin/old  # Confirm in the app
+wells desktop run git.pull_rebase
+wells desktop run git.fetch_all
+wells desktop run git.resolve --param file=Makefile      # side=ours|theirs asks in the app
+wells desktop run git.continue                           # abort and skip ask in the app
+wells desktop run git.abort
+wells desktop run git.skip
 ```
 
 Issues (Jira; F58). ⌘⇧J opens the picker: your open issues, text or key

@@ -14,6 +14,11 @@ name = "wells-gui-visual"
 path = "src/bin/gui_visual.rs"
 required-features = ["gui-visual"]
 
+[[bin]]
+name = "wells-git-visual"
+path = "src/bin/git_visual/main.rs"
+required-features = ["gui-visual"]
+
 [features]
 gui-visual = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
 

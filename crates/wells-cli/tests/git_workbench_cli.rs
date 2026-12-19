@@ -4,8 +4,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wells_app::review::{
-    BranchRef, CancelToken, CommitRequest, FailureKind, GitOp, OpReport, PatchSource,
-    ReviewOptions, StashVerb, build_pr_draft, build_push_preview, graph_rows, load_branch_status,
+    BranchRef, CancelToken, CommitRequest, FailureKind, GitOp, LogScope, OpReport, PatchSource,
+    ReviewOptions, StashVerb, build_pr_draft, build_push_preview, layout_graph, load_branch_status,
     load_branches, load_commit_files, load_log, load_patch, load_stashes, load_status, repo_root,
     run_git_op, switch_args,
 };
@@ -548,18 +548,23 @@ fn the_log_has_a_graph_and_pages_and_handles_unborn_repos() {
     let repos = Repos::new(&sandbox);
     let repo = merged_repo(&repos);
     let options = repos.options();
-    let page = load_log(&repo, 300, &options).expect("log");
+    let page = load_log(&repo, 300, LogScope::All, &options).expect("log");
     assert_eq!(page.commits.len(), 4);
     assert!(!page.more);
-    let rows = graph_rows(&page.commits);
-    assert_eq!(rows[0], "◆");
-    assert!(rows.iter().any(|r| r.contains('│')), "{rows:?}");
-    assert!(page.commits[0].refs.contains("main"));
-    let limited = load_log(&repo, 2, &options).expect("limited");
+    let graph = layout_graph(
+        page.commits
+            .iter()
+            .map(|c| (c.sha.as_str(), c.parents.as_slice())),
+        false,
+    );
+    assert!(graph.rows[0].merge);
+    assert_eq!(graph.width, 2, "{graph:?}");
+    assert!(page.commits[0].refs.contains("refs/heads/main"));
+    let limited = load_log(&repo, 2, LogScope::All, &options).expect("limited");
     assert!(limited.more && limited.commits.len() == 2);
     let unborn = repos.init("empty");
     assert!(
-        load_log(&unborn, 10, &options)
+        load_log(&unborn, 10, LogScope::All, &options)
             .expect("unborn")
             .commits
             .is_empty()
@@ -572,7 +577,9 @@ fn a_merge_commit_lists_its_files_against_the_first_parent() {
     let repos = Repos::new(&sandbox);
     let repo = merged_repo(&repos);
     let options = repos.options();
-    let sha = load_log(&repo, 1, &options).expect("log").commits[0]
+    let sha = load_log(&repo, 1, LogScope::All, &options)
+        .expect("log")
+        .commits[0]
         .sha
         .clone();
     let files = load_commit_files(&repo, &sha, &options).expect("files");
