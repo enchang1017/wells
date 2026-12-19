@@ -3721,8 +3721,8 @@ fn gui_regression_f30_agents_panel_filters_include_subagents_and_notification_ju
         assert_eq!(v.state.space_summaries()[1].unread_done_count, 0);
     });
 
-    // 6. Global shortcut Cmd+Shift+J (`NextAttentionAgent`) mounts the remaining blocked subagent!
-    cx.simulate_keystrokes("cmd-shift-j");
+    // 6. Global shortcut Cmd+Alt+J (`NextAttentionAgent`) mounts the remaining blocked subagent!
+    cx.simulate_keystrokes("cmd-alt-j");
     draw_frame(cx);
     view.read_with(cx, |v, _| {
         assert_eq!(v.state.layout.active_space, 1);

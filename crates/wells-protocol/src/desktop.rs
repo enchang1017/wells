@@ -251,6 +251,9 @@ pub struct DesktopSelection {
     /// Pull/merge request and CI summary, or why it is unavailable (F56).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+    /// Jira issue linked through the focused folder's branch, e.g. `AB-1 · Fix login · In Progress` (F58).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
     pub overlays: Vec<String>,
     pub daemon_connected: bool,
     /// Remote machine links used by Spaces of this window.

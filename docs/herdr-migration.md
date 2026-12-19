@@ -117,6 +117,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `hc run --label herdr.space=<id> --label herdr.tab=<id>` | none | unsupported | Labels do not place sessions; open panes with `wells desktop run tab.new` or `session.new`. | 07 |
 | `pane mods (--mod change-radar)` | none | unsupported | Not implemented. | 07 |
 | `herdr-app open in editor (⌘⇧E)` | `wells desktop run git.open_in_editor` | supported | Opens the focused folder in `code`, `cursor` or `zed` (Finder otherwise); the `git` panel shows branch ↑↓, worktrees, file diffs and read-only PR/MR and CI from `gh`/`glab`. Needs Wells.app running. | - |
+| `herdr-app issues (⌘⇧J)` | `wells desktop run issues.open`, `wells jira login` | partial | Jira Cloud and Data Center only (GitHub/GitLab issues unsupported). Start makes a `<KEY>-<slug>` worktree and passes the issue as the agent's first message; assign, transition and comment need a Confirm click in the app. Needs Wells.app running. | - |
 | shared layout between windows | `layout.get`, `layout.update`, `layout.watch` (JSON-RPC) | supported | Every client of one daemon shares Spaces, tabs and splits (ADR-0030); no CLI wrapper. | 05 |
 
 ## Summary
@@ -124,5 +125,5 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | Status | Rows |
 | --- | --- |
 | supported | 49 |
-| partial | 11 |
+| partial | 12 |
 | unsupported | 8 |

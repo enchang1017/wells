@@ -92,6 +92,9 @@ pub(crate) fn selection(s: &DesktopSelection) -> String {
     if let Some(review) = &s.review {
         let _ = writeln!(out, "review     {review}");
     }
+    if let Some(issue) = &s.issue {
+        let _ = writeln!(out, "issue      {issue}");
+    }
     let _ = writeln!(
         out,
         "daemon     {}",

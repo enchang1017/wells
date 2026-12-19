@@ -75,6 +75,10 @@ mod extensions_ui;
 mod gui_regression;
 mod inbox_ui;
 mod inspector;
+#[cfg(test)]
+mod issues_tests;
+mod issues_ui;
+mod issues_view;
 mod launcher;
 mod layout_docks;
 mod layout_settings;
@@ -398,6 +402,7 @@ impl WellsAppView {
         let backend = AppBackend::start_with_config(config);
         let media_dir = paths.state_dir.join("media-paste");
         let review_bin = paths.state_dir.join("review-bin");
+        let state_dir = paths.state_dir.clone();
         let mut view = Self::new_with_backend(
             paths,
             layout_path,
@@ -414,6 +419,11 @@ impl WellsAppView {
             .options
             .env
             .clone_from(&view.panels.review.options.env);
+        view.panels.issues = issues_ui::IssuesUi::new(
+            issues_ui::ui_test_env(&state_dir),
+            Some(state_dir.join("jira-writes.json")),
+        );
+        view.panels.issues.personal_templates = Some(state_dir.join("templates"));
         view
     }
 
@@ -456,6 +466,7 @@ impl WellsAppView {
         let layouts = layout_docks::LayoutUi::new(layout.layout_profile.as_deref());
         let state = AppState::new(layout);
         let review_options = crate::review::ReviewOptions::with_search_path(backend.login_path());
+        let ledger_dir = paths.state_dir.clone();
         let activity_paths = paths.clone();
         let remote = RemoteHub::new(paths.clone(), resolve_wells_cli_binary());
         backend.send(BackendCommand::RefreshHistory);
@@ -649,7 +660,7 @@ impl WellsAppView {
             layouts,
             extensions: extensions_ui::ExtensionsUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
-            panels: builtin_panels::PanelsUi::with_review_options(review_options),
+            panels: builtin_panels::PanelsUi::with_options(review_options, &ledger_dir),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
             _activity_task: activity_task,
@@ -1239,6 +1250,7 @@ impl WellsAppView {
             && !self.state.history.open
             && !self.space_modal.open
             && !self.tab_rename_modal.open
+            && !self.panels.issues.open
             && !self.state.quick_reply_focused
             && !self.state.banner_reply_focused
     }
@@ -1539,6 +1551,7 @@ impl WellsAppView {
         self.settings_recording_action = None;
         self.space_modal.close();
         self.tab_rename_modal.close();
+        self.panels.issues.close();
         if self.launcher.can_dismiss() {
             self.launcher.open = false;
         }
@@ -3654,6 +3667,10 @@ impl WellsAppView {
             self.tab_rename_modal.insert(&single_line);
             return;
         }
+        if self.panels.issues.open {
+            self.issues_insert(text);
+            return;
+        }
         if self.launcher.open {
             self.launcher_edit(Some(&single_line));
             return;
@@ -3956,6 +3973,9 @@ impl WellsAppView {
             action if review_ui::is_review_action(action) => {
                 return self.dispatch_review_palette_action(action, cx);
             }
+            action if issues_ui::is_issue_action(action) => {
+                return self.dispatch_issue_palette_action(action, cx);
+            }
             ShortcutAction::ExtensionInvoke => {
                 self.open_settings();
                 self.settings_tab = SettingsTab::Workspace;
@@ -4002,6 +4022,9 @@ impl WellsAppView {
             return;
         }
         if self.handle_tab_rename_modal_key(event, cx) {
+            return;
+        }
+        if self.handle_issues_key(event, cx) {
             return;
         }
 
@@ -5394,6 +5417,7 @@ impl WellsAppView {
             && !self.settings_open
             && !self.space_modal.open
             && !self.tab_rename_modal.open
+            && !self.panels.issues.open
             && !self.agents_panel.open
             && !self.skill_open
             && !self.state.history.open;
@@ -6991,6 +7015,7 @@ impl EntityInputHandler for WellsAppView {
             || self.palette.open
             || self.space_modal.open
             || self.tab_rename_modal.open
+            || self.panels.issues.open
             || self.launcher.open
             || self.state.history.open
             || self.state.banner_reply_focused
@@ -7266,6 +7291,13 @@ impl Render for WellsAppView {
                 root.child(
                     workspace_overlay("tab-rename-overlay").child(self.render_tab_rename_modal(cx)),
                 )
+            })
+            .when(self.panels.issues.open, |root| {
+                root.child(desktop_control::redactable(
+                    workspace_overlay("issues-overlay").child(self.render_issues(cx)),
+                    desktop_control::REDACT_ISSUES,
+                    &self.redact_regions,
+                ))
             })
             .when(self.agents_panel.open, |root| {
                 root.child(desktop_control::redactable(

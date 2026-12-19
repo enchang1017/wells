@@ -274,6 +274,26 @@ wells desktop run git.open_pr                            # opens the PR/MR in th
 wells desktop state --json                               # git_branch and review
 ```
 
+Issues (Jira; F58). ⌘⇧J opens the picker: your open issues, text or key
+search, and a detail view. Start creates a `<KEY>-<slug>` worktree from the
+Space folder (local git only, never pushes) and starts the agent with the
+issue as its first message (a project or personal `issue` template wraps
+it). Assign, transition and comment always show a preview and are sent only
+when the person clicks Confirm in the app; agents cannot write to Jira. Teams
+whose branch contains a key show `KEY · title · status`. Reads prefer a
+logged-in `acli`; the token lives in the macOS Keychain, never in a file.
+
+```bash
+printf '%s\n' "$JIRA_TOKEN" | wells jira login --url https://your-site.atlassian.net --email you@example.com
+printf '%s\n' "$JIRA_PAT" | wells jira login --url https://jira.example.com --flavor dc
+wells jira status --json
+wells jira logout
+wells desktop run issues.open --param query=AB-12        # same as ⌘⇧J
+wells desktop run issues.start --param key=AB-12
+wells desktop run issues.open_in_browser                 # issue of the focused branch
+wells desktop state --json                               # issue
+```
+
 ---
 
 ## 7. Notifications & Attention

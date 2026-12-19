@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui::Context;
 
 use super::inbox_ui::InboxUi;
+use super::issues_ui::IssuesUi;
 use super::review_ui::ReviewUi;
 use super::work_panels::{GitView, OutputView};
 use super::{SettingsTab, WellsAppView};
@@ -21,11 +22,23 @@ pub(super) struct PanelsUi {
     pub(super) output: OutputView,
     pub(super) inbox: InboxUi,
     pub(super) review: ReviewUi,
+    pub(super) issues: IssuesUi,
 }
 
 impl PanelsUi {
-    pub(super) fn with_review_options(options: crate::review::ReviewOptions) -> Self {
-        let mut panels = Self::default();
+    pub(super) fn with_options(
+        options: crate::review::ReviewOptions,
+        state_dir: &std::path::Path,
+    ) -> Self {
+        let env = wells_core::jira::JiraEnv {
+            search_path: options.search_path.clone(),
+            ..wells_core::jira::JiraEnv::default()
+        };
+        let ledger = wells_core::jira::WriteLedger::default_path(state_dir);
+        let mut panels = Self {
+            issues: IssuesUi::new(env, Some(ledger)),
+            ..Self::default()
+        };
         panels.review.options = options;
         panels
     }
@@ -167,6 +180,7 @@ impl WellsAppView {
         }
         if self.panel_visible(crate::layout_profiles::PANEL_TEAMS) {
             self.refresh_sidebar_branches(cx);
+            self.refresh_linked_issues(cx);
         }
         if self.panel_visible(crate::layout_profiles::PANEL_OUTPUT) {
             self.refresh_output_panel(false);

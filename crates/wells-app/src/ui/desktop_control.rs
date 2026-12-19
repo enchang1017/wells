@@ -34,6 +34,7 @@ pub(super) const REDACT_HISTORY: &str = "history";
 pub(super) const REDACT_PALETTE: &str = "palette";
 pub(super) const REDACT_AGENTS: &str = "agents_panel";
 pub(super) const REDACT_LAUNCHER: &str = "launcher";
+pub(super) const REDACT_ISSUES: &str = "issues";
 
 pub(super) type RedactRegions = Rc<RefCell<Vec<(&'static str, Bounds<Pixels>)>>>;
 
@@ -232,6 +233,7 @@ impl WellsAppView {
             (self.space_modal.open, "space_dialog"),
             (self.tab_rename_modal.open, "rename_tab_dialog"),
             (self.launcher.open, "launcher"),
+            (self.panels.issues.open, "issues"),
             (self.skill_open, "skill_guide"),
             (self.term_search.open, "terminal_search"),
         ]
@@ -280,6 +282,7 @@ impl WellsAppView {
             .unwrap_or_else(|| format!("Tab {}", tab_index + 1));
         let (surface, surface_team) = surface_parts(&self.surface);
         let (git_branch, review) = self.review_selection();
+        let issue = self.issue_selection();
         DesktopSelection {
             window: window_id(window),
             surface: surface.to_owned(),
@@ -308,6 +311,7 @@ impl WellsAppView {
             inbox_unread: Some(self.inbox_unread_count()),
             git_branch,
             review,
+            issue,
             overlays: self.open_overlays(),
             daemon_connected: self.state.daemon_connected,
             machines: self.desktop_machine_links(),
@@ -369,6 +373,11 @@ impl WellsAppView {
         if super::review_ui::is_review_action(action) {
             return self
                 .run_review_action(action, params, cx)
+                .map(|result| result.map_err(action_failed));
+        }
+        if super::issues_ui::is_issue_action(action) {
+            return self
+                .run_issue_action(action, params, cx)
                 .map(|result| result.map_err(action_failed));
         }
         match action {

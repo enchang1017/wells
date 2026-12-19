@@ -399,6 +399,7 @@ impl ReviewWindow {
             inbox_unread: None,
             git_branch: branch.map(|b| b.label()),
             review,
+            issue: None,
             overlays: Vec::new(),
             daemon_connected: false,
             machines: Vec::new(),

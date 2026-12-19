@@ -137,6 +137,9 @@ pub enum ShortcutAction {
     GitOpenInEditor,
     GitShowDiff,
     GitOpenPr,
+    IssuesOpen,
+    IssuesStart,
+    IssuesOpenInBrowser,
 }
 
 impl ShortcutAction {
@@ -707,6 +710,24 @@ const PARAM_GIT_SHOW_DIFF: &[ActionParamSpec] = &[ActionParamSpec {
     description: "Changed file (relative to the repository) whose diff to show",
     required: false,
 }];
+const PARAM_ISSUES_OPEN: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "query",
+    kind: "string",
+    description: "Search text or issue key; empty lists your open issues",
+    required: false,
+}];
+const PARAM_ISSUES_START: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "key",
+    kind: "string",
+    description: "Jira issue key such as AB-12",
+    required: true,
+}];
+const PARAM_ISSUES_BROWSER: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "key",
+    kind: "string",
+    description: "Issue key; defaults to the focused folder's branch or the picked issue",
+    required: false,
+}];
 const PARAM_PANEL_FOCUS: &[ActionParamSpec] = &[ActionParamSpec {
     name: "panel",
     kind: "string",
@@ -1121,7 +1142,7 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         description: "Jump to the next Needs Reply or unread background-completed agent across Spaces",
         context: ActionContext::Global,
         params: NO_PARAMS,
-        default_chord: Some("cmd+shift+j"),
+        default_chord: Some("cmd+alt+j"),
         default_aliases: &[],
     },
     RawActionSpec {
@@ -1471,6 +1492,36 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         description: "Open the current branch's pull or merge request in the browser (read-only)",
         context: ActionContext::Workspace,
         params: NO_PARAMS,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "issues.open",
+        action: ShortcutAction::IssuesOpen,
+        title: "Open Issues",
+        description: "Search Jira issues assigned to you, view one and start work on it",
+        context: ActionContext::Workspace,
+        params: PARAM_ISSUES_OPEN,
+        default_chord: Some("cmd+shift+j"),
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "issues.start",
+        action: ShortcutAction::IssuesStart,
+        title: "Start Issue",
+        description: "Create a <KEY>-<slug> worktree and start an agent with the issue as its first message",
+        context: ActionContext::Workspace,
+        params: PARAM_ISSUES_START,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "issues.open_in_browser",
+        action: ShortcutAction::IssuesOpenInBrowser,
+        title: "Open Issue in Browser",
+        description: "Open the linked Jira issue in the browser (read-only)",
+        context: ActionContext::Workspace,
+        params: PARAM_ISSUES_BROWSER,
         default_chord: None,
         default_aliases: &[],
     },
@@ -2155,6 +2206,9 @@ mod tests {
             ShortcutAction::GitOpenInEditor,
             ShortcutAction::GitShowDiff,
             ShortcutAction::GitOpenPr,
+            ShortcutAction::IssuesOpen,
+            ShortcutAction::IssuesStart,
+            ShortcutAction::IssuesOpenInBrowser,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2227,7 +2281,10 @@ mod tests {
                 | ShortcutAction::InboxOpenLatest
                 | ShortcutAction::GitOpenInEditor
                 | ShortcutAction::GitShowDiff
-                | ShortcutAction::GitOpenPr => {}
+                | ShortcutAction::GitOpenPr
+                | ShortcutAction::IssuesOpen
+                | ShortcutAction::IssuesStart
+                | ShortcutAction::IssuesOpenInBrowser => {}
             }
         }
         variants
@@ -2312,8 +2369,12 @@ mod tests {
             Some(ShortcutAction::PreviousAgent)
         );
         assert_eq!(
-            resolve(true, true, false, false, "j"),
+            resolve(true, false, false, true, "j"),
             Some(ShortcutAction::NextAttentionAgent)
+        );
+        assert_eq!(
+            resolve(true, true, false, false, "j"),
+            Some(ShortcutAction::IssuesOpen)
         );
         assert_eq!(
             resolve(true, false, false, false, "y"),

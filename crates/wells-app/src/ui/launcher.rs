@@ -441,6 +441,11 @@ impl WellsAppView {
                 return;
             }
         };
+        self.launcher.error = None;
+        self.launch_folder_in_new_tab(request);
+    }
+
+    pub(super) fn launch_folder_in_new_tab(&mut self, request: FolderLaunch) -> bool {
         let previous = self.state.layout.focused_pane_id();
         let previous_tab = self.state.layout.active_tab().id;
         let (cols, rows) = self
@@ -457,16 +462,17 @@ impl WellsAppView {
         self.panes.insert(pane_id, runtime);
         self.spawning_panes.insert(pane_id);
         self.launcher.pending_pane = Some((pane_id, previous_tab));
-        self.launcher.error = None;
-        if !self.backend.send(BackendCommand::LaunchIntoPane {
+        if self.backend.send(BackendCommand::LaunchIntoPane {
             pane_id,
             request,
             cols,
             rows,
         }) {
-            self.spawning_panes.remove(&pane_id);
-            self.launcher_spawn_failed(pane_id, "The Wells daemon connection is unavailable.");
+            return true;
         }
+        self.spawning_panes.remove(&pane_id);
+        self.launcher_spawn_failed(pane_id, "The Wells daemon connection is unavailable.");
+        false
     }
 
     fn submit_adoption(&mut self) {

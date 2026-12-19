@@ -310,6 +310,7 @@ impl InboxWindow {
             inbox_unread: Some(self.inbox.unread_count()),
             git_branch: None,
             review: None,
+            issue: None,
             overlays: Vec::new(),
             daemon_connected: false,
             machines: Vec::new(),

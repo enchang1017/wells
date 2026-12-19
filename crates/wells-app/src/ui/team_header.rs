@@ -25,7 +25,8 @@ impl WellsAppView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(self.render_team_title_row(chrome, team, id, expanded, unread_done, cx));
+            .child(self.render_team_title_row(chrome, team, id, expanded, unread_done, cx))
+            .children(self.render_team_issue(chrome, team.cwd, id, cx));
         if !expanded {
             return header;
         }

@@ -324,7 +324,7 @@ impl WellsAppView {
                                                     .text_xs()
                                                     .text_color(rgb(chrome.text_secondary))
                                                     .child(format!(
-                                                        "{total} agents · {} · ⌘] Next · ⌘[ Prev · ⌘⇧J Attention",
+                                                        "{total} agents · {} · ⌘] Next · ⌘[ Prev · ⌘⌥J Attention",
                                                         if self.state.daemon_connected {
                                                             "Live"
                                                         } else {

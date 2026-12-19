@@ -59,6 +59,7 @@ impl LayoutWindow {
             inbox_unread: None,
             git_branch: None,
             review: None,
+            issue: None,
             overlays: Vec::new(),
             daemon_connected: false,
             machines: Vec::new(),

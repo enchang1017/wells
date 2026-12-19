@@ -8,6 +8,7 @@ mod doc_lint;
 mod extensions;
 mod files;
 mod hooks;
+mod jira;
 mod launchd;
 mod logs;
 mod machine;
@@ -706,6 +707,12 @@ enum Commands {
     Team {
         #[command(subcommand)]
         action: team::TeamCommand,
+    },
+
+    /// Jira site login (token in the macOS Keychain), status and logout for issue workflows.
+    Jira {
+        #[command(subcommand)]
+        action: jira::JiraCommand,
     },
 
     /// List, preview, and launch personal or project single-task agent templates.
@@ -1527,6 +1534,7 @@ fn main() -> ExitCode {
         ),
         Some(Commands::File { action }) => files::run_file_command(cli.socket, autostart, action),
         Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
+        Some(Commands::Jira { action }) => jira::run_jira_command(action),
         Some(Commands::Template { action }) => {
             templates::run_template_command(cli.socket, autostart, action)
         }
