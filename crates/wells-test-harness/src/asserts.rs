@@ -43,3 +43,19 @@ where
         tokio::time::sleep(interval).await;
     }
 }
+
+/// Blocks until `path` exists with non-empty contents and returns them, or fails after `timeout`.
+pub fn wait_for_file(path: &Path, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && !text.is_empty()
+        {
+            return Ok(text);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out after {:?} waiting for {:?}", timeout, path);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

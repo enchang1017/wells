@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const GIT_MAX_FILES: usize = 500;
 pub const GIT_MAX_BYTES: usize = 8 * 1024 * 1024;
-const STDERR_MAX_BYTES: usize = 4096;
+pub(crate) const STDERR_MAX_BYTES: usize = 4096;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-const READER_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const READER_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitFile {
@@ -57,6 +57,7 @@ pub struct GitLoadOptions {
     pub timeout: Duration,
     pub max_files: usize,
     pub max_bytes: usize,
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for GitLoadOptions {
@@ -66,6 +67,7 @@ impl Default for GitLoadOptions {
             timeout: GIT_TIMEOUT,
             max_files: GIT_MAX_FILES,
             max_bytes: GIT_MAX_BYTES,
+            env: Vec::new(),
         }
     }
 }
@@ -121,7 +123,7 @@ pub fn parse_porcelain_z(raw: &[u8], max_files: usize, complete: bool) -> GitCha
     changes
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
+pub(crate) fn spawn_reader<R: Read + Send + 'static>(
     mut source: R,
     max_bytes: usize,
 ) -> mpsc::Receiver<(Vec<u8>, bool)> {
@@ -145,13 +147,13 @@ fn spawn_reader<R: Read + Send + 'static>(
     rx
 }
 
-enum Waited {
+pub(crate) enum Waited {
     Exited(ExitStatus),
     TimedOut,
     Failed(String),
 }
 
-fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Waited {
+pub(crate) fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Waited {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -176,6 +178,7 @@ fn git_command(dir: &Path, options: &GitLoadOptions) -> Command {
         .args(["--branch", "--untracked-files=normal"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
+        .envs(options.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

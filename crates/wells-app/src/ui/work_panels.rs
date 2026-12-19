@@ -1,17 +1,17 @@
 //! Git changes and work output panels (F49): background `git status` with a deadline and
 //! a file cap, and a bounded, read-only tail of the selected session's output.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use gpui::{ClipboardItem, Context, Div, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, Div, MouseButton, div, prelude::*, px, rgb};
 
 use super::team_workspace::button;
 use super::{WellsAppView, with_hit_target};
 use crate::backend::BackendCommand;
 use crate::panels::{
-    GitLoadOptions, GitPanelState, OUTPUT_LINE_CHARS, OUTPUT_TAIL_LINES, OutputTail, OutputTarget,
-    load_git_changes, resolve_output_target, tail_lines,
+    GitFile, GitLoadOptions, GitPanelState, OUTPUT_LINE_CHARS, OUTPUT_TAIL_LINES, OutputTail,
+    OutputTarget, load_git_changes, resolve_output_target, tail_lines,
 };
 use crate::remote::SessionKey;
 
@@ -37,6 +37,12 @@ pub(super) struct OutputView {
     next_request: u64,
     loaded_at: Option<Instant>,
     final_read: bool,
+}
+
+impl GitView {
+    pub(super) fn force_reload(&mut self) {
+        self.loaded_at = None;
+    }
 }
 
 impl WellsAppView {
@@ -90,6 +96,7 @@ impl WellsAppView {
         git.state = Some(state);
         git.loading = false;
         git.loaded_at = Some(Instant::now());
+        self.sync_diff_with_git();
     }
 
     pub(super) fn pin_output(&mut self, key: Option<SessionKey>) {
@@ -152,13 +159,6 @@ impl WellsAppView {
         output.tail =
             Some(result.map(|content| tail_lines(&content, OUTPUT_TAIL_LINES, OUTPUT_LINE_CHARS)));
     }
-
-    fn copy_git_path(&mut self, relative: &str, cx: &mut Context<Self>) {
-        let base = self.panels.git.dir.clone().unwrap_or_default();
-        let full = PathBuf::from(base).join(relative).display().to_string();
-        cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
-        self.state.status_banner = Some(format!("Copied {full}"));
-    }
 }
 
 fn note(chrome: &super::ThemePalette, selector: &str, text: String) -> Div {
@@ -201,6 +201,11 @@ impl WellsAppView {
             return body.child(note(&chrome, "git-empty", text));
         }
         let git = &self.panels.git;
+        let body = if git.dir.is_some() {
+            body.child(self.render_review_rows(cx))
+        } else {
+            body
+        };
         if let Some(text) = git_message(git.state.as_ref(), git.loading) {
             return body.child(note(&chrome, "git-empty", text));
         }
@@ -214,7 +219,7 @@ impl WellsAppView {
         };
         let mut body = body.child(note(&chrome, "git-summary", summary));
         for (index, file) in changes.files.iter().enumerate() {
-            body = body.child(self.render_git_file(index, &file.code, &file.path, cx));
+            body = body.child(self.render_git_file(index, file, cx));
         }
         if changes.hidden() > 0 || !changes.complete {
             let more = if changes.complete {
@@ -224,37 +229,38 @@ impl WellsAppView {
             };
             body = body.child(note(&chrome, "git-more", more));
         }
-        body
+        body.children(self.render_git_diff(cx))
     }
 
     fn render_git_file(
         &self,
         index: usize,
-        code: &str,
-        path: &str,
+        file: &GitFile,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let chrome = self.workspace_chrome();
         let selector = format!("git-file-{index}");
-        let copy = path.to_owned();
-        let color = match code.trim() {
+        let selected = self.panels.review.diff.selected.as_ref() == Some(file);
+        let pick = file.clone();
+        let color = match file.code.trim() {
             "??" => chrome.text_muted,
             c if c.contains('D') => chrome.accent_red,
             c if c.contains('A') => chrome.accent_emerald,
             _ => chrome.accent_amber,
         };
-        button(chrome, selector, path.to_owned())
+        button(chrome, selector, file.path.clone())
             .gap_2()
+            .when(selected, |row| row.bg(rgb(chrome.bg_active)))
             .child(
                 div()
                     .flex_none()
                     .w(px(20.0))
                     .text_color(rgb(color))
-                    .child(code.replace(' ', "·")),
+                    .child(file.code.replace(' ', "·")),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, _, cx| {
-                view.copy_git_path(&copy, cx);
+                view.select_git_file(pick.clone(), cx);
                 cx.notify();
             }))
     }

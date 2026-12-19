@@ -93,3 +93,16 @@ fn render_script(log_path: &Path, rules: &[StubRule]) -> String {
         "#!/bin/sh\nprintf '%s\\t' \"$@\" >> {log}\nprintf '\\n' >> {log}\ncase \"$1\" in\n{cases}esac\nexit 0\n"
     )
 }
+
+/// Writes an executable `/bin/sh` script named `name` into `dir` and returns its path.
+///
+/// Used to put fake CLIs (`gh`, `glab`, editors, `open`) first on a test `PATH`.
+pub fn write_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {:?}", dir))?;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n"))
+        .with_context(|| format!("failed to write script {:?}", path))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(STUB_FILE_MODE))
+        .with_context(|| format!("failed to chmod script {:?}", path))?;
+    Ok(path)
+}

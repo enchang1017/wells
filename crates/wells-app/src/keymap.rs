@@ -134,6 +134,9 @@ pub enum ShortcutAction {
     InboxMarkAllRead,
     InboxClear,
     InboxOpenLatest,
+    GitOpenInEditor,
+    GitShowDiff,
+    GitOpenPr,
 }
 
 impl ShortcutAction {
@@ -692,6 +695,18 @@ const PARAM_EXTENSION_INVOKE: &[ActionParamSpec] = &[
         required: false,
     },
 ];
+const PARAM_GIT_OPEN_IN_EDITOR: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "path",
+    kind: "path",
+    description: "Folder or file to open instead of the focused session's working directory",
+    required: false,
+}];
+const PARAM_GIT_SHOW_DIFF: &[ActionParamSpec] = &[ActionParamSpec {
+    name: "file",
+    kind: "string",
+    description: "Changed file (relative to the repository) whose diff to show",
+    required: false,
+}];
 const PARAM_PANEL_FOCUS: &[ActionParamSpec] = &[ActionParamSpec {
     name: "panel",
     kind: "string",
@@ -1430,6 +1445,36 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         default_aliases: &[],
     },
     RawActionSpec {
+        id: "git.open_in_editor",
+        action: ShortcutAction::GitOpenInEditor,
+        title: "Open in Editor",
+        description: "Open the working directory in code, cursor or zed (Finder otherwise) and show its changes",
+        context: ActionContext::Workspace,
+        params: PARAM_GIT_OPEN_IN_EDITOR,
+        default_chord: Some("cmd+shift+e"),
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "git.show_diff",
+        action: ShortcutAction::GitShowDiff,
+        title: "Show Git Changes",
+        description: "Show the git panel and, with a file, its unified diff",
+        context: ActionContext::Workspace,
+        params: PARAM_GIT_SHOW_DIFF,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "git.open_pr",
+        action: ShortcutAction::GitOpenPr,
+        title: "Open Pull Request",
+        description: "Open the current branch's pull or merge request in the browser (read-only)",
+        context: ActionContext::Workspace,
+        params: NO_PARAMS,
+        default_chord: None,
+        default_aliases: &[],
+    },
+    RawActionSpec {
         id: "app.hide",
         action: ShortcutAction::Hide,
         title: "Hide Wells",
@@ -2107,6 +2152,9 @@ mod tests {
             ShortcutAction::InboxMarkAllRead,
             ShortcutAction::InboxClear,
             ShortcutAction::InboxOpenLatest,
+            ShortcutAction::GitOpenInEditor,
+            ShortcutAction::GitShowDiff,
+            ShortcutAction::GitOpenPr,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2176,7 +2224,10 @@ mod tests {
                 | ShortcutAction::PanelFocus
                 | ShortcutAction::InboxMarkAllRead
                 | ShortcutAction::InboxClear
-                | ShortcutAction::InboxOpenLatest => {}
+                | ShortcutAction::InboxOpenLatest
+                | ShortcutAction::GitOpenInEditor
+                | ShortcutAction::GitShowDiff
+                | ShortcutAction::GitOpenPr => {}
             }
         }
         variants

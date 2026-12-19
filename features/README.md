@@ -67,7 +67,7 @@
 | **F53** | 跨 Team 的 Agents 與 Needs You 面板 | Phase 6 | F22 | `done` | [F53-agents-panel.md](./F53-agents-panel.md) |
 | **F54** | Herdr macOS 基本快捷鍵與分頁生命週期 | Phase 6 | F22 | `done` | [F54-mac-keymap.md](./F54-mac-keymap.md) |
 | **F55** | 復原已關閉分頁與已停放工作 | Phase 11 | F28, F39, F54 | `pending` | [F55-restore-tabs.md](./F55-restore-tabs.md) |
-| **F56** | IDE 跳轉、變更檢視與審查流程 | Phase 11 | F41, F49 | `pending` | [F56-ide-git-review.md](./F56-ide-git-review.md) |
+| **F56** | IDE 跳轉、變更檢視與審查流程 | Phase 11 | F41, F49 | `done` | [F56-ide-git-review.md](./F56-ide-git-review.md) |
 | **F57** | 開發工具與本機環境面板 | Phase 11 | F48, F49 | `pending` | [F57-dev-tools.md](./F57-dev-tools.md) |
 | **F58** | 工作單與團隊開發流程 | Phase 11 | F36, F48, F56 | `pending` | [F58-issue-workflows.md](./F58-issue-workflows.md) |
 | **F59** | 供應商工作階段歷史與恢復 | Phase 11 | F39, F49 | `pending` | [F59-provider-history.md](./F59-provider-history.md) |

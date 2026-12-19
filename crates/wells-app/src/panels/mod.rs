@@ -2,7 +2,7 @@
 //! changes, output tail and the persistent notification inbox with target resolution.
 
 mod agent_list;
-mod git_changes;
+pub(crate) mod git_changes;
 mod inbox;
 mod inbox_store;
 mod output_tail;

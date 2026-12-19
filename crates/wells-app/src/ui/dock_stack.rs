@@ -21,10 +21,10 @@ fn is_legacy(id: &str) -> bool {
 }
 
 impl WellsAppView {
-    fn render_teams_panel(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sidebar_teams(&self) -> Vec<team_model::Team<'_>> {
         let space = self.state.layout.active_space();
         let mounted: HashSet<String> = space.session_ids().into_iter().collect();
-        let teams: Vec<_> = if space.scope().is_local() {
+        if space.scope().is_local() {
             space_scope::teams_in_space(
                 team_model::teams(&self.state, &self.native_activity),
                 space.default_cwd.as_deref(),
@@ -35,7 +35,11 @@ impl WellsAppView {
             .collect()
         } else {
             Vec::new()
-        };
+        }
+    }
+
+    fn render_teams_panel(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let teams = self.sidebar_teams();
         self.render_team_sidebar(&teams, compact, cx)
     }
 

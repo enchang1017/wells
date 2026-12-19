@@ -88,6 +88,10 @@ mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
 mod remote_view;
+mod review_panel;
+#[cfg(test)]
+mod review_tests;
+mod review_ui;
 mod space_scope;
 mod space_switcher;
 mod spaces;
@@ -393,7 +397,8 @@ impl WellsAppView {
         config.autostart_daemon = false;
         let backend = AppBackend::start_with_config(config);
         let media_dir = paths.state_dir.join("media-paste");
-        Self::new_with_backend(
+        let review_bin = paths.state_dir.join("review-bin");
+        let mut view = Self::new_with_backend(
             paths,
             layout_path,
             keymap_path,
@@ -402,7 +407,14 @@ impl WellsAppView {
             backend,
             window,
             cx,
-        )
+        );
+        view.panels.review.options = review_ui::ui_test_options(&review_bin);
+        view.panels
+            .git
+            .options
+            .env
+            .clone_from(&view.panels.review.options.env);
+        view
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -443,6 +455,7 @@ impl WellsAppView {
         let prefs_session = PreferencesSession::new(preferences);
         let layouts = layout_docks::LayoutUi::new(layout.layout_profile.as_deref());
         let state = AppState::new(layout);
+        let review_options = crate::review::ReviewOptions::with_search_path(backend.login_path());
         let activity_paths = paths.clone();
         let remote = RemoteHub::new(paths.clone(), resolve_wells_cli_binary());
         backend.send(BackendCommand::RefreshHistory);
@@ -636,7 +649,7 @@ impl WellsAppView {
             layouts,
             extensions: extensions_ui::ExtensionsUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
-            panels: builtin_panels::PanelsUi::default(),
+            panels: builtin_panels::PanelsUi::with_review_options(review_options),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
             _activity_task: activity_task,
@@ -3939,6 +3952,9 @@ impl WellsAppView {
             }
             action if builtin_panels::is_panel_action(action) => {
                 return self.dispatch_panel_palette_action(action);
+            }
+            action if review_ui::is_review_action(action) => {
+                return self.dispatch_review_palette_action(action, cx);
             }
             ShortcutAction::ExtensionInvoke => {
                 self.open_settings();

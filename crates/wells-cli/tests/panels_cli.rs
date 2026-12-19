@@ -308,6 +308,8 @@ impl InboxWindow {
             inspector_open: false,
             layout: Some("Default".to_owned()),
             inbox_unread: Some(self.inbox.unread_count()),
+            git_branch: None,
+            review: None,
             overlays: Vec::new(),
             daemon_connected: false,
             machines: Vec::new(),

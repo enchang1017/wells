@@ -48,3 +48,4 @@
 | [ADR-0034](./ADR-0034-layout-profiles-and-dock-slots.md) | 可自訂版面：具名停駐區、內建版面副本與熱載入（F47） | Accepted | 2026-12-19 |
 | [ADR-0035](./ADR-0035-sandboxed-extension-panels.md) | 擴充面板：內容雜湊批准、`sandbox-exec` 分項權限與受監督子程序（F48） | Accepted | 2026-12-19 |
 | [ADR-0036](./ADR-0036-builtin-panels-and-notification-inbox.md) | 內建面板、停駐區堆疊繪製與可定位的通知收件匣（F49） | Accepted | 2026-12-19 |
+| [ADR-0037](./ADR-0037-ide-jump-and-read-only-review.md) | IDE 跳轉、側欄分支追蹤與唯讀的變更審查（F56） | Accepted | 2026-12-20 |

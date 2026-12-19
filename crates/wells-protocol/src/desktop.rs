@@ -245,6 +245,12 @@ pub struct DesktopSelection {
     /// Unread notifications in the window's inbox panel (F49).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_unread: Option<usize>,
+    /// Branch with ahead/behind of the git panel's repository, e.g. `main ↑2 ↓1` (F56).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    /// Pull/merge request and CI summary, or why it is unavailable (F56).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
     pub overlays: Vec<String>,
     pub daemon_connected: bool,
     /// Remote machine links used by Spaces of this window.

@@ -126,6 +126,7 @@ impl WellsAppView {
                     })),
                 name_target,
             ))
+            .children(self.render_team_branch(chrome, team, id))
             .child(
                 div()
                     .flex_1()
@@ -153,6 +154,32 @@ impl WellsAppView {
                         cx.notify();
                     })),
             )
+    }
+
+    fn render_team_branch(
+        &self,
+        chrome: ThemePalette,
+        team: &Team<'_>,
+        id: &str,
+    ) -> Option<Stateful<Div>> {
+        let branch = self.team_branch(team.cwd)?;
+        let selector = format!("team-branch-{id}");
+        let tip: SharedString = branch.tracking().into();
+        let moved = branch.ahead > 0 || branch.behind > 0;
+        Some(with_hit_target(
+            ellipsis(branch.label())
+                .id(SharedString::from(selector.clone()))
+                .flex_none()
+                .max_w(px(110.0))
+                .text_xs()
+                .text_color(rgb(if moved {
+                    chrome.accent_amber
+                } else {
+                    chrome.text_muted
+                }))
+                .tooltip(move |_, cx| cx.new(|_| TextTooltip(tip.clone())).into()),
+            selector,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]

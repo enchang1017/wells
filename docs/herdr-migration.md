@@ -116,12 +116,13 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `herdr-app do terminal.keep --terminal <t> --place right` | none | unsupported | No CLI action mounts an existing session into a new pane. | 07 |
 | `hc run --label herdr.space=<id> --label herdr.tab=<id>` | none | unsupported | Labels do not place sessions; open panes with `wells desktop run tab.new` or `session.new`. | 07 |
 | `pane mods (--mod change-radar)` | none | unsupported | Not implemented. | 07 |
+| `herdr-app open in editor (⌘⇧E)` | `wells desktop run git.open_in_editor` | supported | Opens the focused folder in `code`, `cursor` or `zed` (Finder otherwise); the `git` panel shows branch ↑↓, worktrees, file diffs and read-only PR/MR and CI from `gh`/`glab`. Needs Wells.app running. | - |
 | shared layout between windows | `layout.get`, `layout.update`, `layout.watch` (JSON-RPC) | supported | Every client of one daemon shares Spaces, tabs and splits (ADR-0030); no CLI wrapper. | 05 |
 
 ## Summary
 
 | Status | Rows |
 | --- | --- |
-| supported | 48 |
+| supported | 49 |
 | partial | 11 |
 | unsupported | 8 |

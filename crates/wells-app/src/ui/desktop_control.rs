@@ -97,7 +97,7 @@ fn surface_parts(surface: &Surface) -> (&'static str, Option<String>) {
     }
 }
 
-fn expand_home(path: &str) -> String {
+pub(super) fn expand_home(path: &str) -> String {
     match (path.strip_prefix('~'), std::env::var("HOME")) {
         (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => {
             format!("{home}{rest}")
@@ -279,6 +279,7 @@ impl WellsAppView {
             .or_else(|| session.as_ref().and_then(|s| s.name.clone()))
             .unwrap_or_else(|| format!("Tab {}", tab_index + 1));
         let (surface, surface_team) = surface_parts(&self.surface);
+        let (git_branch, review) = self.review_selection();
         DesktopSelection {
             window: window_id(window),
             surface: surface.to_owned(),
@@ -305,6 +306,8 @@ impl WellsAppView {
             inspector_open: layout.inspector_open,
             layout: Some(self.layouts.profiles.active_name().to_owned()),
             inbox_unread: Some(self.inbox_unread_count()),
+            git_branch,
+            review,
             overlays: self.open_overlays(),
             daemon_connected: self.state.daemon_connected,
             machines: self.desktop_machine_links(),
@@ -324,7 +327,7 @@ impl WellsAppView {
         )?;
         let banner_before = self.state.status_banner.clone();
         let action = prepared.spec.action;
-        let handled = match self.apply_parameterized_action(action, &prepared.params) {
+        let handled = match self.apply_parameterized_action(action, &prepared.params, cx) {
             Some(result) => result.map(|()| true)?,
             None => self.dispatch_shortcut_action(action, true, window, cx),
         };
@@ -351,6 +354,7 @@ impl WellsAppView {
         &mut self,
         action: ShortcutAction,
         params: &std::collections::BTreeMap<String, String>,
+        cx: &mut Context<Self>,
     ) -> Option<Result<(), JsonRpcError>> {
         if crate::layout_profiles::is_layout_action(action) {
             return self
@@ -360,6 +364,11 @@ impl WellsAppView {
         if super::builtin_panels::is_panel_action(action) {
             return self
                 .run_panel_action(action, params)
+                .map(|result| result.map_err(action_failed));
+        }
+        if super::review_ui::is_review_action(action) {
+            return self
+                .run_review_action(action, params, cx)
                 .map(|result| result.map_err(action_failed));
         }
         match action {

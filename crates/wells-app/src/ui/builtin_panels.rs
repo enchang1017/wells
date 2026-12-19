@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui::Context;
 
 use super::inbox_ui::InboxUi;
+use super::review_ui::ReviewUi;
 use super::work_panels::{GitView, OutputView};
 use super::{SettingsTab, WellsAppView};
 use crate::keymap::ShortcutAction;
@@ -19,6 +20,15 @@ pub(super) struct PanelsUi {
     pub(super) git: GitView,
     pub(super) output: OutputView,
     pub(super) inbox: InboxUi,
+    pub(super) review: ReviewUi,
+}
+
+impl PanelsUi {
+    pub(super) fn with_review_options(options: crate::review::ReviewOptions) -> Self {
+        let mut panels = Self::default();
+        panels.review.options = options;
+        panels
+    }
 }
 
 #[must_use]
@@ -153,6 +163,10 @@ impl WellsAppView {
         self.sample_inbox_sources();
         if self.panel_visible(crate::layout_profiles::PANEL_GIT) {
             self.refresh_git_panel(false, cx);
+            self.refresh_review(false, cx);
+        }
+        if self.panel_visible(crate::layout_profiles::PANEL_TEAMS) {
+            self.refresh_sidebar_branches(cx);
         }
         if self.panel_visible(crate::layout_profiles::PANEL_OUTPUT) {
             self.refresh_output_panel(false);

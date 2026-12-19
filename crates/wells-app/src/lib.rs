@@ -23,6 +23,7 @@ pub mod media;
 pub mod panels;
 pub mod preferences;
 pub mod remote;
+pub mod review;
 pub mod shared_layout;
 pub mod state;
 pub mod terminal;

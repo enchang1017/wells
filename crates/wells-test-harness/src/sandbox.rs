@@ -26,6 +26,16 @@ pub struct TestSandbox {
     keep_on_drop: bool,
 }
 
+/// Repository-locating variables that git exports to hooks; they must not leak into tests.
+pub const GIT_REPO_ENV: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+];
+
 impl TestSandbox {
     /// Creates a new isolated sandbox under `/tmp/w-<pid>-<seq>` with `0700` permissions.
     pub fn new() -> Result<Self> {
@@ -105,6 +115,38 @@ impl TestSandbox {
         );
         env.insert("WELLS_DISABLE_NOTIFICATIONS".to_string(), "1".to_string());
         env
+    }
+
+    /// Git environment that ignores the user's global and system config: a sandbox-local
+    /// `gitconfig` with a fixed identity and `main` as the default branch.
+    pub fn isolated_git_env(&self) -> Result<Vec<(String, String)>> {
+        let config = self.root_dir.join("gitconfig");
+        if !config.exists() {
+            fs::write(
+                &config,
+                "[user]\n\tname = Wells Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+            )
+            .with_context(|| format!("failed to write {:?}", config))?;
+        }
+        Ok(vec![
+            (
+                "GIT_CONFIG_GLOBAL".to_owned(),
+                config.to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+        ])
+    }
+
+    /// `git -C dir` with [`Self::isolated_git_env`], ignoring repository variables a git hook
+    /// may have exported (`GIT_DIR`, `GIT_INDEX_FILE`, ...).
+    pub fn git_command(&self, dir: &Path) -> Result<Command> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).envs(self.isolated_git_env()?);
+        for var in GIT_REPO_ENV {
+            cmd.env_remove(var);
+        }
+        Ok(cmd)
     }
 
     /// Builds a [`Command`] pre-configured with this sandbox's isolated environment variables.

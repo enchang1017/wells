@@ -21,11 +21,13 @@ pub mod sandbox;
 pub mod socket_client;
 pub mod stub_exec;
 
-pub use asserts::{MACOS_SUN_PATH_LIMIT, assert_valid_macos_socket_path, wait_until};
+pub use asserts::{
+    MACOS_SUN_PATH_LIMIT, assert_valid_macos_socket_path, wait_for_file, wait_until,
+};
 pub use mock_agents::{MockAgentFactory, OscStep, OscTerminator};
 pub use mock_daemon::MockDaemon;
 pub use process::{ProcessGuard, is_process_alive, kill_process_group};
 pub use pty_driver::PtyTestDriver;
-pub use sandbox::TestSandbox;
+pub use sandbox::{GIT_REPO_ENV, TestSandbox};
 pub use socket_client::RawSocketClient;
-pub use stub_exec::{RecordingStub, StubRule};
+pub use stub_exec::{RecordingStub, StubRule, write_script};

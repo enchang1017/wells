@@ -259,6 +259,21 @@ wells desktop run inbox.clear
 wells desktop state --json                 # includes inbox_unread
 ```
 
+Review (read-only; Wells never pushes, creates PRs or stores tokens). ⌘⇧E
+opens the focused session's folder (else the Space folder) in `code`,
+`cursor` or `zed` (Finder otherwise) and shows the `git` panel: change
+source, branch with ↑ahead ↓behind, worktrees, PR/MR and CI through the
+installed `gh` or `glab` (missing CLI or login is explained, not an error),
+and a unified diff of the clicked file. Sidebar teams show `main ↑2 ↓1`.
+
+```bash
+wells desktop run git.open_in_editor                     # same as ⌘⇧E
+wells desktop run git.open_in_editor --param path=/path/to/repo
+wells desktop run git.show_diff --param file=README.md
+wells desktop run git.open_pr                            # opens the PR/MR in the browser
+wells desktop state --json                               # git_branch and review
+```
+
 ---
 
 ## 7. Notifications & Attention

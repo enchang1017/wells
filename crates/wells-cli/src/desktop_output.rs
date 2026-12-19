@@ -86,6 +86,12 @@ pub(crate) fn selection(s: &DesktopSelection) -> String {
     if let Some(unread) = s.inbox_unread {
         let _ = writeln!(out, "inbox      {unread} unread");
     }
+    if let Some(branch) = &s.git_branch {
+        let _ = writeln!(out, "branch     {branch}");
+    }
+    if let Some(review) = &s.review {
+        let _ = writeln!(out, "review     {review}");
+    }
     let _ = writeln!(
         out,
         "daemon     {}",

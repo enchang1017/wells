@@ -57,6 +57,8 @@ impl LayoutWindow {
             inspector_open: self.inspector_open,
             layout: Some(self.profiles.active_name().to_owned()),
             inbox_unread: None,
+            git_branch: None,
+            review: None,
             overlays: Vec::new(),
             daemon_connected: false,
             machines: Vec::new(),
