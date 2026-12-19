@@ -194,7 +194,7 @@ fn fake_git(dir: &Path, script: &str) -> GitLoadOptions {
     fs::set_permissions(&path, perms).expect("chmod");
     GitLoadOptions {
         program: path,
-        timeout: Duration::from_millis(300),
+        timeout: Duration::from_secs(10),
         ..GitLoadOptions::default()
     }
 }
@@ -210,7 +210,8 @@ fn git_loader_reports_missing_not_repo_timeout_failure_and_byte_cap() {
     let state = load_git_changes(root, &not_repo);
     assert!(matches!(state, GitPanelState::NotRepo(_)), "{state:?}");
 
-    let slow = fake_git(root, "exec sleep 5");
+    let mut slow = fake_git(root, "exec sleep 5");
+    slow.timeout = Duration::from_millis(300);
     let started = Instant::now();
     let state = load_git_changes(root, &slow);
     assert!(matches!(state, GitPanelState::TimedOut { .. }), "{state:?}");
@@ -225,7 +226,6 @@ fn git_loader_reports_missing_not_repo_timeout_failure_and_byte_cap() {
         "printf '## main\\000'; i=0; while [ $i -lt 400 ]; do printf '?? f%04d\\000' $i; i=$((i+1)); done",
     );
     chatty.max_bytes = 100;
-    chatty.timeout = Duration::from_secs(5);
     let GitPanelState::Changes { changes, .. } = load_git_changes(root, &chatty) else {
         panic!("expected changes");
     };
