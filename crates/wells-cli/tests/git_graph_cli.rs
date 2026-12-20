@@ -420,7 +420,13 @@ fn the_log_pages_every_branch_and_decorates_refs() {
     assert_eq!(current.commits.len(), 12, "the side tip is not on main");
     let page = load_log(&repo, 5, LogScope::All, &options).expect("page");
     assert!(page.more && page.commits.len() == 5);
-    let pills = parse_decorations(&all.commits[0].refs);
+    let main_tip = repos.git(&repo, &["rev-parse", "main"]);
+    let tip = all
+        .commits
+        .iter()
+        .find(|c| c.sha == main_tip)
+        .expect("main tip in the log");
+    let pills = parse_decorations(&tip.refs);
     assert!(
         pills
             .iter()
