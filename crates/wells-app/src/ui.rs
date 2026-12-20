@@ -62,6 +62,10 @@ use crate::theme::{ThemePalette, ThemePreset, remap_rendered_line};
 mod agents_panel;
 mod brand;
 mod builtin_panels;
+#[cfg(test)]
+mod closed_tabs_tests;
+mod closed_tabs_ui;
+mod closed_tabs_view;
 mod daemon_warning;
 mod desktop_control;
 #[cfg(test)]
@@ -306,6 +310,7 @@ pub struct WellsAppView {
     space_modal: SpaceModalState,
     dragging_space: Option<usize>,
     archive_requested: HashSet<String>,
+    closed_tabs: closed_tabs_ui::ClosedTabsUi,
     inspector_timeline_open: bool,
     tab_rename_modal: TabRenameModalState,
     launcher: Launcher,
@@ -475,7 +480,7 @@ impl WellsAppView {
         }
         let prefs_session = PreferencesSession::new(preferences);
         let layouts = layout_docks::LayoutUi::new(layout.layout_profile.as_deref());
-        let state = AppState::new(layout);
+        let mut state = AppState::new(layout);
         let review_options = crate::review::ReviewOptions::with_search_path(backend.login_path());
         let ledger_dir = paths.state_dir.clone();
         let activity_paths = paths.clone();
@@ -602,6 +607,12 @@ impl WellsAppView {
         for pane_id in state.layout.all_pane_ids() {
             panes.insert(pane_id, PaneRuntime::default());
         }
+        let (closed_tabs, closed_tabs_warning) = closed_tabs_ui::ClosedTabsUi::load(Some(
+            crate::closed_tabs::closed_tabs_path(&ledger_dir),
+        ));
+        if closed_tabs_warning.is_some() {
+            state.status_banner = closed_tabs_warning;
+        }
 
         Self {
             state,
@@ -660,6 +671,7 @@ impl WellsAppView {
             space_modal: SpaceModalState::default(),
             dragging_space: None,
             archive_requested: HashSet::new(),
+            closed_tabs,
             inspector_timeline_open: false,
             tab_rename_modal: TabRenameModalState::default(),
             launcher: Launcher::default(),
@@ -1084,9 +1096,11 @@ impl WellsAppView {
     fn close_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window) {
         self.dragging_split = None;
         let key = self.state.layout.session_key_for_pane(pane_id);
+        let closed = self.capture_closing_pane(pane_id);
         match self.state.layout.close_pane_dismissing_sidebar(pane_id) {
             ClosePaneOutcome::ClosedPane { detached, .. }
             | ClosePaneOutcome::ClosedTab { detached, .. } => {
+                self.remember_closed(closed);
                 self.cleanup_detached_panes(detached);
                 self.kill_unreferenced_keys(key.into_iter().collect());
                 self.save_layout();
@@ -1097,6 +1111,7 @@ impl WellsAppView {
             }
             ClosePaneOutcome::CloseWindow => match key {
                 Some(key) => {
+                    self.remember_closed(closed);
                     self.state.layout.remove_session_panes_in(&key);
                     self.kill_unreferenced_keys(vec![key]);
                     if let Some(rt) = self.panes.get_mut(&pane_id) {
@@ -1121,9 +1136,11 @@ impl WellsAppView {
         self.dragging_split = None;
         let scope = self.state.layout.active_space().scope();
         let keys = Self::keys_in_scope(&scope, self.state.layout.session_ids_in_tab(index));
+        let closed = self.capture_closing_tab(index);
         match self.state.layout.close_tab_dismissing_sidebar(index) {
             ClosePaneOutcome::ClosedTab { detached, .. }
             | ClosePaneOutcome::ClosedPane { detached, .. } => {
+                self.remember_closed(closed);
                 self.cleanup_detached_panes(detached);
                 self.kill_unreferenced_keys(keys);
                 self.save_layout();
@@ -1133,6 +1150,7 @@ impl WellsAppView {
                 self.state.status_banner = Some("Tab is pinned — unpin before closing".to_owned());
             }
             ClosePaneOutcome::CloseWindow => {
+                self.remember_closed(closed);
                 for key in &keys {
                     self.state.layout.remove_session_panes_in(key);
                 }
@@ -1357,9 +1375,15 @@ impl WellsAppView {
                     }
                 }
                 BackendEvent::PaneSpawned { pane_id, session } => {
+                    self.restore_spawned(pane_id);
                     self.apply_pane_spawned(pane_id, *session, MachineScope::Local);
                 }
+                BackendEvent::PaneMatchedRunning {
+                    pane_id,
+                    session_id,
+                } => self.restore_matched_running(pane_id, session_id),
                 BackendEvent::PaneSpawnFailed { pane_id, message } => {
+                    self.restore_spawn_failed(pane_id, &message);
                     self.launcher_spawn_failed(pane_id, &message);
                     self.spawning_panes.remove(&pane_id);
                     self.state.status_banner = Some(message);
@@ -3956,6 +3980,9 @@ impl WellsAppView {
             ShortcutAction::CloseTab => {
                 self.close_tab_by_index(self.state.layout.active_tab_index(), window);
             }
+            ShortcutAction::ReopenClosedTab => {
+                self.reopen_closed_tab(None);
+            }
             ShortcutAction::NextTab => self.cycle_workspace_tab(1),
             ShortcutAction::PreviousTab => self.cycle_workspace_tab(-1),
             ShortcutAction::SelectTab(index) => self.select_workspace_tab(index.saturating_sub(1)),
@@ -5760,6 +5787,8 @@ impl WellsAppView {
                 ),
         };
 
+        let restore_card = self.render_restore_placeholder(pane_id, cx);
+        let has_restore_card = restore_card.is_some();
         let body = if session.is_some()
             && let Some(rt) = self.panes.get(&pane_id)
         {
@@ -5980,7 +6009,9 @@ impl WellsAppView {
                         .justify_center()
                         .gap_2()
                         .bg(rgb(palette.terminal_bg))
-                        .child(
+                        .when_some(restore_card, |el, card| el.child(card))
+                        .when(!has_restore_card, |el| {
+                            el.child(
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -5997,7 +6028,8 @@ impl WellsAppView {
                             } else {
                                 "Click a session in the sidebar, press ⌘D to split, or ⌘N to spawn."
                             },
-                        )),
+                        ))
+                        }),
                 )
                 .when(show_search_bar, |wrap| {
                     wrap.child(self.render_terminal_search_bar(cx))

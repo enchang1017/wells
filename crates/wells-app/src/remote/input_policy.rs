@@ -33,7 +33,9 @@ pub fn offline_action(cmd: &BackendCommand, kind: LinkKind) -> OfflineAction {
         BackendCommand::SendText { .. }
         | BackendCommand::QuickReply { .. }
         | BackendCommand::SendRawInput { .. } => OfflineAction::DropInput,
-        BackendCommand::LaunchIntoPane { .. } => OfflineAction::FailSpawn,
+        BackendCommand::LaunchIntoPane { .. } | BackendCommand::ResumeIntoPane { .. } => {
+            OfflineAction::FailSpawn
+        }
         BackendCommand::SpawnIntoPane { .. } if kind == LinkKind::Remote => {
             OfflineAction::FailSpawn
         }
@@ -63,7 +65,8 @@ pub fn may_replay_after_disconnect(cmd: &BackendCommand, kind: LinkKind) -> bool
     match cmd {
         BackendCommand::SendText { .. }
         | BackendCommand::QuickReply { .. }
-        | BackendCommand::SendRawInput { .. } => false,
+        | BackendCommand::SendRawInput { .. }
+        | BackendCommand::ResumeIntoPane { .. } => false,
         BackendCommand::Spawn { .. } | BackendCommand::SpawnIntoPane { .. } => {
             kind == LinkKind::Local
         }

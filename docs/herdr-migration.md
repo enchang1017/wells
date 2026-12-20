@@ -108,6 +108,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `herdr-app status` | `wells desktop state --json` | supported | Needs Wells.app running; covered by `desktop_cli.rs`. | 07 |
 | `herdr-app commands` | `wells desktop actions --available --json` | supported | Needs Wells.app running; covered by `desktop_cli.rs`. | 07 |
 | `herdr-app do tab.new` | `wells desktop run tab.new` | supported | Needs Wells.app running. | - |
+| `herdr-app reopen closed tab (⌘⌥T)` | `wells desktop run tab.reopen_closed` | partial | Restores splits and focus, reattaches running work and resumes ended agents by their provider resume id (ADR-0042). Ended shells and ended remote sessions only offer Start fresh. Needs Wells.app running. | - |
 | `herdr-app do pane.split` | `wells desktop run pane.split_right` or `pane.split_down` | supported | Needs Wells.app running. | - |
 | `herdr-app do pane.focus --pane <id>` | `wells desktop run pane.focus_left` (`_right`, `_up`, `_down`) | partial | Directional focus only; no focus by pane id or terminal. | - |
 | `herdr-app without a running app` | `wells desktop windows` | supported | Exit 3 with `Wells.app is not running`. | 07 |
@@ -125,5 +126,5 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | Status | Rows |
 | --- | --- |
 | supported | 49 |
-| partial | 12 |
+| partial | 13 |
 | unsupported | 8 |

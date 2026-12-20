@@ -233,6 +233,18 @@ wells desktop diagnose --json                # daemon connection, desktop socket
 `pane.close` and `tab.close` terminate the sessions in them. Sessions do not
 appear in a pane because of labels; open a tab or pane and pick the session.
 
+`tab.reopen_closed` (`⌘⌥T`) brings back the most recently closed tab or pane
+with its splits and focus. Work that is still running is reattached, never
+started twice. An ended agent with a provider resume id is relaunched with its
+resume flag (for example `claude --resume <id>`) in the same folder, team and
+role, and its archived team is un-archived. Shells, missing CLIs, deleted
+folders and offline machines show a card with Start fresh, Open history and
+Dismiss. The last 20 closed tabs are kept in the state directory.
+
+```bash
+wells desktop run tab.reopen_closed
+```
+
 Panel arrangement is a per-client layout (built-ins `Default`, `Focus`,
 `Review`; user copies live in `~/.config/wells/layouts/*.json` and reload
 automatically). Editing a built-in first saves it as "<name> Copy":

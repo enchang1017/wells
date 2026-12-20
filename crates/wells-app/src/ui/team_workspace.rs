@@ -74,6 +74,7 @@ enum PaletteTarget {
     History,
     Action(ShortcutAction),
     MoveTabToSpace(SpaceId),
+    ReopenClosedTab(u64),
 }
 
 pub(super) struct PaletteResult {
@@ -171,6 +172,9 @@ impl WellsAppView {
             return;
         }
         self.close_overlays();
+        if let Some(warning) = self.closed_tabs.refresh() {
+            self.state.status_banner = Some(warning);
+        }
         self.palette = Palette {
             open: true,
             ..Palette::default()
@@ -320,6 +324,10 @@ impl WellsAppView {
                 self.palette.open = false;
                 self.dispatch_shortcut_action(*action, true, window, cx);
             }
+            PaletteTarget::ReopenClosedTab(id) => {
+                self.palette.open = false;
+                self.reopen_closed_tab(Some(*id));
+            }
         }
     }
 
@@ -351,6 +359,7 @@ impl WellsAppView {
                 }
             }
         }
+        results.extend(self.closed_tab_palette_results(&terms));
         let query_lower = query.trim().to_lowercase();
         if !query_lower.is_empty() {
             results.sort_by_key(|item| {
@@ -514,6 +523,9 @@ impl WellsAppView {
                 }
             }
         }
+        for result in self.closed_tab_palette_results(&terms) {
+            insert_unique_result(&mut results, &mut seen, result);
+        }
         if lower_query.contains("history") {
             let target = PaletteTarget::History;
             insert_unique_result(
@@ -528,6 +540,34 @@ impl WellsAppView {
             );
         }
         results
+    }
+
+    fn closed_tab_palette_results(&self, terms: &[String]) -> Vec<PaletteResult> {
+        self.closed_tabs
+            .recent()
+            .filter_map(|entry| {
+                let title = format!("Reopen Closed Tab · {}", entry.label());
+                let panes = entry.pane_count();
+                let folder = entry
+                    .sessions
+                    .first()
+                    .map(|s| format!(" · {}", s.effective_cwd()))
+                    .unwrap_or_default();
+                let machine = entry.machine.as_deref().unwrap_or("local");
+                let detail = format!(
+                    "Closed tab · {panes} pane{} · {machine}{folder}",
+                    if panes == 1 { "" } else { "s" }
+                );
+                (!terms.is_empty() && query_matches(terms, &title, &detail)).then(|| {
+                    PaletteResult {
+                        title,
+                        detail,
+                        badge: "Closed".to_owned(),
+                        target: PaletteTarget::ReopenClosedTab(entry.id),
+                    }
+                })
+            })
+            .collect()
     }
 
     fn destination_result(

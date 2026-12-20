@@ -25,6 +25,7 @@ fn event_pane(event: &BackendEvent) -> Option<PaneId> {
     match event {
         BackendEvent::PaneSpawned { pane_id, .. }
         | BackendEvent::PaneSpawnFailed { pane_id, .. }
+        | BackendEvent::PaneMatchedRunning { pane_id, .. }
         | BackendEvent::PaneSnapshot { pane_id, .. }
         | BackendEvent::PaneOutput { pane_id, .. }
         | BackendEvent::PaneDetached { pane_id, .. }
@@ -72,7 +73,8 @@ impl WellsAppView {
             MachineScope::Remote(alias) => alias.clone(),
         };
         let spawn_pane = match &cmd {
-            BackendCommand::SpawnIntoPane { pane_id, .. } => Some(*pane_id),
+            BackendCommand::SpawnIntoPane { pane_id, .. }
+            | BackendCommand::ResumeIntoPane { pane_id, .. } => Some(*pane_id),
             _ => None,
         };
         match self.remote.send(&alias, cmd) {

@@ -104,6 +104,7 @@ pub enum ShortcutAction {
     GoDown,
     ClosePane,
     CloseTab,
+    ReopenClosedTab,
     NextTab,
     PreviousTab,
     SelectTab(usize),
@@ -1082,6 +1083,16 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         context: ActionContext::Workspace,
         params: NO_PARAMS,
         default_chord: Some("cmd+shift+w"),
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "tab.reopen_closed",
+        action: ShortcutAction::ReopenClosedTab,
+        title: "Reopen Closed Tab",
+        description: "Reopen the most recently closed tab: reattach running work, resume ended agents",
+        context: ActionContext::Workspace,
+        params: NO_PARAMS,
+        default_chord: Some("cmd+alt+t"),
         default_aliases: &[],
     },
     RawActionSpec {
@@ -2212,6 +2223,7 @@ mod tests {
             ShortcutAction::GoDown,
             ShortcutAction::ClosePane,
             ShortcutAction::CloseTab,
+            ShortcutAction::ReopenClosedTab,
             ShortcutAction::NextTab,
             ShortcutAction::PreviousTab,
             ShortcutAction::RenameTab,
@@ -2324,6 +2336,7 @@ mod tests {
                 | ShortcutAction::GoDown
                 | ShortcutAction::ClosePane
                 | ShortcutAction::CloseTab
+                | ShortcutAction::ReopenClosedTab
                 | ShortcutAction::NextTab
                 | ShortcutAction::PreviousTab
                 | ShortcutAction::SelectTab(_)

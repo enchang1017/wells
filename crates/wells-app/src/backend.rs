@@ -30,6 +30,7 @@ use crate::remote::{
     dropped_input_message, may_replay_after_disconnect, offline_action, offline_spawn_message,
     prepare_remote_link,
 };
+use crate::restore_spawn::{ResumePrep, ResumeSpawn};
 use crate::state::{GitSummary, InspectorData, TimelineEntry};
 use crate::terminal::TERMINAL_SCROLLBACK_LINES;
 
@@ -106,6 +107,13 @@ pub enum BackendCommand {
         /// Initial width in columns. `0` falls back to stored pane size or [`DEFAULT_COLS`].
         cols: u16,
         /// Initial height in rows. `0` falls back to stored pane size or [`DEFAULT_ROWS`].
+        rows: u16,
+    },
+    ResumeIntoPane {
+        pane_id: PaneId,
+        params: Box<SessionSpawnParams>,
+        replaces: String,
+        cols: u16,
         rows: u16,
     },
     /// Validate a typed folder and find active teams using it.
@@ -266,10 +274,17 @@ pub enum BackendEvent {
         /// Human-readable failure.
         message: String,
     },
+    PaneMatchedRunning {
+        pane_id: PaneId,
+        session_id: String,
+    },
     /// Existing live session was adopted into a team without replacing its terminal pane.
     SessionAdopted(Box<SessionInfo>),
     /// Adoption failed for the requested live session.
-    AdoptSessionFailed { session_id: String, message: String },
+    AdoptSessionFailed {
+        session_id: String,
+        message: String,
+    },
     /// Initial ANSI-formatted terminal snapshot received after `session.attach`.
     PaneSnapshot {
         /// Target pane identifier.
@@ -1185,6 +1200,12 @@ async fn dispatch_command(
             cols,
             rows,
             ..
+        }
+        | BackendCommand::ResumeIntoPane {
+            pane_id,
+            cols,
+            rows,
+            ..
         }) => {
             let (stored_cols, stored_rows) = pane_sizes
                 .get(&pane_id)
@@ -1231,6 +1252,46 @@ async fn dispatch_command(
                         }
                     }
                 }
+                BackendCommand::ResumeIntoPane {
+                    params, replaces, ..
+                } => match crate::restore_spawn::prepare_resume(
+                    &config.paths,
+                    &mut conn.rpc_client,
+                    (**params).clone(),
+                    replaces,
+                )
+                .await
+                {
+                    Ok(ResumePrep::Running(session_id)) => {
+                        let _ = event_tx.send(BackendEvent::PaneMatchedRunning {
+                            pane_id,
+                            session_id,
+                        });
+                        return Dispatch::Done;
+                    }
+                    Ok(ResumePrep::Spawn(spawn)) => {
+                        let ResumeSpawn {
+                            params,
+                            team,
+                            warning,
+                        } = *spawn;
+                        if let Some(message) = warning {
+                            let _ = event_tx.send(BackendEvent::Banner(message));
+                        }
+                        let team = team.map(|(store, record)| PendingTeam {
+                            becomes_lead: params.role == Some(TeamRole::Lead),
+                            store,
+                            record,
+                            is_new: false,
+                            replaces: Some(SessionId::new(replaces.clone())),
+                        });
+                        (params, team, None)
+                    }
+                    Err(message) => {
+                        pane_spawn_failed(event_tx, pane_id, message);
+                        return Dispatch::Done;
+                    }
+                },
                 _ => unreachable!("only pane spawn commands match this arm"),
             };
             params.cols = Some(cols);
@@ -1980,12 +2041,19 @@ struct PendingTeam {
     record: TeamRecord,
     is_new: bool,
     becomes_lead: bool,
+    replaces: Option<SessionId>,
 }
 
 impl PendingTeam {
     fn add_member(self, session_id: SessionId) -> Result<TeamRecord, CoreError> {
-        self.store
-            .add_member(&self.record.team_id, session_id, self.becomes_lead)
+        match &self.replaces {
+            Some(old) => self
+                .store
+                .replace_member(&self.record.team_id, old, session_id, true),
+            None => self
+                .store
+                .add_member(&self.record.team_id, session_id, self.becomes_lead),
+        }
     }
 
     fn remove_empty_new_team(self) {
@@ -2149,6 +2217,7 @@ fn prepare_folder_launch(
             record,
             is_new,
             becomes_lead,
+            replaces: None,
         }),
     ))
 }
@@ -2720,7 +2789,8 @@ fn input_pane(cmd: &BackendCommand) -> Option<PaneId> {
 fn spawn_pane(cmd: &BackendCommand) -> Option<PaneId> {
     match cmd {
         BackendCommand::SpawnIntoPane { pane_id, .. }
-        | BackendCommand::LaunchIntoPane { pane_id, .. } => Some(*pane_id),
+        | BackendCommand::LaunchIntoPane { pane_id, .. }
+        | BackendCommand::ResumeIntoPane { pane_id, .. } => Some(*pane_id),
         _ => None,
     }
 }

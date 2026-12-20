@@ -6,6 +6,7 @@
 pub mod address;
 pub mod attention;
 pub mod backend;
+pub mod closed_tabs;
 pub mod daemon_version;
 pub mod desktop_actions;
 pub mod desktop_diagnostics;
@@ -24,6 +25,7 @@ pub mod media;
 pub mod panels;
 pub mod preferences;
 pub mod remote;
+mod restore_spawn;
 pub mod review;
 pub mod shared_layout;
 pub mod state;

@@ -287,13 +287,14 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `⌘1`–`⌘9` / `⌘⇧[` `⌘⇧]` / `Ctrl+Tab` `Ctrl+Shift+Tab` | Select / cycle tabs |
 | | `⌘[` / `⌘]` | Focus the previous / next managed agent session, across tabs |
 | | `⌘W` / `⌘⇧W` | Close focused pane / close active tab; closing the last pane or tab closes the window |
+| | `⌘⌥T` | Reopen the last closed tab or pane: splits and focus come back, running work is reattached, ended agents resume with their provider resume id |
 | | `⌘H` / `⌘⌥H` / `⌘B` | Hide Wells / hide other apps / toggle sidebar |
 | | `⌘I` / `⌘Y` | Toggle Agent Inspector Panel / History &amp; Team Revive Drawer |
 | | `⌘⌥←/→/↑/↓` | Navigate focused pane in the split tree |
 | | `⌥←` / `⌥→` / `⌥⌫` / `⌘←` / `⌘→` / `⌘⌫` | Move by word / delete word / line start / line end / clear line in terminal |
 | | `⌘R` / `⌘V` | Refresh sessions &amp; history / Paste to active input or terminal |
 
-The Herdr profile also defines space cycling (`⌘⌥[` / `⌘⌥]`), pane swaps (`⌘⌥⇧` plus an arrow), split zoom (`⌘⇧Enter`), layout cycling (`⌘⇧L`), space selection (`Ctrl+1`–`Ctrl+9`), tab rename (`F2`), space rename (`⇧F2`), zoom controls (`⌘+`, `⌘-`, `⌘0`), and reopen closed tab (`⌘⌥T`). Wells.app does not currently expose those operations, so these chords remain unbound.
+The Herdr profile also defines space cycling (`⌘⌥[` / `⌘⌥]`), pane swaps (`⌘⌥⇧` plus an arrow), split zoom (`⌘⇧Enter`), layout cycling (`⌘⇧L`), space selection (`Ctrl+1`–`Ctrl+9`), tab rename (`F2`), space rename (`⇧F2`), and zoom controls (`⌘+`, `⌘-`, `⌘0`). Wells.app does not currently expose those operations, so these chords remain unbound. Reopen closed tab (`⌘⌥T`) is available; see the table above.
 
 ---
 
