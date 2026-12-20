@@ -34,14 +34,17 @@ fn wells_bin() -> &'static str {
     env!("CARGO_BIN_EXE_wells")
 }
 
-fn git(dir: &Path, args: &[&str]) {
+fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     for var in GIT_REPO_ENV {
         command.env_remove(var);
     }
-    let output = command
-        .arg("-C")
-        .arg(dir)
+    command.arg("-C").arg(dir);
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = git_command(dir)
         .args([
             "-c",
             "user.name=Wells Test",
@@ -463,5 +466,41 @@ fn inbox_read_state_survives_a_restart_and_is_driven_by_the_cli() {
             .inbox
             .entries()
             .is_empty()
+    );
+}
+
+fn removes_repo_env(command: &Command) -> bool {
+    GIT_REPO_ENV.iter().all(|var| {
+        command
+            .get_envs()
+            .any(|(key, value)| key == *var && value.is_none())
+    })
+}
+
+#[test]
+fn git_helpers_never_inherit_the_hook_repository() {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    let dir = sandbox.root_dir();
+    assert!(removes_repo_env(&git_command(dir)));
+    assert!(removes_repo_env(&sandbox.git_command(dir).expect("git")));
+
+    let decoy = sandbox.root_dir().join("decoy");
+    fs::create_dir_all(&decoy).expect("decoy");
+    git(&decoy, &["init", "-q", "-b", "decoy"]);
+    fs::write(decoy.join("tracked.txt"), "x\n").expect("file");
+    let empty = sandbox.root_dir().join("empty");
+    fs::create_dir_all(&empty).expect("empty");
+    let git_dir = decoy.join(".git").display().to_string();
+    let options = GitLoadOptions {
+        env: GIT_REPO_ENV
+            .iter()
+            .map(|var| (var.to_string(), git_dir.clone()))
+            .collect(),
+        ..GitLoadOptions::default()
+    };
+    let state = load_git_changes(&empty, &options);
+    assert!(
+        matches!(state, GitPanelState::NotRepo(_)),
+        "GIT_DIR leaked into the panel: {state:?}"
     );
 }
