@@ -25,6 +25,7 @@ pub mod osc_recovery;
 pub mod paths;
 pub mod persist;
 pub mod pid;
+pub mod provider_history;
 pub mod recovery;
 pub mod server;
 pub mod session;

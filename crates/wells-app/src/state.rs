@@ -369,8 +369,10 @@ pub struct InspectorViewModel {
 /// Active tab inside the Agent History & Team Revive drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HistoryTab {
-    /// Individual historical sessions from `SessionStore`.
+    /// Wells sessions merged with imported provider history (F59).
     #[default]
+    All,
+    /// Individual historical sessions from `SessionStore`.
     Sessions,
     /// Persisted cross-agent teams from `TeamStore`.
     Teams,
@@ -378,13 +380,24 @@ pub enum HistoryTab {
 
 impl HistoryTab {
     /// Ordered list of drawer tabs.
-    pub const ALL: [Self; 2] = [Self::Sessions, Self::Teams];
+    pub const ALL: [Self; 3] = [Self::All, Self::Sessions, Self::Teams];
 
     /// Short human-readable tab label.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::All => "All",
             Self::Sessions => "Sessions",
             Self::Teams => "Teams",
+        }
+    }
+
+    /// The tab after this one, wrapping around.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Sessions,
+            Self::Sessions => Self::Teams,
+            Self::Teams => Self::All,
         }
     }
 }

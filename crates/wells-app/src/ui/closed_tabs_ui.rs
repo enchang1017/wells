@@ -230,7 +230,7 @@ impl WellsAppView {
         (tab_id, pairs)
     }
 
-    fn restore_pane_size(&self) -> (u16, u16) {
+    pub(super) fn restore_pane_size(&self) -> (u16, u16) {
         self.panes
             .get(&self.state.layout.focused_pane_id())
             .map(|rt| rt.measured)
@@ -294,7 +294,8 @@ impl WellsAppView {
                     report.reattached.push((pane, session_id));
                 }
                 PaneRestore::Resume { params, replaces } => {
-                    if self.send_resume(pane, entry, params, replaces) {
+                    let session = entry.session(&replaces).cloned();
+                    if session.is_some_and(|s| self.send_resume(pane, s, params, replaces)) {
                         report.resumed.push(pane);
                     } else {
                         report.placeholders.push(pane);
@@ -312,16 +313,13 @@ impl WellsAppView {
         report
     }
 
-    fn send_resume(
+    pub(super) fn send_resume(
         &mut self,
         pane: PaneId,
-        entry: &ClosedTab,
+        session: ClosedSession,
         params: Box<wells_protocol::SessionSpawnParams>,
         replaces: String,
     ) -> bool {
-        let Some(session) = entry.session(&replaces).cloned() else {
-            return false;
-        };
         if let Some(team_id) = &session.team_id {
             self.archive_requested.remove(team_id);
         }

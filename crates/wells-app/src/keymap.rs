@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use anyhow::{Context as _, Result};
 
 mod git_actions;
+mod history_actions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -180,6 +181,10 @@ pub enum ShortcutAction {
     IssuesOpen,
     IssuesStart,
     IssuesOpenInBrowser,
+    HistoryOpen,
+    HistoryImportEnable,
+    HistoryForget,
+    HistoryResume,
 }
 
 impl ShortcutAction {
@@ -1611,6 +1616,7 @@ impl ActionRegistry {
                 RAW_ACTION_SPECS
                     .iter()
                     .chain(git_actions::GIT_ACTION_SPECS)
+                    .chain(history_actions::HISTORY_ACTION_SPECS)
                     .map(|raw| ActionSpec {
                         id: raw.id,
                         action: raw.action,
@@ -2298,6 +2304,10 @@ mod tests {
             ShortcutAction::IssuesOpen,
             ShortcutAction::IssuesStart,
             ShortcutAction::IssuesOpenInBrowser,
+            ShortcutAction::HistoryOpen,
+            ShortcutAction::HistoryImportEnable,
+            ShortcutAction::HistoryForget,
+            ShortcutAction::HistoryResume,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2411,7 +2421,11 @@ mod tests {
                 | ShortcutAction::GitSearch
                 | ShortcutAction::IssuesOpen
                 | ShortcutAction::IssuesStart
-                | ShortcutAction::IssuesOpenInBrowser => {}
+                | ShortcutAction::IssuesOpenInBrowser
+                | ShortcutAction::HistoryOpen
+                | ShortcutAction::HistoryImportEnable
+                | ShortcutAction::HistoryForget
+                | ShortcutAction::HistoryResume => {}
             }
         }
         variants

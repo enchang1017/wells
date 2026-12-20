@@ -12,6 +12,7 @@ mod jira;
 mod launchd;
 mod logs;
 mod machine;
+mod provider_history;
 mod recovery;
 mod skill;
 mod supervision;
@@ -729,7 +730,12 @@ enum Commands {
     },
 
     /// Query persisted session history directly from state storage (works offline without daemon).
+    /// Subcommands import Claude Code and Codex history (opt-in, read-only) and merge it in.
+    #[command(args_conflicts_with_subcommands = true)]
     History {
+        #[command(subcommand)]
+        action: Option<provider_history::HistoryCommand>,
+
         /// Filter by coding-agent kind (agy, claude, codex, grok, gemini, cursor, opencode, shell).
         #[arg(long, value_name = "KIND")]
         agent: Option<AgentKind>,
@@ -1547,6 +1553,11 @@ fn main() -> ExitCode {
             templates::run_template_command(cli.socket, autostart, action)
         }
         Some(Commands::History {
+            action: Some(action),
+            ..
+        }) => provider_history::run_history_command(cli.socket, action),
+        Some(Commands::History {
+            action: None,
             agent,
             team,
             cwd,

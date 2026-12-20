@@ -1,6 +1,7 @@
 //! Recently closed tabs and panes (F55, ADR-0042): what each pane showed, a bounded stack
 //! persisted in the state directory, and the per-pane restore plan.
 
+mod history;
 mod plan;
 mod store;
 

@@ -381,6 +381,11 @@ impl WellsAppView {
                 .run_issue_action(action, params, cx)
                 .map(|result| result.map_err(action_failed));
         }
+        if super::provider_history_ui::is_history_action(action) {
+            return self
+                .run_history_action(action, params, cx)
+                .map(|result| result.map_err(action_failed));
+        }
         if super::git_view::is_git_view_action(action) {
             return self
                 .run_git_view_action(action, params, cx)

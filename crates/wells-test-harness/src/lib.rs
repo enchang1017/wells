@@ -11,6 +11,7 @@
 //! - `TestSandbox::{run_wells, start_wells_daemon, stop_wells_daemon}`: shared CLI/daemon setup.
 //! - [`FakeApp`] / [`FakeRelease`]: fake `Wells.app` bundles, release feeds and `codesign`.
 //! - [`FakeHttpServer`] / [`FakeJira`]: loopback HTTP and a stateful fake Jira site; [`write_fake_security`].
+//! - [`provider_fixtures`]: synthetic Claude Code and Codex transcripts for provider history.
 //! - [`asserts`]: Async polling and macOS socket path assertions.
 
 pub mod asserts;
@@ -21,6 +22,7 @@ pub mod fake_jira;
 pub mod mock_agents;
 pub mod mock_daemon;
 pub mod process;
+pub mod provider_fixtures;
 pub mod pty_driver;
 pub mod sandbox;
 pub mod socket_client;
@@ -36,6 +38,7 @@ pub use fake_jira::{FAKE_JIRA_ME, FAKE_JIRA_TOKEN, FakeJira, JiraKnobs, write_fa
 pub use mock_agents::{MockAgentFactory, OscStep, OscTerminator};
 pub use mock_daemon::MockDaemon;
 pub use process::{ProcessGuard, is_process_alive, kill_process_group};
+pub use provider_fixtures::{FixtureSession, write_claude_session, write_codex_session};
 pub use pty_driver::PtyTestDriver;
 pub use sandbox::{GIT_REPO_ENV, TestSandbox};
 pub use socket_client::RawSocketClient;

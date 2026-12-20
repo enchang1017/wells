@@ -60,6 +60,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `hc run <template> <task>` | `wells template run <name> <task> --bg` | supported | JSON reports `first_message.sent`, as in Herdr. | 04 |
 | `cleanup children` | `wells rm --force <t>` per child | supported | Children are not removed with their parent. | 02 |
 | `hc ls --all history` | `wells history` | supported | Reads the state directory directly; works with the daemon stopped. | 04 |
+| `provider session history (⌘Y)` | `wells history merged`, `wells history sources --enable claude`, `wells desktop run history.open` | partial | Claude Code and Codex only, after opting in per provider (ADR-0043). Wells reads their folders read-only, keeps an index, merges it with its own records by provider and session id, and shows redacted previews. Resume needs a Confirm click in the app; `wells history show` prints the resume command. | - |
 
 ## Status, attention and notifications
 
@@ -126,5 +127,5 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | Status | Rows |
 | --- | --- |
 | supported | 49 |
-| partial | 13 |
+| partial | 14 |
 | unsupported | 8 |

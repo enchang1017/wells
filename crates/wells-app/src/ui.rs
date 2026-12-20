@@ -93,6 +93,12 @@ mod layout_tests;
 #[cfg(test)]
 mod panel_tests;
 mod panel_views;
+mod provider_history_actions;
+mod provider_history_settings;
+#[cfg(test)]
+mod provider_history_tests;
+mod provider_history_ui;
+mod provider_history_view;
 mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
@@ -440,6 +446,10 @@ impl WellsAppView {
             Some(state_dir.join("jira-writes.json")),
         );
         view.panels.issues.personal_templates = Some(state_dir.join("templates"));
+        view.panels.provider_history = provider_history_ui::ProviderHistoryUi::new(
+            &state_dir,
+            wells_core::provider_history::HistoryRoots::under(&state_dir.join("provider-fixtures")),
+        );
         view
     }
 
@@ -1827,6 +1837,9 @@ impl WellsAppView {
             .border_color(rgb(palette.border))
             .text_color(rgb(palette.text_primary))
             .shadow_lg()
+            .when(active_tab == SettingsTab::Workspace, |modal| {
+                modal.max_h_full().overflow_y_scroll()
+            })
             .child(
                 div()
                     .flex()
@@ -1953,7 +1966,8 @@ impl WellsAppView {
                     ))
                     .child(self.render_layout_settings(cx))
                     .child(self.render_extension_settings(cx))
-                    .child(self.render_update_settings(cx));
+                    .child(self.render_update_settings(cx))
+                    .child(self.render_history_import_settings(cx));
                 if let Some(warning) = &self.preferences_warning {
                     modal = modal.child(with_hit_target(
                         div()
@@ -4020,6 +4034,9 @@ impl WellsAppView {
             action if issues_ui::is_issue_action(action) => {
                 return self.dispatch_issue_palette_action(action, cx);
             }
+            action if provider_history_ui::is_history_action(action) => {
+                return self.dispatch_history_palette_action(action, cx);
+            }
             action if git_view::is_git_view_action(action) => {
                 return self.dispatch_git_view_palette_action(action, cx);
             }
@@ -4256,11 +4273,9 @@ impl WellsAppView {
         if self.state.history.open {
             match key.to_ascii_lowercase().as_str() {
                 "escape" => self.state.history.close(),
-                "tab" => {
-                    self.state.history.tab = match self.state.history.tab {
-                        HistoryTab::Sessions => HistoryTab::Teams,
-                        HistoryTab::Teams => HistoryTab::Sessions,
-                    };
+                "tab" => self.state.history.tab = self.state.history.tab.next(),
+                "up" | "down" if self.state.history.tab == HistoryTab::All => {
+                    self.move_history_selection(if key == "up" { -1 } else { 1 });
                 }
                 "backspace" => self.state.history.backspace(),
                 "space" => self.state.history.push_str(" "),
@@ -6448,6 +6463,7 @@ impl WellsAppView {
         };
 
         let list_content: Vec<Div> = match active_tab {
+            HistoryTab::All => vec![self.render_merged_history(cx)],
             HistoryTab::Sessions => {
                 let sessions = drawer.filtered_sessions(&self.state.registry);
                 sessions
@@ -6700,7 +6716,11 @@ impl WellsAppView {
                 div()
                     .id("history-drawer-panel")
                     .debug_selector(|| "history-drawer-panel".to_owned())
-                    .w(px(620.0))
+                    .w(px(if active_tab == HistoryTab::All {
+                        980.0
+                    } else {
+                        620.0
+                    }))
                     .max_w_full()
                     .h_full()
                     .bg(rgb(chrome.bg_elevated))
@@ -6807,6 +6827,7 @@ impl WellsAppView {
                                 HistoryTab::ALL.into_iter().map(|tab| {
                                     let selected = tab == active_tab;
                                     let count = match tab {
+                                        HistoryTab::All => self.merged_history_count(),
                                         HistoryTab::Sessions => drawer.sessions.len(),
                                         HistoryTab::Teams => drawer.teams.len(),
                                     };

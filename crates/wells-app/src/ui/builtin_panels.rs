@@ -24,6 +24,7 @@ pub(super) struct PanelsUi {
     pub(super) review: ReviewUi,
     pub(super) issues: IssuesUi,
     pub(super) workbench: super::git_view::GitWorkbench,
+    pub(super) provider_history: super::provider_history_ui::ProviderHistoryUi,
 }
 
 impl PanelsUi {
@@ -38,6 +39,10 @@ impl PanelsUi {
         let ledger = wells_core::jira::WriteLedger::default_path(state_dir);
         let mut panels = Self {
             issues: IssuesUi::new(env, Some(ledger)),
+            provider_history: super::provider_history_ui::ProviderHistoryUi::new(
+                state_dir,
+                wells_core::provider_history::HistoryRoots::from_env(),
+            ),
             ..Self::default()
         };
         panels.review.options = options;
@@ -175,6 +180,7 @@ impl WellsAppView {
     /// Per-frame refresh: starts background loads for visible panels and samples inbox sources.
     pub(super) fn tick_panels(&mut self, cx: &mut Context<Self>) {
         self.sample_inbox_sources();
+        self.tick_provider_history(cx);
         self.refresh_git_panel(false, cx);
         self.refresh_jira_availability();
         if self.panel_visible(crate::layout_profiles::PANEL_GIT) {

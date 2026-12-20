@@ -61,11 +61,8 @@ impl WellsAppView {
         else {
             return;
         };
-        if !self.state.history.open {
-            self.toggle_history_drawer();
-        }
-        self.state.history.clear_query();
-        self.state.history.push_str(&query);
+        self.panels.provider_history.all_folders = true;
+        self.open_history_all(Some(&query));
     }
 
     pub(super) fn restore_dismiss(&mut self, pane: PaneId) {

@@ -75,7 +75,7 @@ Designate any session as **Team Lead** (e.g., `agy`) and let it spawn, monitor, 
 
 ### 2. Native Session Hash Persistence &amp; Fast Revive
 `wells` remembers both its own session audit trail **and each vendor agent's native conversation/thread ID** (`agent_session_hash`)—automatically captured via `wells hooks ingest`, OSC 7501 (`session_hash=`), stdout pattern detection, or `wells session bind-hash`:
-- Browse past sessions offline (even when the daemon is stopped) via `wells history`.
+- Browse past sessions offline (even when the daemon is stopped) via `wells history`; opt in to merge Claude Code and Codex history with `wells history sources --enable claude` (read-only, index only).
 - Resurrect a single agent with `wells resume <target>` or bring back an entire squad with `wells team revive <team>`, automatically invoking each vendor's native resume flag (`claude --resume`, `codex resume`, `agy --resume`, etc.).
 
 ### 3. Agent-Native `wells skill` &amp; Multi-Agent Hooks
@@ -258,7 +258,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | **Events &amp; Waits** | `wells wait <target> --state blocked,done,error,exited [--timeout S]`, `wells events [--target <id>] [--json]`, `wells report --state <state> [--session-hash <id>] [--choice <opt>]` |
 | **Cross-Agent Teams** | `wells team create`, `wells team ls`, `wells team status`, `wells team spawn [--worktree]`, `wells team msg`, `wells team broadcast`, `wells team handoff`, `wells team promote`, `wells team revive`, `wells team up <recipe>` |
 | **Needs You** | `wells attention [--team <team>] [--json]`, `wells reply <target> <text> [--no-enter]` |
-| **History &amp; Hashes** | `wells history [--agent] [--team] [--cwd] [--limit]`, `wells resume <target>`, `wells session bind-hash <target> <hash>`, `wells logs <target>`, `wells agents ls` |
+| **History &amp; Hashes** | `wells history [--agent] [--team] [--cwd] [--limit]`, `wells history sources\|scan\|merged\|show\|forget`, `wells resume <target>`, `wells session bind-hash <target> <hash>`, `wells logs <target>`, `wells agents ls` |
 | **Skills &amp; Hooks** | `wells skill print \| install \| status`, `wells hooks print \| install \| test \| ingest` |
 | **Daemon &amp; Remote** | `wells server start \| stop \| status \| launchd install \| uninstall`, `wells machine add \| ls \| rm`, `wells ui`, `wells schema` |
 | **Desktop App** | `wells desktop windows`, `wells desktop state [--window ID]`, `wells desktop actions [--available]`, `wells desktop run <action-id> [-p K=V]`, `wells desktop screenshot <path.png> [--redact]`, `wells desktop diagnose` (all `--json`) |
@@ -289,7 +289,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `⌘W` / `⌘⇧W` | Close focused pane / close active tab; closing the last pane or tab closes the window |
 | | `⌘⌥T` | Reopen the last closed tab or pane: splits and focus come back, running work is reattached, ended agents resume with their provider resume id |
 | | `⌘H` / `⌘⌥H` / `⌘B` | Hide Wells / hide other apps / toggle sidebar |
-| | `⌘I` / `⌘Y` | Toggle Agent Inspector Panel / History &amp; Team Revive Drawer |
+| | `⌘I` / `⌘Y` | Toggle Agent Inspector Panel / History drawer (All: Wells + imported provider sessions, Sessions, Teams) |
 | | `⌘⌥←/→/↑/↓` | Navigate focused pane in the split tree |
 | | `⌥←` / `⌥→` / `⌥⌫` / `⌘←` / `⌘→` / `⌘⌫` | Move by word / delete word / line start / line end / clear line in terminal |
 | | `⌘R` / `⌘V` | Refresh sessions &amp; history / Paste to active input or terminal |

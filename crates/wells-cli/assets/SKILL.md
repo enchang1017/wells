@@ -245,6 +245,25 @@ Dismiss. The last 20 closed tabs are kept in the state directory.
 wells desktop run tab.reopen_closed
 ```
 
+History (`⌘Y`) opens on **All**: Wells sessions merged with Claude Code and
+Codex history that the user chose to import, one row per conversation (keyed by
+provider and original session id, badged "Wells" and/or the provider). Nothing
+under `~/.claude` or `~/.codex` is read until a provider is enabled; Wells only
+reads those folders and keeps an index (ids, titles, folders, times) in its
+state directory. Previews are short and mask secrets. Resuming asks for a
+Confirm click, reattaches a running copy instead of starting a second one, and
+explains a missing CLI or folder. Override the folders with
+`WELLS_CLAUDE_HISTORY_DIR` and `WELLS_CODEX_HISTORY_DIR`.
+
+```bash
+wells history sources --enable claude        # opt in (read-only); --disable to stop
+wells history merged --provider claude --folder /path/to/repo --json
+wells history show claude <session-id>       # redacted preview and resume command
+wells history forget                         # delete the index, every source off
+wells desktop run history.open --param query=login
+wells desktop run history.resume --param provider=codex --param id=<session-id>   # asks to Confirm in Wells
+```
+
 Panel arrangement is a per-client layout (built-ins `Default`, `Focus`,
 `Review`; user copies live in `~/.config/wells/layouts/*.json` and reload
 automatically). Editing a built-in first saves it as "<name> Copy":
