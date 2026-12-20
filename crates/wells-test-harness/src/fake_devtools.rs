@@ -33,7 +33,7 @@ printf '\n' >> '{fix}/{tool}.calls'
 printf '%s|%s\n' "$KUBECONFIG" "$HOME" >> '{fix}/{tool}.env'
 mode=$(/bin/cat '{fix}/{tool}.mode' 2>/dev/null)
 case "$mode" in
-{modes}  hang) echo $$ > '{fix}/{tool}.pid'; exec /bin/sleep 30 ;;
+{modes}  hang) echo $$ > '{fix}/{tool}.pid.tmp'; /bin/mv '{fix}/{tool}.pid.tmp' '{fix}/{tool}.pid'; exec /bin/sleep 30 ;;
 esac
 key=""
 for a in "$@"; do
@@ -192,6 +192,16 @@ impl FakeDevTools {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Whether a fake `tool` script is still running, found by its path.
+    #[must_use]
+    pub fn script_running(&self, tool: &str) -> bool {
+        std::process::Command::new("/usr/bin/pgrep")
+            .arg("-f")
+            .arg(self.bin.join(tool))
+            .output()
+            .is_ok_and(|out| out.status.success())
     }
 
     /// Pid of the last `hang` call, once it has started.

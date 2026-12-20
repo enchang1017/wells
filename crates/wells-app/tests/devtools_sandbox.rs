@@ -185,19 +185,25 @@ fn timeouts_and_cancel_kill_the_hanging_process_group() {
         "{timed_out:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(3));
-    let pid = fake.hang_pid("kubectl").expect("hang pid");
+    let pid = fake.hang_pid("kubectl");
     wait_until_blocking(Duration::from_secs(2), "timed-out kubectl is gone", || {
-        !is_process_alive(pid)
+        pid.is_none_or(|pid| !is_process_alive(pid)) && !fake.script_running("kubectl")
     })
     .expect("killed");
+    match std::fs::remove_file(fake.fixtures.join("kubectl.pid")) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("reset pid: {err}"),
+    }
 
-    std::fs::remove_file(fake.fixtures.join("kubectl.pid")).expect("reset pid");
     let cancel = CancelToken::default();
     let canceller = cancel.clone();
-    let pid_file = fake.fixtures.join("kubectl.pid");
+    let started_fake = fake.clone();
     let watcher = thread::spawn(move || {
-        wait_until_blocking(Duration::from_secs(3), "hang started", || pid_file.exists())
-            .expect("started");
+        wait_until_blocking(Duration::from_secs(3), "hang started", || {
+            started_fake.hang_pid("kubectl").is_some()
+        })
+        .expect("started");
         canceller.cancel();
     });
     let started = Instant::now();
