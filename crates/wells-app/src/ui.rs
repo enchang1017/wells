@@ -87,6 +87,10 @@ mod extensions_ui;
 mod git_view;
 #[cfg(test)]
 mod gui_regression;
+mod herdr_import;
+mod herdr_import_settings;
+#[cfg(test)]
+mod herdr_import_tests;
 mod inbox_ui;
 mod inspector;
 #[cfg(test)]
@@ -339,6 +343,7 @@ pub struct WellsAppView {
     layouts: layout_docks::LayoutUi,
     extensions: extensions_ui::ExtensionsUi,
     updates: updates_ui::UpdatesUi,
+    herdr_import: herdr_import::HerdrImportUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
     panels: builtin_panels::PanelsUi,
     redact_regions: desktop_control::RedactRegions,
@@ -364,6 +369,8 @@ impl WellsAppView {
         );
         let inbox_path = crate::panels::inbox_path(&paths.state_dir);
         let update_state_dir = paths.state_dir.clone();
+        let migrate_socket = paths.socket_path.clone();
+        let migrate_state_dir = paths.state_dir.clone();
         let mut view = Self::new_with_backend(
             paths,
             layout_path,
@@ -381,6 +388,9 @@ impl WellsAppView {
         match wells_core::update::UpdateEnv::from_process(update_state_dir) {
             Ok(env) => view.enable_updates(env, cx),
             Err(err) => view.updates_unavailable(err),
+        }
+        if let Ok(env) = wells_core::migrate::MigrateEnv::from_process(migrate_state_dir, None) {
+            view.enable_herdr_import(env, Some(migrate_socket));
         }
         view
     }
@@ -714,6 +724,7 @@ impl WellsAppView {
             layouts,
             extensions: extensions_ui::ExtensionsUi::default(),
             updates: updates_ui::UpdatesUi::default(),
+            herdr_import: herdr_import::HerdrImportUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
             panels: builtin_panels::PanelsUi::with_options(review_options, &ledger_dir, &log_dir),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
@@ -1994,6 +2005,7 @@ impl WellsAppView {
                     .child(self.render_layout_settings(cx))
                     .child(self.render_extension_settings(cx))
                     .child(self.render_update_settings(cx))
+                    .child(self.render_herdr_import_settings(cx))
                     .child(self.render_history_import_settings(cx))
                     .child(self.render_devtools_settings(cx));
                 if let Some(warning) = &self.preferences_warning {
@@ -4071,6 +4083,9 @@ impl WellsAppView {
             }
             action if devtools_ui::is_devtools_action(action) => {
                 return self.dispatch_devtools_palette_action(action, cx);
+            }
+            action if herdr_import::is_migrate_action(action) => {
+                return self.dispatch_migrate_palette_action(action, cx);
             }
             action if git_view::is_git_view_action(action) => {
                 return self.dispatch_git_view_palette_action(action, cx);

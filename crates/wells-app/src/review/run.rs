@@ -12,7 +12,7 @@ pub const FORGE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OP_TIMEOUT: Duration = Duration::from_secs(60);
 pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const GIT_REPO_ENV: [&str; 6] = [
+pub const GIT_REPO_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_INDEX_FILE",
     "GIT_WORK_TREE",

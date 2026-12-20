@@ -389,6 +389,11 @@ impl WellsAppView {
                 .run_history_action(action, params, cx)
                 .map(|result| result.map_err(action_failed));
         }
+        if super::herdr_import::is_migrate_action(action) {
+            return self
+                .run_migrate_action(action, params, cx)
+                .map(|result| result.map_err(action_failed));
+        }
         if super::devtools_ui::is_devtools_action(action) {
             return self
                 .run_devtools_action(action, params, cx)

@@ -123,10 +123,30 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `herdr-app dev tools (⌘⇧K)` | `wells desktop run devtools.open`, `wells desktop run devtools.enable_source --param source=kubernetes` | partial | Read-only (ADR-0044): Kubernetes through your `kubectl` (get, describe, logs; contexts per call, kubeconfig untouched), listening ports, Docker (`ps`, `logs`, `inspect`), CPU/memory/disk and per-session process trees, Wells logs and saved trace links. Kubernetes and Docker stay off until enabled; output is redacted; no exec, port-forward, scale or delete. Needs Wells.app running. | - |
 | shared layout between windows | `layout.get`, `layout.update`, `layout.watch` (JSON-RPC) | supported | Every client of one daemon shares Spaces, tabs and splits (ADR-0030); no CLI wrapper. | 05 |
 
+## Moving your setup (`wells migrate`)
+
+`wells migrate herdr` reads Herdr's files and prints a plan in which every item is
+`import`, `already present`, `conflict` or `unsupported` with a reason (ADR-0045). It writes
+nothing until `--apply`, never changes Herdr's directories, and skips conflicts unless
+`--overwrite` (the old copies are kept). `wells migrate rollback` undoes exactly what the last
+apply changed; files you edited since are kept unless `--force`. In the app the same plan is in
+Settings › Workspace › Import from Herdr… (`wells desktop run migrate.herdr_preview`), and
+apply and undo need a Confirm click. The step-by-step check for your own machine is
+[`herdr-acceptance.md`](./herdr-acceptance.md).
+
+| Herdr operation | Wells command | Status | Notes | Script |
+| --- | --- | --- | --- | --- |
+| `herdr-core templates (~/.config/herdr-core/templates/*.md)` | `wells migrate herdr --only templates --apply` | supported | Become Wells Markdown templates; `command` becomes an argv list (a leading `VAR=value` runs through `/usr/bin/env`). Commands with shell syntax are unsupported. | - |
+| `herdr-core config.toml` | `wells migrate herdr --only settings` | partial | `notes = true` is already the Wells default. `notes = false`, `draft_wait`, `shell`, `restore_screen` and `wait_timeout` have no global Wells setting; the plan names the per-command flag instead. | - |
+| `herdr-app settings.json` | `wells migrate herdr --only settings --apply` | partial | `font`, `font_size` (10–24 px) and `sounds.enabled` go to Wells preferences; zoom, themes, colors, line height and the rest are unsupported. | - |
+| `herdr-app keys.json` | `wells migrate herdr --only keys --apply` | partial | `global` and `terminal` shortcuts for commands Wells has go to `keymap.json`, one shortcut per action; `send:`, `layout:` and `mod:` sections, named-argument commands and keys such as PageUp are unsupported. | - |
+| `herdr-app spaces` | `wells migrate herdr --spaces-from herdr-spaces.json --apply` | partial | Save them with `herdr-app ls > herdr-spaces.json`. Each local Space becomes a Wells Space on the same folder with one empty pane, written through the daemon's shared layout (open Wells.app once first). Remote Spaces are unsupported. | - |
+| `herdr live terminals` | none | unsupported | Running PTYs are never migrated; their programs keep running in Herdr. | - |
+
 ## Summary
 
 | Status | Rows |
 | --- | --- |
-| supported | 49 |
-| partial | 15 |
-| unsupported | 8 |
+| supported | 50 |
+| partial | 19 |
+| unsupported | 9 |

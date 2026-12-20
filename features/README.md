@@ -62,7 +62,7 @@
 | **F48** | 擴充面板與權限 | Phase 10 | F47 | `done` | [F48-extensions.md](./F48-extensions.md) |
 | **F49** | 內建面板與通知收件匣 | Phase 10 | F48 | `done` | [F49-panels.md](./F49-panels.md) |
 | **F50** | 安裝、更新及回退 | Phase 11 | F34, F39 | `done` | [F50-distribution.md](./F50-distribution.md) |
-| **F51** | Herdr 遷移與替代驗收 | Phase 11 | F30, F36, F42, F44, F46, F49, F50, F55, F57, F58, F59 | `pending` | [F51-migration.md](./F51-migration.md) |
+| **F51** | Herdr 遷移與替代驗收 | Phase 11 | F30, F36, F42, F44, F46, F49, F50, F55, F57, F58, F59 | `done` | [F51-migration.md](./F51-migration.md) |
 | **F52** | 快速前往與指令面板 | Phase 6 | F22 | `done` | [F52-quick-navigation.md](./F52-quick-navigation.md) |
 | **F53** | 跨 Team 的 Agents 與 Needs You 面板 | Phase 6 | F22 | `done` | [F53-agents-panel.md](./F53-agents-panel.md) |
 | **F54** | Herdr macOS 基本快捷鍵與分頁生命週期 | Phase 6 | F22 | `done` | [F54-mac-keymap.md](./F54-mac-keymap.md) |

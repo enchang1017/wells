@@ -19,6 +19,7 @@ pub mod layout_store;
 pub mod logrotate;
 pub mod machine;
 pub mod machine_mgmt;
+pub mod migrate;
 pub mod notify;
 pub mod osc7501;
 pub mod osc_recovery;

@@ -12,6 +12,7 @@ mod jira;
 mod launchd;
 mod logs;
 mod machine;
+mod migrate;
 mod provider_history;
 mod recovery;
 mod skill;
@@ -703,6 +704,12 @@ enum Commands {
     File {
         #[command(subcommand)]
         action: files::FileCommand,
+    },
+
+    /// Import Spaces, templates, settings and shortcuts from Herdr (plan by default), or roll back.
+    Migrate {
+        #[command(subcommand)]
+        action: migrate::MigrateCommand,
     },
 
     /// Check, install or roll back Wells updates (policy: manual, notify, automatic).
@@ -1547,6 +1554,7 @@ fn main() -> ExitCode {
         ),
         Some(Commands::File { action }) => files::run_file_command(cli.socket, autostart, action),
         Some(Commands::Update { action }) => update::run_update_command(cli.socket, action),
+        Some(Commands::Migrate { action }) => migrate::run_migrate_command(cli.socket, action),
         Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
         Some(Commands::Jira { action }) => jira::run_jira_command(action),
         Some(Commands::Template { action }) => {

@@ -56,3 +56,4 @@
 | [ADR-0042](./ADR-0042-reopen-closed-tabs.md) | 復原已關閉分頁：存活工作重新掛載、結束的 agent 以供應商 resume id 重啟、絕不啟動第二份（F55） | Accepted | 2026-12-20 |
 | [ADR-0043](./ADR-0043-provider-session-history.md) | 供應商工作階段歷史：選擇加入的唯讀索引、去重合併、遮蔽預覽與經確認的恢復（F59） | Accepted | 2026-12-20 |
 | [ADR-0044](./ADR-0044-dev-tools-panel.md) | 開發工具面板：選擇加入的唯讀叢集檢視、argv 白名單、可取消的有界執行與遮蔽輸出（F57） | Accepted | 2026-12-20 |
+| [ADR-0045](./ADR-0045-herdr-import-and-rollback.md) | 從 Herdr 匯入：預設唯讀的計畫、不覆寫的套用、日誌與備份回退（F51） | Accepted | 2026-12-21 |

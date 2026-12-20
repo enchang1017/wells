@@ -25,7 +25,7 @@ use wells_protocol::desktop::{
     DesktopTabRef, desktop_error_code,
 };
 use wells_protocol::{JsonRpcError, SessionListParams, SessionReadParams};
-use wells_test_harness::{TestSandbox, wait_until, write_script};
+use wells_test_harness::{GIT_REPO_ENV, TestSandbox, wait_until, write_script};
 
 const WINDOW_ID: u64 = 7;
 const REPO_FILES: usize = 3000;
@@ -35,7 +35,11 @@ fn wells_bin() -> &'static str {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    for var in GIT_REPO_ENV {
+        command.env_remove(var);
+    }
+    let output = command
         .arg("-C")
         .arg(dir)
         .args([

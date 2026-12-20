@@ -182,6 +182,9 @@ fn git_command(dir: &Path, options: &GitLoadOptions) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for var in crate::review::GIT_REPO_ENV {
+        command.env_remove(var);
+    }
     command
 }
 

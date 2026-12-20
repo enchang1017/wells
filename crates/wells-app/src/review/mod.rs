@@ -92,8 +92,8 @@ pub use remote_ops::{
     list_remotes, pull_args,
 };
 pub use run::{
-    COMMIT_TIMEOUT, Captured, FORGE_TIMEOUT, GIT_STEP_TIMEOUT, NETWORK_TIMEOUT, OP_TIMEOUT,
-    ReviewOptions, RunError, git_query, run_bounded,
+    COMMIT_TIMEOUT, Captured, FORGE_TIMEOUT, GIT_REPO_ENV, GIT_STEP_TIMEOUT, NETWORK_TIMEOUT,
+    OP_TIMEOUT, ReviewOptions, RunError, git_query, run_bounded,
 };
 pub use search::{relative_time, search_commits, step_match};
 pub use split_diff::{
