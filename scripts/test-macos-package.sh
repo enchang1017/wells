@@ -37,13 +37,18 @@ version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p'
 app_zip="$dist/Wells-$version-macos-arm64.zip"
 cli_tar="$dist/wells-$version-macos-arm64.tar.gz"
 checksums="$dist/SHA256SUMS"
-for artifact in "$app_zip" "$cli_tar" "$checksums"; do
+feed_manifest="$dist/wells-update.json"
+for artifact in "$app_zip" "$cli_tar" "$checksums" "$feed_manifest"; do
   [[ -f "$artifact" ]] || { echo "Missing package artifact: $artifact" >&2; exit 1; }
 done
 
 grep -F "$(basename "$app_zip")" "$checksums" >/dev/null
 grep -F "$(basename "$cli_tar")" "$checksums" >/dev/null
 (cd "$dist" && shasum -a 256 -c SHA256SUMS)
+app_sha="$(shasum -a 256 "$app_zip" | awk '{print $1}')"
+grep -F "\"sha256\": \"$app_sha\"" "$feed_manifest" >/dev/null || { echo "Feed manifest digest does not match $app_zip" >&2; exit 1; }
+grep -F "\"archive\": \"$(basename "$app_zip")\"" "$feed_manifest" >/dev/null || { echo "Feed manifest names the wrong archive" >&2; exit 1; }
+grep -F "\"version\": \"$version\"" "$feed_manifest" >/dev/null || { echo "Feed manifest version mismatch" >&2; exit 1; }
 
 mkdir -p "$tmp_root/unpacked-app" "$tmp_root/unpacked-cli"
 ditto -x -k "$app_zip" "$tmp_root/unpacked-app"

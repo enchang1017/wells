@@ -41,15 +41,19 @@ impl RecordedRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeResponse {
     pub status: u16,
-    pub body: String,
+    pub body: Vec<u8>,
     pub delay: Duration,
 }
 
 impl FakeResponse {
     pub fn json(status: u16, body: impl Into<String>) -> Self {
+        Self::bytes(status, body.into().into_bytes())
+    }
+
+    pub fn bytes(status: u16, body: Vec<u8>) -> Self {
         Self {
             status,
-            body: body.into(),
+            body,
             delay: Duration::ZERO,
         }
     }
@@ -134,13 +138,13 @@ fn serve(mut stream: TcpStream, handler: &Handler, requests: &Mutex<Vec<Recorded
     if !response.delay.is_zero() {
         thread::sleep(response.delay);
     }
-    let reply = format!(
-        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    let head = format!(
+        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response.status,
         response.body.len(),
-        response.body
     );
-    let _ = stream.write_all(reply.as_bytes());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&response.body);
 }
 
 impl FakeHttpServer {

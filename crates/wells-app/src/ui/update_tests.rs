@@ -1,0 +1,203 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualContext, VisualTestContext, px, size,
+};
+use wells_core::distribution::UpdateMode;
+use wells_core::update::{UpdateEnv, UpdateSettings, UpdateTools, load_update_settings};
+use wells_core::{RuntimePaths, pid_path_for_socket};
+use wells_test_harness::{
+    FakeApp, FakeRelease, TestSandbox, installed_version, write_fake_codesign,
+};
+
+use super::{HIT_TARGETS, WellsAppView};
+
+struct Fixture {
+    sandbox: TestSandbox,
+    env: UpdateEnv,
+    prefs: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let sandbox = TestSandbox::new().expect("sandbox");
+        let root = sandbox.root_dir().to_path_buf();
+        let fake_bin = root.join("fake-bin");
+        write_fake_codesign(&fake_bin).expect("codesign");
+        let apps = root.join("Applications");
+        fs::create_dir_all(&apps).expect("apps");
+        FakeApp::new("0.1.0", "aaa").write(&apps).expect("app");
+        let dist = root.join("dist");
+        fs::create_dir_all(&dist).expect("dist");
+        FakeRelease::publish(&FakeApp::new("0.2.0", "bbb"), &dist, false).expect("release");
+        let env = UpdateEnv {
+            config_dir: root.join("config"),
+            state_dir: sandbox.state_dir().to_path_buf(),
+            app: apps.join("Wells.app"),
+            current_version: "0.1.0+aaa".to_owned(),
+            tools: UpdateTools {
+                search_path: format!("{}:/usr/bin:/bin", fake_bin.display()),
+                timeout: Duration::from_secs(10),
+            },
+        };
+        let settings = UpdateSettings {
+            feed: Some(dist.display().to_string()),
+            ..UpdateSettings::default()
+        };
+        wells_core::update::save_update_settings(&env.config_dir, &settings).expect("settings");
+        let prefs = env.config_dir.join("preferences.json");
+        fs::write(&prefs, r#"{"version":1,"preferences":{"font_size_px":15}}"#).expect("prefs");
+        Self {
+            sandbox,
+            env,
+            prefs,
+        }
+    }
+
+    fn open<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<WellsAppView>, &'a mut VisualTestContext) {
+        let runtime = RuntimePaths {
+            socket_path: self.sandbox.socket_path().to_path_buf(),
+            pid_path: pid_path_for_socket(self.sandbox.socket_path()),
+            state_dir: self.sandbox.state_dir().to_path_buf(),
+            log_dir: self.sandbox.log_dir().to_path_buf(),
+        };
+        let env = self.env.clone();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let mut view = WellsAppView::new_for_ui_test(runtime, None, window, cx);
+            view.enable_updates(env, cx);
+            view.open_settings();
+            view
+        });
+        let handle = vcx.window_handle();
+        vcx.simulate_window_resize(handle, size(px(1280.0), px(1600.0)));
+        draw(vcx);
+        (view, vcx)
+    }
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+}
+
+fn bounds(selector: &str) -> Option<Bounds<Pixels>> {
+    HIT_TARGETS.with(|targets| targets.borrow().get(selector).copied())
+}
+
+fn click(cx: &mut VisualTestContext, selector: &str) {
+    let target = bounds(selector).unwrap_or_else(|| panic!("{selector} is not on screen"));
+    cx.simulate_click(target.center(), Modifiers::none());
+    draw(cx);
+}
+
+fn wait_until(
+    view: &Entity<WellsAppView>,
+    cx: &mut VisualTestContext,
+    what: &str,
+    check: impl Fn(&WellsAppView) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        draw(cx);
+        if view.read_with(cx, |v, _| check(v)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn notice(view: &WellsAppView) -> String {
+    view.updates.notice.clone().unwrap_or_default()
+}
+
+#[gpui::test]
+fn settings_change_the_policy_and_check_install_and_roll_back(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let prefs_before = fs::read(&fixture.prefs).expect("prefs");
+    let (view, cx) = fixture.open(cx);
+    wait_until(&view, cx, "installed version", |v| {
+        v.updates
+            .status
+            .as_ref()
+            .and_then(|s| s.app_version.as_deref())
+            == Some("0.1.0+aaa")
+    });
+
+    click(cx, "settings-update-mode-notify");
+    click(cx, "settings-update-network");
+    let saved = load_update_settings(&fixture.env.config_dir).expect("saved");
+    assert_eq!(saved.mode, UpdateMode::Notify);
+    assert!(saved.allow_network);
+
+    click(cx, "settings-update-check");
+    wait_until(&view, cx, "check", |v| {
+        notice(v).contains("0.2.0+bbb is available")
+    });
+    assert!(
+        cx.debug_bounds("update-banner").is_some(),
+        "the banner announces the release"
+    );
+    assert_eq!(
+        installed_version(&fixture.env.app).as_deref(),
+        Some("0.1.0+aaa")
+    );
+
+    click(cx, "settings-update-apply");
+    wait_until(&view, cx, "install", |v| {
+        notice(v).contains("Installed Wells 0.2.0+bbb")
+    });
+    assert_eq!(
+        installed_version(&fixture.env.app).as_deref(),
+        Some("0.2.0+bbb")
+    );
+    wait_until(&view, cx, "rollback button", |_| {
+        bounds("settings-update-rollback").is_some()
+    });
+
+    click(cx, "settings-update-rollback");
+    wait_until(&view, cx, "rollback", |v| {
+        notice(v).starts_with("Rolled back")
+    });
+    assert_eq!(
+        installed_version(&fixture.env.app).as_deref(),
+        Some("0.1.0+aaa")
+    );
+    assert_eq!(fs::read(&fixture.prefs).expect("prefs"), prefs_before);
+}
+
+#[gpui::test]
+fn manual_mode_never_starts_a_background_check(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (view, cx) = fixture.open(cx);
+    cx.executor().advance_clock(Duration::from_secs(31));
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.updates.settings.mode, UpdateMode::Manual);
+        assert!(v.updates.banner.is_none());
+    });
+    assert!(
+        !fixture
+            .env
+            .state_dir
+            .join("updates/last-check.json")
+            .exists()
+    );
+
+    click(cx, "settings-update-mode-notify");
+    cx.executor().advance_clock(Duration::from_secs(31));
+    wait_until(&view, cx, "background notify", |v| {
+        v.updates.banner.is_some()
+    });
+    assert_eq!(
+        installed_version(&fixture.env.app).as_deref(),
+        Some("0.1.0+aaa")
+    );
+}

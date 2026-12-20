@@ -104,6 +104,10 @@ mod tabs;
 mod team_header;
 mod team_model;
 mod team_workspace;
+mod update_settings;
+#[cfg(test)]
+mod update_tests;
+mod updates_ui;
 mod work_panels;
 
 use agents_panel::AgentsPanelState;
@@ -312,6 +316,7 @@ pub struct WellsAppView {
     desktop_control: Option<desktop_control::DesktopControlState>,
     layouts: layout_docks::LayoutUi,
     extensions: extensions_ui::ExtensionsUi,
+    updates: updates_ui::UpdatesUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
     panels: builtin_panels::PanelsUi,
     redact_regions: desktop_control::RedactRegions,
@@ -336,6 +341,7 @@ impl WellsAppView {
             &paths.state_dir,
         );
         let inbox_path = crate::panels::inbox_path(&paths.state_dir);
+        let update_state_dir = paths.state_dir.clone();
         let mut view = Self::new_with_backend(
             paths,
             layout_path,
@@ -350,6 +356,10 @@ impl WellsAppView {
         view.enable_layout_profiles(crate::layout_profiles::resolve_layouts_dir(), cx);
         view.enable_extensions(wells_core::extensions::HostConfig::new(extension_paths), cx);
         view.enable_inbox(inbox_path);
+        match wells_core::update::UpdateEnv::from_process(update_state_dir) {
+            Ok(env) => view.enable_updates(env, cx),
+            Err(err) => view.updates_unavailable(err),
+        }
         view
     }
 
@@ -660,6 +670,7 @@ impl WellsAppView {
             desktop_control: None,
             layouts,
             extensions: extensions_ui::ExtensionsUi::default(),
+            updates: updates_ui::UpdatesUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
             panels: builtin_panels::PanelsUi::with_options(review_options, &ledger_dir),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
@@ -1917,7 +1928,8 @@ impl WellsAppView {
                         },
                     ))
                     .child(self.render_layout_settings(cx))
-                    .child(self.render_extension_settings(cx));
+                    .child(self.render_extension_settings(cx))
+                    .child(self.render_update_settings(cx));
                 if let Some(warning) = &self.preferences_warning {
                     modal = modal.child(with_hit_target(
                         div()
@@ -7271,6 +7283,9 @@ impl Render for WellsAppView {
                         self.state.daemon_version_warning.clone(),
                         |body, warning| body.child(self.render_daemon_version_warning(warning)),
                     )
+                    .when_some(self.updates.banner.clone(), |body, banner| {
+                        body.child(self.render_update_banner(banner))
+                    })
                     .child(terminal_or_team)
                     .when(!terminal_visible, |body| {
                         body.child(self.render_workspace_status(compact))

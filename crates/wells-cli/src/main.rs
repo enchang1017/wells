@@ -18,6 +18,7 @@ mod supervision;
 mod team;
 mod templates;
 mod transport;
+mod update;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -701,6 +702,12 @@ enum Commands {
     File {
         #[command(subcommand)]
         action: files::FileCommand,
+    },
+
+    /// Check, install or roll back Wells updates (policy: manual, notify, automatic).
+    Update {
+        #[command(subcommand)]
+        action: update::UpdateCommand,
     },
 
     /// Orchestrate cross-agent teams (create, spawn, status, msg, broadcast, handoff, promote, revive, up).
@@ -1533,6 +1540,7 @@ fn main() -> ExitCode {
             },
         ),
         Some(Commands::File { action }) => files::run_file_command(cli.socket, autostart, action),
+        Some(Commands::Update { action }) => update::run_update_command(cli.socket, action),
         Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
         Some(Commands::Jira { action }) => jira::run_jira_command(action),
         Some(Commands::Template { action }) => {

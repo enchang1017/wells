@@ -14,7 +14,8 @@ Usage: scripts/install-local.sh [--no-pull] [--no-open] [--yes]
 Builds this checkout and installs it as the current local Wells:
   1. git pull --ff-only (skip with --no-pull)
   2. cargo install the `wells` CLI
-  3. bundle Wells.app and replace the installed copy (quits a running Wells first)
+  3. bundle Wells.app and install it with `wells update apply --rebuild`, which keeps
+     the previous app for `wells update rollback` (quits a running Wells first)
   4. restart the daemon when it is a different build (asks first if sessions are running)
   5. reopen Wells.app (skip with --no-open)
 
@@ -68,10 +69,19 @@ if pgrep -f "/Wells.app/Contents/MacOS/wells-app" >/dev/null 2>&1; then
   pkill -f "/Wells.app/Contents/MacOS/wells-app" >/dev/null 2>&1 || true
 fi
 
+step "Signing the local bundle (ad hoc)"
+codesign --force --sign - "$BUNDLE/Contents/MacOS/wells"
+codesign --force --sign - "$BUNDLE/Contents/MacOS/wells-app"
+codesign --force --sign - "$BUNDLE"
+
 step "Installing $APP_DIR/Wells.app"
 mkdir -p "$APP_DIR"
-rm -rf "$APP_DIR/Wells.app"
-ditto "$BUNDLE" "$APP_DIR/Wells.app"
+if [[ -d "$APP_DIR/Wells.app" ]]; then
+  WELLS_APP_DIR="$APP_DIR" "$CLI_BIN" update apply --package "$BUNDLE" --rebuild \
+    || fail "wells update apply refused the build; the installed app was not changed"
+else
+  ditto "$BUNDLE" "$APP_DIR/Wells.app"
+fi
 
 restart_daemon_if_stale() {
   local status running_version running_sessions

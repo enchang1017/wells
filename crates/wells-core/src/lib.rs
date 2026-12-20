@@ -7,6 +7,7 @@ pub mod adapters;
 pub mod client;
 pub mod delivery;
 pub mod desktop_control;
+pub mod distribution;
 pub mod error;
 pub mod extensions;
 pub mod files;
@@ -33,6 +34,7 @@ pub mod supervision;
 pub mod team;
 pub mod templates;
 pub mod transport;
+pub mod update;
 pub mod vt;
 
 pub use adapters::{

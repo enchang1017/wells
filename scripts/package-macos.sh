@@ -96,6 +96,22 @@ tar -C "$STAGING_DIR" -czf "$CLI_TAR" wells
   cd "$DIST_DIR"
   shasum -a 256 "$(basename "$APP_ZIP")" "$(basename "$CLI_TAR")" > SHA256SUMS
 )
+APP_SHA256="$(shasum -a 256 "$APP_ZIP" | awk '{print $1}')"
+BUILD="${CLI_VERSION#"wells $VERSION"}"
+BUILD="${BUILD#+}"
+if [[ -n "$BUILD" ]]; then
+  BUILD_JSON="\"$BUILD\""
+else
+  BUILD_JSON=null
+fi
+cat > "$DIST_DIR/wells-update.json" <<JSON
+{
+  "version": "$VERSION",
+  "build": $BUILD_JSON,
+  "archive": "$(basename "$APP_ZIP")",
+  "sha256": "$APP_SHA256"
+}
+JSON
 if [[ -n "$IDENTITY" ]]; then
   echo "Created stable packages: $APP_ZIP and $CLI_TAR"
 else

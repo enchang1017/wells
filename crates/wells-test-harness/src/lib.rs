@@ -9,11 +9,13 @@
 //! - [`RecordingStub`]: Executable shell stub that records argv and returns scripted exit codes.
 //! - [`MockDaemon`]: Scripted NDJSON JSON-RPC daemon on a real Unix socket (e.g., version skew).
 //! - `TestSandbox::{run_wells, start_wells_daemon, stop_wells_daemon}`: shared CLI/daemon setup.
+//! - [`FakeApp`] / [`FakeRelease`]: fake `Wells.app` bundles, release feeds and `codesign`.
 //! - [`FakeHttpServer`] / [`FakeJira`]: loopback HTTP and a stateful fake Jira site; [`write_fake_security`].
 //! - [`asserts`]: Async polling and macOS socket path assertions.
 
 pub mod asserts;
 mod daemon_cli;
+pub mod fake_app;
 pub mod fake_http;
 pub mod fake_jira;
 pub mod mock_agents;
@@ -28,6 +30,7 @@ pub use asserts::{
     MACOS_SUN_PATH_LIMIT, assert_valid_macos_socket_path, wait_for_file, wait_until,
     wait_until_blocking,
 };
+pub use fake_app::{FakeApp, FakeRelease, installed_version, write_fake_codesign};
 pub use fake_http::{FakeHttpServer, FakeResponse, RecordedRequest, percent_decode};
 pub use fake_jira::{FAKE_JIRA_ME, FAKE_JIRA_TOKEN, FakeJira, JiraKnobs, write_fake_security};
 pub use mock_agents::{MockAgentFactory, OscStep, OscTerminator};
