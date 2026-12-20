@@ -25,7 +25,7 @@ use wells_protocol::desktop::{
     DesktopTabRef, desktop_error_code,
 };
 use wells_protocol::{JsonRpcError, SessionListParams, SessionReadParams};
-use wells_test_harness::{TestSandbox, wait_until};
+use wells_test_harness::{TestSandbox, wait_until, write_script};
 
 const WINDOW_ID: u64 = 7;
 const REPO_FILES: usize = 3000;
@@ -123,8 +123,15 @@ fn git_changes_cap_a_large_repo_off_the_calling_thread() {
     );
     assert!(changes.files.iter().any(|f| f.is_untracked()));
 
+    let slow_git = write_script(
+        &sandbox.root_dir().join("slow-bin"),
+        "git",
+        "exec /bin/sleep 5",
+    )
+    .expect("slow git");
     let hurried = GitLoadOptions {
-        timeout: Duration::from_millis(1),
+        program: slow_git,
+        timeout: Duration::from_millis(200),
         ..GitLoadOptions::default()
     };
     let started = Instant::now();

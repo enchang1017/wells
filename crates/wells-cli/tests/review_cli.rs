@@ -217,8 +217,15 @@ fn file_diffs_are_capped_handle_unborn_repos_and_time_out() {
         "{first:?}"
     );
 
+    let slow_git = write_script(
+        &repo.join("..").join("slow-bin"),
+        "git",
+        "exec /bin/sleep 5",
+    )
+    .expect("slow git");
     let hurried = ReviewOptions {
-        git_timeout: Duration::from_millis(1),
+        git: slow_git,
+        git_timeout: Duration::from_millis(200),
         ..options
     };
     let started = Instant::now();
