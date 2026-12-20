@@ -70,6 +70,14 @@ mod daemon_warning;
 mod desktop_control;
 #[cfg(test)]
 mod desktop_control_tests;
+mod devtools_actions;
+mod devtools_load;
+mod devtools_settings;
+#[cfg(test)]
+mod devtools_tests;
+mod devtools_ui;
+mod devtools_view;
+mod devtools_view_kube;
 mod dock_stack;
 mod extension_settings;
 #[cfg(test)]
@@ -450,6 +458,8 @@ impl WellsAppView {
             &state_dir,
             wells_core::provider_history::HistoryRoots::under(&state_dir.join("provider-fixtures")),
         );
+        view.panels.devtools =
+            devtools_ui::DevToolsUi::new(Some(state_dir.join("config")), &state_dir.join("logs"));
         view
     }
 
@@ -493,6 +503,7 @@ impl WellsAppView {
         let mut state = AppState::new(layout);
         let review_options = crate::review::ReviewOptions::with_search_path(backend.login_path());
         let ledger_dir = paths.state_dir.clone();
+        let log_dir = paths.log_dir.clone();
         let activity_paths = paths.clone();
         let remote = RemoteHub::new(paths.clone(), resolve_wells_cli_binary());
         backend.send(BackendCommand::RefreshHistory);
@@ -694,7 +705,7 @@ impl WellsAppView {
             extensions: extensions_ui::ExtensionsUi::default(),
             updates: updates_ui::UpdatesUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
-            panels: builtin_panels::PanelsUi::with_options(review_options, &ledger_dir),
+            panels: builtin_panels::PanelsUi::with_options(review_options, &ledger_dir, &log_dir),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
             _activity_task: activity_task,
@@ -1291,6 +1302,7 @@ impl WellsAppView {
             && !self.space_modal.open
             && !self.tab_rename_modal.open
             && !self.panels.issues.open
+            && !self.panels.devtools.open
             && !self.state.quick_reply_focused
             && !self.state.banner_reply_focused
     }
@@ -1598,6 +1610,7 @@ impl WellsAppView {
         self.space_modal.close();
         self.tab_rename_modal.close();
         self.panels.issues.close();
+        self.panels.devtools.close();
         if self.launcher.can_dismiss() {
             self.launcher.open = false;
         }
@@ -1967,7 +1980,8 @@ impl WellsAppView {
                     .child(self.render_layout_settings(cx))
                     .child(self.render_extension_settings(cx))
                     .child(self.render_update_settings(cx))
-                    .child(self.render_history_import_settings(cx));
+                    .child(self.render_history_import_settings(cx))
+                    .child(self.render_devtools_settings(cx));
                 if let Some(warning) = &self.preferences_warning {
                     modal = modal.child(with_hit_target(
                         div()
@@ -3722,6 +3736,10 @@ impl WellsAppView {
             self.issues_insert(text);
             return;
         }
+        if self.devtools_text_focus() {
+            self.devtools_insert(text);
+            return;
+        }
         if self.git_text_focus().is_some() {
             self.git_view_insert(text);
             return;
@@ -4037,6 +4055,9 @@ impl WellsAppView {
             action if provider_history_ui::is_history_action(action) => {
                 return self.dispatch_history_palette_action(action, cx);
             }
+            action if devtools_ui::is_devtools_action(action) => {
+                return self.dispatch_devtools_palette_action(action, cx);
+            }
             action if git_view::is_git_view_action(action) => {
                 return self.dispatch_git_view_palette_action(action, cx);
             }
@@ -4089,6 +4110,9 @@ impl WellsAppView {
             return;
         }
         if self.handle_issues_key(event, cx) {
+            return;
+        }
+        if self.handle_devtools_key(event, cx) {
             return;
         }
         if self.handle_git_view_key(event, cx) {
@@ -5484,6 +5508,7 @@ impl WellsAppView {
             && !self.space_modal.open
             && !self.tab_rename_modal.open
             && !self.panels.issues.open
+            && !self.panels.devtools.open
             && !self.agents_panel.open
             && !self.skill_open
             && !self.state.history.open;
@@ -7093,6 +7118,7 @@ impl EntityInputHandler for WellsAppView {
             || self.space_modal.open
             || self.tab_rename_modal.open
             || self.panels.issues.open
+            || self.devtools_text_focus()
             || self.launcher.open
             || self.state.history.open
             || self.state.banner_reply_focused
@@ -7376,6 +7402,13 @@ impl Render for WellsAppView {
                 root.child(desktop_control::redactable(
                     workspace_overlay("issues-overlay").child(self.render_issues(cx)),
                     desktop_control::REDACT_ISSUES,
+                    &self.redact_regions,
+                ))
+            })
+            .when(self.panels.devtools.open, |root| {
+                root.child(desktop_control::redactable(
+                    workspace_overlay("devtools-overlay").child(self.render_devtools_page(cx)),
+                    desktop_control::REDACT_DEVTOOLS,
                     &self.redact_regions,
                 ))
             })

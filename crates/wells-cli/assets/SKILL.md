@@ -386,6 +386,30 @@ wells desktop run issues.open_in_browser                 # issue of the focused 
 wells desktop state --json                               # issue
 ```
 
+Dev Tools (F57). ⌘⇧K opens a read-only page: Kubernetes (contexts with the
+current one starred, namespaces, pods, deployments, services, Secret names
+only, recent events, describe and pod logs), Local services (listening TCP
+ports, Docker containers), Resources (CPU, memory, disk, the process tree of
+each Wells session) and Logs & traces (Wells logs, saved log files and trace
+links). `kubectl` and `docker` never run until the person enables that source;
+only `get`, `describe`, `logs` and `config get-contexts`/`current-context`
+(or `docker ps`/`logs`/`inspect`) are allowed, a context is passed per call
+and kubeconfig is never changed. Output is redacted (env values, Secret data,
+tokens, `password=`). Links only open in the browser.
+
+```bash
+wells desktop run devtools.open --param section=kubernetes   # same as ⌘⇧K
+wells desktop run devtools.enable_source --param source=kubernetes
+wells desktop run devtools.select --param context=dev --param namespace=web
+wells desktop run devtools.logs --param source=pod --param name=api-1 --param follow=true
+wells desktop run devtools.describe --param kind=pod --param name=api-1
+wells desktop run devtools.logs --param source=wells --param filter=error
+wells desktop run devtools.add_entry --param name=traces --param url=http://localhost:16686/search
+wells desktop run devtools.open_link --param name=traces
+wells desktop run devtools.cancel
+wells desktop state --json                               # devtools
+```
+
 ---
 
 ## 7. Notifications & Attention

@@ -120,6 +120,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `pane mods (--mod change-radar)` | none | unsupported | Not implemented. | 07 |
 | `herdr-app open in editor (⌘⇧E)` | `wells desktop run git.open_in_editor` | supported | Opens the focused folder in `code`, `cursor` or `zed` (Finder otherwise); the `git` panel shows branch ↑↓, worktrees, file diffs and PR/MR and CI from `gh`/`glab`; `wells desktop run git.open_view` (⌘⇧G) opens the graph-first Git view (ref sidebar, commit graph for all branches, stage, hunks, commit, right-click checkout/cherry-pick/revert/reset/merge/rebase/tags, merge and rebase conflicts with Continue/Abort, fetch/pull, push and PR/MR after a Confirm click). Needs Wells.app running. | - |
 | `herdr-app issues (⌘⇧J)` | `wells desktop run issues.open`, `wells jira login` | partial | Jira Cloud and Data Center only (GitHub/GitLab issues unsupported). Start makes a `<KEY>-<slug>` worktree and passes the issue as the agent's first message; assign, transition and comment need a Confirm click in the app. Needs Wells.app running. | - |
+| `herdr-app dev tools (⌘⇧K)` | `wells desktop run devtools.open`, `wells desktop run devtools.enable_source --param source=kubernetes` | partial | Read-only (ADR-0044): Kubernetes through your `kubectl` (get, describe, logs; contexts per call, kubeconfig untouched), listening ports, Docker (`ps`, `logs`, `inspect`), CPU/memory/disk and per-session process trees, Wells logs and saved trace links. Kubernetes and Docker stay off until enabled; output is redacted; no exec, port-forward, scale or delete. Needs Wells.app running. | - |
 | shared layout between windows | `layout.get`, `layout.update`, `layout.watch` (JSON-RPC) | supported | Every client of one daemon shares Spaces, tabs and splits (ADR-0030); no CLI wrapper. | 05 |
 
 ## Summary
@@ -127,5 +128,5 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | Status | Rows |
 | --- | --- |
 | supported | 49 |
-| partial | 14 |
+| partial | 15 |
 | unsupported | 8 |

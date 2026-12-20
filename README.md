@@ -290,6 +290,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | | `⌘⌥T` | Reopen the last closed tab or pane: splits and focus come back, running work is reattached, ended agents resume with their provider resume id |
 | | `⌘H` / `⌘⌥H` / `⌘B` | Hide Wells / hide other apps / toggle sidebar |
 | | `⌘I` / `⌘Y` | Toggle Agent Inspector Panel / History drawer (All: Wells + imported provider sessions, Sessions, Teams) |
+| | `⌘⇧K` | Dev Tools (read-only): Kubernetes via your `kubectl` once enabled, listening ports and Docker, machine and per-session resources, Wells logs and saved trace links |
 | | `⌘⌥←/→/↑/↓` | Navigate focused pane in the split tree |
 | | `⌥←` / `⌥→` / `⌥⌫` / `⌘←` / `⌘→` / `⌘⌫` | Move by word / delete word / line start / line end / clear line in terminal |
 | | `⌘R` / `⌘V` | Refresh sessions &amp; history / Paste to active input or terminal |

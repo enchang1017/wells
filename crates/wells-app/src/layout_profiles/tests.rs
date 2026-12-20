@@ -224,7 +224,9 @@ fn toggle_panel_validates_ids_and_docks() {
         .toggle_panel("terminal", None)
         .expect_err("unknown");
     assert!(
-        err.contains("known: teams, inspector, quick_reply, spaces, agents, git, output, inbox"),
+        err.contains(
+            "known: teams, inspector, quick_reply, spaces, agents, git, output, inbox, devtools"
+        ),
         "{err}"
     );
     let err = profiles

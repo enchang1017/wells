@@ -60,7 +60,9 @@ pub use diff::{
     diff_args, load_file_diff, parse_unified_diff,
 };
 pub use editor::{EDITORS, OpenPlan, launch, plan_open_in_editor, plan_open_url};
-pub use exec::{CancelToken, OP_OUTPUT_MAX_BYTES, OpError, OpOutput, run_cancellable};
+pub use exec::{
+    CancelToken, OP_OUTPUT_MAX_BYTES, OpError, OpOutput, run_cancellable, run_cancellable_capped,
+};
 pub use forge::{
     CheckSummary, CiState, ForgeKind, PrState, PullRequest, classify_host, parse_gh_pr,
     parse_glab_mr, remote_host,

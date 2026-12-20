@@ -245,6 +245,9 @@ pub struct DesktopSelection {
     /// Unread notifications in the window's inbox panel (F49).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_unread: Option<usize>,
+    /// Dev Tools sources, e.g. `kubernetes=ready docker=off ports=ready context=dev` (F57).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devtools: Option<String>,
     /// Branch with ahead/behind of the git panel's repository, e.g. `main ↑2 ↓1` (F56).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,

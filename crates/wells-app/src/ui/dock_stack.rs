@@ -7,7 +7,7 @@ use gpui::{AnyElement, Context, Div, MouseButton, div, prelude::*, px, rgb};
 
 use super::{WellsAppView, space_scope, team_model, with_hit_target};
 use crate::layout_profiles::{
-    DockSlot, PANEL_AGENTS, PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT,
+    DockSlot, PANEL_AGENTS, PANEL_DEVTOOLS, PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT,
     PANEL_QUICK_REPLY, PANEL_SPACES, PANEL_TEAMS,
 };
 
@@ -98,6 +98,7 @@ impl WellsAppView {
             PANEL_GIT => self.render_git_body(cx),
             PANEL_OUTPUT => self.render_output_body(cx),
             PANEL_INBOX => self.render_inbox_body(cx),
+            PANEL_DEVTOOLS => self.render_devtools_panel_body(cx),
             _ => return None,
         })
     }

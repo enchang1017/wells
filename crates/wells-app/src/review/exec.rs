@@ -40,6 +40,7 @@ pub struct OpOutput {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    pub truncated: bool,
 }
 
 impl OpOutput {
@@ -130,10 +131,21 @@ fn feed_stdin(child: &mut Child, input: Option<Vec<u8>>) {
 /// Runs `command` in its own process group with a deadline and a cancel token; on timeout or
 /// cancel the whole group (hooks included) gets SIGTERM, then SIGKILL. Blocking.
 pub fn run_cancellable(
+    command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<OpOutput, OpError> {
+    run_cancellable_capped(command, input, timeout, cancel, OP_OUTPUT_MAX_BYTES)
+}
+
+/// [`run_cancellable`] with a caller-chosen stdout cap; [`OpOutput::truncated`] reports overflow.
+pub fn run_cancellable_capped(
     mut command: Command,
     input: Option<Vec<u8>>,
     timeout: Duration,
     cancel: &CancelToken,
+    max_bytes: usize,
 ) -> Result<OpOutput, OpError> {
     command
         .process_group(0)
@@ -154,18 +166,19 @@ pub fn run_cancellable(
         stop_group(&mut child);
         return Err(OpError::Failed("output pipes are unavailable".to_owned()));
     };
-    let stdout = spawn_reader(out, OP_OUTPUT_MAX_BYTES);
+    let stdout = spawn_reader(out, max_bytes);
     let stderr = spawn_reader(err, OP_OUTPUT_MAX_BYTES);
     let status = match supervise(&mut child, timeout, cancel) {
         Finished::Exited(status) => status,
         Finished::Stopped(error) => return Err(error),
     };
-    let stdout = stdout.recv_timeout(READER_GRACE).unwrap_or_default().0;
+    let (stdout, truncated) = stdout.recv_timeout(READER_GRACE).unwrap_or_default();
     let stderr = stderr.recv_timeout(READER_GRACE).unwrap_or_default().0;
     Ok(OpOutput {
         success: status.success(),
         code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        truncated,
     })
 }

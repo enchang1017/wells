@@ -10,6 +10,7 @@ pub mod closed_tabs;
 pub mod daemon_version;
 pub mod desktop_actions;
 pub mod desktop_diagnostics;
+pub mod devtools;
 pub mod extension_panels;
 pub mod issues;
 pub mod keymap;

@@ -8,8 +8,9 @@ pub const PANEL_AGENTS: &str = "agents";
 pub const PANEL_GIT: &str = "git";
 pub const PANEL_OUTPUT: &str = "output";
 pub const PANEL_INBOX: &str = "inbox";
+pub const PANEL_DEVTOOLS: &str = "devtools";
 
-pub const BUILTIN_PANEL_IDS: [&str; 8] = [
+pub const BUILTIN_PANEL_IDS: [&str; 9] = [
     PANEL_TEAMS,
     PANEL_INSPECTOR,
     PANEL_QUICK_REPLY,
@@ -18,6 +19,7 @@ pub const BUILTIN_PANEL_IDS: [&str; 8] = [
     PANEL_GIT,
     PANEL_OUTPUT,
     PANEL_INBOX,
+    PANEL_DEVTOOLS,
 ];
 
 const MAX_PANEL_ID_CHARS: usize = 64;
@@ -85,6 +87,11 @@ impl PanelRegistry {
                     PANEL_INBOX,
                     "Notifications",
                     &[DockSlot::Right, DockSlot::Left, DockSlot::Bottom],
+                ),
+                PanelSpec::new(
+                    PANEL_DEVTOOLS,
+                    "Dev Tools",
+                    &[DockSlot::Right, DockSlot::Bottom, DockSlot::Left],
                 ),
             ],
         }

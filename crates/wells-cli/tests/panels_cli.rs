@@ -315,6 +315,7 @@ impl InboxWindow {
             inspector_open: false,
             layout: Some("Default".to_owned()),
             inbox_unread: Some(self.inbox.unread_count()),
+            devtools: None,
             git_branch: None,
             review: None,
             issue: None,

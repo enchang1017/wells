@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result};
 
+mod devtools_actions;
 mod git_actions;
 mod history_actions;
 use serde::{Deserialize, Serialize};
@@ -185,6 +186,16 @@ pub enum ShortcutAction {
     HistoryImportEnable,
     HistoryForget,
     HistoryResume,
+    DevToolsOpen,
+    DevToolsRefresh,
+    DevToolsEnableSource,
+    DevToolsSelect,
+    DevToolsLogs,
+    DevToolsDescribe,
+    DevToolsCancel,
+    DevToolsOpenLink,
+    DevToolsAddEntry,
+    DevToolsRemoveEntry,
 }
 
 impl ShortcutAction {
@@ -783,7 +794,7 @@ const PARAM_LAYOUT_TOGGLE_PANEL: &[ActionParamSpec] = &[
     ActionParamSpec {
         name: "panel",
         kind: "string",
-        description: "Panel id (teams, inspector, quick_reply, spaces, agents, git, output, inbox or ext:<name>.<panel>)",
+        description: "Panel id (teams, inspector, quick_reply, spaces, agents, git, output, inbox, devtools or ext:<name>.<panel>)",
         required: true,
     },
     ActionParamSpec {
@@ -1617,6 +1628,7 @@ impl ActionRegistry {
                     .iter()
                     .chain(git_actions::GIT_ACTION_SPECS)
                     .chain(history_actions::HISTORY_ACTION_SPECS)
+                    .chain(devtools_actions::DEVTOOLS_ACTION_SPECS)
                     .map(|raw| ActionSpec {
                         id: raw.id,
                         action: raw.action,
@@ -2308,6 +2320,16 @@ mod tests {
             ShortcutAction::HistoryImportEnable,
             ShortcutAction::HistoryForget,
             ShortcutAction::HistoryResume,
+            ShortcutAction::DevToolsOpen,
+            ShortcutAction::DevToolsRefresh,
+            ShortcutAction::DevToolsEnableSource,
+            ShortcutAction::DevToolsSelect,
+            ShortcutAction::DevToolsLogs,
+            ShortcutAction::DevToolsDescribe,
+            ShortcutAction::DevToolsCancel,
+            ShortcutAction::DevToolsOpenLink,
+            ShortcutAction::DevToolsAddEntry,
+            ShortcutAction::DevToolsRemoveEntry,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2425,7 +2447,17 @@ mod tests {
                 | ShortcutAction::HistoryOpen
                 | ShortcutAction::HistoryImportEnable
                 | ShortcutAction::HistoryForget
-                | ShortcutAction::HistoryResume => {}
+                | ShortcutAction::HistoryResume
+                | ShortcutAction::DevToolsOpen
+                | ShortcutAction::DevToolsRefresh
+                | ShortcutAction::DevToolsEnableSource
+                | ShortcutAction::DevToolsSelect
+                | ShortcutAction::DevToolsLogs
+                | ShortcutAction::DevToolsDescribe
+                | ShortcutAction::DevToolsCancel
+                | ShortcutAction::DevToolsOpenLink
+                | ShortcutAction::DevToolsAddEntry
+                | ShortcutAction::DevToolsRemoveEntry => {}
             }
         }
         variants

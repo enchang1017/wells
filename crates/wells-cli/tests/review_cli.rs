@@ -404,6 +404,7 @@ impl ReviewWindow {
             inspector_open: true,
             layout: Some("Review".to_owned()),
             inbox_unread: None,
+            devtools: None,
             git_branch: branch.map(|b| b.label()),
             review,
             issue: None,

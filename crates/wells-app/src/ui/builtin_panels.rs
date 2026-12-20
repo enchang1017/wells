@@ -25,12 +25,14 @@ pub(super) struct PanelsUi {
     pub(super) issues: IssuesUi,
     pub(super) workbench: super::git_view::GitWorkbench,
     pub(super) provider_history: super::provider_history_ui::ProviderHistoryUi,
+    pub(super) devtools: super::devtools_ui::DevToolsUi,
 }
 
 impl PanelsUi {
     pub(super) fn with_options(
         options: crate::review::ReviewOptions,
         state_dir: &std::path::Path,
+        log_dir: &std::path::Path,
     ) -> Self {
         let env = wells_core::jira::JiraEnv {
             search_path: options.search_path.clone(),
@@ -42,6 +44,10 @@ impl PanelsUi {
             provider_history: super::provider_history_ui::ProviderHistoryUi::new(
                 state_dir,
                 wells_core::provider_history::HistoryRoots::from_env(),
+            ),
+            devtools: super::devtools_ui::DevToolsUi::new(
+                wells_core::jira::default_config_dir(),
+                log_dir,
             ),
             ..Self::default()
         };
@@ -181,6 +187,7 @@ impl WellsAppView {
     pub(super) fn tick_panels(&mut self, cx: &mut Context<Self>) {
         self.sample_inbox_sources();
         self.tick_provider_history(cx);
+        self.tick_devtools(cx);
         self.refresh_git_panel(false, cx);
         self.refresh_jira_availability();
         if self.panel_visible(crate::layout_profiles::PANEL_GIT) {

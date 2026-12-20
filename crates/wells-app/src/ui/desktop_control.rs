@@ -35,6 +35,7 @@ pub(super) const REDACT_PALETTE: &str = "palette";
 pub(super) const REDACT_AGENTS: &str = "agents_panel";
 pub(super) const REDACT_LAUNCHER: &str = "launcher";
 pub(super) const REDACT_ISSUES: &str = "issues";
+pub(super) const REDACT_DEVTOOLS: &str = "devtools";
 
 pub(super) type RedactRegions = Rc<RefCell<Vec<(&'static str, Bounds<Pixels>)>>>;
 
@@ -235,6 +236,7 @@ impl WellsAppView {
             (self.tab_rename_modal.open, "rename_tab_dialog"),
             (self.launcher.open, "launcher"),
             (self.panels.issues.open, "issues"),
+            (self.panels.devtools.open, "devtools"),
             (self.skill_open, "skill_guide"),
             (self.term_search.open, "terminal_search"),
         ]
@@ -310,6 +312,7 @@ impl WellsAppView {
             inspector_open: layout.inspector_open,
             layout: Some(self.layouts.profiles.active_name().to_owned()),
             inbox_unread: Some(self.inbox_unread_count()),
+            devtools: self.devtools_state_summary(),
             git_branch,
             review,
             issue,
@@ -384,6 +387,11 @@ impl WellsAppView {
         if super::provider_history_ui::is_history_action(action) {
             return self
                 .run_history_action(action, params, cx)
+                .map(|result| result.map_err(action_failed));
+        }
+        if super::devtools_ui::is_devtools_action(action) {
+            return self
+                .run_devtools_action(action, params, cx)
                 .map(|result| result.map_err(action_failed));
         }
         if super::git_view::is_git_view_action(action) {
