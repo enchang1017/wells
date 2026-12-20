@@ -24,7 +24,7 @@ fn profile(name: &str, left: bool, right: bool, right_width: f32) -> LayoutProfi
         docks: Docks {
             left: DockConfig::new(left, DEFAULT_LEFT_WIDTH, &[PANEL_TEAMS]),
             right: DockConfig::new(right, right_width, &[PANEL_INSPECTOR]),
-            bottom: DockConfig::new(true, DEFAULT_BOTTOM_HEIGHT, &[PANEL_QUICK_REPLY]),
+            bottom: DockConfig::new(false, DEFAULT_BOTTOM_HEIGHT, &[]),
             extra: BTreeMap::new(),
         },
         extra: BTreeMap::new(),

@@ -136,14 +136,14 @@ fn saved_size(dir: &Path, file: &str, dock: &str) -> f64 {
 fn switching_layouts_changes_rendered_docks_and_persists_choice(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (view, cx) = fixture.open(cx);
-    assert!(bounds(SIDEBAR).is_some() && bounds(QUICK_REPLY).is_some());
+    assert!(bounds(SIDEBAR).is_some() && bounds(QUICK_REPLY).is_none());
     assert!(bounds(INSPECTOR).is_none());
 
     let focus = run(&view, cx, "layout.switch", &[("name", "Focus")]).expect("focus");
     assert_eq!(focus.selection.layout.as_deref(), Some("Focus"));
     assert!(!focus.selection.sidebar_visible);
     assert!(bounds(SIDEBAR).is_none(), "Focus hides the left dock");
-    assert!(bounds(QUICK_REPLY).is_some());
+    assert!(bounds(QUICK_REPLY).is_none());
 
     let review = run(&view, cx, "layout.switch", &[("name", "review")]).expect("review");
     assert!(review.selection.inspector_open && review.selection.sidebar_visible);
@@ -202,21 +202,21 @@ fn dragging_a_dock_edge_resizes_and_survives_restart(cx: &mut TestAppContext) {
 fn toggling_panels_and_hot_reload_keep_the_last_good_layout(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (view, cx) = fixture.open(cx);
-    let hidden = run(
+    let shown = run(
         &view,
         cx,
         "layout.toggle_panel",
         &[("panel", "quick_reply")],
     )
-    .expect("hide");
-    assert!(hidden.status_banner.unwrap().contains("Default Copy"));
-    assert!(bounds(QUICK_REPLY).is_none());
+    .expect("show");
+    assert!(shown.status_banner.unwrap().contains("Default Copy"));
+    assert!(bounds(QUICK_REPLY).is_some());
     let file = fixture.dir.join("default-copy.json");
 
     fs::write(&file, "{ broken").expect("break file");
     view.update(cx, |v, _| v.reload_layout_profiles());
     draw(cx);
-    assert!(bounds(QUICK_REPLY).is_none(), "keeps the last good layout");
+    assert!(bounds(QUICK_REPLY).is_some(), "keeps the last good layout");
     let diagnostics: DesktopDiagnosticsResult = serde_json::from_value(
         view.update_in(cx, |v, window, cx| {
             v.answer_desktop_call(&DesktopCall::Diagnostics, window, cx)
@@ -246,7 +246,7 @@ fn toggling_panels_and_hot_reload_keep_the_last_good_layout(cx: &mut TestAppCont
     view.update(cx, |v, _| v.reload_layout_profiles());
     draw(cx);
     assert!(
-        bounds(QUICK_REPLY).is_some(),
+        bounds(QUICK_REPLY).is_none(),
         "valid reload applies immediately"
     );
 }

@@ -79,6 +79,7 @@ mod devtools_ui;
 mod devtools_view;
 mod devtools_view_kube;
 mod dock_stack;
+mod empty_pane;
 mod extension_settings;
 #[cfg(test)]
 mod extension_tests;
@@ -218,6 +219,7 @@ const SPLIT_DIVIDER_PX: f32 = 4.0;
 
 /// Polling cadence for draining [`AppBackend`] updates into GPUI (120 FPS responsive batching).
 const BACKEND_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const CONNECTED_BANNER_TTL: Duration = Duration::from_secs(4);
 const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Per-pane runtime terminal state owned by [`WellsAppView`], keyed dynamically by [`PaneId`].
@@ -285,6 +287,7 @@ pub struct WellsAppView {
         Rc<RefCell<Vec<(AgentState, crate::preferences::AttentionDispatchDecision)>>>,
     panes: HashMap<PaneId, PaneRuntime>,
     spawning_panes: HashSet<PaneId>,
+    auto_shell_panes: HashSet<PaneId>,
     selecting_pane: Option<PaneId>,
     dragging_split: Option<ActiveSplitDrag>,
     split_bounds: Rc<RefCell<HashMap<Vec<bool>, Bounds<Pixels>>>>,
@@ -552,6 +555,12 @@ impl WellsAppView {
                         if view.drain_backend_events() {
                             cx.notify();
                         }
+                        if view.state.expire_banner(std::time::Instant::now()) {
+                            cx.notify();
+                        }
+                        if view.fill_empty_visible_panes() {
+                            cx.notify();
+                        }
                         if view.drain_layout_sync() {
                             cx.notify();
                         }
@@ -653,6 +662,7 @@ impl WellsAppView {
             recorded_attention_dispatches: Rc::new(RefCell::new(Vec::new())),
             panes,
             spawning_panes: HashSet::new(),
+            auto_shell_panes: HashSet::new(),
             selecting_pane: None,
             dragging_split: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -1326,7 +1336,11 @@ impl WellsAppView {
                 BackendEvent::Connected(connected) => {
                     if connected {
                         self.state.daemon_connected = true;
-                        self.state.status_banner = Some("Connected to wells daemon".to_owned());
+                        self.state.flash_banner(
+                            "Connected to wells daemon",
+                            CONNECTED_BANNER_TTL,
+                            std::time::Instant::now(),
+                        );
                     } else {
                         self.state.on_daemon_disconnected();
                         self.state.status_banner =

@@ -58,6 +58,25 @@ fn require_bounds(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> 
     bounds
 }
 
+fn show_quick_reply(
+    view: &gpui::Entity<WellsAppView>,
+    sandbox: &TestSandbox,
+    cx: &mut VisualTestContext,
+) {
+    let dir = sandbox.root_dir().join("layouts");
+    view.update(cx, |v, cx| v.enable_layout_profiles(Some(dir), cx));
+    let call = wells_protocol::desktop::DesktopCall::RunAction(
+        wells_protocol::desktop::DesktopRunActionParams {
+            window: None,
+            action_id: "layout.toggle_panel".to_owned(),
+            params: [("panel".to_owned(), "quick_reply".to_owned())].into(),
+        },
+    );
+    view.update_in(cx, |v, window, cx| v.answer_desktop_call(&call, window, cx))
+        .expect("show quick reply");
+    draw_frame(cx);
+}
+
 fn click_target(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
     let bounds = require_bounds(cx, selector);
     cx.simulate_click(bounds.center(), Modifiers::none());
@@ -888,6 +907,7 @@ fn gui_regression_close_pane_and_tab_kill_sessions_except_pinned(cx: &mut TestAp
 fn gui_regression_sidebar_team_views_and_input_isolation(cx: &mut TestAppContext) {
     let sandbox = TestSandbox::new().expect("test sandbox");
     let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    show_quick_reply(&view, &sandbox, cx);
     seed_populated_view(&view, cx);
 
     // Enable mouse protocol on the active pane to detect any leaked scroll wheel events.
@@ -1050,6 +1070,7 @@ fn gui_regression_sidebar_team_views_and_input_isolation(cx: &mut TestAppContext
 fn gui_regression_terminal_selection_scroll_and_responsive_stress(cx: &mut TestAppContext) {
     let sandbox = TestSandbox::new().expect("test sandbox");
     let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    show_quick_reply(&view, &sandbox, cx);
     seed_populated_view(&view, cx);
 
     // Fill focused pane with 80 deterministic lines to test scrollback, drag selection, Cmd+C, Cmd+A.
@@ -1391,6 +1412,7 @@ fn gui_regression_live_daemon_click_and_shortcut_roundtrip(cx: &mut TestAppConte
     );
 
     // Exercise Quick Reply click + typing + Send against the REAL live PTY session.
+    show_quick_reply(&view, &sandbox, cx);
     click_target(cx, "quick-reply-input");
     cx.simulate_keystrokes("p i n g - f 6 2");
     draw_frame(cx);

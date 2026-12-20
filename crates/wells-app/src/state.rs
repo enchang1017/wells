@@ -720,6 +720,7 @@ pub struct AppState {
     pub daemon_connected: bool,
     /// Transient status banner shown in the bottom bar.
     pub status_banner: Option<String>,
+    pub banner_expiry: Option<(String, std::time::Instant)>,
     /// Persistent warning when the connected daemon is a different build than this app.
     pub daemon_version_warning: Option<String>,
     /// `+ New Session` modal draft.
@@ -749,6 +750,27 @@ impl Default for AppState {
 }
 
 impl AppState {
+    pub fn flash_banner(&mut self, text: &str, ttl: std::time::Duration, now: std::time::Instant) {
+        self.status_banner = Some(text.to_owned());
+        self.banner_expiry = Some((text.to_owned(), now + ttl));
+    }
+
+    pub fn expire_banner(&mut self, now: std::time::Instant) -> bool {
+        let Some((text, deadline)) = &self.banner_expiry else {
+            return false;
+        };
+        if self.status_banner.as_deref() != Some(text.as_str()) {
+            self.banner_expiry = None;
+            return false;
+        }
+        if now < *deadline {
+            return false;
+        }
+        self.banner_expiry = None;
+        self.status_banner = None;
+        true
+    }
+
     /// Creates a new [`AppState`] initialized with the given [`WorkspaceLayout`] and default registry.
     pub fn new(layout: WorkspaceLayout) -> Self {
         Self::with_registry(layout, AgentRegistry::load_default())
@@ -765,6 +787,7 @@ impl AppState {
             registry,
             daemon_connected: false,
             status_banner: None,
+            banner_expiry: None,
             daemon_version_warning: None,
             new_session: NewSessionDraft::default(),
             quick_reply: String::new(),
@@ -1608,6 +1631,24 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_flashed_banner_clears_after_its_ttl_unless_replaced() {
+        let start = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(4);
+        let mut state = AppState::default();
+        state.flash_banner("Connected", ttl, start);
+        assert!(!state.expire_banner(start + std::time::Duration::from_secs(1)));
+        assert_eq!(state.status_banner.as_deref(), Some("Connected"));
+        assert!(state.expire_banner(start + ttl));
+        assert_eq!(state.status_banner, None);
+
+        state.flash_banner("Connected", ttl, start);
+        state.status_banner = Some("Disconnected".to_owned());
+        assert!(!state.expire_banner(start + ttl));
+        assert_eq!(state.status_banner.as_deref(), Some("Disconnected"));
+        assert_eq!(state.banner_expiry, None);
+    }
 
     fn mk_session(
         id: &str,
