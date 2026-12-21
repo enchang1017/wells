@@ -10,7 +10,6 @@ use gpui::{
 use super::radar_model::{self, RadarAgent, RadarSnapshot, RadarState, RadarSummary, RadarTeam};
 use super::team_workspace::{TextTooltip, ellipsis, status_dot};
 use super::{ThemePalette, WellsAppView, brand, space_scope, team_model, with_hit_target};
-use crate::layout_profiles::{DockSlot, PANEL_RADAR};
 use crate::state::format_wait_duration;
 
 pub(super) static RADAR_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
@@ -117,24 +116,6 @@ impl WellsAppView {
         .iter()
         .map(RadarTeam::attention)
         .sum()
-    }
-
-    pub(super) fn toggle_radar(&mut self) -> Result<(), String> {
-        let docked = self.layouts.profiles.active().docks.dock_of(PANEL_RADAR);
-        match docked {
-            Some(slot) if !self.dock_open(slot) && slot != DockSlot::Bottom => {
-                self.reveal_dock(slot);
-                self.panels.collapsed.remove(PANEL_RADAR);
-            }
-            Some(_) if self.panels.collapsed.contains(PANEL_RADAR) => {
-                self.panels.collapsed.remove(PANEL_RADAR);
-            }
-            Some(_) => {
-                self.panels.collapsed.insert(PANEL_RADAR.to_owned());
-            }
-            None => return self.focus_panel(PANEL_RADAR),
-        }
-        Ok(())
     }
 
     pub(super) fn render_radar_body(&self, cx: &mut Context<Self>) -> Div {
@@ -454,7 +435,7 @@ impl WellsAppView {
         } else {
             "Radar · ⌘⌥R".into()
         };
-        let open = self.panel_visible(PANEL_RADAR) && !self.panels.collapsed.contains(PANEL_RADAR);
+        let open = self.state.layout.radar_open;
         with_hit_target(
             div()
                 .id("top-radar")
@@ -472,9 +453,7 @@ impl WellsAppView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.focus_handle.focus(window, cx);
-                    if let Err(err) = view.toggle_radar() {
-                        view.state.status_banner = Some(err);
-                    }
+                    view.toggle_radar();
                     cx.notify();
                 }))
                 .child(img(RADAR_ICON.clone()).size(px(16.0)))

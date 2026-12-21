@@ -115,6 +115,7 @@ mod provider_history_view;
 #[cfg(any(test, feature = "gui-visual"))]
 mod radar_fixture;
 mod radar_model;
+mod radar_rail;
 #[cfg(test)]
 mod radar_tests;
 mod radar_view;
@@ -3991,11 +3992,7 @@ impl WellsAppView {
             ShortcutAction::ToggleInspector if from_palette || self.surface.is_terminal() => {
                 self.toggle_inspector();
             }
-            ShortcutAction::ToggleRadar => {
-                if let Err(err) = self.toggle_radar() {
-                    self.state.status_banner = Some(err);
-                }
-            }
+            ShortcutAction::ToggleRadar => self.toggle_radar(),
             ShortcutAction::Refresh => {
                 self.backend.send(BackendCommand::Refresh);
                 self.backend.send(BackendCommand::RefreshHistory);
@@ -7409,7 +7406,7 @@ impl Render for WellsAppView {
                     .when_some(self.updates.banner.clone(), |body, banner| {
                         body.child(self.render_update_banner(banner, cx))
                     })
-                    .child(terminal_or_team)
+                    .child(self.with_radar_rail(terminal_or_team, cx))
                     .when(!terminal_visible, |body| {
                         body.child(self.render_workspace_status(compact))
                     }),

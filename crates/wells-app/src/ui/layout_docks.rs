@@ -13,7 +13,7 @@ use gpui::{
 use super::{SettingsTab, WellsAppView, with_hit_target};
 use crate::keymap::{ActionRegistry, ShortcutAction};
 use crate::layout_profiles::{
-    DirScan, DockSlot, LayoutChange, LayoutProfiles, ReloadOutcome, is_layout_action,
+    DirScan, DockSlot, LayoutChange, LayoutProfiles, PANEL_RADAR, ReloadOutcome, is_layout_action,
     needs_parameters, run_layout_action, scan_dir,
 };
 
@@ -154,6 +154,11 @@ impl WellsAppView {
         action: ShortcutAction,
         params: &BTreeMap<String, String>,
     ) -> Option<Result<(), String>> {
+        let panel = params.get("panel").map(|panel| panel.trim());
+        if action == ShortcutAction::LayoutTogglePanel && panel == Some(PANEL_RADAR) {
+            self.toggle_radar();
+            return Some(Ok(()));
+        }
         let result = run_layout_action(&mut self.layouts.profiles, action, params)?;
         let error = result.as_ref().err().cloned();
         self.apply_layout_result(result);

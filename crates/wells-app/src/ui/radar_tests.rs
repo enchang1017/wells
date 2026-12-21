@@ -34,6 +34,7 @@ fn open<'a>(
         view.enable_layout_profiles(Some(dir), cx);
         view.seed_radar_fixture(1_000);
         view.state.layout.inspector_open = true;
+        view.state.layout.radar_open = true;
         view
     });
     resize(vcx, 1400.0, 900.0);
@@ -209,39 +210,57 @@ fn clicking_a_blocked_needs_you_item_focuses_its_pane(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn radar_toggles_by_action_shortcut_button_and_layout_panel(cx: &mut TestAppContext) {
+fn radar_is_its_own_side_panel_toggled_apart_from_the_inspector(cx: &mut TestAppContext) {
     let sandbox = TestSandbox::new().expect("sandbox");
     let (view, cx) = open(&sandbox, cx);
-    let folded = |view: &Entity<WellsAppView>, cx: &mut VisualTestContext| {
-        view.read_with(cx, |v, _| v.panels.collapsed.contains(PANEL_RADAR))
+    let radar_open = |view: &Entity<WellsAppView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.state.layout.radar_open)
     };
-    require(cx, "radar-body");
+    let inspector = require(cx, "inspector-panel");
+    let rail = require(cx, "radar-rail");
+    assert!(
+        rail.left() >= inspector.right(),
+        "Radar sits in its own column, not inside the Inspector"
+    );
+    assert!(!overlaps(rail, inspector));
+
     run(&view, cx, "panel.radar", &[]);
-    assert!(folded(&view, cx) && bounds("radar-body").is_none());
+    assert!(!radar_open(&view, cx) && bounds("radar-body").is_none());
+    require(cx, "inspector-panel");
     cx.simulate_keystrokes("cmd-alt-r");
     draw(cx);
-    assert!(!folded(&view, cx));
+    assert!(radar_open(&view, cx));
     require(cx, "radar-body");
-    click(cx, "top-radar");
-    assert!(folded(&view, cx));
+    click(cx, "radar-close-btn");
+    assert!(!radar_open(&view, cx) && bounds("radar-rail").is_none());
     click(cx, "top-radar");
     require(cx, "radar-body");
 
     view.update(cx, |v, _| v.state.layout.inspector_open = false);
     draw(cx);
-    assert!(bounds("radar-body").is_none());
-    run(&view, cx, "panel.radar", &[]);
-    assert!(view.read_with(cx, |v, _| v.state.layout.inspector_open));
     require(cx, "radar-body");
+    assert!(bounds("inspector-panel").is_none());
+    run(&view, cx, "panel.radar", &[]);
+    assert!(bounds("radar-rail").is_none());
+    assert!(!view.read_with(cx, |v, _| v.state.layout.inspector_open));
 
     run(&view, cx, "layout.toggle_panel", &[("panel", PANEL_RADAR)]);
-    assert!(
-        bounds("radar-body").is_none(),
-        "layout.toggle_panel hides it"
-    );
-    require(cx, "inspector-panel");
-    run(&view, cx, "layout.toggle_panel", &[("panel", PANEL_RADAR)]);
     require(cx, "radar-body");
+    assert!(bounds("inspector-panel").is_none());
+    run(&view, cx, "layout.toggle_panel", &[("panel", PANEL_RADAR)]);
+    assert!(bounds("radar-rail").is_none());
+}
+
+#[gpui::test]
+fn radar_stays_open_on_the_team_dashboard(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    let (view, cx) = open(&sandbox, cx);
+    click(cx, &format!("sidebar-team-name-{CHILL}"));
+    assert!(view.read_with(cx, |v, _| !v.surface.is_terminal()));
+    require(cx, "radar-body");
+    view.update(cx, |v, _| v.state.layout.radar_open = false);
+    draw(cx);
+    assert!(bounds("radar-rail").is_none());
 }
 
 #[test]

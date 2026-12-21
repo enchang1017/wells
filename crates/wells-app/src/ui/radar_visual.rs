@@ -24,6 +24,7 @@ impl WellsAppView {
         self.seed_radar_fixture(wells_core::now_epoch_ms().saturating_sub(15 * 60_000));
         self.state.layout.sidebar_visible = true;
         self.state.layout.inspector_open = true;
+        self.state.layout.radar_open = true;
         self.state.status_banner = None;
         cx.notify();
     }

@@ -297,6 +297,9 @@ pub struct WorkspaceLayout {
     /// Whether the right-side dockable Agent Inspector panel is open.
     #[serde(default)]
     pub inspector_open: bool,
+    /// Whether the Radar side panel, separate from the Inspector, is open.
+    #[serde(default)]
+    pub radar_open: bool,
     /// Session IDs explicitly dismissed from the sidebar by closing their last workspace pane.
     #[serde(default)]
     pub dismissed_sidebar_sessions: HashSet<String>,
@@ -352,6 +355,7 @@ impl Default for WorkspaceLayout {
             filter: SessionFilter::All,
             active_team_tab: None,
             inspector_open: false,
+            radar_open: false,
             dismissed_sidebar_sessions: HashSet::new(),
             sidebar_visible: true,
             compact_mode: false,
@@ -395,6 +399,8 @@ struct RawWorkspaceLayout {
     active_team_tab: Option<String>,
     inspector_open: bool,
     #[serde(default)]
+    radar_open: bool,
+    #[serde(default)]
     dismissed_sidebar_sessions: HashSet<String>,
     sidebar_visible: bool,
     compact_mode: bool,
@@ -425,6 +431,7 @@ impl Default for RawWorkspaceLayout {
             filter: SessionFilter::All,
             active_team_tab: None,
             inspector_open: false,
+            radar_open: false,
             dismissed_sidebar_sessions: HashSet::new(),
             sidebar_visible: true,
             compact_mode: false,
@@ -488,6 +495,7 @@ impl<'de> Deserialize<'de> for WorkspaceLayout {
             filter: raw.filter,
             active_team_tab: raw.active_team_tab,
             inspector_open: raw.inspector_open,
+            radar_open: raw.radar_open,
             dismissed_sidebar_sessions: raw.dismissed_sidebar_sessions,
             sidebar_visible: raw.sidebar_visible,
             compact_mode: raw.compact_mode,
@@ -1556,6 +1564,7 @@ impl WorkspaceLayout {
             "filter",
             "active_team_tab",
             "inspector_open",
+            "radar_open",
             "dismissed_sidebar_sessions",
             "sidebar_visible",
             "compact_mode",
@@ -2859,6 +2868,7 @@ mod tests {
         let layout = WorkspaceLayout {
             sidebar_visible: false,
             inspector_open: true,
+            radar_open: true,
             compact_mode: true,
             ..WorkspaceLayout::default()
         };
@@ -2867,6 +2877,8 @@ mod tests {
             serde_json::from_str(&encoded).expect("restore preferences");
         assert!(!restored.sidebar_visible);
         assert!(restored.inspector_open);
+        assert!(restored.radar_open);
+        assert!(!legacy.radar_open);
         assert!(restored.compact_mode);
     }
 

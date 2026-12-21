@@ -8,7 +8,7 @@ use gpui::{AnyElement, Context, Div, MouseButton, div, prelude::*, px, rgb};
 use super::{WellsAppView, space_scope, team_model, with_hit_target};
 use crate::layout_profiles::{
     DockSlot, PANEL_AGENTS, PANEL_DEVTOOLS, PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT,
-    PANEL_QUICK_REPLY, PANEL_RADAR, PANEL_SPACES, PANEL_TEAMS,
+    PANEL_QUICK_REPLY, PANEL_SPACES, PANEL_TEAMS,
 };
 
 const HEADER_PX: f32 = 28.0;
@@ -106,17 +106,8 @@ impl WellsAppView {
             PANEL_OUTPUT => self.render_output_body(cx),
             PANEL_INBOX => self.render_inbox_body(cx),
             PANEL_DEVTOOLS => self.render_devtools_panel_body(cx),
-            PANEL_RADAR => self.render_radar_body(cx),
             _ => return None,
         })
-    }
-
-    fn content_sized(&self, id: &str) -> bool {
-        id == PANEL_RADAR
-            && DockSlot::ALL.into_iter().any(|slot| {
-                let panels = self.dock_panels(slot);
-                panels.len() > 1 && panels.iter().any(|p| p == id)
-            })
     }
 
     fn render_content_panel(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -129,8 +120,6 @@ impl WellsAppView {
             .overflow_hidden();
         panel = if collapsed {
             panel.flex_none()
-        } else if self.content_sized(id) {
-            panel.flex_none().max_h(gpui::relative(0.45))
         } else {
             panel.flex_1()
         };
@@ -147,7 +136,7 @@ impl WellsAppView {
         if !collapsed && let Some(body) = self.render_panel_body(id, cx) {
             let scroll = div()
                 .id(format!("dock-scroll-{id}"))
-                .when(!self.content_sized(id), |scroll| scroll.flex_1())
+                .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
                 .child(body);

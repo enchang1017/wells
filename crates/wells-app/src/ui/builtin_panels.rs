@@ -11,7 +11,7 @@ use super::review_ui::ReviewUi;
 use super::work_panels::{GitView, OutputView};
 use super::{SettingsTab, WellsAppView};
 use crate::keymap::ShortcutAction;
-use crate::layout_profiles::{BUILTIN_PANEL_IDS, DockSlot};
+use crate::layout_profiles::{BUILTIN_PANEL_IDS, DockSlot, PANEL_RADAR};
 use crate::panels::AgentListFilter;
 
 #[derive(Default)]
@@ -93,7 +93,7 @@ impl WellsAppView {
             .get(slot)
             .panels
             .iter()
-            .filter(|id| self.panel_renderable(id))
+            .filter(|id| id.as_str() != PANEL_RADAR && self.panel_renderable(id))
             .cloned()
             .collect()
     }
@@ -113,6 +113,10 @@ impl WellsAppView {
     /// Shows `id` (adding it to its default dock if needed), reveals its dock and expands it.
     pub fn focus_panel(&mut self, id: &str) -> Result<(), String> {
         let id = id.trim();
+        if id == PANEL_RADAR {
+            self.set_radar_open(true);
+            return Ok(());
+        }
         let title = self
             .layouts
             .profiles

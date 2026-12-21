@@ -465,14 +465,11 @@ fn panel_lifecycle_register_show_hide_unregister_and_reregister() {
     }
     let shown = profiles.toggle_panel(PANEL_INBOX, None).expect("show");
     assert_eq!(shown.reveal, Some(DockSlot::Right));
-    assert_eq!(
-        profiles.active().docks.right.panels,
-        ["radar", "inspector", "inbox"]
-    );
+    assert_eq!(profiles.active().docks.right.panels, ["inspector", "inbox"]);
     profiles.toggle_panel(PANEL_GIT, None).expect("show git");
     assert_eq!(
         profiles.active().docks.right.panels,
-        ["radar", "inspector", "inbox", "git"],
+        ["inspector", "inbox", "git"],
         "stack keeps insertion order"
     );
     profiles.toggle_panel(PANEL_INBOX, None).expect("hide");
