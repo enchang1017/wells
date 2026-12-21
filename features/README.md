@@ -79,6 +79,9 @@
 | **F65** | Black Gold 墨黑底色 | Design | F64 | `done` | [F65-ink-black.md](./F65-ink-black.md) |
 | **F66** | 完整 Git 工作台 | Phase 11 | F56 | `done` | [F66-git-workbench.md](./F66-git-workbench.md) |
 | **F67** | Git graph 單一畫面視圖 | Phase 11 | F66 | `done` | [F67-git-graph-view.md](./F67-git-graph-view.md) |
+| **F68** | 自訂 Skill 管理與同步 | Phase 12 | F17, F42, F61 | `pending` | [F68-custom-skills.md](./F68-custom-skills.md) |
+| **F69** | Workflow Skill：內建多 Agent 工作流 | Phase 12 | F16, F36, F58, F66, F68 | `pending` | [F69-workflow-skills.md](./F69-workflow-skills.md) |
+| **F70** | Wells Skill 拆分與升級提示 | Phase 12 | F42, F50, F68, F69 | `pending` | [F70-wells-skill-split.md](./F70-wells-skill-split.md) |
 
 ---
 
@@ -199,6 +202,17 @@ flowchart LR
     F66 --> F67
     F39 --> F59
     F49 --> F59
+    F17 --> F68
+    F42 --> F68
+    F61 --> F68
+    F68 --> F69
+    F16 --> F69
+    F36 --> F69
+    F58 --> F69
+    F66 --> F69
+    F68 --> F70
+    F69 --> F70
+    F50 --> F70
 ```
 
 ## Herdr 替代範圍與順序
@@ -214,3 +228,7 @@ F52–F54 是依使用回饋追加的優先修復，與 F23–F26 並行。先�
 - F50–F51 驗證發行、遷移及回退。以 GUI、CLI、遠端與自動化工作流逐項比對，記錄不支援情況及重現步驟。
 
 F55–F59 補上本機 Herdr 設定使用的復原分頁、開發工具、工作單及歷史流程。這些是可選功能。F51 是最終驗收，功能編號不等於開工順序。
+
+## Skill 三層（F68–F70）
+
+依 [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md) 規劃：Wells Skill（內建）、Workflow Skill（內建多 agent 工作流）、Custom Skill（使用者自己的，由 Wells 同步到各 agent 的 skills 目錄）。F68 在 ⌘P 工具彈出視窗／釘選（tool popup/pin）工作完成之後才開工。順序為 ADR-0047 → F68 → F69 → F70：F68 建立目錄、同步帳本、信任與 Settings › Skills，F69 的 workflow 是放在同一套目錄裡的 skill，F70 的拆分與升級提示需要 F68 的多檔同步與版本狀態，並把 F69 的 workflow 寫進參考檔。
