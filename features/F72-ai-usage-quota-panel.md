@@ -1,6 +1,6 @@
 # F72 — AI 用量額度面板（5 小時／7 天剩餘量）
 
-- **Status**: `in_progress`
+- **Status**: `done`
 - **Dependencies**: F71（Settings 改版，Usage 設定頁放在新版 Settings）
 - **ADR**: [ADR-0049](../docs/adr/ADR-0049-ai-usage-quota-panel.md)
 
