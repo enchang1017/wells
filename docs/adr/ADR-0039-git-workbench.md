@@ -52,3 +52,6 @@ F56 的 Git 面板是唯讀的窄停駐區：看得到分支、變更、差異�
   - Unit（`review::workbench_tests`）：porcelain v2 -z 拆分與上限、hunk patch（CRLF、No newline、截斷、新檔／二進位／非 UTF-8／多檔拒絕）、diff 參數、graph lane（線性、merge、匯入、超寬）、log／name-status／branch refs／stash 解析、分支名稱、commit 訊息與 stdin、push remote 選擇與 argv、所有 `GitOp` 不含 force／`--no-verify`／`+refspec` 且需確認的清單固定、argv 與期限、失敗分類與說明、PR 草稿與 Jira key、`gh`／`glab` 參數；`desktop_actions` 的 `bool`／`int` 參數與 ⌘⇧G 預設。
   - GPUI headless（`ui/git_view/tests.rs`）：Team 標頭 Git 分段、右上 Git 徽章與 Jira 圖示、⌘⇧G 切換、Git 面板按鈕；點擊暫存檔案與 hunk、輸入訊息與 ⌘↩ 提交、hook 失敗輸出、Amend、Unstage all；`desktop run git.push`／`git.create_pr`／`git.discard` 只開啟確認面板，點擊 Confirm 後才推送到本機 bare 倉庫、呼叫假 `gh`、還原檔案；History 檔案差異、從 commit 建立分支、切換、刪除未合併分支需第二次確認、stash 與 drop。
   - TestSandbox 整合（`wells-cli/tests/git_workbench_cli.rs`）：真實 git 的 hunk 來回與過時 hunk、尚無 commit 的暫存與 amend、discard、hook 失敗輸出、慢 hook 取消（確認 hook 的子程序被結束）與逾時、髒工作樹切換分支、遠端分支追蹤、stash、以本機 bare 倉庫為 origin 的 push 預覽／push／fetch／pull／分歧／被拒、假 `git-remote-fake` 的認證失敗（確認 `GIT_TERMINAL_PROMPT=0`）、merge commit 的檔案、假 `gh`／`glab` 建立 PR/MR。所有測試使用沙盒 `GIT_CONFIG_GLOBAL`、`GIT_CONFIG_NOSYSTEM=1`，搜尋 PATH 只含假 CLI 目錄與 `/usr/bin:/bin`，不連網、不呼叫真實 `gh`／`glab`／agent CLI。
+
+## Amendment (2026-12-21)
+目標資料夾規則由 ADR-0040 的 Amendment 取代：情境中的 Team（焦點成員的 worktree，否則 Team 資料夾），否則 Space 資料夾；不再使用焦點 session 的 cwd。Git 頁另有 `Graph | Changes` 模式與非 git 資料夾狀態，見 ADR-0040。

@@ -188,15 +188,9 @@ impl WellsAppView {
         bench.generation += 1;
         bench.loaded_at = Some(Instant::now());
         if changed {
-            bench.autoselected = false;
-            bench.diff = None;
-            bench.detail = None;
-            bench.pending = None;
-            bench.report = None;
-            bench.menu = None;
-            bench.snapshot = None;
-            bench.not_repo = None;
+            self.reset_for_new_folder();
         }
+        let bench = &mut self.panels.workbench;
         match target {
             Ok(target) => {
                 bench.loading = true;
@@ -207,6 +201,18 @@ impl WellsAppView {
                 bench.snapshot = Some(Err(err));
             }
         }
+    }
+
+    fn reset_for_new_folder(&mut self) {
+        self.drop_git_pending();
+        let bench = &mut self.panels.workbench;
+        bench.autoselected = false;
+        bench.diff = None;
+        bench.detail = None;
+        bench.report = None;
+        bench.menu = None;
+        bench.snapshot = None;
+        bench.not_repo = None;
     }
 
     fn spawn_snapshot_load(&mut self, target: GitTarget, cx: &mut Context<Self>) {

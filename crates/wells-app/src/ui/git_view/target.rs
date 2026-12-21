@@ -50,9 +50,14 @@ impl WellsAppView {
         }
     }
 
-    /// The team in context (its focused member's worktree, else the team folder), else the
-    /// Space folder. Session spawn and live shell folders are never used.
     pub(in crate::ui) fn git_view_base_target(&self) -> Result<GitTarget, String> {
+        self.git_folder_target()
+    }
+
+    /// The folder every Git surface uses: the team in context (its focused member's worktree,
+    /// else the team folder), else the Space folder. Session spawn and live shell folders are
+    /// never used.
+    pub(in crate::ui) fn git_folder_target(&self) -> Result<GitTarget, String> {
         let space = self.state.layout.active_space();
         if let Some(alias) = space.scope().alias() {
             return Err(format!(
@@ -74,7 +79,7 @@ impl WellsAppView {
     }
 
     fn team_git_target(&self) -> Option<GitTarget> {
-        let team = self.git_view_team()?;
+        let team = self.selected_team_id()?;
         let teams = self.sidebar_teams();
         let entry = teams.iter().find(|t| t.id == Some(team))?;
         let name = entry.name.to_owned();

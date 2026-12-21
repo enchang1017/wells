@@ -56,3 +56,29 @@ F66 的整頁 Git 視圖分成 Changes／Branches／History／Stashes 四個分�
   - GPUI headless：`ui/git_view/tests.rs`（沿用 F66 流程於新畫面）與 `graph_view_tests.rs`（鍵盤、右鍵選單與 hard reset 兩次確認、WIP 提交與 Undo、分隔線與欄寬、一萬筆虛擬化時間預算、遠端與破壞性動作只開確認、merge 衝突橫幅與 Use ours＋Continue、側欄過濾／選取／雙擊 checkout／scope）。
   - TestSandbox 整合：`wells-cli/tests/git_graph_cli.rs`（merge 衝突 → 取一側 → continue、rebase 衝突 → abort、cherry-pick 與 skip、revert（含 merge）、reset 三種與 Undo、tag 建立／推送到本機 bare／刪除、分支推送與改名與刪除遠端分支、`--branches --remotes --tags` 分頁與 decorations、commit 詳情與分支比較）。只用沙盒 git 設定與本機 bare 倉庫，不連網、不呼叫真實 `gh`／`glab`／agent CLI。
   - 原生：`scripts/gui-visual.sh git` 的 9 張 PNG 經人工檢視。
+
+## Amendment (2026-12-21): Graph | Changes 模式、統一資料夾規則、非 git 資料夾狀態
+
+### Context
+使用者回饋：「現在 git 頁面是只有變動才會出現，我想要 git graph 跟 git change 兩種」。截圖中 Space 資料夾是家目錄（不是 repo），整頁只顯示 git 的原始錯誤 `fatal: not a git repository…`，底部還殘留「Showing Git Changes」。另外各 Git 介面選資料夾的方式不一致：整頁看 Team，Git 面板與 ⌘⇧E 看焦點 session 的 cwd。
+
+### Decision
+1. **兩個明確模式**：標題列加入 `Graph | Changes` 分段控制（樣式同 Team 標頭的 Dashboard | Workflow）。
+   - Graph：原本的 graph 畫面；WIP 列多一個「Open in Changes →」。
+   - Changes：全寬工作區檢視。左側 Unstaged／Staged 清單（逐檔 stage／unstage／discard〔沿用確認〕、Stage all、Unstage all、Discard all），下方固定提交框（summary、description、Amend、Commit ⌘↩）；右側為選取檔案的差異（逐 hunk stage／unstage、unified／並排、× Close），未選取時提示選檔或「Nothing to commit」。左右以可拖曳分隔線（`git-split-changes`）調整。Changes 模式下只處理 Esc，↑/↓／↩／⌘F／`/` 不作用；檔案離開所屬清單（例如提交後）時差異自動關閉。
+   - 重用 `render_wip` 的清單與提交框、`render_diff` 的差異窗格，不複製邏輯。模式與欄寬一樣存在 `GitWorkbench`，關閉再開仍保留（App 重啟後回到 Graph）。
+   - 新動作 `git.show_graph`、`git.show_changes`（命令面板「Git View: Graph」／「Git View: Changes」），沒有預設快捷鍵。
+   - Graph／Changes／空狀態的內容由 `render_git_content`（橫幅＋本體＋分隔線拖曳）產生，與整頁外框（標題列、覆蓋層）分開，之後可放進 ⌘P 浮動視窗或分頁。
+2. **單一資料夾規則**（`git_folder_target`，Git 整頁、Git 面板、⌘⇧E 共用）：情境中的 Team（Git 頁的 Team，或焦點 session 所屬 Team）優先，焦點成員有 worktree 時用 worktree，否則用 Team 資料夾；沒有 Team 時用目前 Space 的資料夾。不使用 session 啟動時的 cwd，也不追蹤 shell 的即時 cwd。遠端 Space 維持原本的錯誤訊息。Git 面板的來源列改為 `Team <name>: ~/path`、`Team <name> worktree: ~/path` 或 `Space folder (<space>): ~/path`。
+3. **非 git 資料夾狀態**：`repo_root` 的錯誤經 `review::is_not_a_repo_error`（git 以 `LC_ALL=C` 執行，訊息固定）判定後，不再顯示原始 stderr，而是顯示「This folder isn't a git repository」、選出資料夾的規則與路徑，以及：
+   - Space 規則時的「Set Space folder…」：以資料夾選擇器選擇後寫入目前 Space 的 `default_cwd` 並儲存版面（目前 App 沒有其他修改 Space 資料夾的介面）。
+   - 「Choose folder…」：只暫時改變 Git 頁顯示的資料夾；原本的規則目標改變（切換 Space、Team 或焦點）時自動失效。
+   - 其他本機 Space 資料夾若是 repo，列出「Open <Space> · <path>」（同樣是暫時檢視）。只在非 repo 時於背景以 `git rev-parse` 檢查。
+   - 不提供 `git init`：家目錄初始化容易出錯，且需要在 repo 根目錄之外執行的新操作。
+   - 此狀態下標題列需要 repo 的按鈕（Undo、Pull、Push、Fetch、Branch、Stash、Pop、Create PR）變淡且不作用。
+4. **暫時性提示**：`panel.focus` 的「Showing <panel>」、成功的操作結果、複製、開啟編輯器／網址、搜尋無結果、Push／PR 準備提示改用 `flash_banner`（4 秒後消失）；「… needs a Confirm click」在確認框關閉（取消、Esc、確認、換資料夾）時清除。錯誤維持常駐。
+
+### Consequences
+- 看歷史與整理工作區各有專用版面；所有 Git 介面對「哪個資料夾」答案一致，且可從空狀態直接把 Space 指到 repo。
+- 在單一 Space 中切換到不在 Team 的 shell 不再改變 Git 介面的資料夾；需要看其他資料夾時改 Space 資料夾或用 Choose folder…。
+- **Verification**：Unit `review::workbench_tests::not_a_repo_errors_are_told_apart_from_other_git_failures`；GPUI headless `ui/git_view/modes_tests.rs`（模式切換與保留、Changes 模式 stage／unstage／hunk／discard 確認／commit、非 repo 狀態與按鈕停用、Space repo 按鈕、面板橫幅淡出、確認提示隨對話框清除）與 `ui/git_view/target_tests.rs`（Space 資料夾優先於焦點 session、Team 資料夾與 worktree、空狀態規則與 Set Space folder、Git 面板與 ⌘⇧E 同一規則）；原生截圖新增 `11-changes-mode.png`、`12-not-a-repo.png`。

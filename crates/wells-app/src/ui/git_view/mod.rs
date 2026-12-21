@@ -4,6 +4,7 @@
 
 mod actions;
 mod graph_paint;
+mod hints;
 mod input;
 mod load;
 mod menu_ops;
@@ -150,13 +151,6 @@ impl GitWorkbench {
 }
 
 impl WellsAppView {
-    pub(in crate::ui) fn git_view_team(&self) -> Option<&str> {
-        match &self.surface {
-            Surface::Git(team) if !team.is_empty() => Some(team),
-            _ => None,
-        }
-    }
-
     pub(in crate::ui) fn git_view_open(&self) -> bool {
         matches!(self.surface, Surface::Git(_))
     }

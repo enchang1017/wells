@@ -25,19 +25,10 @@ fn stop_mouse<E: InteractiveElement>(el: E) -> E {
 
 impl WellsAppView {
     fn review_source_label(&self) -> Option<String> {
-        let dir = self.panels.git.dir.as_deref()?;
-        let shown = super::space_scope::display_folder(dir);
-        let pane = self.state.layout.focused_pane_id();
-        Some(match self.state.session_for_pane_scoped(pane) {
-            Some(session) => {
-                let name = session
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| session.id.as_str().chars().take(8).collect::<String>());
-                format!("Session {name} · {shown}")
-            }
-            None => format!("Space folder · {shown}"),
-        })
+        self.panels.git.dir.as_ref()?;
+        self.git_folder_target()
+            .ok()
+            .map(|target| target.describe())
     }
 
     pub(super) fn render_review_rows(&self, cx: &mut Context<Self>) -> Div {

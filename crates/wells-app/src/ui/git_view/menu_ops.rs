@@ -96,12 +96,12 @@ impl WellsAppView {
             }
             (MenuTarget::Commit { sha, .. }, MenuAction::CopySha) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(sha.clone()));
-                self.state.status_banner = Some(format!("Copied {sha}"));
+                self.flash_git(&format!("Copied {sha}"));
             }
             (MenuTarget::Commit { sha, .. }, MenuAction::CopyMessage) => {
                 let message = self.commit_message(sha);
                 cx.write_to_clipboard(ClipboardItem::new_string(message));
-                self.state.status_banner = Some("Copied the commit message".to_owned());
+                self.flash_git("Copied the commit message");
             }
             (MenuTarget::Commit { .. }, MenuAction::OpenPr) => self.open_or_create_pr(cx),
             (MenuTarget::Stash { index }, MenuAction::StashShow) => {
@@ -184,10 +184,7 @@ impl WellsAppView {
         let options = &self.panels.review.options;
         let opened = crate::review::plan_open_url(options, &url)
             .and_then(|plan| crate::review::launch(&plan, options));
-        self.state.status_banner = Some(match opened {
-            Ok(()) => format!("Opened {url}"),
-            Err(err) => err,
-        });
+        self.show_git_outcome(opened.map(|()| format!("Opened {url}")));
     }
 
     pub(in crate::ui) fn open_git_prompt(&mut self, kind: PromptKind) {

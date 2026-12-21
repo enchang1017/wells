@@ -64,7 +64,7 @@ impl WellsAppView {
         space.default_cwd = Some(dir.clone());
         self.save_layout();
         self.panels.workbench.folder = None;
-        self.state.status_banner = Some(format!("Space folder set to {}", display_folder(&dir)));
+        self.flash_git(&format!("Space folder set to {}", display_folder(&dir)));
         self.refresh_git_workbench(true, cx);
     }
 

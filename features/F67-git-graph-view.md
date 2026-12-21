@@ -32,3 +32,14 @@
 - **原生截圖**：`wells-git-visual` 以隔離的 `HOME`、`WELLS_STATE_DIR`、`WELLS_LOG_DIR`、`WELLS_SOCKET`、`WELLS_CONFIG_DIR` 與沙盒 git 設定執行，不啟動 daemon，存 10 張 PNG（graph 總覽、選取 merge commit、WIP 暫存、unified／並排差異、右鍵選單、搜尋、commit 並排差異、衝突橫幅、hard reset 第二次確認）並逐張檢視、修正（差異列填滿寬度、窄 graph 欄標題換行、完整 sha 換行、預設欄寬）。
 - **品質門檻（`./scripts/verify.sh`／pre-commit）**：Shell 語法檢查、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`（另以 `--features gui-visual` 檢查截圖工具）、833 項 unit／bin 測試與 207 項整合測試（0 failed）、`/tmp/w-*` 殘留檢查。
 - **已知限制**：Load more 以更大上限重新讀取；lane 不壓縮；衝突時 WIP 列不畫 `MERGE_HEAD`；rebase 期間 ours／theirs 意義相反只在確認文字說明；不支援互動式 rebase、squash、submodule、force push；工作區只有深色主題（Midnight、Black Gold），沒有淺色 Git 視圖。
+
+## Issue (2026-12-21)：Git 頁只有變更、非 repo 只顯示 git 錯誤
+
+使用者回饋「現在 git 頁面是只有變動才會出現，我想要 git graph 跟 git change 兩種」；在家目錄（非 repo）的 Space 打開 Git 頁只看到 `fatal: not a git repository…`，底部殘留「Showing Git Changes」。詳見 ADR-0040 Amendment。
+
+- [x] 標題列 `Graph | Changes` 分段控制；Changes 為全寬工作區檢視（Unstaged／Staged 清單與逐檔操作、右側差異含逐 hunk、下方提交框），重用既有 WIP／差異／提交程式；模式在關閉再開後保留；WIP 列「Open in Changes →」；新動作 `git.show_graph`、`git.show_changes`（無預設快捷鍵）。
+- [x] 單一資料夾規則（Git 頁、Git 面板、⌘⇧E）：情境中的 Team（焦點成員 worktree，否則 Team 資料夾），否則 Space 資料夾；不用 session 的 cwd。
+- [x] 非 git 資料夾狀態：顯示規則與路徑、Set Space folder…（寫入 Space 資料夾）、Choose folder…（暫時）、其他 Space 的 repo；需要 repo 的標題列按鈕停用。
+- [x] 暫時性訊息淡出（`flash_banner`）：「Showing <panel>」、成功結果、複製、開啟編輯器／網址等；確認提示隨確認框關閉清除，錯誤維持常駐。
+- [x] 測試：`ui/git_view/modes_tests.rs` 5 項、`ui/git_view/target_tests.rs` 4 項、`review::workbench_tests` 1 項；`scripts/gui-visual.sh git` 新增並人工檢視 `11-changes-mode.png`、`12-not-a-repo.png`。
+- 內容由 `render_git_content` 產生、與整頁外框分離，供之後 ⌘P 浮動視窗／分頁使用（尚未實作）。

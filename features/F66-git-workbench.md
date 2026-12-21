@@ -34,3 +34,7 @@
 - **TestSandbox 跨程序**（`crates/wells-cli/tests/git_workbench_cli.rs`）19 項通過：hunk 來回與過時 hunk、尚無 commit 的暫存與 amend、discard、hook 失敗輸出、慢 hook 取消（hook 子程序一併結束）、hook 逾時、髒工作樹切換與未合併刪除、遠端分支追蹤、stash 兩項、本機 bare origin 的 push 預覽／push、fetch＋pull／分歧、被拒的 push、假 remote helper 的認證失敗（`GIT_TERMINAL_PROMPT=0`）、log graph 與分頁、merge commit 檔案、假 `gh` 與假 `glab` 建立 PR/MR。所有測試只用沙盒 git 設定、本機 bare 倉庫與假 CLI，不連網、不呼叫真實 `gh`／`glab`／agent CLI。
 - **手動**：未以真實視窗驗收（避免以使用者帳號推送或建立 PR）；畫面行為由 GPUI headless 測試覆蓋。
 - **品質門檻（`./scripts/verify.sh`）**：Shell 語法檢查、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、804 項 unit／bin 測試與 198 項整合測試（0 failed）、`/tmp/w-*` 殘留檢查全數通過。
+
+## Issue (2026-12-21)
+
+Git 頁的目標資料夾、`Graph | Changes` 模式與非 git 資料夾狀態已在 F67 的 Issue 章節與 ADR-0040 Amendment 更新：所有 Git 介面（Git 頁、Git 面板、⌘⇧E）改用同一規則——情境中的 Team（焦點成員 worktree，否則 Team 資料夾），否則 Space 資料夾；不再使用焦點 session 的 cwd。

@@ -154,7 +154,7 @@ impl WellsAppView {
         let copy = small_button(chrome, "git-copy-sha", "Copy").on_click(cx.listener(
             move |view, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                view.state.status_banner = Some("Copied the commit sha".to_owned());
+                view.flash_git("Copied the commit sha");
                 cx.notify();
             },
         ));

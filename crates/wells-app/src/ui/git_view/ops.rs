@@ -126,7 +126,11 @@ impl WellsAppView {
                 force: true,
             });
         }
-        self.state.status_banner = Some(report.message.clone());
+        if report.ok {
+            self.flash_git(&report.message);
+        } else {
+            self.state.status_banner = Some(report.message.clone());
+        }
         self.panels.workbench.report = Some(report);
         self.force_review_refresh();
         self.reload_git_workbench(cx);
@@ -147,8 +151,8 @@ impl WellsAppView {
         bench.focus = matches!(pending, Pending::CreatePr(_)).then_some(GitField::PrTitle);
         bench.menu = None;
         bench.pull_menu = None;
-        self.state.status_banner = Some(format!("{} needs a Confirm click", pending.op().label()));
-        bench.pending = Some(pending);
+        self.show_confirm_hint(&pending);
+        self.panels.workbench.pending = Some(pending);
     }
 
     /// Runs the confirmed operation. Only an in-app click reaches this; a hard reset needs a
@@ -173,7 +177,7 @@ impl WellsAppView {
         }
         match self.start_git_op(op, cx) {
             Ok(()) => {
-                self.panels.workbench.pending = None;
+                self.drop_git_pending();
                 self.panels.workbench.focus = None;
             }
             Err(err) => self.state.status_banner = Some(err),
@@ -181,9 +185,8 @@ impl WellsAppView {
     }
 
     pub(in crate::ui) fn dismiss_git_pending(&mut self) {
-        let bench = &mut self.panels.workbench;
-        bench.pending = None;
-        bench.focus = None;
+        self.drop_git_pending();
+        self.panels.workbench.focus = None;
     }
 
     pub(in crate::ui) fn prepare_push(&mut self, cx: &mut Context<Self>) {
@@ -211,9 +214,9 @@ impl WellsAppView {
                 return;
             }
         };
+        self.drop_git_pending();
         let bench = &mut self.panels.workbench;
         bench.preparing = Some(what.noun());
-        bench.pending = None;
         bench.menu = None;
         let options = self.panels.review.options.clone();
         cx.spawn(async move |this, cx| {

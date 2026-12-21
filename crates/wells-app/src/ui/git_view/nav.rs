@@ -130,7 +130,7 @@ impl WellsAppView {
             return;
         };
         let Some(next) = step_match(&search.matches, search.current, forward) else {
-            self.state.status_banner = Some("No matching commits".to_owned());
+            self.flash_git("No matching commits");
             return;
         };
         search.current = Some(next);

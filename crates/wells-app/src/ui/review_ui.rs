@@ -85,15 +85,7 @@ fn load_repo(dir: &Path, options: &ReviewOptions) -> RepoSnapshot {
 
 impl WellsAppView {
     pub(super) fn review_target_dir(&self) -> Result<String, String> {
-        let space = self.state.layout.active_space();
-        if let Some(alias) = space.scope().alias() {
-            return Err(format!(
-                "{alias} is a remote Space; open its folder on that machine"
-            ));
-        }
-        self.state
-            .focused_session_cwd()
-            .ok_or_else(|| "No folder: focus a session or give the Space a folder".to_owned())
+        self.git_folder_target().map(|target| target.dir)
     }
 
     pub(super) fn refresh_review(&mut self, force: bool, cx: &mut Context<Self>) {
@@ -322,7 +314,7 @@ impl WellsAppView {
             super::space_scope::display_folder(&target),
             plan.label
         );
-        self.state.status_banner = Some(message.clone());
+        self.flash_git(&message);
         Ok(message)
     }
 
@@ -332,7 +324,7 @@ impl WellsAppView {
             self.focus_panel(PANEL_GIT)?;
             self.force_review_refresh();
         }
-        self.state.status_banner = Some(message);
+        self.flash_git(&message);
         Ok(())
     }
 

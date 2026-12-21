@@ -242,3 +242,36 @@ fn focusing_the_git_dock_panel_only_flashes_its_banner(cx: &mut TestAppContext) 
     assert!(view.read_with(cx, |v, _| v.git_view_open()
         && v.state.status_banner.is_none()));
 }
+
+fn banner(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |v, _| v.state.status_banner.clone())
+}
+
+#[gpui::test]
+fn confirm_hints_leave_with_their_dialog_and_successes_only_flash(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let repo = dirty_repo(&fixture, "hints");
+    let (view, cx) = open_on(&fixture, cx, &repo);
+    let head = fixture.git(&repo, &["rev-parse", "HEAD"]);
+    run(&view, cx, "git.reset", &[("sha", &head), ("mode", "hard")]).expect("asks");
+    assert!(banner(&view, cx).is_some_and(|b| b.ends_with("needs a Confirm click")));
+    click(cx, "git-pending-cancel");
+    assert_eq!(pending(&view, cx), None);
+    assert_eq!(
+        banner(&view, cx),
+        None,
+        "closing the confirm clears its hint"
+    );
+
+    run(&view, cx, "git.reset", &[("sha", &head), ("mode", "hard")]).expect("asks");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(banner(&view, cx), None, "Esc clears it too");
+
+    run(&view, cx, "git.stage", &[]).expect("stage");
+    assert!(report(&view, cx).ok);
+    assert!(banner(&view, cx).is_some());
+    let later = Instant::now() + Duration::from_secs(5);
+    assert!(view.update(cx, |v, _| v.state.expire_banner(later)));
+    assert_eq!(banner(&view, cx), None, "a success message fades");
+}

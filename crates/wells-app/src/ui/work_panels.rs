@@ -50,7 +50,7 @@ impl WellsAppView {
         let scope = self.state.layout.active_space().scope();
         match scope.alias() {
             Some(alias) => Err(alias.to_owned()),
-            None => Ok(self.state.focused_session_cwd()),
+            None => Ok(self.git_folder_target().ok().map(|target| target.dir)),
         }
     }
 

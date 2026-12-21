@@ -142,3 +142,51 @@ fn the_empty_state_names_the_rule_and_can_set_the_space_folder(cx: &mut TestAppC
     assert_eq!(folder, Some(dir));
     assert!(bounds("git-not-repo").is_none() && bounds("git-graph").is_some());
 }
+
+fn panel_dir(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |v, _| v.panels.git.dir.clone())
+}
+
+fn editor_target(fixture: &Fixture) -> String {
+    let file = fixture.bin().join("code.args");
+    let args = wells_test_harness::wait_for_file(&file, std::time::Duration::from_secs(5));
+    std::fs::remove_file(&file).expect("reset");
+    args.expect("recorded").trim().to_owned()
+}
+
+#[gpui::test]
+fn the_dock_panel_and_cmd_shift_e_follow_the_same_folder_rule(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let space = fixture.repo("space-dock");
+    let elsewhere = fixture.repo("shell-cwd");
+    let team_repo = fixture.repo("team-dock");
+    fixture.fake("code", "exit 0");
+    let (view, cx) = fixture.open(cx);
+    use_folder(&view, cx, &space);
+    lone_session(&view, cx, &elsewhere);
+    cx.simulate_keystrokes("cmd-shift-e");
+    settle(cx);
+    assert!(
+        same(&editor_target(&fixture), &space),
+        "⌘⇧E opens the Space folder"
+    );
+    assert!(panel_dir(&view, cx).is_some_and(|d| same(&d, &space)));
+    assert!(bounds("git-source").is_some());
+
+    add_team(&view, cx, &team_repo.display().to_string());
+    view.update(cx, |v, _| {
+        v.state
+            .layout
+            .assign_session_to_focused(Some("s-git".to_owned()));
+    });
+    settle(cx);
+    assert!(panel_dir(&view, cx).is_some_and(|d| same(&d, &team_repo)));
+    cx.simulate_keystrokes("cmd-shift-e");
+    settle(cx);
+    assert!(
+        same(&editor_target(&fixture), &team_repo),
+        "the focused team's folder"
+    );
+    let label = view.read_with(cx, |v, _| v.git_folder_target().map(|t| t.describe()));
+    assert!(label.is_ok_and(|l| l.starts_with("Team Git Team: ")));
+}

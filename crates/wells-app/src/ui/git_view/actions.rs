@@ -170,14 +170,12 @@ impl WellsAppView {
             ShortcutAction::GitPull => GitOp::Pull,
             ShortcutAction::GitPush => {
                 self.prepare_push(cx);
-                self.state.status_banner =
-                    Some("Review the push in Wells and click Confirm to push".to_owned());
+                self.flash_git("Review the push in Wells and click Confirm to push");
                 return Ok(());
             }
             ShortcutAction::GitCreatePr => {
                 self.prepare_pull_request(cx);
-                self.state.status_banner =
-                    Some("Review the pull request in Wells and click Create to send it".to_owned());
+                self.flash_git("Review the pull request in Wells and click Create to send it");
                 return Ok(());
             }
             other => return self.dispatch_history_action(other, params, cx),

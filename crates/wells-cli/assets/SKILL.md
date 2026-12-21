@@ -290,7 +290,9 @@ wells desktop run inbox.clear
 wells desktop state --json                 # includes inbox_unread
 ```
 
-Review. ⌘⇧E opens the focused session's folder (else the Space folder) in
+Review. Every Git surface uses one folder: the team in context (its focused
+member's worktree, else the team folder), else the Space folder; a session's
+own cwd is never used. ⌘⇧E opens that folder in
 `code`, `cursor` or `zed` (Finder otherwise) and shows the `git` panel: change
 source, branch with ↑ahead ↓behind, worktrees, PR/MR and CI through the
 installed `gh` or `glab` (missing CLI or login is explained, not an error),

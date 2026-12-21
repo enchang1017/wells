@@ -229,10 +229,7 @@ impl WellsAppView {
         let options = &self.panels.review.options;
         let result = crate::review::plan_open_in_editor(options, &target)
             .and_then(|plan| crate::review::launch(&plan, options).map(|()| plan.label));
-        self.state.status_banner = Some(match result {
-            Ok(label) => format!("Opened {path} in {label}"),
-            Err(err) => err,
-        });
+        self.show_git_outcome(result.map(|label| format!("Opened {path} in {label}")));
     }
 
     fn render_commit_actions(&self, staged: usize, cx: &mut Context<Self>) -> Div {
