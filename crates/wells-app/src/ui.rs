@@ -112,6 +112,12 @@ mod provider_history_settings;
 mod provider_history_tests;
 mod provider_history_ui;
 mod provider_history_view;
+#[cfg(test)]
+mod quota_tests;
+mod quota_ui;
+mod quota_view;
+#[cfg(feature = "gui-visual")]
+mod quota_visual;
 #[cfg(any(test, feature = "gui-visual"))]
 mod radar_fixture;
 mod radar_model;
@@ -351,6 +357,7 @@ pub struct WellsAppView {
     herdr_import: herdr_import::HerdrImportUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
     panels: builtin_panels::PanelsUi,
+    quota: quota_ui::QuotaUi,
     redact_regions: desktop_control::RedactRegions,
     _poll_task: Task<()>,
     _activity_task: Task<()>,
@@ -376,6 +383,7 @@ impl WellsAppView {
         let update_state_dir = paths.state_dir.clone();
         let migrate_socket = paths.socket_path.clone();
         let migrate_state_dir = paths.state_dir.clone();
+        let quota_state_dir = paths.state_dir.clone();
         let mut view = Self::new_with_backend(
             paths,
             layout_path,
@@ -396,6 +404,15 @@ impl WellsAppView {
         }
         if let Ok(env) = wells_core::migrate::MigrateEnv::from_process(migrate_state_dir, None) {
             view.enable_herdr_import(env, Some(migrate_socket));
+        }
+        if let Some(sources) = wells_core::quota::LocalSources::from_env(&quota_state_dir) {
+            let env = quota_ui::QuotaEnv {
+                sources,
+                search_path: None,
+            };
+            let settings =
+                wells_core::jira::default_config_dir().map(|dir| quota_ui::settings_path(&dir));
+            view.enable_quota(env, settings, cx);
         }
         view
     }
@@ -732,6 +749,7 @@ impl WellsAppView {
             herdr_import: herdr_import::HerdrImportUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
             panels: builtin_panels::PanelsUi::with_options(review_options, &ledger_dir, &log_dir),
+            quota: quota_ui::QuotaUi::default(),
             redact_regions: Rc::new(RefCell::new(Vec::new())),
             _poll_task: poll_task,
             _activity_task: activity_task,

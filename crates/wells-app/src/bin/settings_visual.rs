@@ -106,7 +106,21 @@ impl Run {
     }
 }
 
+async fn usage_steps(run: &Run, cx: &mut AsyncApp) -> Result<()> {
+    for (collapsed, name) in [
+        (false, "00-sidebar-usage.png"),
+        (true, "00b-sidebar-usage-collapsed.png"),
+    ] {
+        cx.update_window(run.window, |root, _, cx| {
+            view_of(root).update(cx, |v, cx| v.quota_visual_seed(collapsed, cx))
+        })?;
+        run.shot(cx, name).await?;
+    }
+    Ok(())
+}
+
 async fn steps(run: &Run, cx: &mut AsyncApp) -> Result<()> {
+    usage_steps(run, cx).await?;
     for (index, section) in WellsAppView::settings_visual_sections()
         .into_iter()
         .enumerate()

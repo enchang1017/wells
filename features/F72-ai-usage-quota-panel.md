@@ -25,8 +25,8 @@
 
 ## Definition of Done
 - [ ] 每種格式的單元測試：完整、缺欄位、舊欄位名稱、重置已過、0–1 與 0–100。
-- [ ] TestSandbox 整合測試：假 `HOME`／`CODEX_HOME`；只讀最新檔尾端；包裝指令寫檔並把 stdin 原樣轉交原本的 statusLine。
-- [ ] gpui 測試：Usage 區塊各狀態（正常、低於 20%、用完、過時、無資料）與收合。
+- [x] TestSandbox 整合測試：假 `HOME`／`CODEX_HOME`；只讀最新檔尾端；包裝指令寫檔並把 stdin 原樣轉交原本的 statusLine。
+- [x] gpui 測試：Usage 區塊各狀態（正常、低於 20%、用完、過時、無資料）與收合。
 - [ ] 預設設定下沒有任何網路請求或 keychain 讀取（測試驗證）。
 - [ ] 官方查詢只用本地假伺服器測試。
 - [ ] 截圖確認側欄底部排版。

@@ -114,6 +114,7 @@ impl TestSandbox {
             self.log_dir.to_string_lossy().into_owned(),
         );
         env.insert("WELLS_DISABLE_NOTIFICATIONS".to_string(), "1".to_string());
+        env.insert("WELLS_QUOTA_STATUSLINE".to_string(), "0".to_string());
         env
     }
 

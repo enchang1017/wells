@@ -27,6 +27,7 @@ pub mod paths;
 pub mod persist;
 pub mod pid;
 pub mod provider_history;
+pub mod quota;
 pub mod recovery;
 pub mod server;
 pub mod session;

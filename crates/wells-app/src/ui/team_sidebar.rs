@@ -363,6 +363,7 @@ impl WellsAppView {
             .child(self.render_sidebar_titlebar(cx))
             .child(self.render_sidebar_header(compact, cx))
             .child(tree)
+            .children(self.render_usage_block(cx))
             .child(self.render_sidebar_footer(cx))
     }
 

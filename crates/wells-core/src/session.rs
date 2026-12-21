@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
@@ -42,6 +42,7 @@ use crate::osc_recovery::{
 };
 use crate::osc7501::{OSC7501_PROBE_ACK, Osc7501Event, Osc7501Scanner};
 use crate::persist::SessionStore;
+use crate::quota::StatuslineHook;
 use crate::recovery::{
     Osc7577Hint, RecoveryDecision, RecoveryRecord, RecoveryStore, RecoveryValidationContext,
     auto_recovery_disabled_from_env, is_valid_recovery_hash, parse_command_tokens,
@@ -714,6 +715,7 @@ pub struct SessionManager {
     recovery_lock: Mutex<()>,
     recovery_store: Option<Arc<RecoveryStore>>,
     sink: EventSink,
+    quota_statusline: OnceLock<StatuslineHook>,
 }
 
 impl SessionManager {
@@ -759,7 +761,12 @@ impl SessionManager {
                 store,
                 recovery_store,
             },
+            quota_statusline: OnceLock::new(),
         }
+    }
+
+    pub fn enable_quota_statusline(&self, hook: StatuslineHook) {
+        let _ = self.quota_statusline.set(hook);
     }
 
     fn allocate_short_address(&self) -> String {
@@ -917,9 +924,14 @@ impl SessionManager {
             })
             .map_err(|err| JsonRpcError::internal_error(format!("failed to open PTY: {err}")))?;
 
-        let mut cmd = CommandBuilder::new(&command[0]);
-        if command.len() > 1 {
-            cmd.args(&command[1..]);
+        let hooked = self
+            .quota_statusline
+            .get()
+            .and_then(|hook| hook.argv_for(&command, Path::new(&cwd), &params.env));
+        let argv = hooked.as_deref().unwrap_or(&command);
+        let mut cmd = CommandBuilder::new(&argv[0]);
+        if argv.len() > 1 {
+            cmd.args(&argv[1..]);
         }
         cmd.cwd(&cwd);
 

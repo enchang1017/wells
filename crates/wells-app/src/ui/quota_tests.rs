@@ -1,0 +1,230 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use gpui::{Entity, Modifiers, TestAppContext, VisualContext, VisualTestContext, px, size};
+use wells_core::quota::{QuotaProvider, QuotaSnapshot, QuotaSource, QuotaWindow, WindowKind};
+use wells_core::{RuntimePaths, pid_path_for_socket};
+use wells_test_harness::TestSandbox;
+
+use super::WellsAppView;
+use super::quota_ui::{UsageTone, settings_path, usage_rows};
+use super::settings::test_support::target_bounds;
+
+const NOW: i64 = 1_766_400_000;
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+}
+
+fn open<'a>(
+    sandbox: &TestSandbox,
+    cx: &'a mut TestAppContext,
+) -> (Entity<WellsAppView>, &'a mut VisualTestContext) {
+    let paths = RuntimePaths {
+        socket_path: sandbox.socket_path().to_path_buf(),
+        pid_path: pid_path_for_socket(sandbox.socket_path()),
+        state_dir: sandbox.state_dir().to_path_buf(),
+        log_dir: sandbox.log_dir().to_path_buf(),
+    };
+    let layout_path = Some(sandbox.root_dir().join("layout.json"));
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WellsAppView::new_for_ui_test(paths, layout_path, window, cx)
+    });
+    let handle = vcx.window_handle();
+    vcx.simulate_window_resize(handle, size(px(1280.0), px(820.0)));
+    draw(vcx);
+    (view, vcx)
+}
+
+fn window(kind: WindowKind, used: f64, resets_at: Option<i64>) -> QuotaWindow {
+    QuotaWindow {
+        kind,
+        used_percent: used,
+        resets_at,
+    }
+}
+
+fn snapshot(provider: QuotaProvider, windows: Vec<QuotaWindow>, age: i64) -> QuotaSnapshot {
+    QuotaSnapshot {
+        provider,
+        windows,
+        observed_at: NOW - age,
+        source: QuotaSource::Local,
+        plan: Some("plus".to_owned()),
+    }
+}
+
+fn fixture() -> (
+    BTreeMap<QuotaProvider, QuotaSnapshot>,
+    BTreeSet<QuotaProvider>,
+) {
+    let snapshots = BTreeMap::from([
+        (
+            QuotaProvider::Codex,
+            snapshot(
+                QuotaProvider::Codex,
+                vec![
+                    window(WindowKind::FiveHour, 20.0, Some(NOW + 3600)),
+                    window(WindowKind::Weekly, 85.0, Some(NOW + 3 * 86_400)),
+                ],
+                120,
+            ),
+        ),
+        (
+            QuotaProvider::Claude,
+            snapshot(
+                QuotaProvider::Claude,
+                vec![window(WindowKind::FiveHour, 100.0, Some(NOW + 600))],
+                60,
+            ),
+        ),
+        (
+            QuotaProvider::Grok,
+            snapshot(
+                QuotaProvider::Grok,
+                vec![window(WindowKind::Weekly, 10.0, Some(NOW + 86_400))],
+                7200,
+            ),
+        ),
+        (
+            QuotaProvider::Antigravity,
+            snapshot(
+                QuotaProvider::Antigravity,
+                vec![window(WindowKind::FiveHour, 100.0, Some(NOW - 5))],
+                300,
+            ),
+        ),
+    ]);
+    let installed = BTreeSet::from([QuotaProvider::Gemini, QuotaProvider::Codex]);
+    (snapshots, installed)
+}
+
+fn seed(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, sandbox: &TestSandbox) {
+    let (snapshots, installed) = fixture();
+    let path = settings_path(&sandbox.root_dir().join("config"));
+    view.update(cx, |v, cx| {
+        v.quota.load(Some(path));
+        v.quota.now_override = Some(NOW);
+        v.quota.snapshots = snapshots;
+        v.quota.installed = installed;
+        cx.notify();
+    });
+    draw(cx);
+}
+
+fn shown(selector: &str) -> bool {
+    target_bounds(selector).is_some()
+}
+
+#[test]
+fn rows_cover_installed_providers_and_providers_with_data() {
+    let (snapshots, installed) = fixture();
+    let rows = usage_rows(&snapshots, &installed, NOW);
+    let order: Vec<_> = rows.iter().map(|r| r.provider).collect();
+    assert_eq!(
+        order,
+        [
+            QuotaProvider::Claude,
+            QuotaProvider::Codex,
+            QuotaProvider::Antigravity,
+            QuotaProvider::Gemini,
+            QuotaProvider::Grok
+        ]
+    );
+    let tones: Vec<_> = rows.iter().map(|r| r.tone()).collect();
+    assert_eq!(
+        tones,
+        [
+            UsageTone::Exhausted,
+            UsageTone::Low,
+            UsageTone::Normal,
+            UsageTone::Muted,
+            UsageTone::Muted
+        ]
+    );
+    assert_eq!(rows[1].windows[0].countdown.as_deref(), Some("1h"));
+    assert_eq!(rows[2].windows[0].countdown.as_deref(), Some("reset"));
+    assert_eq!(rows[3].age, None);
+    assert_eq!(rows[4].age.as_deref(), Some("2h ago"));
+    assert!(usage_rows(&BTreeMap::new(), &BTreeSet::new(), NOW).is_empty());
+}
+
+#[gpui::test]
+fn the_usage_block_shows_each_state_with_its_tone(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    let (view, cx) = open(&sandbox, cx);
+    assert!(!shown("sidebar-usage"));
+    seed(&view, cx, &sandbox);
+    assert!(shown("sidebar-usage"));
+    for selector in [
+        "sidebar-usage-codex-5h-normal",
+        "sidebar-usage-codex-7d-low",
+        "sidebar-usage-codex-low",
+        "sidebar-usage-claude-5h-out",
+        "sidebar-usage-claude-out",
+        "sidebar-usage-grok-7d-muted",
+        "sidebar-usage-grok-muted",
+        "sidebar-usage-antigravity-5h-normal",
+        "sidebar-usage-gemini-muted",
+    ] {
+        assert!(shown(selector), "{selector} is not rendered");
+    }
+    assert!(!shown("sidebar-usage-cursor-muted"));
+    let usage = target_bounds("sidebar-usage").expect("usage");
+    let footer = target_bounds("workspace-skill").expect("footer");
+    assert!(usage.bottom() <= footer.top() + px(1.0));
+}
+
+#[gpui::test]
+fn collapsing_the_block_hides_rows_and_is_remembered(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    let (view, cx) = open(&sandbox, cx);
+    seed(&view, cx, &sandbox);
+    let toggle = target_bounds("sidebar-usage-toggle").expect("toggle");
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| v.quota.settings.collapsed));
+    assert!(shown("sidebar-usage-collapsed"));
+    assert!(!shown("sidebar-usage-codex-5h-normal"));
+    assert!(!shown("sidebar-usage-codex-low"));
+    let path = settings_path(&sandbox.root_dir().join("config"));
+    let saved = std::fs::read_to_string(&path).expect("saved settings");
+    assert!(saved.contains("\"collapsed\": true"));
+    view.update(cx, |v, _| {
+        v.quota.settings.collapsed = false;
+        v.quota.load(Some(path.clone()));
+    });
+    assert!(view.read_with(cx, |v, _| v.quota.settings.collapsed));
+    let toggle = target_bounds("sidebar-usage-toggle").expect("toggle");
+    cx.simulate_click(toggle.center(), Modifiers::none());
+    draw(cx);
+    assert!(shown("sidebar-usage-codex-5h-normal"));
+}
+
+#[gpui::test]
+fn clicking_a_row_shows_its_source_and_plan(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    let (view, cx) = open(&sandbox, cx);
+    seed(&view, cx, &sandbox);
+    assert!(!shown("sidebar-usage-codex-details"));
+    let row = target_bounds("sidebar-usage-codex-low").expect("codex row");
+    cx.simulate_click(row.center(), Modifiers::none());
+    draw(cx);
+    assert!(shown("sidebar-usage-codex-details"));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.quota.expanded),
+        Some(QuotaProvider::Codex)
+    );
+}
+
+#[test]
+fn a_broken_settings_file_falls_back_to_defaults_with_a_notice() {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    let path = sandbox.root_dir().join("quota.json");
+    std::fs::write(&path, "{ nope").expect("write");
+    let mut ui = super::quota_ui::QuotaUi::default();
+    ui.load(Some(path));
+    assert!(!ui.settings.collapsed);
+    assert!(ui.notice.is_some());
+}

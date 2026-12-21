@@ -1,6 +1,6 @@
 //! RFC 3339 timestamps as found in provider transcripts, to epoch milliseconds.
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -73,7 +73,7 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
     u64::try_from(ms).ok()
 }
 
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

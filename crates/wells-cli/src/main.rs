@@ -14,6 +14,7 @@ mod logs;
 mod machine;
 mod migrate;
 mod provider_history;
+mod quota;
 mod recovery;
 mod skill;
 mod supervision;
@@ -728,6 +729,12 @@ enum Commands {
     Jira {
         #[command(subcommand)]
         action: jira::JiraCommand,
+    },
+
+    #[command(hide = true)]
+    Quota {
+        #[command(subcommand)]
+        action: quota::QuotaCommand,
     },
 
     /// List, preview, and launch personal or project single-task agent templates.
@@ -1557,6 +1564,7 @@ fn main() -> ExitCode {
         Some(Commands::Migrate { action }) => migrate::run_migrate_command(cli.socket, action),
         Some(Commands::Team { action }) => team::run_team_command(cli.socket, autostart, action),
         Some(Commands::Jira { action }) => jira::run_jira_command(action),
+        Some(Commands::Quota { action }) => quota::run_quota_command(action),
         Some(Commands::Template { action }) => {
             templates::run_template_command(cli.socket, autostart, action)
         }
@@ -2789,6 +2797,7 @@ async fn handle_server_start(
                 return ExitCode::FAILURE;
             }
         };
+        quota::enable_statusline_hook(&server);
 
         let status = ServerStatusResult {
             protocol_version: PROTOCOL_VERSION.to_owned(),
@@ -2875,6 +2884,7 @@ async fn handle_server_run(paths: RuntimePaths, ignore_sighup: bool, launchd: bo
             return ExitCode::FAILURE;
         }
     };
+    quota::enable_statusline_hook(&server);
 
     match server.run_with_signals(ignore_sighup).await {
         Ok(()) => ExitCode::SUCCESS,
