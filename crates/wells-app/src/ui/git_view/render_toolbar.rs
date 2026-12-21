@@ -108,6 +108,7 @@ impl WellsAppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let chrome = self.workspace_chrome();
+        let enabled = enabled && self.panels.workbench.snapshot().is_some();
         tool_button(chrome, selector, icon, label)
             .when(!enabled, |b| b.opacity(0.4))
             .on_click(cx.listener(move |view, _, _, cx| {
@@ -120,17 +121,21 @@ impl WellsAppView {
 
     fn pull_button(&self, label: String, cx: &mut Context<Self>) -> Stateful<Div> {
         let chrome = self.workspace_chrome();
-        tool_button(chrome, "git-pull", &PULL_ICON, label).on_click(cx.listener(
-            |view, event: &gpui::ClickEvent, _, cx| {
+        let enabled = self.panels.workbench.snapshot().is_some();
+        tool_button(chrome, "git-pull", &PULL_ICON, label)
+            .when(!enabled, |b| b.opacity(0.4))
+            .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
                 let bench = &mut view.panels.workbench;
+                if !enabled {
+                    return;
+                }
                 bench.menu = None;
                 bench.pull_menu = match bench.pull_menu {
                     Some(_) => None,
                     None => Some(event.position() + gpui::point(gpui::px(-20.0), gpui::px(24.0))),
                 };
                 cx.notify();
-            },
-        ))
+            }))
     }
 
     fn undo_tip(&self) -> Option<String> {
@@ -236,7 +241,9 @@ impl WellsAppView {
             .map_or_else(String::new, |s| s.branch.label());
         let root = bench
             .snapshot()
-            .map(|s| super::super::space_scope::display_folder(&s.root))
+            .map(|s| s.root.as_str())
+            .or_else(|| bench.not_repo.as_ref().map(|n| n.dir.as_str()))
+            .map(super::super::space_scope::display_folder)
             .unwrap_or_default();
         let spinner =
             (bench.running.is_some() || bench.loading || bench.preparing.is_some()).then(|| {
@@ -287,6 +294,7 @@ impl WellsAppView {
             .border_b_1()
             .border_color(rgb(chrome.border_subtle))
             .child(self.render_repo_title(team).flex_1())
+            .child(self.render_mode_toggle(cx))
             .child(self.render_toolbar_actions(cx))
             .child(
                 button(chrome, "close-workspace-surface", "Back to Terminal").on_click(

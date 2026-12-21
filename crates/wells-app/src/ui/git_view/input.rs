@@ -121,6 +121,9 @@ impl WellsAppView {
         let ks = &event.keystroke;
         let (key, cmd) = (ks.key.as_str(), ks.modifiers.platform);
         let plain = !cmd && !ks.modifiers.control && !ks.modifiers.alt;
+        if self.panels.workbench.mode == super::GitMode::Changes {
+            return key == "escape" && self.git_escape();
+        }
         match key {
             "down" if plain => self.move_git_selection(true, cx),
             "up" if plain => self.move_git_selection(false, cx),

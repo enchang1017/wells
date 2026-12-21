@@ -346,6 +346,8 @@ wells desktop run git.create_pr                          # form; Confirm in the 
 wells desktop run git.select_commit --param sha=1a2b3c4
 wells desktop run git.log_scope --param scope=current    # or all
 wells desktop run git.search --param query=parser
+wells desktop run git.show_changes                       # Changes mode: stage, diff, commit
+wells desktop run git.show_graph                         # Graph mode (default)
 wells desktop run git.cherry_pick --param sha=1a2b3c4
 wells desktop run git.revert --param sha=1a2b3c4
 wells desktop run git.merge --param branch=feature

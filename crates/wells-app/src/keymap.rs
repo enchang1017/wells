@@ -180,6 +180,8 @@ pub enum ShortcutAction {
     GitResolve,
     GitLogScope,
     GitSearch,
+    GitShowGraph,
+    GitShowChanges,
     IssuesOpen,
     IssuesStart,
     IssuesOpenInBrowser,
@@ -2318,6 +2320,8 @@ mod tests {
             ShortcutAction::GitResolve,
             ShortcutAction::GitLogScope,
             ShortcutAction::GitSearch,
+            ShortcutAction::GitShowGraph,
+            ShortcutAction::GitShowChanges,
             ShortcutAction::IssuesOpen,
             ShortcutAction::IssuesStart,
             ShortcutAction::IssuesOpenInBrowser,
@@ -2449,6 +2453,8 @@ mod tests {
                 | ShortcutAction::GitResolve
                 | ShortcutAction::GitLogScope
                 | ShortcutAction::GitSearch
+                | ShortcutAction::GitShowGraph
+                | ShortcutAction::GitShowChanges
                 | ShortcutAction::IssuesOpen
                 | ShortcutAction::IssuesStart
                 | ShortcutAction::IssuesOpenInBrowser

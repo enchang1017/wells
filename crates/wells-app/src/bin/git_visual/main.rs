@@ -238,6 +238,42 @@ async fn conflict_steps(run: &Run, cx: &mut AsyncApp, conflict: &Path) -> Result
     .await
 }
 
+async fn changes_steps(run: &Run, cx: &mut AsyncApp) -> Result<()> {
+    run.with_view(cx, |v, cx| {
+        v.git_visual_close_overlays();
+        v.git_visual_set_mode(true);
+        v.git_visual_open_diff("src/app.rs", false, false, cx);
+    })?;
+    run.shot(
+        cx,
+        "11-changes-mode.png",
+        "Changes mode with file lists, diff and commit box",
+    )
+    .await?;
+    run.with_view(cx, |v, _| {
+        v.git_visual_close_overlays();
+        v.git_visual_set_mode(false);
+    })
+}
+
+async fn not_repo_steps(run: &Run, cx: &mut AsyncApp, plain: &Path, repo: &Path) -> Result<()> {
+    let (plain, repo) = (plain.display().to_string(), repo.display().to_string());
+    run.with_view(cx, |v, cx| {
+        v.git_visual_close_overlays();
+        v.git_visual_add_space("Demo repo", &repo);
+        v.git_visual_set_folder(&plain, cx);
+    })?;
+    wait_ready(cx, run.window, "plain folder").await?;
+    let empty = run.with_view(cx, |v, _| v.git_visual_not_repo())?;
+    ensure!(empty, "the plain folder shows the not-a-repo state");
+    run.shot(
+        cx,
+        "12-not-a-repo.png",
+        "not-a-repo empty state with the folder and a Space repo",
+    )
+    .await
+}
+
 fn open_window(
     cx: &mut App,
     paths: RuntimePaths,
@@ -266,6 +302,8 @@ fn main() {
     let root = sandbox_root().expect("sandbox");
     let paths = runtime_paths(&root).expect("paths");
     let seeded = seed::seed(&root).expect("seed repositories");
+    let plain = root.join("plain");
+    std::fs::create_dir_all(&plain).expect("plain folder");
     std::fs::create_dir_all(&out).expect("output directory");
     let cleanup = root.clone();
     application().run(move |cx: &mut App| {
@@ -280,8 +318,10 @@ fn main() {
                     v.git_visual_open(&repo, env, "/usr/bin:/bin", cx)
                 })?;
                 graph_steps(&run, cx).await?;
+                changes_steps(&run, cx).await?;
                 menu_steps(&run, cx).await?;
-                conflict_steps(&run, cx, &seeded.conflict).await
+                conflict_steps(&run, cx, &seeded.conflict).await?;
+                not_repo_steps(&run, cx, &plain, &seeded.repo).await
             }
             .await;
             let _ = std::fs::remove_dir_all(&cleanup);

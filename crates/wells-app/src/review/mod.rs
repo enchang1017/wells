@@ -103,6 +103,7 @@ pub use stash::{
     StashEntry, StashVerb, load_stashes, parse_stash_list, stash_args, stash_push_args,
 };
 pub use status::{
-    Change, ChangeKind, STATUS_MAX_FILES, WorkingStatus, load_status, parse_status_v2_z, repo_root,
+    Change, ChangeKind, STATUS_MAX_FILES, WorkingStatus, is_not_a_repo_error, load_status,
+    parse_status_v2_z, repo_root,
 };
 pub use worktrees::{WORKTREE_MAX, Worktree, load_worktrees, parse_worktree_list};

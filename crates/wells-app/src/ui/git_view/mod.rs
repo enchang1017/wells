@@ -8,9 +8,11 @@ mod input;
 mod load;
 mod menu_ops;
 mod model;
+mod modes;
 mod nav;
 mod ops;
 mod render;
+mod render_changes;
 mod render_detail;
 mod render_diff;
 mod render_graph;
@@ -25,6 +27,8 @@ mod widgets;
 
 #[cfg(test)]
 mod graph_view_tests;
+#[cfg(test)]
+mod modes_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -41,8 +45,9 @@ use crate::review::{ForgeState, LogScope, OpReport, WorkingStatus};
 
 pub(in crate::ui) use actions::is_git_view_action;
 pub(in crate::ui) use model::{
-    Detail, DiffMode, DiffSelection, Drag, GitField, Handle, Loaded, LogData, OpenMenu, Pending,
-    Prompt, PromptKind, Running, SearchState, Section, Snapshot, Widths,
+    Detail, DiffMode, DiffSelection, Drag, FolderPick, GitField, GitMode, Handle, Loaded, LogData,
+    NotRepo, OpenMenu, Pending, Prompt, PromptKind, Running, SearchState, Section, Snapshot,
+    SpaceRepo, Widths,
 };
 pub(in crate::ui) use render_tools::GIT_ICON;
 
@@ -54,6 +59,9 @@ pub(in crate::ui) struct GitWorkbench {
     pub(in crate::ui) dir: Option<String>,
     pub(in crate::ui) snapshot: Option<Result<Snapshot, String>>,
     pub(in crate::ui) loading: bool,
+    pub(in crate::ui) mode: GitMode,
+    pub(in crate::ui) not_repo: Option<NotRepo>,
+    pub(in crate::ui) folder: Option<FolderPick>,
     loaded_at: Option<Instant>,
     generation: u64,
     pub(in crate::ui) scope: LogScope,
@@ -148,9 +156,17 @@ impl WellsAppView {
         matches!(self.surface, Surface::Git(_))
     }
 
+    pub(in crate::ui) fn git_view_target(&self) -> Result<String, String> {
+        let base = self.git_view_base_target()?;
+        match &self.panels.workbench.folder {
+            Some(pick) if pick.base == base => Ok(pick.dir.clone()),
+            _ => Ok(base),
+        }
+    }
+
     /// The focused session's worktree/cwd when it belongs to the shown team, else the team's
     /// folder, else the F56 target (focused session, then the Space folder).
-    pub(in crate::ui) fn git_view_target(&self) -> Result<String, String> {
+    pub(in crate::ui) fn git_view_base_target(&self) -> Result<String, String> {
         let fallback = self.review_target_dir();
         let Some(team) = self.git_view_team() else {
             return fallback;

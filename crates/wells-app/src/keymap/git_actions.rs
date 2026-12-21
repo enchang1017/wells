@@ -398,4 +398,18 @@ pub(super) const GIT_ACTION_SPECS: &[RawActionSpec] = &[
         "Find commits by message, author or sha and select the first match",
         PARAM_QUERY,
     ),
+    spec(
+        "git.show_graph",
+        ShortcutAction::GitShowGraph,
+        "Git View: Graph",
+        "Open the Git view in Graph mode (commit graph, refs and details)",
+        NO_PARAMS,
+    ),
+    spec(
+        "git.show_changes",
+        ShortcutAction::GitShowChanges,
+        "Git View: Changes",
+        "Open the Git view in Changes mode (stage, unstage, discard, diff and commit)",
+        NO_PARAMS,
+    ),
 ];

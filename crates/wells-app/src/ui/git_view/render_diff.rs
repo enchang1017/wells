@@ -185,6 +185,10 @@ impl WellsAppView {
     fn render_git_diff_header(&self, diff: &DiffSelection, cx: &mut Context<Self>) -> Div {
         let chrome = self.workspace_chrome();
         let mode = self.panels.workbench.diff_mode;
+        let back = match self.panels.workbench.mode {
+            super::GitMode::Graph => "← Graph",
+            super::GitMode::Changes => "× Close",
+        };
         let toggle = |selector: &'static str, label: &'static str, target: DiffMode| {
             small_button(chrome, selector, label)
                 .when(mode == target, |b| {
@@ -206,7 +210,7 @@ impl WellsAppView {
             .border_b_1()
             .border_color(rgb(chrome.border_subtle))
             .child(
-                small_button(chrome, "git-diff-back", "← Graph").on_click(cx.listener(
+                small_button(chrome, "git-diff-back", back).on_click(cx.listener(
                     |view, _, _, cx| {
                         view.close_git_diff();
                         cx.notify();

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use gpui::Context;
 
 use super::super::WellsAppView;
-use super::Pending;
+use super::{GitMode, Pending};
 use crate::keymap::ShortcutAction;
 use crate::review::{
     CommitRequest, GitOp, HistoryOp, LogScope, ResetMode, SequenceVerb, StashVerb,
@@ -53,6 +53,8 @@ pub(in crate::ui) const fn is_git_view_action(action: ShortcutAction) -> bool {
             | ShortcutAction::GitResolve
             | ShortcutAction::GitLogScope
             | ShortcutAction::GitSearch
+            | ShortcutAction::GitShowGraph
+            | ShortcutAction::GitShowChanges
     )
 }
 
@@ -110,6 +112,14 @@ impl WellsAppView {
         let file = params.get("file").map(String::as_str);
         let op = match action {
             ShortcutAction::GitOpenView => return Ok(()),
+            ShortcutAction::GitShowGraph => {
+                self.set_git_mode(GitMode::Graph);
+                return Ok(());
+            }
+            ShortcutAction::GitShowChanges => {
+                self.set_git_mode(GitMode::Changes);
+                return Ok(());
+            }
             ShortcutAction::GitStage => {
                 file.map_or(GitOp::StageAll, |f| GitOp::Stage(vec![f.into()]))
             }

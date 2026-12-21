@@ -5,12 +5,13 @@ use gpui::{
 
 use super::super::{WellsAppView, with_hit_target};
 use super::widgets::note;
-use super::{Drag, Handle};
+use super::{Drag, GitMode, Handle};
 
 const fn handle_id(handle: Handle) -> &'static str {
     match handle {
         Handle::Sidebar => "git-split-sidebar",
         Handle::Detail => "git-split-detail",
+        Handle::Changes => "git-split-changes",
         Handle::Graph => "git-col-graph",
         Handle::Author => "git-col-author",
         Handle::Date => "git-col-date",
@@ -19,7 +20,7 @@ const fn handle_id(handle: Handle) -> &'static str {
 }
 
 const fn grows_right(handle: Handle) -> bool {
-    matches!(handle, Handle::Sidebar | Handle::Graph)
+    matches!(handle, Handle::Sidebar | Handle::Changes | Handle::Graph)
 }
 
 impl WellsAppView {
@@ -108,8 +109,6 @@ impl WellsAppView {
         team: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let chrome = self.workspace_chrome();
-        let bench = &self.panels.workbench;
         let root = with_hit_target(
             div()
                 .flex_1()
@@ -142,11 +141,19 @@ impl WellsAppView {
         .children(self.render_git_running(cx))
         .children(self.render_git_report(cx))
         .children(self.render_conflict_banner(cx));
-        let root = match &bench.snapshot {
-            None => root.child(note(chrome, "git-view-note", "Reading git status…")),
-            Some(Err(err)) => root.child(note(chrome, "git-view-note", err.clone())),
-            Some(Ok(_)) => root.child(self.render_columns_body(cx)),
-        };
-        root.children(self.render_git_overlays(cx))
+        root.child(self.render_workbench_body(cx))
+            .children(self.render_git_overlays(cx))
+    }
+
+    fn render_workbench_body(&self, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
+        let bench = &self.panels.workbench;
+        match (&bench.snapshot, &bench.not_repo) {
+            (None, _) => note(chrome, "git-view-note", "Reading git status…"),
+            (Some(Err(_)), Some(not_repo)) => self.render_not_repo(not_repo, cx),
+            (Some(Err(err)), None) => note(chrome, "git-view-note", err.clone()),
+            (Some(Ok(_)), _) if bench.mode == GitMode::Changes => self.render_changes_body(cx),
+            (Some(Ok(_)), _) => self.render_columns_body(cx),
+        }
     }
 }

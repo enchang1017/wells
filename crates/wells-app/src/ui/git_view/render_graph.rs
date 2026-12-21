@@ -255,6 +255,21 @@ impl WellsAppView {
                             .child(format!("{staged} staged · {changed} changed")),
                     ),
             )
+            .child(self.wip_changes_button(cx))
+    }
+
+    fn wip_changes_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let chrome = self.workspace_chrome();
+        with_hit_target(
+            small_button(chrome, "git-wip-changes", "Open in Changes →")
+                .mr_2()
+                .flex_none()
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.set_git_mode(super::GitMode::Changes);
+                    cx.notify();
+                })),
+            "git-wip-changes",
+        )
     }
 
     fn commit_row_state(&self, commit: &LogCommit, index: usize) -> (bool, Option<bool>, bool) {

@@ -223,6 +223,13 @@ pub fn repo_root(dir: &Path, options: &ReviewOptions) -> Result<String, String> 
     Ok(root)
 }
 
+/// True when a [`repo_root`] error means the folder is not inside a git work tree (git runs
+/// with `LC_ALL=C`, so its message is stable).
+#[must_use]
+pub fn is_not_a_repo_error(err: &str) -> bool {
+    err.contains("not a git repository") || err.ends_with("is not inside a work tree")
+}
+
 /// Reads the staged/unstaged split of the work tree at `root`. Blocking.
 pub fn load_status(root: &Path, options: &ReviewOptions) -> Result<WorkingStatus, String> {
     let args = [

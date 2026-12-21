@@ -5,12 +5,12 @@ use std::time::Instant;
 use gpui::Context;
 
 use super::super::WellsAppView;
-use super::{Detail, DiffSelection, LogData, Snapshot, WORKBENCH_REFRESH};
+use super::{Detail, DiffSelection, LogData, NotRepo, Snapshot, SpaceRepo, WORKBENCH_REFRESH};
 use crate::review::{
     BranchRef, LOG_MAX, LOG_PAGE, LogScope, PatchSource, ReviewOptions, StashEntry, TagRef,
-    WorkingStatus, git_query, layout_graph, list_remotes, load_branches, load_commit_detail,
-    load_compare_files, load_forge_state, load_in_progress, load_log, load_patch, load_stashes,
-    load_status, load_tags, load_worktrees, parse_decorations, repo_root,
+    WorkingStatus, git_query, is_not_a_repo_error, layout_graph, list_remotes, load_branches,
+    load_commit_detail, load_compare_files, load_forge_state, load_in_progress, load_log,
+    load_patch, load_stashes, load_status, load_tags, load_worktrees, parse_decorations, repo_root,
 };
 
 pub(in crate::ui) const WIP_ID: &str = "*wip*";
@@ -20,7 +20,10 @@ struct LoadRequest {
     limit: usize,
     scope: LogScope,
     previous: Option<Arc<LogData>>,
+    spaces: Vec<(String, String)>,
 }
+
+type Outcome = (Result<Snapshot, String>, Option<NotRepo>);
 
 fn rev_ok(root: &Path, args: &[&str], options: &ReviewOptions) -> Option<String> {
     git_query(root, args, options, 64 * 1024)
@@ -123,7 +126,49 @@ fn load_snapshot(request: &LoadRequest, options: &ReviewOptions) -> Result<Snaps
     })
 }
 
+fn find_space_repos(request: &LoadRequest, options: &ReviewOptions) -> Vec<SpaceRepo> {
+    let mut repos: Vec<SpaceRepo> = Vec::new();
+    for (space, dir) in &request.spaces {
+        let Ok(root) = repo_root(Path::new(dir), options) else {
+            continue;
+        };
+        if !repos.iter().any(|r| r.root == root) {
+            repos.push(SpaceRepo {
+                space: space.clone(),
+                root,
+            });
+        }
+    }
+    repos
+}
+
+fn load_workbench(request: &LoadRequest, options: &ReviewOptions) -> Outcome {
+    match load_snapshot(request, options) {
+        Err(err) if is_not_a_repo_error(&err) => {
+            let not_repo = NotRepo {
+                dir: request.dir.clone(),
+                repos: find_space_repos(request, options),
+            };
+            (Err(err), Some(not_repo))
+        }
+        other => (other, None),
+    }
+}
+
 impl WellsAppView {
+    fn space_folders(&self, exclude: &str) -> Vec<(String, String)> {
+        self.state
+            .layout
+            .spaces
+            .iter()
+            .filter(|space| space.machine.is_none())
+            .filter_map(|space| {
+                let dir = super::super::desktop_control::expand_home(space.default_cwd.as_ref()?);
+                (dir != exclude).then(|| (space.display_name(), dir))
+            })
+            .collect()
+    }
+
     pub(in crate::ui) fn refresh_git_workbench(&mut self, force: bool, cx: &mut Context<Self>) {
         let dir = self.git_view_target();
         let bench = &mut self.panels.workbench;
@@ -147,13 +192,17 @@ impl WellsAppView {
             bench.report = None;
             bench.menu = None;
             bench.snapshot = None;
+            bench.not_repo = None;
         }
         match dir {
             Ok(dir) => {
                 bench.loading = true;
                 self.spawn_snapshot_load(dir, cx);
             }
-            Err(err) => bench.snapshot = Some(Err(err)),
+            Err(err) => {
+                bench.not_repo = None;
+                bench.snapshot = Some(Err(err));
+            }
         }
     }
 
@@ -163,17 +212,20 @@ impl WellsAppView {
             bench.log_limit = LOG_PAGE;
         }
         let generation = bench.generation;
+        let spaces = self.space_folders(&dir);
+        let bench = &self.panels.workbench;
         let request = LoadRequest {
             dir,
             limit: bench.log_limit,
             scope: bench.scope,
             previous: bench.snapshot().map(|s| s.log.clone()),
+            spaces,
         };
         let options = self.panels.review.options.clone();
         cx.spawn(async move |this, cx| {
             let snapshot = cx
                 .background_executor()
-                .spawn(async move { load_snapshot(&request, &options) })
+                .spawn(async move { load_workbench(&request, &options) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.apply_snapshot(generation, snapshot, cx);
@@ -183,18 +235,15 @@ impl WellsAppView {
         .detach();
     }
 
-    fn apply_snapshot(
-        &mut self,
-        generation: u64,
-        snapshot: Result<Snapshot, String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_snapshot(&mut self, generation: u64, outcome: Outcome, cx: &mut Context<Self>) {
         let bench = &mut self.panels.workbench;
         if bench.generation != generation {
             return;
         }
+        let (snapshot, not_repo) = outcome;
         bench.loading = false;
         bench.snapshot = Some(snapshot);
+        bench.not_repo = not_repo;
         if let Some(search) = bench.search.as_ref().map(|s| s.query.clone()) {
             self.update_git_search(&search);
         }
@@ -206,7 +255,11 @@ impl WellsAppView {
             .map(|d| (d.source.clone(), d.path.clone()));
         let live = |s: &PatchSource| matches!(s, PatchSource::Unstaged | PatchSource::Staged);
         if let Some((source, path)) = reload.filter(|(s, _)| live(s)) {
-            self.open_git_diff(source, path, cx);
+            if self.git_diff_dropped(&source, &path) {
+                self.close_git_diff();
+            } else {
+                self.open_git_diff(source, path, cx);
+            }
         }
         self.refresh_git_forge(false, cx);
         self.autoselect_git_row(cx);

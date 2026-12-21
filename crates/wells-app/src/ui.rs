@@ -224,6 +224,7 @@ const SPLIT_DIVIDER_PX: f32 = 4.0;
 /// Polling cadence for draining [`AppBackend`] updates into GPUI (120 FPS responsive batching).
 const BACKEND_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const CONNECTED_BANNER_TTL: Duration = Duration::from_secs(4);
+const FLASH_BANNER_TTL: Duration = Duration::from_secs(4);
 const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Per-pane runtime terminal state owned by [`WellsAppView`], keyed dynamically by [`PaneId`].

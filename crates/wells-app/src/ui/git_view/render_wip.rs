@@ -266,7 +266,7 @@ impl WellsAppView {
             .child(right)
     }
 
-    fn render_commit_box(&self, status: &WorkingStatus, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_commit_box(&self, status: &WorkingStatus, cx: &mut Context<Self>) -> Div {
         let chrome = self.workspace_chrome();
         let bench = &self.panels.workbench;
         let summary = self.text_field(
@@ -336,10 +336,15 @@ impl WellsAppView {
     }
 
     pub(super) fn render_wip_panel(&self, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
         let Some(status) = self.panels.workbench.status() else {
             return div();
         };
+        self.render_wip_lists(status, cx)
+            .child(self.render_commit_box(status, cx))
+    }
+
+    pub(super) fn render_wip_lists(&self, status: &WorkingStatus, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
         let mut panel = div().flex().flex_col();
         if !status.conflicted.is_empty() {
             panel = panel.child(
@@ -368,6 +373,6 @@ impl WellsAppView {
         for (index, change) in status.staged.iter().enumerate() {
             panel = panel.child(self.change_row(Area::Staged, index, change, cx));
         }
-        panel.child(self.render_commit_box(status, cx))
+        panel
     }
 }

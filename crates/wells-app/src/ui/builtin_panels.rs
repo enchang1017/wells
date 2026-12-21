@@ -139,7 +139,9 @@ impl WellsAppView {
         }
         self.panels.collapsed.remove(id);
         if !added {
-            self.state.status_banner = Some(format!("Showing {title}"));
+            let text = format!("Showing {title}");
+            let now = std::time::Instant::now();
+            self.state.flash_banner(&text, super::FLASH_BANNER_TTL, now);
         }
         Ok(())
     }

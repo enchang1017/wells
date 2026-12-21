@@ -556,3 +556,22 @@ fn pr_drafts_become_gh_or_glab_arguments() {
     };
     assert!(untitled.validate().is_err());
 }
+
+#[test]
+fn not_a_repo_errors_are_told_apart_from_other_git_failures() {
+    for err in [
+        "fatal: not a git repository (or any of the parent directories): .git",
+        "fatal: not a git repository: /x/.git",
+        "/x/.git is not inside a work tree",
+    ] {
+        assert!(is_not_a_repo_error(err), "{err}");
+    }
+    for err in [
+        "fatal: detected dubious ownership in repository at '/x'",
+        "git is not installed or not on PATH",
+        "/x is not a folder",
+        "git rev-parse took longer than 10s",
+    ] {
+        assert!(!is_not_a_repo_error(err), "{err}");
+    }
+}

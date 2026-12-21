@@ -4,7 +4,7 @@ use gpui::{Context, Window};
 use wells_core::RuntimePaths;
 
 use super::super::WellsAppView;
-use super::{Detail, DiffMode};
+use super::{Detail, DiffMode, GitMode};
 use crate::backend::{AppBackend, AppBackendConfig};
 use crate::review::PatchSource;
 
@@ -56,7 +56,7 @@ impl WellsAppView {
             _ => true,
         };
         let diff_ready = bench.diff.as_ref().is_none_or(|d| d.patch.is_some());
-        bench.snapshot().is_some()
+        (bench.snapshot().is_some() || bench.not_repo.is_some())
             && !bench.loading
             && bench.running.is_none()
             && detail_ready
@@ -175,5 +175,24 @@ impl WellsAppView {
             .report
             .as_ref()
             .map(|r| r.message.clone())
+    }
+
+    pub fn git_visual_set_mode(&mut self, changes: bool) {
+        self.set_git_mode(if changes {
+            GitMode::Changes
+        } else {
+            GitMode::Graph
+        });
+    }
+
+    pub fn git_visual_add_space(&mut self, name: &str, dir: &str) {
+        let layout = &mut self.state.layout;
+        let active = layout.active_space;
+        layout.create_space(name, None, Some(dir.to_owned()));
+        layout.select_space(active);
+    }
+
+    pub fn git_visual_not_repo(&self) -> bool {
+        self.panels.workbench.not_repo.is_some()
     }
 }

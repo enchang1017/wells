@@ -133,10 +133,36 @@ pub(in crate::ui) struct SearchState {
     pub(in crate::ui) current: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::ui) enum GitMode {
+    #[default]
+    Graph,
+    Changes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct SpaceRepo {
+    pub(in crate::ui) space: String,
+    pub(in crate::ui) root: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct NotRepo {
+    pub(in crate::ui) dir: String,
+    pub(in crate::ui) repos: Vec<SpaceRepo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct FolderPick {
+    pub(in crate::ui) base: String,
+    pub(in crate::ui) dir: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum Handle {
     Sidebar,
     Detail,
+    Changes,
     Graph,
     Author,
     Date,
@@ -147,6 +173,7 @@ pub(in crate::ui) enum Handle {
 pub(in crate::ui) struct Widths {
     pub(in crate::ui) sidebar: f32,
     pub(in crate::ui) detail: f32,
+    pub(in crate::ui) changes: f32,
     pub(in crate::ui) graph: f32,
     pub(in crate::ui) author: f32,
     pub(in crate::ui) date: f32,
@@ -158,6 +185,7 @@ impl Default for Widths {
         Self {
             sidebar: 220.0,
             detail: 360.0,
+            changes: 400.0,
             graph: 0.0,
             author: 116.0,
             date: 100.0,
@@ -171,6 +199,7 @@ impl Widths {
         match handle {
             Handle::Sidebar => self.sidebar,
             Handle::Detail => self.detail,
+            Handle::Changes => self.changes,
             Handle::Graph => self.graph,
             Handle::Author => self.author,
             Handle::Date => self.date,
@@ -181,7 +210,7 @@ impl Widths {
     pub(in crate::ui) fn with(self, handle: Handle, value: f32) -> Self {
         let (min, max) = match handle {
             Handle::Sidebar => (150.0, 480.0),
-            Handle::Detail => (260.0, 720.0),
+            Handle::Detail | Handle::Changes => (260.0, 720.0),
             Handle::Graph => (36.0, 600.0),
             Handle::Author | Handle::Date => (48.0, 320.0),
             Handle::Sha => (48.0, 160.0),
@@ -194,6 +223,10 @@ impl Widths {
             },
             Handle::Detail => Self {
                 detail: value,
+                ..self
+            },
+            Handle::Changes => Self {
+                changes: value,
                 ..self
             },
             Handle::Graph => Self {
