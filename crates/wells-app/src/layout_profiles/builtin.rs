@@ -3,7 +3,8 @@ use std::sync::OnceLock;
 
 use super::model::{DockConfig, Docks, LAYOUT_PROFILE_VERSION, LayoutProfile};
 use super::panels::{
-    PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT, PANEL_QUICK_REPLY, PANEL_TEAMS,
+    PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT, PANEL_QUICK_REPLY, PANEL_RADAR,
+    PANEL_TEAMS,
 };
 
 pub const BUILTIN_DEFAULT: &str = "Default";
@@ -23,7 +24,7 @@ fn profile(name: &str, left: bool, right: bool, right_width: f32) -> LayoutProfi
         based_on: None,
         docks: Docks {
             left: DockConfig::new(left, DEFAULT_LEFT_WIDTH, &[PANEL_TEAMS]),
-            right: DockConfig::new(right, right_width, &[PANEL_INSPECTOR]),
+            right: DockConfig::new(right, right_width, &[PANEL_RADAR, PANEL_INSPECTOR]),
             bottom: DockConfig::new(false, DEFAULT_BOTTOM_HEIGHT, &[]),
             extra: BTreeMap::new(),
         },

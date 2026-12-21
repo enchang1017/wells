@@ -15,6 +15,11 @@ path = "src/bin/gui_visual.rs"
 required-features = ["gui-visual"]
 
 [[bin]]
+name = "wells-radar-visual"
+path = "src/bin/radar_visual.rs"
+required-features = ["gui-visual"]
+
+[[bin]]
 name = "wells-git-visual"
 path = "src/bin/git_visual/main.rs"
 required-features = ["gui-visual"]

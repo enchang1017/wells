@@ -26,6 +26,7 @@ pub(super) struct PanelsUi {
     pub(super) workbench: super::git_view::GitWorkbench,
     pub(super) provider_history: super::provider_history_ui::ProviderHistoryUi,
     pub(super) devtools: super::devtools_ui::DevToolsUi,
+    pub(super) radar_all_spaces: bool,
 }
 
 impl PanelsUi {

@@ -86,6 +86,7 @@ pub enum ShortcutAction {
     ToggleSidebar,
     ToggleHistory,
     ToggleInspector,
+    ToggleRadar,
     Refresh,
     NewSpace,
     NewSession,
@@ -1125,6 +1126,16 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         context: ActionContext::Terminal,
         params: NO_PARAMS,
         default_chord: Some("cmd+i"),
+        default_aliases: &[],
+    },
+    RawActionSpec {
+        id: "panel.radar",
+        action: ShortcutAction::ToggleRadar,
+        title: "Toggle Radar",
+        description: "Show or fold the Radar: teams, running agents and who needs you",
+        context: ActionContext::Workspace,
+        params: NO_PARAMS,
+        default_chord: Some("cmd+alt+r"),
         default_aliases: &[],
     },
     RawActionSpec {
@@ -2227,6 +2238,7 @@ mod tests {
             ShortcutAction::ToggleSidebar,
             ShortcutAction::ToggleHistory,
             ShortcutAction::ToggleInspector,
+            ShortcutAction::ToggleRadar,
             ShortcutAction::Refresh,
             ShortcutAction::NewSpace,
             ShortcutAction::NewSession,
@@ -2359,6 +2371,7 @@ mod tests {
                 | ShortcutAction::ToggleSidebar
                 | ShortcutAction::ToggleHistory
                 | ShortcutAction::ToggleInspector
+                | ShortcutAction::ToggleRadar
                 | ShortcutAction::Refresh
                 | ShortcutAction::NewSpace
                 | ShortcutAction::NewSession

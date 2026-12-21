@@ -112,6 +112,14 @@ mod provider_history_settings;
 mod provider_history_tests;
 mod provider_history_ui;
 mod provider_history_view;
+#[cfg(any(test, feature = "gui-visual"))]
+mod radar_fixture;
+mod radar_model;
+#[cfg(test)]
+mod radar_tests;
+mod radar_view;
+#[cfg(feature = "gui-visual")]
+mod radar_visual;
 mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
@@ -126,6 +134,7 @@ mod spaces;
 mod tabs;
 mod team_header;
 mod team_model;
+mod team_sidebar;
 mod team_workspace;
 mod update_settings;
 #[cfg(test)]
@@ -3981,6 +3990,11 @@ impl WellsAppView {
             ShortcutAction::ToggleHistory => self.toggle_history_drawer(),
             ShortcutAction::ToggleInspector if from_palette || self.surface.is_terminal() => {
                 self.toggle_inspector();
+            }
+            ShortcutAction::ToggleRadar => {
+                if let Err(err) = self.toggle_radar() {
+                    self.state.status_banner = Some(err);
+                }
             }
             ShortcutAction::Refresh => {
                 self.backend.send(BackendCommand::Refresh);

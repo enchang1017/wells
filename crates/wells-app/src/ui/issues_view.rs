@@ -468,7 +468,7 @@ impl WellsAppView {
         Some(with_hit_target(
             ellipsis(text)
                 .id(SharedString::from(selector.clone()))
-                .ml(px(18.0))
+                .ml(px(20.0))
                 .text_xs()
                 .text_color(rgb(color))
                 .cursor_pointer()

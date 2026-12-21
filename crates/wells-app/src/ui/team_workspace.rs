@@ -4,13 +4,11 @@ use std::sync::{Arc, LazyLock};
 
 use gpui::{
     Context, Div, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle,
-    SharedString, Window, div, img, point, prelude::*, px, rgb,
+    SharedString, Window, div, point, prelude::*, px, rgb,
 };
 
 use super::team_model::{self, Destination, Surface, Team};
-use super::{
-    COLOR_BG_BASE, WellsAppView, brand, format_wait_duration, now_epoch_ms, titlebar_drag_container,
-};
+use super::{COLOR_BG_BASE, WellsAppView, brand, format_wait_duration, now_epoch_ms};
 use crate::keymap::{
     ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, ShortcutAction, action_matches_terms,
 };
@@ -22,13 +20,13 @@ const GRAPH_COLUMN: f32 = 280.0;
 const GRAPH_ROW: f32 = 128.0;
 const DASHBOARD_TIMING_WIDTH: f32 = 88.0;
 
-static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+pub(super) static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Png,
         include_bytes!("../../../../assets/AppIcon.png").to_vec(),
     ))
 });
-static SEARCH_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+pub(super) static SEARCH_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
         include_bytes!("../../../../assets/ui/search.svg").to_vec(),
@@ -52,7 +50,7 @@ pub(super) static WORKFLOW_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
         include_bytes!("../../../../assets/ui/workflow.svg").to_vec(),
     ))
 });
-static SETTINGS_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+pub(super) static SETTINGS_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
         include_bytes!("../../../../assets/ui/settings.svg").to_vec(),
@@ -668,351 +666,6 @@ impl WellsAppView {
         }
     }
 
-    fn launch_agent_label(&self, compact: bool, chrome: super::ThemePalette) -> Div {
-        let shortcut = launch_agent_shortcut(&self.keymap, compact);
-        div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(if compact { "+" } else { "+ Agent" })
-            .when_some(shortcut, |label, keys| {
-                label.child(
-                    div()
-                        .id("workspace-open-folder-shortcut")
-                        .text_xs()
-                        .text_color(rgb(chrome.text_muted))
-                        .child(keys),
-                )
-            })
-    }
-
-    pub(super) fn render_team_sidebar(
-        &self,
-        teams: &[Team<'_>],
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let chrome = self.workspace_chrome();
-        let palette = self.theme();
-        let remote_alias = self
-            .state
-            .layout
-            .active_space()
-            .scope()
-            .alias()
-            .map(str::to_owned);
-        div()
-            .w(px(if compact {
-                220.0
-            } else {
-                self.dock_size(crate::layout_profiles::DockSlot::Left)
-            }))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(rgb(palette.bg_surface))
-            .border_r_1()
-            .border_color(rgb(palette.border))
-            .child(super::with_hit_target(
-                titlebar_drag_container()
-                    .id("workspace-titlebar")
-                    .debug_selector(|| "workspace-titlebar".to_owned())
-                    .h(px(43.0))
-                    .flex_none()
-                    .pl(px(80.0))
-                    .pr_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(rgb(palette.border))
-                    .child(img(APP_ICON.clone()).size(px(20.0)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                button(
-                                    chrome,
-                                    "workspace-search",
-                                    img(SEARCH_ICON.clone()).size(px(16.0)),
-                                )
-                                .size(px(28.0))
-                                .justify_center()
-                                .debug_selector(|| "workspace-search".into())
-                                .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Go to · ⌘P")).into())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.focus_handle.focus(window, cx);
-                                        view.toggle_palette();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                button(
-                                    chrome,
-                                    "workspace-settings",
-                                    img(SETTINGS_ICON.clone()).size(px(16.0)),
-                                )
-                                .size(px(28.0))
-                                .justify_center()
-                                .debug_selector(|| "workspace-settings".into())
-                                .tooltip(|_, cx| cx.new(|_| SimpleTooltip("Settings · ⌘,")).into())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.focus_handle.focus(window, cx);
-                                        view.open_settings();
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    ),
-                "workspace-titlebar",
-            ))
-            .child(
-                div()
-                    .h(px(43.0))
-                    .flex_none()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.text_secondary))
-                            .child("Teams"),
-                    )
-                    .child(self.render_agents_button(cx))
-                    .child(
-                        button(
-                            chrome,
-                            "workspace-open-folder",
-                            self.launch_agent_label(compact, chrome),
-                        )
-                        .tooltip(|_, cx| {
-                            cx.new(|_| SimpleTooltip("Launch an agent in this Space's folder"))
-                                .into()
-                        })
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.open_launcher(None);
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("workspace-team-tree")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .px_2()
-                    .children(teams.iter().map(|team| self.render_team_group(team, cx)))
-                    .when_some(remote_alias.clone(), |tree, alias| {
-                        tree.child(self.render_remote_sessions(&alias, cx))
-                    })
-                    .when(teams.is_empty() && remote_alias.is_none(), |tree| {
-                        tree.child(
-                            div()
-                                .px_2()
-                                .py_3()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(rgb(palette.text_secondary))
-                                .child("No teams in this Space yet.")
-                                .child(
-                                    button(chrome, "workspace-empty-open-folder", "+ Launch Agent")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.focus_handle.focus(window, cx);
-                                            view.open_launcher(None);
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(rgb(palette.border))
-                    .child(
-                        button(chrome, "workspace-skill", "Wells Skill").on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.focus_handle.focus(window, cx);
-                                view.close_overlays();
-                                view.skill_open = true;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(button(chrome, "workspace-history", "History  ⌘Y").on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.focus_handle.focus(window, cx);
-                            view.toggle_history_drawer();
-                            cx.notify();
-                        }),
-                    )),
-            )
-    }
-
-    fn render_team_group(&self, team: &Team<'_>, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
-        let sidebar_branches =
-            team_model::branches_matching(&team.members, |member| match &member.destination {
-                Destination::Terminal(id) => !self.state.layout.is_sidebar_session_dismissed(id),
-                Destination::Surface(_) => true,
-            });
-        if team.id.is_none() && sidebar_branches.is_empty() {
-            return div();
-        }
-        let mut group = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .pb_2()
-            .mb_2()
-            .border_b_1()
-            .border_color(rgb(chrome.border_subtle));
-        if let Some(id) = team.id {
-            let expanded = !self.folded_teams.contains(id);
-            let team_unread_done = team.members.iter().any(|member| match &member.destination {
-                Destination::Terminal(sid) => {
-                    self.state.attention.unread_reason(sid)
-                        == Some(crate::attention::UnreadReason::BackgroundDone)
-                }
-                Destination::Surface(_) => false,
-            });
-
-            group = group.child(self.render_team_header(team, id, expanded, team_unread_done, cx));
-            if !expanded {
-                return group;
-            }
-        } else {
-            group = group.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(chrome.text_secondary))
-                    .child(team.name.to_owned()),
-            );
-        }
-
-        group.children(sidebar_branches.into_iter().map(|branch| {
-            let member = &team.members[branch.member];
-            let selected = match &member.destination {
-                Destination::Terminal(id) => {
-                    self.surface.is_terminal() && self.state.layout.active_session_id() == Some(id)
-                }
-                Destination::Surface(surface) => &self.surface == surface,
-            };
-            let unread_done = match &member.destination {
-                Destination::Terminal(id) => {
-                    self.state.attention.unread_reason(id)
-                        == Some(crate::attention::UnreadReason::BackgroundDone)
-                }
-                Destination::Surface(_) => false,
-            };
-            let choice = member.destination.clone();
-            let id = format!("sidebar-member-{choice:?}");
-            let selector = match &choice {
-                Destination::Terminal(session_id) => format!("sidebar-session-{session_id}"),
-                Destination::Surface(_) => id.clone(),
-            };
-            super::with_hit_target(
-                div()
-                    .id(id)
-                    .debug_selector({
-                        let selector = selector.clone();
-                        move || selector.clone()
-                    })
-                    .ml(px((branch.depth.min(5) as f32) * 10.0))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_l_1()
-                    .border_color(rgb(if selected {
-                        chrome.accent
-                    } else if branch.parent.is_some() {
-                        chrome.border
-                    } else {
-                        chrome.bg_surface
-                    }))
-                    .when(selected, |row| row.bg(rgb(chrome.bg_active)))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(chrome.bg_hover)))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.select_destination(&choice);
-                        cx.notify();
-                    }))
-                    .child(brand::icon(&member.agent.kind, 18.0))
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(ellipsis(member.title.clone()).text_sm())
-                            .child(
-                                ellipsis(if member.is_native() {
-                                    format!("{} · Native", member.role)
-                                } else {
-                                    member.role.to_owned()
-                                })
-                                .text_xs()
-                                .text_color(rgb(chrome.text_secondary)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(unread_done, |status| {
-                                status.child(
-                                    div()
-                                        .px(px(4.0))
-                                        .rounded_full()
-                                        .bg(gpui::rgba(0x10B9812A))
-                                        .text_xs()
-                                        .text_color(rgb(chrome.accent_emerald))
-                                        .child("New"),
-                                )
-                            })
-                            .child(status_dot(member.color))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(member.color))
-                                    .child(member.state),
-                            ),
-                    ),
-                selector,
-            )
-        }))
-    }
-
     pub(super) fn render_palette(
         &self,
         teams: &[Team<'_>],
@@ -1202,6 +855,7 @@ impl WellsAppView {
                     .child(self.render_surface_header(
                         if workflow { "Workflow" } else { "Dashboard" },
                         team.map(|team| team.name.to_owned()),
+                        Some(id.as_str()),
                         cx,
                     ))
                     .when_some(team, |body, team| {
@@ -1240,7 +894,12 @@ impl WellsAppView {
                     .min_h(px(0.0))
                     .flex()
                     .flex_col()
-                    .child(self.render_surface_header("Native activity", owner_name.clone(), cx))
+                    .child(self.render_surface_header(
+                        "Native activity",
+                        owner_name.clone(),
+                        None,
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("workspace-activity-detail")
@@ -1310,37 +969,46 @@ impl WellsAppView {
         &self,
         title: &'static str,
         name: Option<String>,
+        team_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Div {
         let chrome = self.workspace_chrome();
+        let (primary, secondary) = match name {
+            Some(name) => (name, Some(title)),
+            None => (title.to_owned(), None),
+        };
         div()
             .h(px(53.0))
             .flex_none()
             .px_5()
             .flex()
             .items_center()
-            .justify_between()
+            .gap_4()
             .border_b_1()
             .border_color(rgb(chrome.border_subtle))
             .child(
                 div()
+                    .flex_1()
                     .min_w(px(0.0))
                     .flex()
                     .flex_col()
                     .child(
-                        div()
+                        ellipsis(primary)
                             .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .when_some(name, |header, name| {
+                    .when_some(secondary, |header, label| {
                         header.child(
-                            ellipsis(name)
+                            div()
                                 .text_xs()
-                                .text_color(rgb(chrome.text_secondary)),
+                                .text_color(rgb(chrome.text_secondary))
+                                .child(label),
                         )
                     }),
             )
+            .when_some(team_id, |header, id| {
+                header.child(self.render_team_view_switcher(id, cx))
+            })
             .child(
                 button(chrome, "close-workspace-surface", "Back to Terminal").on_click(
                     cx.listener(|view, _, window, cx| {
@@ -2135,7 +1803,7 @@ impl gpui::Render for TextTooltip {
     }
 }
 
-fn launch_agent_shortcut(keymap: &EffectiveKeymap, compact: bool) -> Option<String> {
+pub(super) fn launch_agent_shortcut(keymap: &EffectiveKeymap, compact: bool) -> Option<String> {
     if compact {
         return None;
     }

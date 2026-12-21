@@ -155,6 +155,8 @@ pub struct ThemePalette {
     pub accent_emerald: u32,
     /// Lead badge / highlight gold accent (`0xRRGGBB`).
     pub accent_gold: u32,
+    /// "Needs you" highlight on the Radar and the team sidebar (`0xRRGGBB`).
+    pub accent_attention: u32,
     /// Terminal viewport background (`0xRRGGBB`).
     pub terminal_bg: u32,
     /// Default terminal cell foreground (`0xRRGGBB`).
@@ -207,6 +209,7 @@ pub const MIDNIGHT_PALETTE: ThemePalette = ThemePalette {
     accent_red: 0xF87171,
     accent_emerald: 0x34D399,
     accent_gold: 0xFBBF24,
+    accent_attention: 0x4F8CFF,
     terminal_bg: DEFAULT_BG_RGB,
     terminal_fg: DEFAULT_FG_RGB,
     cursor_bg: CURSOR_BG_RGB,
@@ -237,6 +240,7 @@ pub const BLACK_GOLD_PALETTE: ThemePalette = ThemePalette {
     accent_red: 0xFF9187,
     accent_emerald: 0x8FD4AD,
     accent_gold: 0xFFDF8D,
+    accent_attention: 0x7FA8FF,
     terminal_bg: 0x0E1010,
     terminal_fg: 0xF5F1E9,
     cursor_bg: 0xF0DFB9,
@@ -270,6 +274,7 @@ pub const NORD_PALETTE: ThemePalette = ThemePalette {
     accent_red: 0xBF616A,
     accent_emerald: 0xA3BE8C,
     accent_gold: 0xEBCB8B,
+    accent_attention: 0x81A1C1,
     terminal_bg: 0x2E3440,
     terminal_fg: 0xECEFF4,
     cursor_bg: 0x88C0D0,
@@ -317,6 +322,7 @@ pub const SOLARIZED_DARK_PALETTE: ThemePalette = ThemePalette {
     accent_red: 0xDC322F,
     accent_emerald: 0x859900,
     accent_gold: 0xCB4B16,
+    accent_attention: 0x268BD2,
     terminal_bg: 0x002B36,
     terminal_fg: 0xEEE8D5,
     cursor_bg: 0x2AA198,
@@ -364,6 +370,7 @@ pub const PAPER_LIGHT_PALETTE: ThemePalette = ThemePalette {
     accent_red: 0xDC2626,
     accent_emerald: 0x047857,
     accent_gold: 0xB45309,
+    accent_attention: 0x2563EB,
     terminal_bg: 0xFFFFFF,
     terminal_fg: 0x0F172A,
     cursor_bg: 0x0369A1,

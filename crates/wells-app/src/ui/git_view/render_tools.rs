@@ -112,6 +112,7 @@ impl WellsAppView {
             .flex()
             .items_center()
             .gap_1()
+            .child(self.render_radar_tool(cx))
             .child(self.render_git_tool(cx))
             .child(self.render_jira_tool(cx))
     }

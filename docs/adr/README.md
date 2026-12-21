@@ -59,3 +59,4 @@
 | [ADR-0045](./ADR-0045-herdr-import-and-rollback.md) | 從 Herdr 匯入：預設唯讀的計畫、不覆寫的套用、日誌與備份回退（F51） | Accepted | 2026-12-21 |
 | [ADR-0046](./ADR-0046-official-releases-and-default-update-channel.md) | 正式發行與預設更新頻道：DMG、GitHub feed、預設通知、點擊即同意、ad hoc 手動安裝（F50，修訂 ADR-0041） | Accepted | 2026-12-21 |
 | [ADR-0047](./ADR-0047-skills-workflows-and-sync.md) | 三層 Skill：Wells Skill 拆分、Workflow Skill 與 Wells 管理的自訂 Skill 同步（F68、F69、F70） | Accepted | 2026-12-21 |
+| [ADR-0048](./ADR-0048-radar-panel-and-team-sidebar-layers.md) | Radar 面板（團隊與 agent 注意力總覽、藍色提示）與分層的團隊側欄（修訂 ADR-0036 的 Default 右側停駐區） | Accepted | 2026-12-21 |

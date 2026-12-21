@@ -352,9 +352,10 @@ fn gui_regression_team_header_views_and_slim_inspector(cx: &mut TestAppContext) 
         Surface::Workflow(TEAM_ALPHA_ID.to_owned())
     );
     click_target(cx, &format!("team-toggle-{TEAM_ALPHA_ID}"));
-    assert!(query_bounds(&format!("team-Dashboard-{TEAM_ALPHA_ID}")).is_none());
-    click_target(cx, &format!("team-toggle-{TEAM_ALPHA_ID}"));
+    assert!(query_bounds(&format!("sidebar-session-{LEAD_ID}")).is_none());
     require_bounds(cx, &format!("team-Dashboard-{TEAM_ALPHA_ID}"));
+    click_target(cx, &format!("team-toggle-{TEAM_ALPHA_ID}"));
+    require_bounds(cx, &format!("sidebar-session-{LEAD_ID}"));
 
     view.update(cx, |v, cx| {
         v.show_terminal();
@@ -922,6 +923,7 @@ fn gui_regression_sidebar_team_views_and_input_isolation(cx: &mut TestAppContext
     draw_frame(cx);
 
     // 1. Click Team Dashboard -> verify surface + zero leaked terminal input.
+    click_target(cx, &format!("sidebar-team-name-{TEAM_ALPHA_ID}"));
     click_target(cx, &format!("team-Dashboard-{TEAM_ALPHA_ID}"));
     assert_eq!(
         view.read_with(cx, |v, _| v.surface.clone()),
@@ -1234,8 +1236,9 @@ fn gui_regression_terminal_selection_scroll_and_responsive_stress(cx: &mut TestA
         click_target(cx, "history-close-btn");
 
         // Switch to Team Dashboard and Team Workflow, then back to Terminal.
-        click_target(cx, &format!("team-Dashboard-{TEAM_ALPHA_ID}"));
+        click_target(cx, &format!("sidebar-team-name-{TEAM_ALPHA_ID}"));
         click_target(cx, &format!("team-Workflow-{TEAM_ALPHA_ID}"));
+        click_target(cx, &format!("team-Dashboard-{TEAM_ALPHA_ID}"));
         click_target(cx, "close-workspace-surface");
         assert!(view.read_with(cx, |v, _| v.surface.is_terminal()));
     }

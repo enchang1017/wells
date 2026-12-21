@@ -12,9 +12,10 @@ use super::test_support::{
 use crate::review::{ChangeKind, FailureKind};
 
 fn check_git_segment(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, repo: &Path) {
+    click(cx, "sidebar-team-name-team-g");
     assert!(
         bounds("team-Git-team-g").is_some(),
-        "Git segment next to Workflow"
+        "Git segment next to Workflow in the team view header"
     );
     click(cx, "team-Git-team-g");
     assert!(bounds("git-view").is_some());
