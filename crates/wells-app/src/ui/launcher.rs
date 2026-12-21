@@ -6,6 +6,9 @@ use super::*;
 use crate::backend::{FolderLaunch, LaunchDestination, LaunchFolder};
 use crate::launch::installed_agent_kinds;
 use crate::state::split_command_line;
+use folders::with_trailing_slash;
+
+mod folders;
 
 fn default_launcher_agent(
     adapters: &[wells_core::AgentAdapter],
@@ -64,6 +67,8 @@ pub(super) struct Launcher {
     adopt_session_id: Option<String>,
     pending_adoption: bool,
     error: Option<String>,
+    folder_suggestions: super::folder_complete::FolderSuggestions,
+    folder_highlight: Option<usize>,
 }
 
 impl Default for Launcher {
@@ -89,6 +94,8 @@ impl Default for Launcher {
             adopt_session_id: None,
             pending_adoption: false,
             error: None,
+            folder_suggestions: Default::default(),
+            folder_highlight: None,
         }
     }
 }
@@ -267,6 +274,7 @@ impl WellsAppView {
             .or_else(|| self.state.layout.active_space().default_cwd.clone())
             .or_else(|| self.state.focused_session_cwd())
             .or_else(|| std::env::var("HOME").ok())
+            .map(with_trailing_slash)
             .unwrap_or_default();
 
         let installed_agents = self
@@ -290,7 +298,7 @@ impl WellsAppView {
     }
 
     pub(super) fn prefill_launcher_folder(&mut self, folder: String) {
-        self.launcher.folder = folder;
+        self.launcher.folder = with_trailing_slash(folder);
         self.launcher.select_all = false;
         self.launcher.require_preferred_team = false;
         self.inspect_launcher_folder(false);
@@ -333,6 +341,7 @@ impl WellsAppView {
                     None
                 },
             });
+        self.refresh_folder_suggestions();
     }
 
     pub(super) fn apply_launcher_folder(
@@ -347,10 +356,14 @@ impl WellsAppView {
         launcher.checking = false;
         match result {
             Ok(folder) => {
-                if launcher.use_team_folder {
-                    launcher.folder = folder.cwd.clone();
+                let refill = launcher.use_team_folder;
+                if refill {
+                    launcher.folder = with_trailing_slash(folder.cwd.clone());
                 }
                 launcher.apply_folder(folder);
+                if refill {
+                    self.refresh_folder_suggestions();
+                }
             }
             Err(message) => launcher.error = Some(message),
         }
@@ -372,7 +385,7 @@ impl WellsAppView {
                     if view.launcher.open && view.launcher.request_id == request_id {
                         match path.into_os_string().into_string() {
                             Ok(folder) => {
-                                view.launcher.folder = folder;
+                                view.launcher.folder = with_trailing_slash(folder);
                                 view.launcher.require_preferred_team = false;
                                 view.launcher.focus(LauncherField::Folder);
                                 view.inspect_launcher_folder(false);
@@ -584,6 +597,10 @@ impl WellsAppView {
             return true;
         }
         let key = &event.keystroke;
+        if self.handle_folder_key(key.key.as_str(), key.modifiers.shift) {
+            cx.notify();
+            return true;
+        }
         match key.key.as_str() {
             "escape" => self.launcher.open = false,
             "tab" => self.launcher.cycle_focus(key.modifiers.shift),
@@ -711,6 +728,12 @@ impl WellsAppView {
                                 ),
                         )
                     })
+                    .when_some(
+                        (!adopting)
+                            .then(|| self.render_folder_suggestions(cx))
+                            .flatten(),
+                        |form, list| form.child(list),
+                    )
                     .when_some(launcher.inspected.as_ref(), |form, folder| {
                         form.child(self.render_launcher_destinations(&folder.teams, adopting, cx))
                     })

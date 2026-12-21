@@ -84,6 +84,7 @@ mod extension_settings;
 #[cfg(test)]
 mod extension_tests;
 mod extensions_ui;
+mod folder_complete;
 mod git_view;
 #[cfg(test)]
 mod gui_regression;
