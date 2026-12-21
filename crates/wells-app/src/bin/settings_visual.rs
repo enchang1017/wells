@@ -137,6 +137,9 @@ async fn steps(run: &Run, cx: &mut AsyncApp) -> Result<()> {
     run.show(cx, "layouts")?;
     run.scroll(cx, 2000.0)?;
     run.shot(cx, "04b-layouts-details.png").await?;
+    run.show(cx, "usage")?;
+    run.scroll(cx, 2000.0)?;
+    run.shot(cx, "08b-usage-checks.png").await?;
     run.resize(cx, 1080.0, 720.0)?;
     run.show(cx, "appearance")?;
     run.shot(cx, "09-appearance-1080x720.png").await

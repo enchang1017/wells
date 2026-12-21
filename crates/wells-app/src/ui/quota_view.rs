@@ -135,7 +135,11 @@ fn row_title(p: ThemePalette, row: &UsageRow) -> Div {
             div()
                 .flex_none()
                 .text_size(px(SMALL_TEXT_PX))
-                .text_color(rgb(p.text_muted))
+                .text_color(rgb(if row.note.is_some() {
+                    p.accent_amber
+                } else {
+                    p.text_muted
+                }))
                 .child(trailing),
         )
 }

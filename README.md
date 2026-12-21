@@ -92,6 +92,7 @@ Never hunt across 10 tabs for the one agent waiting on a permission prompt:
 ### 5. Dual Control Surfaces: `wells ui` (TUI) &amp; `Wells.app` (GPUI)
 - **`wells ui` (`ratatui`)**: Team Tree sidebar (`👑 LEAD` + worker hierarchy), per-agent glyphs &amp; brand colors, `NEEDS YOU` strip with inline Quick Reply, toggleable Agent Inspector Panel (`i`), and History/Revive modal (`H`).
 - **`Wells.app` (GPUI 0.3 / Metal)**: Start a CLI in a project folder and organize sessions by team. The sidebar links to each team’s Dashboard and Workflow. Terminal tabs and nested splits remain attached to the workspace. Use `⌘P` to find a team or session.
+- **AI Usage Panel**: the bottom of the team sidebar shows how much of each AI CLI's quota is left (Claude Code and Codex 5-hour / 7-day, Antigravity, Gemini CLI, Grok, Cursor) with reset countdowns. By default Wells only reads local CLI logs and the rate limits Claude Code reports to its status line in sessions Wells launches; asking each provider's unofficial usage API is a per-provider opt-in under Settings › Usage.
 - **Multi-Machine SSH Federation**: `wells machine add user@host` aggregates remote `wells` daemons over transparent SSH Unix socket forwarding.
 
 ---

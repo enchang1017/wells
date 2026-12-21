@@ -5,6 +5,7 @@ mod shortcuts;
 pub(super) mod test_support;
 #[cfg(test)]
 mod tests;
+mod usage;
 #[cfg(feature = "gui-visual")]
 mod visual;
 pub(super) mod widgets;
@@ -33,11 +34,12 @@ pub(super) enum SettingsSection {
     Extensions,
     DevTools,
     Import,
+    Usage,
     Updates,
 }
 
 impl SettingsSection {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
@@ -45,6 +47,7 @@ impl SettingsSection {
         Self::Extensions,
         Self::DevTools,
         Self::Import,
+        Self::Usage,
         Self::Updates,
     ];
 
@@ -57,6 +60,7 @@ impl SettingsSection {
             Self::Extensions => "extensions",
             Self::DevTools => "devtools",
             Self::Import => "import",
+            Self::Usage => "usage",
             Self::Updates => "updates",
         }
     }
@@ -70,6 +74,7 @@ impl SettingsSection {
             Self::Extensions => "Extensions",
             Self::DevTools => "Dev Tools",
             Self::Import => "Import",
+            Self::Usage => "Usage",
             Self::Updates => "Updates",
         }
     }
@@ -87,6 +92,9 @@ impl SettingsSection {
             Self::Import => {
                 "Bring sessions and history in from other tools. Sources stay untouched."
             }
+            Self::Usage => {
+                "How much each AI CLI has left. Local files only unless you turn a check on."
+            }
             Self::Updates => "How Wells checks for, installs and rolls back new versions.",
         }
     }
@@ -94,7 +102,7 @@ impl SettingsSection {
     const fn group(self) -> &'static str {
         match self {
             Self::General | Self::Appearance | Self::Shortcuts | Self::Layouts => "Workspace",
-            Self::Extensions | Self::DevTools | Self::Import => "Integrations",
+            Self::Extensions | Self::DevTools | Self::Import | Self::Usage => "Integrations",
             Self::Updates => "App",
         }
     }
@@ -375,6 +383,7 @@ impl WellsAppView {
                 self.render_herdr_import_settings(cx).into_any_element(),
                 self.render_history_import_settings(cx).into_any_element(),
             ],
+            SettingsSection::Usage => self.render_usage_page(p, cx),
             SettingsSection::Updates => vec![self.render_update_settings(cx).into_any_element()],
             SettingsSection::Appearance | SettingsSection::Shortcuts => Vec::new(),
         }

@@ -3,11 +3,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui::{Context, Task};
+use gpui::Task;
 use serde::{Deserialize, Serialize};
+use wells_core::quota::fetch::FetchSettings;
 use wells_core::quota::{
-    LocalReader, LocalSources, QuotaLevel, QuotaProvider, QuotaSnapshot, QuotaSource, format_age,
-    format_countdown, installed_providers, resolve,
+    LocalSources, QuotaLevel, QuotaProvider, QuotaSnapshot, QuotaSource, format_age,
+    format_countdown, resolve,
 };
 
 use super::WellsAppView;
@@ -20,6 +21,8 @@ const SETTINGS_FILE: &str = "quota.json";
 pub(super) struct QuotaSettings {
     #[serde(default)]
     pub(super) collapsed: bool,
+    #[serde(default)]
+    pub(super) fetch: FetchSettings,
 }
 
 pub(super) fn settings_path(config_dir: &Path) -> PathBuf {
@@ -184,7 +187,10 @@ pub(super) struct QuotaUi {
     pub(super) notice: Option<String>,
     pub(super) expanded: Option<QuotaProvider>,
     pub(super) now_override: Option<i64>,
-    task: Option<Task<()>>,
+    pub(super) api_snapshots: BTreeMap<QuotaProvider, QuotaSnapshot>,
+    pub(super) fetch_errors: BTreeMap<QuotaProvider, String>,
+    pub(super) fetch_checked: BTreeMap<QuotaProvider, i64>,
+    pub(super) task: Option<Task<()>>,
 }
 
 impl QuotaUi {
@@ -193,8 +199,27 @@ impl QuotaUi {
             .unwrap_or_else(|| i64::try_from(wells_core::now_epoch_ms() / 1000).unwrap_or(0))
     }
 
+    pub(super) fn merged(&self) -> BTreeMap<QuotaProvider, QuotaSnapshot> {
+        let mut merged = self.snapshots.clone();
+        for (provider, api) in &self.api_snapshots {
+            let newer = merged
+                .get(provider)
+                .is_none_or(|local| api.observed_at > local.observed_at);
+            if newer {
+                merged.insert(*provider, api.clone());
+            }
+        }
+        merged
+    }
+
     pub(super) fn rows(&self) -> Vec<UsageRow> {
-        usage_rows(&self.snapshots, &self.installed, self.now())
+        let mut rows = usage_rows(&self.merged(), &self.installed, self.now());
+        for row in &mut rows {
+            if self.settings.fetch.is_enabled(row.provider) {
+                row.note = self.fetch_errors.get(&row.provider).cloned();
+            }
+        }
+        rows
     }
 
     pub(super) fn load(&mut self, settings_path: Option<PathBuf>) {
@@ -214,65 +239,7 @@ impl QuotaUi {
     }
 }
 
-struct PollResult {
-    reader: LocalReader,
-    snapshots: BTreeMap<QuotaProvider, QuotaSnapshot>,
-    installed: BTreeSet<QuotaProvider>,
-}
-
-fn poll_once(mut reader: LocalReader, search_path: Option<OsString>, now: i64) -> PollResult {
-    let snapshots = reader.read_all(now);
-    let installed = installed_providers(reader.sources(), search_path.as_deref());
-    PollResult {
-        reader,
-        snapshots,
-        installed,
-    }
-}
-
 impl WellsAppView {
-    pub(super) fn enable_quota(
-        &mut self,
-        env: QuotaEnv,
-        settings_path: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        self.quota.load(settings_path);
-        self.quota.env = Some(env.clone());
-        let mut reader = Some(LocalReader::new(env.sources));
-        let task = cx.spawn(async move |this, cx| {
-            while let Some(current) = reader.take() {
-                let Ok(path) = this.update(cx, |view, _| view.quota_search_path()) else {
-                    break;
-                };
-                let now = i64::try_from(wells_core::now_epoch_ms() / 1000).unwrap_or(0);
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { poll_once(current, path, now) })
-                    .await;
-                reader = Some(result.reader);
-                let applied = this.update(cx, |view, cx| {
-                    view.quota.snapshots = result.snapshots;
-                    view.quota.installed = result.installed;
-                    cx.notify();
-                });
-                if applied.is_err() {
-                    break;
-                }
-                cx.background_executor().timer(QUOTA_POLL).await;
-            }
-        });
-        self.quota.task = Some(task);
-    }
-
-    fn quota_search_path(&self) -> Option<OsString> {
-        let fixed = self.quota.env.as_ref().and_then(|e| e.search_path.clone());
-        fixed.or_else(|| {
-            let path = self.restore_search_path();
-            (!path.is_empty()).then(|| OsString::from(path))
-        })
-    }
-
     pub(super) fn toggle_usage_collapsed(&mut self) {
         self.quota.settings.collapsed = !self.quota.settings.collapsed;
         self.quota.save();

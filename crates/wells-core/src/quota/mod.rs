@@ -1,10 +1,15 @@
 mod local;
 mod parse;
+mod parse_api;
 mod resolve;
 mod statusline;
 
+pub mod fetch;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_api;
 #[cfg(test)]
 mod tests_local;
 
@@ -18,6 +23,10 @@ pub use parse::{
     claude_capture_json, parse_antigravity_line, parse_antigravity_tail, parse_claude_capture,
     parse_claude_statusline, parse_codex_line, parse_codex_tail, parse_duration_text,
     parse_grok_line, parse_grok_tail, percent_from_ambiguous,
+};
+pub use parse_api::{
+    parse_agy_usage, parse_claude_usage, parse_codex_rate_limits, parse_cursor_summary,
+    parse_gemini_quota,
 };
 pub use resolve::{
     LOW_REMAINING_PERCENT, QuotaLevel, ResolvedQuota, ResolvedWindow, STALE_AFTER_SECS, format_age,

@@ -7,7 +7,8 @@ use wells_test_harness::TestSandbox;
 
 use super::WellsAppView;
 use super::quota_ui::{UsageTone, settings_path, usage_rows};
-use super::settings::test_support::target_bounds;
+use super::settings::SettingsSection;
+use super::settings::test_support::{click_in_settings, target_bounds};
 
 const NOW: i64 = 1_766_400_000;
 
@@ -227,4 +228,65 @@ fn a_broken_settings_file_falls_back_to_defaults_with_a_notice() {
     ui.load(Some(path));
     assert!(!ui.settings.collapsed);
     assert!(ui.notice.is_some());
+}
+
+#[gpui::test]
+fn usage_settings_switches_start_off_and_are_saved(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    let (view, cx) = open(&sandbox, cx);
+    seed(&view, cx, &sandbox);
+    view.update(cx, |v, _| v.open_settings_section(SettingsSection::Usage));
+    draw(cx);
+    assert!(view.read_with(cx, |v, _| !v.quota.settings.fetch.any()));
+    for selector in [
+        "settings-page-usage",
+        "settings-usage-privacy",
+        "settings-usage-local-codex",
+        "settings-usage-local-cursor",
+        "settings-usage-fetch-claude",
+        "settings-usage-fetch-cursor",
+    ] {
+        super::settings::test_support::reveal_in_settings(&view, cx, selector);
+        assert!(shown(selector), "{selector} is not rendered");
+    }
+    assert!(!shown("settings-usage-fetch-grok"));
+    click_in_settings(&view, cx, "settings-usage-fetch-claude");
+    assert!(view.read_with(cx, |v, _| {
+        v.quota.settings.fetch.is_enabled(QuotaProvider::Claude)
+    }));
+    let path = settings_path(&sandbox.root_dir().join("config"));
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("saved")).expect("json");
+    assert_eq!(saved["fetch"]["enabled"], serde_json::json!(["claude"]));
+    view.update(cx, |v, _| {
+        v.quota
+            .fetch_errors
+            .insert(QuotaProvider::Claude, "Re-login in the CLI".to_owned());
+    });
+    let rows = view.read_with(cx, |v, _| v.quota.rows());
+    let claude = rows
+        .iter()
+        .find(|r| r.provider == QuotaProvider::Claude)
+        .expect("claude");
+    assert_eq!(claude.note.as_deref(), Some("Re-login in the CLI"));
+    click_in_settings(&view, cx, "settings-usage-fetch-claude");
+    assert!(view.read_with(cx, |v, _| !v.quota.settings.fetch.any()
+        && v.quota.fetch_errors.is_empty()));
+}
+
+#[test]
+fn newer_official_numbers_replace_older_local_ones() {
+    let mut ui = super::quota_ui::QuotaUi::default();
+    let (snapshots, _) = fixture();
+    ui.snapshots = snapshots;
+    let mut api = ui.snapshots[&QuotaProvider::Codex].clone();
+    api.source = QuotaSource::Api;
+    api.observed_at = NOW;
+    ui.api_snapshots.insert(QuotaProvider::Codex, api.clone());
+    let mut old = api;
+    old.observed_at = NOW - 99_999;
+    ui.api_snapshots.insert(QuotaProvider::Claude, old);
+    let merged = ui.merged();
+    assert_eq!(merged[&QuotaProvider::Codex].source, QuotaSource::Api);
+    assert_eq!(merged[&QuotaProvider::Claude].source, QuotaSource::Local);
 }
