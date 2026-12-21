@@ -83,6 +83,7 @@
 | **F69** | Workflow Skill：內建多 Agent 工作流 | Phase 12 | F16, F36, F58, F66, F68 | `pending` | [F69-workflow-skills.md](./F69-workflow-skills.md) |
 | **F70** | Wells Skill 拆分、評估、一鍵安裝與升級提示 | Phase 12 | F42, F50, F68, F69, v2 設計 | `pending` | [F70-wells-skill-split.md](./F70-wells-skill-split.md) |
 | **F71** | Settings 重新設計：固定尺寸與左側導覽 | Design | F34, F47, F61 | `done` | [F71-settings-redesign.md](./F71-settings-redesign.md) |
+| **F72** | AI 用量額度面板（5 小時／7 天剩餘量） | Phase 12 | F71 | `in_progress` | [F72-ai-usage-quota-panel.md](./F72-ai-usage-quota-panel.md) |
 
 ---
 
