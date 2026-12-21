@@ -104,45 +104,53 @@ impl WellsAppView {
             .child(self.render_git_detail(cx).w(px(widths.detail)).flex_none())
     }
 
+    fn track_git_drag(&self, el: Div, cx: &mut Context<Self>) -> Div {
+        el.on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                if view.panels.workbench.drag.take().is_some() {
+                    cx.notify();
+                }
+                return;
+            }
+            if view.drag_git_splitter(event.position.x.as_f32()) {
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|view, _, _, cx| {
+                if view.panels.workbench.drag.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
+    }
+
+    pub(in crate::ui) fn render_git_content(&self, cx: &mut Context<Self>) -> Div {
+        let content = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .children(self.render_git_running(cx))
+            .children(self.render_git_report(cx))
+            .children(self.render_conflict_banner(cx))
+            .child(self.render_workbench_body(cx));
+        self.track_git_drag(content, cx)
+    }
+
     pub(in crate::ui) fn render_git_workbench(
         &self,
         team: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let root = with_hit_target(
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .relative()
-                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        if view.panels.workbench.drag.take().is_some() {
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    if view.drag_git_splitter(event.position.x.as_f32()) {
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|view, _, _, cx| {
-                        if view.panels.workbench.drag.take().is_some() {
-                            cx.notify();
-                        }
-                    }),
-                ),
+        with_hit_target(
+            div().flex_1().min_h(px(0.0)).flex().flex_col().relative(),
             "git-view",
         )
         .child(self.render_git_toolbar(team, cx))
-        .children(self.render_git_running(cx))
-        .children(self.render_git_report(cx))
-        .children(self.render_conflict_banner(cx));
-        root.child(self.render_workbench_body(cx))
-            .children(self.render_git_overlays(cx))
+        .child(self.render_git_content(cx))
+        .children(self.render_git_overlays(cx))
     }
 
     fn render_workbench_body(&self, cx: &mut Context<Self>) -> Div {

@@ -5,7 +5,9 @@ use std::time::Instant;
 use gpui::Context;
 
 use super::super::WellsAppView;
-use super::{Detail, DiffSelection, LogData, NotRepo, Snapshot, SpaceRepo, WORKBENCH_REFRESH};
+use super::{
+    Detail, DiffSelection, GitTarget, LogData, NotRepo, Snapshot, SpaceRepo, WORKBENCH_REFRESH,
+};
 use crate::review::{
     BranchRef, LOG_MAX, LOG_PAGE, LogScope, PatchSource, ReviewOptions, StashEntry, TagRef,
     WorkingStatus, git_query, is_not_a_repo_error, layout_graph, list_remotes, load_branches,
@@ -21,6 +23,7 @@ struct LoadRequest {
     scope: LogScope,
     previous: Option<Arc<LogData>>,
     spaces: Vec<(String, String)>,
+    target: GitTarget,
 }
 
 type Outcome = (Result<Snapshot, String>, Option<NotRepo>);
@@ -146,7 +149,7 @@ fn load_workbench(request: &LoadRequest, options: &ReviewOptions) -> Outcome {
     match load_snapshot(request, options) {
         Err(err) if is_not_a_repo_error(&err) => {
             let not_repo = NotRepo {
-                dir: request.dir.clone(),
+                target: request.target.clone(),
                 repos: find_space_repos(request, options),
             };
             (Err(err), Some(not_repo))
@@ -170,9 +173,9 @@ impl WellsAppView {
     }
 
     pub(in crate::ui) fn refresh_git_workbench(&mut self, force: bool, cx: &mut Context<Self>) {
-        let dir = self.git_view_target();
+        let target = self.git_view_resolve();
         let bench = &mut self.panels.workbench;
-        let wanted = dir.as_ref().ok().cloned();
+        let wanted = target.as_ref().ok().map(|t| t.dir.clone());
         let changed = bench.dir != wanted;
         let stale = bench
             .loaded_at
@@ -194,10 +197,10 @@ impl WellsAppView {
             bench.snapshot = None;
             bench.not_repo = None;
         }
-        match dir {
-            Ok(dir) => {
+        match target {
+            Ok(target) => {
                 bench.loading = true;
-                self.spawn_snapshot_load(dir, cx);
+                self.spawn_snapshot_load(target, cx);
             }
             Err(err) => {
                 bench.not_repo = None;
@@ -206,16 +209,17 @@ impl WellsAppView {
         }
     }
 
-    fn spawn_snapshot_load(&mut self, dir: String, cx: &mut Context<Self>) {
+    fn spawn_snapshot_load(&mut self, target: GitTarget, cx: &mut Context<Self>) {
         let bench = &mut self.panels.workbench;
         if bench.log_limit == 0 {
             bench.log_limit = LOG_PAGE;
         }
         let generation = bench.generation;
-        let spaces = self.space_folders(&dir);
+        let spaces = self.space_folders(&target.dir);
         let bench = &self.panels.workbench;
         let request = LoadRequest {
-            dir,
+            dir: target.dir.clone(),
+            target,
             limit: bench.log_limit,
             scope: bench.scope,
             previous: bench.snapshot().map(|s| s.log.clone()),

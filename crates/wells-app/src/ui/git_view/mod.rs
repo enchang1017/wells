@@ -16,11 +16,13 @@ mod render_changes;
 mod render_detail;
 mod render_diff;
 mod render_graph;
+mod render_not_repo;
 mod render_overlay;
 mod render_sidebar;
 mod render_toolbar;
 mod render_tools;
 mod render_wip;
+mod target;
 #[cfg(feature = "gui-visual")]
 mod visual;
 mod widgets;
@@ -29,6 +31,8 @@ mod widgets;
 mod graph_view_tests;
 #[cfg(test)]
 mod modes_tests;
+#[cfg(test)]
+mod target_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -50,6 +54,7 @@ pub(in crate::ui) use model::{
     SpaceRepo, Widths,
 };
 pub(in crate::ui) use render_tools::GIT_ICON;
+pub(in crate::ui) use target::{GitTarget, TargetRule};
 
 const WORKBENCH_REFRESH: Duration = Duration::from_secs(10);
 const JIRA_RECHECK: Duration = Duration::from_secs(30);
@@ -154,41 +159,6 @@ impl WellsAppView {
 
     pub(in crate::ui) fn git_view_open(&self) -> bool {
         matches!(self.surface, Surface::Git(_))
-    }
-
-    pub(in crate::ui) fn git_view_target(&self) -> Result<String, String> {
-        let base = self.git_view_base_target()?;
-        match &self.panels.workbench.folder {
-            Some(pick) if pick.base == base => Ok(pick.dir.clone()),
-            _ => Ok(base),
-        }
-    }
-
-    /// The focused session's worktree/cwd when it belongs to the shown team, else the team's
-    /// folder, else the F56 target (focused session, then the Space folder).
-    pub(in crate::ui) fn git_view_base_target(&self) -> Result<String, String> {
-        let fallback = self.review_target_dir();
-        let Some(team) = self.git_view_team() else {
-            return fallback;
-        };
-        if fallback.as_ref().is_err_and(|e| e.contains("remote Space")) {
-            return fallback;
-        }
-        let focused_team = self
-            .state
-            .layout
-            .active_session_id()
-            .and_then(|id| self.state.session_by_id(id))
-            .and_then(|s| s.meta.team_id.as_deref());
-        if focused_team == Some(team) {
-            return fallback;
-        }
-        let teams = self.sidebar_teams();
-        let cwd = teams
-            .iter()
-            .find(|t| t.id == Some(team))
-            .and_then(|t| t.cwd.map(str::to_owned));
-        cwd.ok_or(()).or(fallback)
     }
 
     pub(in crate::ui) fn open_git_view(&mut self) {

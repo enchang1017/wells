@@ -1,8 +1,11 @@
 use gpui::{Context, PathPromptOptions};
 
 use super::super::WellsAppView;
+use super::super::space_scope::display_folder;
 use super::{FolderPick, GitMode};
 use crate::review::PatchSource;
+
+pub(in crate::ui) type PickFolder = fn(&mut WellsAppView, String, &mut Context<WellsAppView>);
 
 const fn working_tree(source: &PatchSource) -> bool {
     matches!(
@@ -41,6 +44,7 @@ impl WellsAppView {
     pub(in crate::ui) fn use_git_folder(&mut self, dir: String, cx: &mut Context<Self>) {
         match self.git_view_base_target() {
             Ok(base) => {
+                let base = base.dir;
                 self.panels.workbench.folder = Some(FolderPick { base, dir });
                 self.refresh_git_workbench(true, cx);
             }
@@ -48,12 +52,28 @@ impl WellsAppView {
         }
     }
 
-    pub(in crate::ui) fn choose_git_folder(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn set_space_git_folder(&mut self, dir: String, cx: &mut Context<Self>) {
+        let index = self.state.layout.active_space;
+        let Some(space) = self.state.layout.spaces.get_mut(index) else {
+            return;
+        };
+        if space.machine.is_some() {
+            self.state.status_banner = Some("A remote Space's folder lives on that machine".into());
+            return;
+        }
+        space.default_cwd = Some(dir.clone());
+        self.save_layout();
+        self.panels.workbench.folder = None;
+        self.state.status_banner = Some(format!("Space folder set to {}", display_folder(&dir)));
+        self.refresh_git_workbench(true, cx);
+    }
+
+    pub(in crate::ui) fn pick_git_folder(&mut self, apply: PickFolder, cx: &mut Context<Self>) {
         let chooser = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Show this folder's git repository".into()),
+            prompt: Some("Choose a git repository folder".into()),
         });
         cx.spawn(async move |view, cx| {
             let Ok(Ok(Some(paths))) = chooser.await else {
@@ -64,7 +84,7 @@ impl WellsAppView {
             };
             let _ = view.update(cx, |view, cx| {
                 match path.into_os_string().into_string() {
-                    Ok(dir) => view.use_git_folder(dir, cx),
+                    Ok(dir) => apply(view, dir, cx),
                     Err(_) => {
                         view.state.status_banner =
                             Some("The chosen folder path must be valid UTF-8".to_owned());

@@ -208,7 +208,7 @@ fn a_folder_that_is_not_a_repo_names_the_path_and_offers_space_repos(cx: &mut Te
     let shown = view
         .read_with(cx, |v, _| v.panels.workbench.not_repo.clone())
         .expect("not a repo");
-    assert_eq!(shown.dir, plain.display().to_string());
+    assert_eq!(shown.target.dir, plain.display().to_string());
     assert_eq!(shown.repos.len(), 1);
     assert_eq!(shown.repos[0].space, "Elsewhere");
     assert!(bounds("git-choose-folder").is_some());

@@ -242,7 +242,7 @@ impl WellsAppView {
         let root = bench
             .snapshot()
             .map(|s| s.root.as_str())
-            .or_else(|| bench.not_repo.as_ref().map(|n| n.dir.as_str()))
+            .or_else(|| bench.not_repo.as_ref().map(|n| n.target.dir.as_str()))
             .map(super::super::space_scope::display_folder)
             .unwrap_or_default();
         let spinner =

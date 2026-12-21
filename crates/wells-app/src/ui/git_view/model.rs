@@ -148,7 +148,7 @@ pub(in crate::ui) struct SpaceRepo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) struct NotRepo {
-    pub(in crate::ui) dir: String,
+    pub(in crate::ui) target: super::GitTarget,
     pub(in crate::ui) repos: Vec<SpaceRepo>,
 }
 
