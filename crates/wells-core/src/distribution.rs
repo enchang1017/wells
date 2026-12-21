@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateMode {
-    #[default]
     Manual,
+    #[default]
     Notify,
     Automatic,
 }
@@ -185,11 +185,14 @@ fn verified_plan(verified: Option<Verification>, ok: UpdatePlan) -> UpdatePlan {
     }
 }
 
-/// Whether a release check may contact the network. User checks need only the privacy
-/// switch; background checks also need a mode other than manual.
+/// Whether a release check may contact the network. A check the user starts is consent on
+/// its own; background checks need the network switch and a mode other than manual.
 #[must_use]
 pub fn may_contact_network(mode: UpdateMode, allow_network: bool, trigger: Trigger) -> bool {
-    allow_network && (trigger == Trigger::User || mode != UpdateMode::Manual)
+    match trigger {
+        Trigger::User => true,
+        Trigger::Background => allow_network && mode != UpdateMode::Manual,
+    }
 }
 
 /// Compares an installed `X.Y.Z[+build]` with a candidate version and optional build.

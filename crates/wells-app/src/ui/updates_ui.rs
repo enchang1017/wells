@@ -1,5 +1,5 @@
-//! Update policy state for the window (F50, ADR-0041): Settings actions and the background
-//! check that runs only in notify or automatic mode.
+//! Update policy state for the window (F50, ADR-0041, ADR-0046): Settings actions, the
+//! banner and the background check that runs only in notify or automatic mode.
 
 use std::time::Duration;
 
@@ -22,13 +22,19 @@ pub(super) enum UpdateAction {
     Rollback,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpdateBanner {
+    pub(super) text: String,
+    pub(super) installable: bool,
+}
+
 #[derive(Default)]
 pub(super) struct UpdatesUi {
     pub(super) env: Option<UpdateEnv>,
     pub(super) settings: UpdateSettings,
     pub(super) status: Option<InstallStatus>,
     pub(super) notice: Option<String>,
-    pub(super) banner: Option<String>,
+    pub(super) banner: Option<UpdateBanner>,
     pub(super) busy: bool,
     _auto: Option<Task<()>>,
 }
@@ -38,7 +44,14 @@ impl WellsAppView {
     pub fn enable_updates(&mut self, env: UpdateEnv, cx: &mut Context<Self>) {
         match load_update_settings(&env.config_dir) {
             Ok(settings) => self.updates.settings = settings,
-            Err(err) => self.updates.notice = Some(format!("{err}; using manual updates")),
+            Err(err) => {
+                self.updates.settings = UpdateSettings {
+                    mode: UpdateMode::Manual,
+                    allow_network: false,
+                    ..UpdateSettings::default()
+                };
+                self.updates.notice = Some(format!("{err}; using manual updates"));
+            }
         }
         self.updates.env = Some(env);
         self.refresh_update_status(cx);
@@ -156,7 +169,8 @@ impl WellsAppView {
         self.updates.busy = false;
         match result {
             Ok(Some(outcome)) => {
-                self.updates.banner = banner_for(&outcome);
+                self.updates.banner = banner_for(&outcome)
+                    .or_else(|| (action == UpdateAction::Apply).then(|| failed(&outcome.message)));
                 self.updates.notice = Some(outcome.message);
             }
             Ok(None) if action == UpdateAction::Rollback => {
@@ -165,7 +179,12 @@ impl WellsAppView {
                 self.updates.banner = None;
             }
             Ok(None) => {}
-            Err(err) => self.updates.notice = Some(err),
+            Err(err) => {
+                if action == UpdateAction::Apply {
+                    self.updates.banner = Some(failed(&err));
+                }
+                self.updates.notice = Some(err);
+            }
         }
         self.refresh_update_status(cx);
         cx.notify();
@@ -202,30 +221,44 @@ fn perform(
     }
 }
 
-fn banner_for(outcome: &UpdateOutcome) -> Option<String> {
+fn banner_for(outcome: &UpdateOutcome) -> Option<UpdateBanner> {
     let version = outcome.offered.as_deref().unwrap_or("a new version");
     match outcome.plan.as_str() {
-        "notify_only" | "available" => Some(format!(
-            "Wells {version} is available — install it from Settings › Updates."
-        )),
-        "apply" => Some(format!(
-            "Wells {version} is installed. Quit and reopen Wells; restart the daemon with \
-             `wells server stop` when no session needs it."
-        )),
+        "notify_only" | "available" => Some(UpdateBanner {
+            text: format!("Wells {version} is available."),
+            installable: true,
+        }),
+        "apply" => Some(UpdateBanner {
+            text: format!(
+                "Wells {version} is installed. Quit and reopen Wells; restart the daemon with \
+                 `wells server stop` when no session needs it."
+            ),
+            installable: false,
+        }),
         _ => None,
     }
 }
 
+fn failed(message: &str) -> UpdateBanner {
+    UpdateBanner {
+        text: message.to_owned(),
+        installable: false,
+    }
+}
+
 pub(super) fn policy_notice(settings: &UpdateSettings) -> String {
-    let network = if settings.allow_network {
-        "network checks allowed"
-    } else {
-        "no network checks"
-    };
     let what = match settings.mode {
         UpdateMode::Manual => "Manual: Wells never checks on its own",
         UpdateMode::Notify => "Notify: Wells checks and tells you",
         UpdateMode::Automatic => "Automatic: Wells installs verified releases when no session runs",
     };
-    format!("{what} ({network}).")
+    format!("{what} ({}).", background_summary(settings))
+}
+
+pub(super) fn background_summary(settings: &UpdateSettings) -> &'static str {
+    match (settings.mode, settings.allow_network) {
+        (UpdateMode::Manual, _) => "background checks off",
+        (_, false) => "background network checks off",
+        (_, true) => "background checks on: 30 s after launch, then every 6 hours",
+    }
 }

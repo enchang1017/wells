@@ -6,12 +6,15 @@ use gpui::{
     Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualContext, VisualTestContext, px, size,
 };
 use wells_core::distribution::UpdateMode;
-use wells_core::update::{UpdateEnv, UpdateSettings, UpdateTools, load_update_settings};
+use wells_core::update::{
+    DEFAULT_FEED, UpdateEnv, UpdateSettings, UpdateTools, load_update_settings,
+};
 use wells_core::{RuntimePaths, pid_path_for_socket};
 use wells_test_harness::{
     FakeApp, FakeRelease, TestSandbox, installed_version, write_fake_codesign,
 };
 
+use super::update_settings::update_details_text;
 use super::{HIT_TARGETS, WellsAppView};
 
 struct Fixture {
@@ -43,6 +46,8 @@ impl Fixture {
             },
         };
         let settings = UpdateSettings {
+            mode: UpdateMode::Manual,
+            allow_network: false,
             feed: Some(dist.display().to_string()),
             ..UpdateSettings::default()
         };
@@ -200,4 +205,64 @@ fn manual_mode_never_starts_a_background_check(cx: &mut TestAppContext) {
         installed_version(&fixture.env.app).as_deref(),
         Some("0.1.0+aaa")
     );
+}
+
+#[gpui::test]
+fn the_banner_installs_an_ad_hoc_release_on_click(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (view, cx) = fixture.open(cx);
+    click(cx, "settings-update-check");
+    wait_until(&view, cx, "banner", |v| {
+        v.updates
+            .banner
+            .as_ref()
+            .is_some_and(|banner| banner.installable)
+    });
+    assert_eq!(
+        installed_version(&fixture.env.app).as_deref(),
+        Some("0.1.0+aaa"),
+        "a background or user check never installs on its own"
+    );
+
+    view.update(cx, |v, cx| {
+        v.close_overlays();
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "update-banner-install");
+    wait_until(&view, cx, "install from the banner", |v| {
+        notice(v).contains("Installed Wells 0.2.0+bbb")
+    });
+    assert_eq!(
+        installed_version(&fixture.env.app).as_deref(),
+        Some("0.2.0+bbb")
+    );
+    view.read_with(cx, |v, _| {
+        let banner = v.updates.banner.as_ref().expect("banner");
+        assert!(!banner.installable);
+        assert!(banner.text.contains("is installed"));
+    });
+}
+
+#[test]
+fn settings_describe_the_default_feed_and_background_checks() {
+    let defaults = update_details_text(&UpdateSettings::default(), None);
+    assert!(defaults.contains(DEFAULT_FEED), "{defaults}");
+    assert!(defaults.contains("default: latest GitHub release"));
+    assert!(defaults.contains("background checks on"));
+    assert!(defaults.contains("rollback copy: none"));
+    let offline = UpdateSettings {
+        allow_network: false,
+        feed: Some("/opt/wells/dist".to_owned()),
+        ..UpdateSettings::default()
+    };
+    let text = update_details_text(&offline, Some("0.1.0+aaa"));
+    assert!(text.contains("Feed: /opt/wells/dist ·"), "{text}");
+    assert!(text.contains("background network checks off"));
+    assert!(text.contains("rollback copy: 0.1.0+aaa"));
+    let manual = UpdateSettings {
+        mode: UpdateMode::Manual,
+        ..UpdateSettings::default()
+    };
+    assert!(update_details_text(&manual, None).contains("background checks off"));
 }

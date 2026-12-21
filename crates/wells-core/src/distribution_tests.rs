@@ -177,18 +177,18 @@ fn a_user_apply_verifies_first_and_ignores_busy_sessions() {
 }
 
 #[test]
-fn network_needs_the_privacy_switch_and_background_needs_a_check_mode() {
+fn user_checks_are_consent_and_background_checks_need_the_switch_and_a_check_mode() {
     for mode in UpdateMode::ALL {
-        for trigger in [Trigger::Background, Trigger::User] {
-            assert!(!may_contact_network(mode, false, trigger));
+        for allow_network in [false, true] {
+            assert!(may_contact_network(mode, allow_network, Trigger::User));
         }
+        assert!(!may_contact_network(mode, false, Trigger::Background));
     }
     assert!(!may_contact_network(
         UpdateMode::Manual,
         true,
         Trigger::Background
     ));
-    assert!(may_contact_network(UpdateMode::Manual, true, Trigger::User));
     assert!(may_contact_network(
         UpdateMode::Notify,
         true,
@@ -199,6 +199,24 @@ fn network_needs_the_privacy_switch_and_background_needs_a_check_mode() {
         true,
         Trigger::Background
     ));
+}
+
+#[test]
+fn a_user_installs_a_verified_ad_hoc_release_in_every_mode() {
+    let adhoc = Verification {
+        publisher_verified: false,
+        ..GOOD
+    };
+    for mode in UpdateMode::ALL {
+        let user = ctx(mode, Trigger::User, Some(candidate("1.3.0", Some(adhoc))));
+        assert_eq!(plan_update(&user), UpdatePlan::Apply, "{mode:?}");
+    }
+    let notify = ctx(
+        UpdateMode::Notify,
+        Trigger::Background,
+        Some(candidate("1.3.0", Some(adhoc))),
+    );
+    assert_eq!(plan_update(&notify), UpdatePlan::NotifyOnly);
 }
 
 #[test]
@@ -225,8 +243,8 @@ fn versions_split_build_metadata_and_compare_numerically() {
 }
 
 #[test]
-fn modes_parse_case_insensitively_and_default_to_manual() {
-    assert_eq!(UpdateMode::default(), UpdateMode::Manual);
+fn modes_parse_case_insensitively_and_default_to_notify() {
+    assert_eq!(UpdateMode::default(), UpdateMode::Notify);
     assert_eq!(
         UpdateMode::parse(" Automatic "),
         Some(UpdateMode::Automatic)

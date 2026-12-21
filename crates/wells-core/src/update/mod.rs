@@ -15,8 +15,8 @@ pub use flow::{
 pub use install::{InstallReport, InstallTarget, PreviousRecord, rollback};
 pub use manifest::{MANIFEST_FILE, ReleaseManifest, parse_manifest};
 pub use settings::{
-    FeedLocation, UPDATE_SETTINGS_FILE, UpdateSettings, load_update_settings, parse_feed,
-    save_update_settings,
+    DEFAULT_FEED, FeedLocation, UPDATE_SETTINGS_FILE, UpdateSettings, load_update_settings,
+    parse_feed, save_update_settings,
 };
 pub use status::{InstallStatus, install_status};
 pub use tools::UpdateTools;

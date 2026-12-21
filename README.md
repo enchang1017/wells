@@ -153,22 +153,26 @@ wells team up feature-squad
 
 ### Download for Apple Silicon
 
-The macOS 14+ preview includes the desktop app and a standalone CLI. You can run either without installing Rust. The app includes its own copy of the CLI.
+Wells runs on Apple Silicon Macs with macOS 14 or later. Each release ships the desktop app (which contains its own copy of the CLI) and a standalone CLI, so you don't need Rust.
 
-1. Open [GitHub Releases](https://github.com/enchang1017/wells/releases) and download the ZIP, the tar.gz and `SHA256SUMS` from the same preview. If no release is listed, sign in to GitHub, open the latest successful [macOS preview release run](https://github.com/enchang1017/wells/actions/workflows/release.yml), and download and unzip its **Wells-0.1.0-macos-arm64** artifact.
-2. In the folder containing the three files, verify both checksums before extracting them.
+1. Open the [latest release](https://github.com/enchang1017/wells/releases/latest) and download `Wells-<version>-macos-arm64.dmg`. To check the download, also get `SHA256SUMS` and run `shasum -a 256 -c SHA256SUMS --ignore-missing` in the download folder.
+2. Open the DMG and drag **Wells** onto **Applications**.
+3. Open it the first time. Releases are ad hoc signed and **not notarized** (Wells has no Apple Developer ID yet), so macOS blocks a plain double-click. In Finder, right-click (or Control-click) Wells in Applications, choose **Open**, then **Open** again. Or remove the quarantine flag once:
 
 ```bash
-shasum -a 256 -c SHA256SUMS &&
-  ditto -x -k Wells-0.1.0-macos-arm64.zip . &&
-  tar -xzf wells-0.1.0-macos-arm64.tar.gz
+xattr -dr com.apple.quarantine /Applications/Wells.app
 ```
 
-3. Move `Wells.app` to Applications. For command-line use, place `wells` in a directory on your `PATH` and check `wells --version`.
+**CLI only** — download `wells-<version>-macos-arm64.tar.gz` from the same release and put `wells` on your `PATH`:
 
-**Preview limitation** — These builds have ad hoc signatures and lack Apple notarization. macOS may block them. Leave Gatekeeper and quarantine protections in place. If blocked, wait for a notarized release or build from source.
+```bash
+tar -xzf wells-<version>-macos-arm64.tar.gz
+sudo install -m 755 wells /usr/local/bin/wells
+xattr -d com.apple.quarantine /usr/local/bin/wells 2>/dev/null || true
+wells --version
+```
 
-**Updates and rollback** — Keep copies of the previous app and CLI. Quit the GUI before replacing the pair. A running daemon can keep the older code. Finish active sessions before restarting it, as stopping the daemon can interrupt work. If the new version fails, restore the previous pair. Keep your existing settings and workspace files in place.
+**Updates and rollback** — Wells.app checks the latest GitHub release in the background (30 seconds after launch, then every 6 hours). It only shows a banner; nothing installs until you click **Install update** in the banner or in **Settings › Updates**. Before installing, Wells checks the SHA-256, the bundle id and version, and the app signature, then keeps the previous app so `wells update rollback` can restore it. Installing never stops the daemon or running sessions; quit and reopen Wells to use the new app. The same actions are available from the CLI: `wells update check`, `wells update apply` and `wells update status`. To turn background checks off, run `wells update policy --network off` or pick **Manual** in Settings; **Check now** still works. Pass `--cli-path /usr/local/bin/wells` to `wells update policy` to update a standalone CLI together with the app.
 
 ### Build from source
 

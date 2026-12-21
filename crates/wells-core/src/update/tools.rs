@@ -1,5 +1,6 @@
 //! External macOS tools used by updates: `curl`, `ditto` and `codesign`.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -10,6 +11,7 @@ pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const OUTPUT_MAX_BYTES: usize = 256 * 1024;
+const MAX_REDIRECTS: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateTools {
@@ -36,7 +38,7 @@ impl UpdateTools {
             .find(|candidate| candidate.is_file())
     }
 
-    pub fn run(&self, name: &str, args: &[&std::ffi::OsStr]) -> Result<ToolOutput, String> {
+    pub fn run(&self, name: &str, args: &[&OsStr]) -> Result<ToolOutput, String> {
         let program = self
             .find(name)
             .ok_or_else(|| format!("`{name}` is not on PATH"))?;
@@ -46,7 +48,7 @@ impl UpdateTools {
     pub fn run_program(
         &self,
         program: &Path,
-        args: &[&std::ffi::OsStr],
+        args: &[&OsStr],
         timeout: Duration,
     ) -> Result<ToolOutput, String> {
         let mut command = Command::new(program);
@@ -66,7 +68,7 @@ impl UpdateTools {
         }
     }
 
-    pub fn run_ok(&self, name: &str, args: &[&std::ffi::OsStr]) -> Result<ToolOutput, String> {
+    pub fn run_ok(&self, name: &str, args: &[&OsStr]) -> Result<ToolOutput, String> {
         let out = self.run(name, args)?;
         if out.status.success() {
             Ok(out)
@@ -75,34 +77,13 @@ impl UpdateTools {
         }
     }
 
-    /// Downloads `url` to `dest` with `curl`, refusing redirects to anything but https.
+    /// Downloads `url` to `dest` with `curl`, following redirects only over https.
     pub fn download(&self, url: &str, dest: &Path) -> Result<(), String> {
         let program = self
             .find("curl")
             .ok_or_else(|| "`curl` is not on PATH".to_owned())?;
-        let max_time = DOWNLOAD_TIMEOUT.as_secs().to_string();
-        let max_size = MAX_ARCHIVE_BYTES.to_string();
-        let flags = [
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https,http",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            &max_time,
-            "--max-filesize",
-            &max_size,
-            "--output",
-        ];
-        let args: Vec<&std::ffi::OsStr> = flags
-            .iter()
-            .map(std::ffi::OsStr::new)
-            .chain([dest.as_os_str(), std::ffi::OsStr::new(url)])
-            .collect();
+        let args = download_args(url, dest);
+        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
         let out = self.run_program(&program, &args, DOWNLOAD_TIMEOUT + Duration::from_secs(5))?;
         if out.status.success() {
             Ok(())
@@ -130,5 +111,71 @@ impl UpdateTools {
     pub fn copy_tree(&self, src: &Path, dest: &Path) -> Result<(), String> {
         self.run_ok("ditto", &[src.as_os_str(), dest.as_os_str()])
             .map(drop)
+    }
+}
+
+/// `curl` arguments: the first request may be https or loopback http (already validated),
+/// every redirect must stay on https, as GitHub release downloads do.
+#[must_use]
+pub fn download_args(url: &str, dest: &Path) -> Vec<OsString> {
+    let max_time = DOWNLOAD_TIMEOUT.as_secs().to_string();
+    let max_size = MAX_ARCHIVE_BYTES.to_string();
+    let max_redirs = MAX_REDIRECTS.to_string();
+    let flags = [
+        "--disable",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-redirs",
+        &max_redirs,
+        "--proto",
+        "=https,http",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        &max_time,
+        "--max-filesize",
+        &max_size,
+        "--output",
+    ];
+    flags
+        .iter()
+        .map(OsString::from)
+        .chain([dest.as_os_str().to_owned(), OsString::from(url)])
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value_after<'a>(args: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|at| args.get(at + 1))
+            .map(OsString::as_os_str)
+    }
+
+    #[test]
+    fn downloads_follow_redirects_only_over_https() {
+        let url = "https://github.com/o/r/releases/latest/download/wells-update.json";
+        let args = download_args(url, Path::new("/tmp/w-x/manifest.json"));
+        assert!(args.iter().any(|arg| arg == "--location"));
+        assert!(args.iter().any(|arg| arg == "--fail"));
+        assert_eq!(
+            value_after(&args, "--proto-redir"),
+            Some(OsStr::new("=https"))
+        );
+        assert_eq!(
+            value_after(&args, "--proto"),
+            Some(OsStr::new("=https,http"))
+        );
+        assert_eq!(value_after(&args, "--max-redirs"), Some(OsStr::new("10")));
+        assert_eq!(
+            value_after(&args, "--output"),
+            Some(OsStr::new("/tmp/w-x/manifest.json"))
+        );
+        assert_eq!(args.last().map(OsString::as_os_str), Some(OsStr::new(url)));
     }
 }

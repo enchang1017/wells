@@ -52,8 +52,9 @@
 | [ADR-0038](./ADR-0038-jira-issue-workflows.md) | Jira 工作單流程：分支連結、Keychain 權杖、確認後才寫入（F58） | Accepted | 2026-12-20 |
 | [ADR-0039](./ADR-0039-git-workbench.md) | 完整 Git 工作台：整頁視圖、可取消的寫入、遠端寫入只能在 App 內確認（F66） | Accepted | 2026-12-20 |
 | [ADR-0040](./ADR-0040-git-graph-view.md) | Git 視圖改為以 commit graph 為主的單一畫面、衝突處理與右鍵操作（F67） | Accepted | 2026-12-20 |
-| [ADR-0041](./ADR-0041-local-updates-and-rollback.md) | 本機更新：手動／通知／自動策略、隱私開關、驗證後安裝與回退，不中斷 daemon 與 session（F50） | Accepted | 2026-12-20 |
+| [ADR-0041](./ADR-0041-local-updates-and-rollback.md) | 本機更新：手動／通知／自動策略、隱私開關、驗證後安裝與回退，不中斷 daemon 與 session（F50） | Accepted（預設值由 ADR-0046 修訂） | 2026-12-20 |
 | [ADR-0042](./ADR-0042-reopen-closed-tabs.md) | 復原已關閉分頁：存活工作重新掛載、結束的 agent 以供應商 resume id 重啟、絕不啟動第二份（F55） | Accepted | 2026-12-20 |
 | [ADR-0043](./ADR-0043-provider-session-history.md) | 供應商工作階段歷史：選擇加入的唯讀索引、去重合併、遮蔽預覽與經確認的恢復（F59） | Accepted | 2026-12-20 |
 | [ADR-0044](./ADR-0044-dev-tools-panel.md) | 開發工具面板：選擇加入的唯讀叢集檢視、argv 白名單、可取消的有界執行與遮蔽輸出（F57） | Accepted | 2026-12-20 |
 | [ADR-0045](./ADR-0045-herdr-import-and-rollback.md) | 從 Herdr 匯入：預設唯讀的計畫、不覆寫的套用、日誌與備份回退（F51） | Accepted | 2026-12-21 |
+| [ADR-0046](./ADR-0046-official-releases-and-default-update-channel.md) | 正式發行與預設更新頻道：DMG、GitHub feed、預設通知、點擊即同意、ad hoc 手動安裝（F50，修訂 ADR-0041） | Accepted | 2026-12-21 |

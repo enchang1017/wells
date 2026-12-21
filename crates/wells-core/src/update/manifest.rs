@@ -110,10 +110,16 @@ pub fn archive_location(
     manifest: &ReleaseManifest,
 ) -> Result<FeedLocation, String> {
     if manifest.archive.contains("://") {
-        if matches!(manifest_at, FeedLocation::Path(_)) {
+        let FeedLocation::Url(feed_url) = manifest_at else {
             return Err("a local feed must name a local archive".to_owned());
+        };
+        let archive = validate_url(&manifest.archive)?;
+        if feed_url.starts_with("https://") && !archive.starts_with("https://") {
+            return Err(format!(
+                "archive {archive:?} must use https:// like its feed"
+            ));
         }
-        return validate_url(&manifest.archive).map(FeedLocation::Url);
+        return Ok(FeedLocation::Url(archive));
     }
     let name = plain_file_name(&manifest.archive)?;
     match manifest_at {
@@ -217,6 +223,42 @@ mod tests {
         assert!(archive_location(&FeedLocation::Path("/opt/f.json".into()), &parsed).is_err());
         parsed.archive = "http://cdn.example.com/W.zip".to_owned();
         assert!(archive_location(&remote, &parsed).is_err());
+    }
+
+    #[test]
+    fn the_github_release_feed_resolves_absolute_and_relative_archives() {
+        let feed = FeedLocation::Url(
+            "https://github.com/o/wells/releases/latest/download/wells-update.json".into(),
+        );
+        assert_eq!(manifest_location(&feed), feed);
+        let absolute =
+            "https://github.com/o/wells/releases/download/v0.2.0/Wells-0.2.0-macos-arm64.zip";
+        let parsed = manifest(&format!(
+            r#"{{"version":"0.2.0","build":"abc","archive":"{absolute}","sha256":"{SUM}"}}"#
+        ))
+        .expect("valid");
+        assert_eq!(
+            archive_location(&feed, &parsed),
+            Ok(FeedLocation::Url(absolute.into()))
+        );
+        let relative = ReleaseManifest {
+            archive: "Wells-0.2.0-macos-arm64.zip".into(),
+            ..parsed.clone()
+        };
+        assert_eq!(
+            archive_location(&feed, &relative),
+            Ok(FeedLocation::Url(
+                "https://github.com/o/wells/releases/latest/download/Wells-0.2.0-macos-arm64.zip"
+                    .into()
+            ))
+        );
+        let downgrade = ReleaseManifest {
+            archive: "http://127.0.0.1:9/W.zip".into(),
+            ..parsed
+        };
+        assert!(archive_location(&feed, &downgrade).is_err());
+        let loopback = FeedLocation::Url("http://127.0.0.1:9/f.json".into());
+        assert!(archive_location(&loopback, &downgrade).is_ok());
     }
 
     #[test]

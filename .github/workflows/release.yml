@@ -1,14 +1,14 @@
-name: macOS preview release
+name: macOS release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Workspace version to package (for example 0.1.0)
+        description: Workspace version to release (for example 0.2.0)
         required: true
         type: string
-      publish_preview:
-        description: Publish an unnotarized ad hoc signed preview prerelease
+      publish:
+        description: Publish GitHub release v<version> as the latest release
         required: true
         default: false
         type: boolean
@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 30
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
+      WELLS_UPDATE_ARCHIVE_URL: https://github.com/${{ github.repository }}/releases/download/v${{ inputs.version }}/Wells-${{ inputs.version }}-macos-arm64.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,26 +38,28 @@ jobs:
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
+          [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Version must be X.Y.Z, got $REQUESTED_VERSION" >&2; exit 1; }
           actual=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           test "$actual" = "$REQUESTED_VERSION" || { echo "Requested $REQUESTED_VERSION, workspace is $actual" >&2; exit 1; }
-      - name: Build locked Apple Silicon package
+      - name: Build locked Apple Silicon packages
         run: bash scripts/package-macos.sh
-      - name: Verify package
+      - name: Verify packages
         run: bash scripts/test-macos-package.sh
-      - name: Upload downloadable packages
-        id: upload
+      - name: Upload release files
         uses: actions/upload-artifact@v4
         with:
           name: Wells-${{ inputs.version }}-macos-arm64
           path: |
+            dist/Wells-${{ inputs.version }}-macos-arm64.dmg
             dist/Wells-${{ inputs.version }}-macos-arm64.zip
             dist/wells-${{ inputs.version }}-macos-arm64.tar.gz
             dist/SHA256SUMS
+            dist/wells-update.json
           if-no-files-found: error
           retention-days: 90
 
-  publish-preview:
-    if: github.ref == 'refs/heads/main' && inputs.publish_preview
+  publish:
+    if: github.ref == 'refs/heads/main' && inputs.publish
     needs: package
     runs-on: macos-latest
     permissions:
@@ -69,11 +72,55 @@ jobs:
           SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
         run: gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --branch main --event push --status success --json conclusion --jq 'length > 0' | grep -qx true
+      - name: Refuse an existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          tag="v${VERSION}"
+          existing=$(gh api "repos/$REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
+          if [[ -n "$existing" ]]; then echo "Git tag $tag already exists; refusing to overwrite" >&2; exit 1; fi
       - uses: actions/download-artifact@v4
         with:
           name: Wells-${{ inputs.version }}-macos-arm64
           path: dist
-      - name: Create and publish immutable preview prerelease
+      - name: Verify checksums
+        run: (cd dist && shasum -a 256 -c SHA256SUMS)
+      - name: Write release notes
+        env:
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > release-notes.md <<NOTES
+          ## Wells v${VERSION} for Apple Silicon (macOS 14+)
+
+          **Included**
+          - \`Wells-${VERSION}-macos-arm64.dmg\`: Wells.app, which also contains the \`wells\` CLI.
+          - \`Wells-${VERSION}-macos-arm64.zip\`: the same Wells.app as a ZIP (used for in-app updates).
+          - \`wells-${VERSION}-macos-arm64.tar.gz\`: the standalone \`wells\` CLI.
+          - \`SHA256SUMS\` and \`wells-update.json\` (the update feed the app reads).
+
+          **Signing:** this release is ad hoc signed and **not notarized** by Apple, because Wells has no Apple Developer ID yet. macOS will warn you the first time you open it.
+
+          **Install the app**
+          1. Download \`Wells-${VERSION}-macos-arm64.dmg\` and \`SHA256SUMS\`, then optionally check them: \`shasum -a 256 -c SHA256SUMS --ignore-missing\`.
+          2. Open the DMG and drag **Wells** onto **Applications**.
+          3. First open: in Finder, right-click (or Control-click) Wells in Applications, choose **Open**, then **Open** again. Or run \`xattr -dr com.apple.quarantine /Applications/Wells.app\` once.
+
+          **Install the CLI**
+          \`\`\`bash
+          tar -xzf wells-${VERSION}-macos-arm64.tar.gz
+          sudo install -m 755 wells /usr/local/bin/wells
+          xattr -d com.apple.quarantine /usr/local/bin/wells 2>/dev/null || true
+          wells --version
+          \`\`\`
+
+          **Updates:** Wells.app checks this repository's latest release in the background (30 seconds after launch, then every 6 hours) and only shows a banner; nothing installs until you click **Install update** in the banner or in Settings › Updates. Each install keeps the previous app, so \`wells update rollback\` puts it back. Change the policy with \`wells update policy\` (for example \`--mode manual\` or \`--network off\`).
+
+          More: https://github.com/${REPO}#installation
+          NOTES
+      - name: Create and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -81,9 +128,13 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          tag="v${VERSION}-preview.1"
-          existing=$(gh api "repos/$REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
-          if [[ -n "$existing" ]]; then echo "Git tag $tag already exists; refusing overwrite" >&2; exit 1; fi
-          (cd dist && shasum -a 256 -c SHA256SUMS)
-          gh release create "$tag" dist/Wells-"$VERSION"-macos-arm64.zip dist/wells-"$VERSION"-macos-arm64.tar.gz dist/SHA256SUMS --repo "$REPO" --target "$SHA" --draft --prerelease --title "Wells $tag (unnotarized preview)" --notes "Unnotarized ad hoc signed preview. Installation instructions: https://github.com/$REPO#installation"
-          gh release edit "$tag" --repo "$REPO" --draft=false
+          tag="v${VERSION}"
+          gh release create "$tag" \
+            dist/Wells-"$VERSION"-macos-arm64.dmg \
+            dist/Wells-"$VERSION"-macos-arm64.zip \
+            dist/wells-"$VERSION"-macos-arm64.tar.gz \
+            dist/SHA256SUMS \
+            dist/wells-update.json \
+            --repo "$REPO" --target "$SHA" --draft --latest \
+            --title "Wells $tag" --notes-file release-notes.md
+          gh release edit "$tag" --repo "$REPO" --draft=false --latest

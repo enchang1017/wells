@@ -1,11 +1,12 @@
-//! Settings › Workspace › Updates (F50, ADR-0041).
+//! Settings › Workspace › Updates (F50, ADR-0041, ADR-0046).
 
 use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px, rgb};
 use wells_core::distribution::UpdateMode;
 
 use super::WellsAppView;
 use super::team_workspace::button;
-use super::updates_ui::UpdateAction;
+use super::updates_ui::{UpdateAction, background_summary};
+use wells_core::update::UpdateSettings;
 
 impl WellsAppView {
     pub(super) fn render_update_settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -69,18 +70,13 @@ impl WellsAppView {
     }
 
     fn update_details(&self) -> String {
-        let settings = &self.updates.settings;
-        let feed = settings
-            .feed
-            .clone()
-            .unwrap_or_else(|| "no feed (set with `wells update policy --feed`)".to_owned());
         let previous = self
             .updates
             .status
             .as_ref()
             .and_then(|status| status.previous.as_ref())
-            .map_or_else(|| "none".to_owned(), |previous| previous.version.clone());
-        format!("Feed: {feed} · rollback copy: {previous}")
+            .map(|previous| previous.version.as_str());
+        update_details_text(&self.updates.settings, previous)
     }
 
     fn render_update_modes(&self, cx: &mut Context<Self>) -> Div {
@@ -113,7 +109,7 @@ impl WellsAppView {
     fn render_update_network(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.updates.settings.allow_network;
         let label = format!(
-            "{}  Allow network update checks (privacy: off sends no request)",
+            "{}  Check for updates in the background (off: only when you click Check now)",
             if on { "✓" } else { "○" }
         );
         button(self.workspace_chrome(), "settings-update-network", label)
@@ -168,4 +164,18 @@ impl WellsAppView {
         }
         row
     }
+}
+
+pub(super) fn update_details_text(settings: &UpdateSettings, previous: Option<&str>) -> String {
+    let source = if settings.uses_default_feed() {
+        " (default: latest GitHub release)"
+    } else {
+        ""
+    };
+    format!(
+        "Feed: {}{source} · {} · rollback copy: {}",
+        settings.effective_feed(),
+        background_summary(settings),
+        previous.unwrap_or("none")
+    )
 }

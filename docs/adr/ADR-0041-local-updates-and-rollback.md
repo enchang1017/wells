@@ -1,6 +1,6 @@
 # ADR-0041: 本機更新、更新策略與回退（F50）
 
-- **Status**: Accepted
+- **Status**: Accepted（預設值、網路同意規則與遠端 feed 由 [ADR-0046](./ADR-0046-official-releases-and-default-update-channel.md) 修訂）
 - **Date**: 2026-12-20
 - **Related Features**: `F50`（延伸 ADR-0027）
 

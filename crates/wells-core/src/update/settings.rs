@@ -1,4 +1,4 @@
-//! `update.json`: update mode, the privacy switch, the feed and an optional CLI to keep paired.
+//! `update.json`: update mode, the background network switch, the feed and an optional CLI to keep paired.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,16 +8,29 @@ use serde::{Deserialize, Serialize};
 use crate::distribution::UpdateMode;
 
 pub const UPDATE_SETTINGS_FILE: &str = "update.json";
+pub const DEFAULT_FEED: &str =
+    "https://github.com/enchang1017/wells/releases/latest/download/wells-update.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 static SAVE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateSettings {
     pub mode: UpdateMode,
     pub allow_network: bool,
     pub feed: Option<String>,
     pub cli_path: Option<PathBuf>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            mode: UpdateMode::Notify,
+            allow_network: true,
+            feed: None,
+            cli_path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +55,24 @@ impl FeedLocation {
 }
 
 impl UpdateSettings {
-    pub fn feed_location(&self) -> Result<Option<FeedLocation>, String> {
-        self.feed.as_deref().map(parse_feed).transpose()
+    /// The configured feed, or the official GitHub release feed when none is set.
+    pub fn feed_location(&self) -> Result<FeedLocation, String> {
+        parse_feed(self.effective_feed())
+    }
+
+    #[must_use]
+    pub fn effective_feed(&self) -> &str {
+        self.feed.as_deref().unwrap_or(DEFAULT_FEED)
+    }
+
+    #[must_use]
+    pub fn uses_default_feed(&self) -> bool {
+        self.feed.is_none()
+    }
+
+    #[must_use]
+    pub fn background_checks(&self) -> bool {
+        self.mode != UpdateMode::Manual && self.allow_network
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -182,14 +211,58 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_atomically_and_default_to_manual_offline() {
+    fn missing_or_partial_settings_default_to_notify_over_the_github_feed() {
+        let dir = std::env::temp_dir().join(format!("w-upd-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let defaults = load_update_settings(&dir).expect("defaults");
+        assert_eq!(defaults, UpdateSettings::default());
+        assert_eq!(defaults.mode, UpdateMode::Notify);
+        assert!(defaults.allow_network && defaults.background_checks());
+        assert!(defaults.uses_default_feed());
+        assert_eq!(
+            defaults.feed_location(),
+            Ok(FeedLocation::Url(DEFAULT_FEED.to_owned()))
+        );
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(settings_path(&dir), r#"{"feed":null}"#).expect("write");
+        assert_eq!(load_update_settings(&dir), Ok(UpdateSettings::default()));
+        std::fs::write(
+            settings_path(&dir),
+            r#"{"mode":"manual","allow_network":false}"#,
+        )
+        .expect("write");
+        let explicit = load_update_settings(&dir).expect("explicit");
+        assert_eq!(explicit.mode, UpdateMode::Manual);
+        assert!(!explicit.allow_network && !explicit.background_checks());
+        assert_eq!(explicit.effective_feed(), DEFAULT_FEED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_feed_wins_over_the_default() {
+        let settings = UpdateSettings {
+            feed: Some("/opt/wells/dist".to_owned()),
+            ..UpdateSettings::default()
+        };
+        assert!(!settings.uses_default_feed());
+        assert_eq!(
+            settings.feed_location(),
+            Ok(FeedLocation::Path(PathBuf::from("/opt/wells/dist")))
+        );
+        let notify_offline = UpdateSettings {
+            allow_network: false,
+            ..UpdateSettings::default()
+        };
+        assert!(!notify_offline.background_checks());
+    }
+
+    #[test]
+    fn settings_round_trip_atomically() {
         let dir = std::env::temp_dir().join(format!("w-upd-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(load_update_settings(&dir), Ok(UpdateSettings::default()));
-        assert!(!UpdateSettings::default().allow_network);
         let settings = UpdateSettings {
             mode: UpdateMode::Automatic,
-            allow_network: true,
+            allow_network: false,
             feed: Some("https://example.com/f.json".to_owned()),
             cli_path: Some(PathBuf::from("/usr/local/bin/wells")),
         };

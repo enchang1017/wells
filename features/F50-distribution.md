@@ -36,7 +36,7 @@
   - `manual_mode_never_starts_a_background_check`：manual 模式不寫入 `last-check.json`；切到 notify 後由背景檢查顯示橫幅，App 不變。
 - **Integration**（`crates/wells-cli/tests/update_cli.rs` + `TestSandbox`、`FakeApp`、假 `codesign`、loopback `FakeHttpServer`）：8 passed。
   1. `a_local_package_installs_keeps_settings_and_rolls_back`
-  2. `the_privacy_switch_and_manual_mode_keep_the_loopback_feed_untouched`：網路關閉或 manual 模式下，feed 收到 0 個請求。
+  2. `the_privacy_switch_and_manual_mode_keep_the_loopback_feed_untouched`：網路關閉或 manual 模式下，feed 收到 0 個請求。（Issue #2 改名，見下方）
   3. `notify_announces_and_automatic_installs_only_a_verified_publisher`
   4. `automatic_waits_for_running_sessions_and_a_manual_install_leaves_them_running`：有 session 時延後；手動安裝後 daemon pid 存活，session 仍在，`paired_with_cli` 為 true。
   5. `bad_checksums_broken_bundles_and_unsigned_apps_change_nothing`
@@ -44,3 +44,15 @@
   7. `a_bundle_path_with_a_paired_cli_updates_both_and_rollback_restores_both`
   8. `bad_feeds_are_rejected_before_anything_is_saved`
 - **未完成**：Developer ID 簽章與公證仍被擋住（見上方）。
+
+## Issue #2 正式發行 v0.2.0
+
+決策記錄於 [ADR-0046](../docs/adr/ADR-0046-official-releases-and-default-update-channel.md)（修訂 ADR-0041）。
+
+- **發行物**：`scripts/package-macos.sh` 另外產生 `Wells-<v>-macos-arm64.dmg`（含 `Applications` 連結），列入 `SHA256SUMS`；`WELLS_UPDATE_ARCHIVE_URL` 讓 `wells-update.json` 指向 GitHub 的絕對 https 下載網址。`scripts/test-macos-package.sh` 掛載 DMG 驗證後卸載。
+- **預設**：未設定時 feed 為官方 GitHub latest release、模式 notify、允許背景檢查；使用者觸發的檢查與安裝不受網路開關限制；手動安裝接受 ad hoc 簽章，automatic 仍只通知。
+- **App**：橫幅提供「Install update」；Settings › Updates 顯示實際 feed 與背景檢查狀態。
+- **發行 workflow**：`release.yml` 以 `version`、`publish` 輸入建立正式（非 prerelease、`--latest`）的 `v<version>` release，附 DMG、ZIP、CLI tar.gz、`SHA256SUMS`、`wells-update.json`。
+- **Integration** 測試 2 改為 `a_user_check_reaches_the_feed_with_background_checks_off_and_a_background_check_does_not`：網路開關關閉時，背景檢查不送請求，使用者檢查與 ad hoc 安裝會成功。測試 8 另外驗證未設定時的預設 feed 與 `--no-feed` 重設。
+- **GUI** 新增 `the_banner_installs_an_ad_hoc_release_on_click` 與 `settings_describe_the_default_feed_and_background_checks`。
+- **本機驗證**：`scripts/test-macos-package.sh --smoke` 產生並掛載 `Wells-0.2.0-macos-arm64.dmg`，checksum、bundle id、版本、簽章與 `Applications` 連結皆通過，卸載後無殘留。

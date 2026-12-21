@@ -169,14 +169,11 @@ fn evaluate(
     let network = source.is_network();
     if network && !may_contact_network(settings.mode, settings.allow_network, request.trigger) {
         let message = format!(
-            "Network update checks are off, so {} was not contacted. Turn them on with \
-             `wells update policy --network on` or use a local package.",
+            "Background update checks are off, so {} was not contacted. Check now with \
+             `wells update check`, or turn them on with `wells update policy --network on`.",
             source.display()
         );
-        return match request.trigger {
-            Trigger::User => Err(message),
-            Trigger::Background => Ok(UpdateOutcome::new(UpdatePlan::Stay, None, false, message)),
-        };
+        return Ok(UpdateOutcome::new(UpdatePlan::Stay, None, false, message));
     }
     let offer = read_offer(env, &source)?;
     let installed = env.installed_version();
@@ -201,11 +198,7 @@ fn resolve_source(
         let path = absolute(path)?;
         return Ok(FeedLocation::Path(path));
     }
-    settings.feed_location()?.ok_or_else(|| {
-        "No update feed is configured. Set one with `wells update policy --feed <url|dir>` \
-         or pass `--package <dist dir|Wells.app>`."
-            .to_owned()
-    })
+    settings.feed_location()
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, String> {
@@ -433,5 +426,38 @@ mod tests {
             resolve_app_path(None, Some(Path::new("/Users/me/.cargo/bin/wells"))),
             PathBuf::from("/Applications/Wells.app")
         );
+    }
+
+    #[test]
+    fn background_checks_with_the_switch_off_never_reach_the_feed() {
+        let root = std::env::temp_dir().join(format!("w-upd-flow-{}", std::process::id()));
+        let env = UpdateEnv {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+            app: root.join("Wells.app"),
+            current_version: "0.2.0".to_owned(),
+            tools: UpdateTools {
+                search_path: root.join("no-bin").display().to_string(),
+                timeout: std::time::Duration::from_secs(1),
+            },
+        };
+        let settings = UpdateSettings {
+            allow_network: false,
+            ..UpdateSettings::default()
+        };
+        let request = UpdateRequest {
+            trigger: Trigger::Background,
+            package: None,
+            install: true,
+            allow_rebuild: false,
+            sessions_live: false,
+        };
+        let outcome = evaluate(&env, &settings, &request).expect("outcome");
+        assert_eq!(outcome.plan, "stay");
+        assert!(!outcome.network_used);
+        assert!(outcome.message.contains("Background update checks are off"));
+        assert!(outcome.message.contains(crate::update::DEFAULT_FEED));
+        assert!(!env.updates_dir().exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

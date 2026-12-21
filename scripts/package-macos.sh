@@ -8,8 +8,9 @@ for arg in "$@"; do
     --skip-build) SKIP_BUILD=1 ;;
     -h|--help)
       echo "Usage: $0 [--skip-build]"
-      echo "Builds and packages an Apple Silicon Wells.app preview or notarized release."
-      echo "Stable signing requires WELLS_SIGN_IDENTITY and WELLS_NOTARY_PROFILE."
+      echo "Builds an Apple Silicon Wells.app release: a DMG, a ZIP, the CLI tar.gz, SHA256SUMS and wells-update.json."
+      echo "Without WELLS_SIGN_IDENTITY and WELLS_NOTARY_PROFILE the app is ad hoc signed and not notarized."
+      echo "WELLS_UPDATE_ARCHIVE_URL sets an absolute https:// archive URL in wells-update.json (default: the ZIP's file name)."
       exit 0
       ;;
     *) echo "Unknown argument: $arg" >&2; exit 1 ;;
@@ -23,6 +24,7 @@ command -v cargo >/dev/null 2>&1 || fail "cargo not found"
 command -v ditto >/dev/null 2>&1 || fail "ditto not found"
 command -v codesign >/dev/null 2>&1 || fail "codesign not found"
 command -v shasum >/dev/null 2>&1 || fail "shasum not found"
+command -v hdiutil >/dev/null 2>&1 || fail "hdiutil not found"
 
 cd "$ROOT_DIR"
 VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -42,7 +44,14 @@ fi
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wells-package.XXXXXX")"
 trap 'rm -rf "$STAGING_DIR"' EXIT
 APP_ZIP="$DIST_DIR/Wells-$VERSION-macos-arm64.zip"
+APP_DMG="$DIST_DIR/Wells-$VERSION-macos-arm64.dmg"
 CLI_TAR="$DIST_DIR/wells-$VERSION-macos-arm64.tar.gz"
+ARCHIVE_REF="${WELLS_UPDATE_ARCHIVE_URL:-$(basename "$APP_ZIP")}"
+if [[ -n "${WELLS_UPDATE_ARCHIVE_URL:-}" ]]; then
+  URL_PATTERN='^https://[A-Za-z0-9._~/%+-]+$'
+  [[ "$ARCHIVE_REF" =~ $URL_PATTERN ]] || fail "WELLS_UPDATE_ARCHIVE_URL must be a plain https:// URL"
+  [[ "$ARCHIVE_REF" == */"$(basename "$APP_ZIP")" ]] || fail "WELLS_UPDATE_ARCHIVE_URL must end with $(basename "$APP_ZIP")"
+fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -79,22 +88,41 @@ if [[ -n "$IDENTITY" ]]; then
   xcrun stapler validate "$APP_PATH"
   spctl --assess --type execute --verbose=2 "$APP_PATH"
 else
-  # Preview signatures are intentionally ad hoc and do not imply notarization.
   codesign --force --sign - "$APP_PATH/Contents/MacOS/wells"
   codesign --force --sign - "$APP_PATH/Contents/MacOS/wells-app"
   codesign --force --sign - "$APP_PATH"
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 fi
 
+make_dmg() {
+  local stage="$STAGING_DIR/dmg"
+  mkdir -p "$stage"
+  ditto "$APP_PATH" "$stage/Wells.app"
+  ln -s /Applications "$stage/Applications"
+  local attempt
+  for attempt in 1 2 3; do
+    if hdiutil create -quiet -volname Wells -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$APP_DMG"; then
+      return 0
+    fi
+    echo "package-macos: hdiutil create failed (attempt $attempt), retrying" >&2
+    sleep 2
+  done
+  fail "could not create $APP_DMG"
+}
+
 mkdir -p "$DIST_DIR"
-rm -f "$APP_ZIP" "$CLI_TAR"
+rm -f "$APP_ZIP" "$APP_DMG" "$CLI_TAR"
 ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$APP_ZIP"
+make_dmg
+if [[ -n "$IDENTITY" ]]; then
+  codesign --force --sign "$IDENTITY" --timestamp "$APP_DMG"
+fi
 cp "$APP_PATH/Contents/MacOS/wells" "$STAGING_DIR/wells"
 chmod +x "$STAGING_DIR/wells"
 tar -C "$STAGING_DIR" -czf "$CLI_TAR" wells
 (
   cd "$DIST_DIR"
-  shasum -a 256 "$(basename "$APP_ZIP")" "$(basename "$CLI_TAR")" > SHA256SUMS
+  shasum -a 256 "$(basename "$APP_DMG")" "$(basename "$APP_ZIP")" "$(basename "$CLI_TAR")" > SHA256SUMS
 )
 APP_SHA256="$(shasum -a 256 "$APP_ZIP" | awk '{print $1}')"
 BUILD="${CLI_VERSION#"wells $VERSION"}"
@@ -108,12 +136,12 @@ cat > "$DIST_DIR/wells-update.json" <<JSON
 {
   "version": "$VERSION",
   "build": $BUILD_JSON,
-  "archive": "$(basename "$APP_ZIP")",
+  "archive": "$ARCHIVE_REF",
   "sha256": "$APP_SHA256"
 }
 JSON
 if [[ -n "$IDENTITY" ]]; then
-  echo "Created stable packages: $APP_ZIP and $CLI_TAR"
+  echo "Created notarized packages: $APP_DMG, $APP_ZIP and $CLI_TAR"
 else
-  echo "Created preview packages (ad hoc signed; not notarized): $APP_ZIP and $CLI_TAR"
+  echo "Created packages (ad hoc signed; not notarized): $APP_DMG, $APP_ZIP and $CLI_TAR"
 fi

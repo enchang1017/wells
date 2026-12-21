@@ -1,14 +1,35 @@
-use gpui::{Div, Stateful, div, prelude::*, px, rgb};
+use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, px, rgb};
 
 use super::WellsAppView;
+use super::team_workspace::button;
+use super::updates_ui::{UpdateAction, UpdateBanner};
 
 impl WellsAppView {
     pub(super) fn render_daemon_version_warning(&self, warning: String) -> Stateful<Div> {
         self.render_top_warning("daemon-version-warning", "⚠", warning)
     }
 
-    pub(super) fn render_update_banner(&self, banner: String) -> Stateful<Div> {
-        self.render_top_warning("update-banner", "↑", banner)
+    pub(super) fn render_update_banner(
+        &self,
+        banner: UpdateBanner,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let row = self.render_top_warning("update-banner", "↑", banner.text);
+        if !banner.installable {
+            return row;
+        }
+        let label = if self.updates.busy {
+            "Installing…"
+        } else {
+            "Install update"
+        };
+        row.child(
+            button(self.workspace_chrome(), "update-banner-install", label)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.run_update_action(UpdateAction::Apply, cx);
+                })),
+        )
     }
 
     fn render_top_warning(

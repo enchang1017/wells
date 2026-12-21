@@ -1,5 +1,5 @@
-//! `wells update` across processes (F50): local packages, a loopback feed, the privacy
-//! switch, rollback, failure recovery, and running work left alone.
+//! `wells update` across processes (F50, ADR-0046): local packages, a loopback feed, the
+//! background network switch, rollback, failure recovery, and running work left alone.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -164,7 +164,7 @@ fn a_local_package_installs_keeps_settings_and_rolls_back() {
 }
 
 #[test]
-fn the_privacy_switch_and_manual_mode_keep_the_loopback_feed_untouched() {
+fn a_user_check_reaches_the_feed_with_background_checks_off_and_a_background_check_does_not() {
     let fx = Fx::new();
     FakeApp::new("0.1.0", "aaa")
         .write(&fx.apps())
@@ -177,29 +177,41 @@ fn the_privacy_switch_and_manual_mode_keep_the_loopback_feed_untouched() {
     .expect("release");
     let server = serve(&release);
     let feed = format!("{}/wells/", server.base_url());
-    fx.json(&["update", "policy", "--feed", &feed, "--json"]);
+    let policy = fx.json(&["update", "policy", "--feed", &feed, "--network", "off"]);
+    assert_eq!(policy["mode"], "notify");
+    assert_eq!(policy["background_checks"], false);
 
-    let refused = fx.wells(&["update", "check"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("Network update checks are off"));
     let background = fx.json(&["update", "auto", "--json"]);
     assert_eq!(background["plan"], "stay");
-
-    let policy = fx.json(&["update", "policy", "--network", "on", "--json"]);
-    assert_eq!(policy["mode"], "manual");
+    assert_eq!(background["network_used"], false);
+    fx.json(&["update", "policy", "--mode", "manual", "--network", "on"]);
     let manual = fx.json(&["update", "auto", "--json"]);
     assert_eq!(manual["plan"], "stay");
-    assert_eq!(manual["network_used"], false);
     assert!(
         server.requests().is_empty(),
-        "no request may reach the feed"
+        "no background request may reach the feed"
     );
 
+    fx.json(&["update", "policy", "--network", "off"]);
     let checked = fx.json(&["update", "check", "--json"]);
     assert_eq!(checked["plan"], "available");
     assert_eq!(checked["network_used"], true);
     assert_eq!(paths(&server), ["/wells/wells-update.json"]);
     assert_eq!(fx.installed().as_deref(), Some("0.1.0+aaa"));
+
+    let applied = fx.json(&["update", "apply", "--json"]);
+    assert_eq!(
+        applied["plan"], "apply",
+        "a manual install accepts ad hoc builds"
+    );
+    assert_eq!(fx.installed().as_deref(), Some("0.2.0+bbb"));
+    assert_eq!(
+        paths(&server)[1..],
+        [
+            "/wells/wells-update.json",
+            "/wells/Wells-0.2.0-macos-arm64.zip"
+        ]
+    );
 }
 
 #[test]
@@ -458,8 +470,20 @@ fn bad_feeds_are_rejected_before_anything_is_saved() {
         assert!(!out.status.success(), "{feed}");
     }
     assert!(!fx.config().join("update.json").exists());
-    let no_feed = fx.wells(&["update", "check"]);
-    assert!(String::from_utf8_lossy(&no_feed.stderr).contains("No update feed is configured"));
+    let defaults = fx.json(&["update", "policy", "--json"]);
+    assert_eq!(defaults["mode"], "notify");
+    assert_eq!(defaults["allow_network"], true);
+    assert_eq!(defaults["background_checks"], true);
+    assert_eq!(defaults["default_feed"], true);
+    assert_eq!(
+        defaults["effective_feed"],
+        "https://github.com/enchang1017/wells/releases/latest/download/wells-update.json"
+    );
+    assert!(!fx.config().join("update.json").exists());
+    fx.json(&["update", "policy", "--feed", "/opt/wells/dist"]);
+    let reset = fx.json(&["update", "policy", "--no-feed", "--json"]);
+    assert_eq!(reset["feed"], Value::Null);
+    assert_eq!(reset["default_feed"], true);
     let no_copy = fx.wells(&["update", "rollback"]);
     assert!(String::from_utf8_lossy(&no_copy.stderr).contains("no previous app"));
 }

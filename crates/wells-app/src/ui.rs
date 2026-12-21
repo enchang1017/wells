@@ -1623,7 +1623,7 @@ impl WellsAppView {
         }
     }
 
-    fn close_overlays(&mut self) {
+    pub(super) fn close_overlays(&mut self) {
         self.palette.open = false;
         self.agents_panel.open = false;
         self.skill_open = false;
@@ -7392,7 +7392,7 @@ impl Render for WellsAppView {
                         |body, warning| body.child(self.render_daemon_version_warning(warning)),
                     )
                     .when_some(self.updates.banner.clone(), |body, banner| {
-                        body.child(self.render_update_banner(banner))
+                        body.child(self.render_update_banner(banner, cx))
                     })
                     .child(terminal_or_team)
                     .when(!terminal_visible, |body| {

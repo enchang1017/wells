@@ -1,6 +1,7 @@
 //! `wells update` (F50): policy, check, apply, background run, rollback and status.
 //!
-//! Never stops the daemon or a session. Network access needs `--network on`.
+//! Never stops the daemon or a session. Background network checks need `--network on`
+//! (the default); a check or apply run by the user may always contact the feed.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -48,14 +49,16 @@ pub enum UpdateCommand {
     },
     /// Show or change the update policy (stored in update.json in the Wells config dir).
     Policy {
-        /// manual (default): never checks in the background; notify: check and announce;
-        /// automatic: check and install when no session is running.
+        /// manual: never checks in the background; notify (default): check and announce;
+        /// automatic: check and install a verified publisher's release when no session runs.
         #[arg(long, value_enum)]
         mode: Option<ModeArg>,
-        /// Privacy switch: allow update checks over the network (off by default).
+        /// Allow background update checks over the network (on by default). Checks you run
+        /// yourself may always contact the feed.
         #[arg(long, value_enum)]
         network: Option<Switch>,
         /// Feed: https:// URL (http only on loopback) or an absolute local directory/manifest.
+        /// Without one, Wells uses the latest GitHub release.
         #[arg(long, conflicts_with = "no_feed")]
         feed: Option<String>,
         #[arg(long)]
@@ -219,16 +222,29 @@ fn run_policy(ctx: Ctx, edit: PolicyEdit, json: bool) -> ExitCode {
     if changed && let Err(err) = save_update_settings(&ctx.env.config_dir, &settings) {
         return fail(&err);
     }
-    print(json, &settings, || policy_text(&settings));
+    print(json, &policy_json(&settings), || policy_text(&settings));
     ExitCode::SUCCESS
+}
+
+fn policy_json(settings: &UpdateSettings) -> serde_json::Value {
+    let mut value = json!(settings);
+    value["effective_feed"] = json!(settings.effective_feed());
+    value["default_feed"] = json!(settings.uses_default_feed());
+    value["background_checks"] = json!(settings.background_checks());
+    value
 }
 
 fn policy_text(settings: &UpdateSettings) -> String {
     let network = if settings.allow_network { "on" } else { "off" };
+    let default = if settings.uses_default_feed() {
+        " (default)"
+    } else {
+        ""
+    };
     format!(
-        "mode: {}\nnetwork checks: {network}\nfeed: {}\ncli path: {}",
+        "mode: {}\nbackground network checks: {network}\nfeed: {}{default}\ncli path: {}",
         settings.mode.id(),
-        settings.feed.as_deref().unwrap_or("(none)"),
+        settings.effective_feed(),
         settings
             .cli_path
             .as_ref()
@@ -289,7 +305,7 @@ fn run_status(ctx: &Ctx, json: bool) -> ExitCode {
     let install = install_status(&ctx.env, &ctx.settings);
     let daemon = daemon_status(&ctx.socket);
     let value = json!({
-        "policy": ctx.settings,
+        "policy": policy_json(&ctx.settings),
         "install": install,
         "daemon": daemon.as_ref().map(|s| json!({
             "binary_version": s.binary_version,
