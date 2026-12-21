@@ -34,6 +34,7 @@ pub(super) struct UpdatesUi {
     pub(super) settings: UpdateSettings,
     pub(super) status: Option<InstallStatus>,
     pub(super) notice: Option<String>,
+    pub(super) notice_warn: bool,
     pub(super) banner: Option<UpdateBanner>,
     pub(super) busy: bool,
     _auto: Option<Task<()>>,
@@ -50,7 +51,7 @@ impl WellsAppView {
                     allow_network: false,
                     ..UpdateSettings::default()
                 };
-                self.updates.notice = Some(format!("{err}; using manual updates"));
+                self.set_update_notice(format!("{err}; using manual updates"), true);
             }
         }
         self.updates.env = Some(env);
@@ -58,8 +59,13 @@ impl WellsAppView {
         self.updates._auto = Some(Self::start_update_loop(cx));
     }
 
+    fn set_update_notice(&mut self, text: String, warn: bool) {
+        self.updates.notice = Some(text);
+        self.updates.notice_warn = warn;
+    }
+
     pub(super) fn updates_unavailable(&mut self, reason: String) {
-        self.updates.notice = Some(reason);
+        self.set_update_notice(reason, true);
     }
 
     fn start_update_loop(cx: &mut Context<Self>) -> Task<()> {
@@ -126,14 +132,14 @@ impl WellsAppView {
         match save_update_settings(&env.config_dir, &next) {
             Ok(()) => {
                 let mode_changed = next.mode != self.updates.settings.mode;
-                self.updates.notice = Some(policy_notice(&next));
+                self.set_update_notice(policy_notice(&next), false);
                 self.updates.settings = next;
                 if mode_changed {
                     self.updates._auto = Some(Self::start_update_loop(cx));
                 }
             }
             Err(err) => {
-                self.updates.notice = Some(format!("Could not save update settings: {err}"))
+                self.set_update_notice(format!("Could not save update settings: {err}"), true)
             }
         }
     }
@@ -146,7 +152,7 @@ impl WellsAppView {
             return;
         }
         self.updates.busy = true;
-        self.updates.notice = Some("Working…".to_owned());
+        self.set_update_notice("Working…".to_owned(), false);
         let settings = self.updates.settings.clone();
         let request = self.update_request(Trigger::User, action == UpdateAction::Apply);
         cx.spawn(async move |this, cx| {
@@ -171,11 +177,13 @@ impl WellsAppView {
             Ok(Some(outcome)) => {
                 self.updates.banner = banner_for(&outcome)
                     .or_else(|| (action == UpdateAction::Apply).then(|| failed(&outcome.message)));
-                self.updates.notice = Some(outcome.message);
+                self.set_update_notice(outcome.message, false);
             }
             Ok(None) if action == UpdateAction::Rollback => {
-                self.updates.notice =
-                    Some("Rolled back. Quit and reopen Wells to use the restored app.".to_owned());
+                self.set_update_notice(
+                    "Rolled back. Quit and reopen Wells to use the restored app.".to_owned(),
+                    false,
+                );
                 self.updates.banner = None;
             }
             Ok(None) => {}
@@ -183,7 +191,7 @@ impl WellsAppView {
                 if action == UpdateAction::Apply {
                     self.updates.banner = Some(failed(&err));
                 }
-                self.updates.notice = Some(err);
+                self.set_update_notice(err, true);
             }
         }
         self.refresh_update_status(cx);

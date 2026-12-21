@@ -9,7 +9,7 @@ use super::inbox_ui::InboxUi;
 use super::issues_ui::IssuesUi;
 use super::review_ui::ReviewUi;
 use super::work_panels::{GitView, OutputView};
-use super::{SettingsTab, WellsAppView};
+use super::{SettingsSection, WellsAppView};
 use crate::keymap::ShortcutAction;
 use crate::layout_profiles::{BUILTIN_PANEL_IDS, DockSlot, PANEL_RADAR};
 use crate::panels::AgentListFilter;
@@ -178,10 +178,8 @@ impl WellsAppView {
             return false;
         }
         if action == ShortcutAction::PanelFocus {
-            self.open_settings();
-            self.settings_tab = SettingsTab::Workspace;
-            self.state.status_banner =
-                Some("Pick a panel in Settings › Workspace › Layout".to_owned());
+            self.open_settings_section(SettingsSection::Layouts);
+            self.state.status_banner = Some("Pick a panel in Settings › Layouts".to_owned());
             return true;
         }
         if let Some(Err(err)) = self.run_panel_action(action, &BTreeMap::new()) {

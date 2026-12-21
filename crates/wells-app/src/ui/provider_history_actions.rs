@@ -88,7 +88,7 @@ impl WellsAppView {
                     Some(if action == ShortcutAction::HistoryResume {
                         "Select a session, then click Resume.".to_owned()
                     } else {
-                        "Choose a provider to import below or in Settings › Workspace.".to_owned()
+                        "Choose a provider to import below or in Settings › Import.".to_owned()
                     });
                 self.panels.provider_history.index.prompt_dismissed = false;
                 Ok(())

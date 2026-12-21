@@ -10,7 +10,7 @@ use gpui::{
     div, prelude::*, px, rgb,
 };
 
-use super::{SettingsTab, WellsAppView, with_hit_target};
+use super::{SettingsSection, WellsAppView, with_hit_target};
 use crate::keymap::{ActionRegistry, ShortcutAction};
 use crate::layout_profiles::{
     DirScan, DockSlot, LayoutChange, LayoutProfiles, PANEL_RADAR, ReloadOutcome, is_layout_action,
@@ -172,10 +172,9 @@ impl WellsAppView {
         }
         let none = BTreeMap::new();
         if needs_parameters(action, &none) {
-            self.open_settings();
-            self.settings_tab = SettingsTab::Workspace;
+            self.open_settings_section(SettingsSection::Layouts);
             self.state.status_banner =
-                Some("Pick a layout, panel or dock in Settings › Workspace › Layout".to_owned());
+                Some("Pick a layout, panel or dock in Settings › Layouts".to_owned());
             return true;
         }
         let _ = self.run_layout_action(action, &none);

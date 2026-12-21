@@ -16,6 +16,7 @@ use wells_protocol::{
 };
 use wells_test_harness::TestSandbox;
 
+use super::settings::test_support::click_in_settings;
 use super::team_model::Surface;
 use super::{TITLEBAR_DOUBLE_CLICK_DISPATCHES, WellsAppView, terminal_input_target};
 use crate::WorkspaceLayout;
@@ -2335,7 +2336,7 @@ fn gui_regression_f33_palette_registry_custom_keymap_conflicts_and_reset(cx: &mu
     cx.simulate_keystrokes("cmd-,");
     draw_frame(cx);
     assert!(view.read_with(cx, |v, _| v.settings_open));
-    click_target(cx, "settings-tab-shortcuts");
+    click_target(cx, "settings-nav-shortcuts");
 
     for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
         resize_window(cx, w, h);
@@ -2413,7 +2414,7 @@ fn gui_regression_f33_palette_registry_custom_keymap_conflicts_and_reset(cx: &mu
     draw_frame(cx);
     cx.simulate_keystrokes("cmd-,");
     draw_frame(cx);
-    click_target(cx, "settings-tab-shortcuts");
+    click_target(cx, "settings-nav-shortcuts");
     // Clear existing filter via backspaces or update filter directly, then type `pane.split_down`.
     view.update(cx, |v, cx| {
         v.settings_keymap_filter.clear();
@@ -2492,7 +2493,7 @@ fn gui_regression_f33_malformed_keymap_fallback_preserves_file_and_warns(cx: &mu
     cx.simulate_keystrokes("cmd-,");
     draw_frame(cx);
     require_bounds(cx, "settings-keymap-warning-summary");
-    click_target(cx, "settings-tab-shortcuts");
+    click_target(cx, "settings-nav-shortcuts");
     for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
         resize_window(cx, w, h);
         require_bounds(cx, "settings-keymap-warning");
@@ -2935,7 +2936,7 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
     vcx.simulate_keystrokes("cmd-,");
     draw_frame(vcx);
     assert!(view.read_with(vcx, |v, _| v.settings_open));
-    click_target(vcx, "settings-tab-appearance");
+    click_in_settings(&view, vcx, "settings-nav-appearance");
 
     for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
         resize_window(vcx, w, h);
@@ -2960,26 +2961,20 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
     resize_window(vcx, 1280.0, 820.0);
 
     // 2. Edit theme, typography, scroll, sound, and notifications -> instant live preview!
-    click_target(vcx, "settings-theme-paper_light");
-    click_target(vcx, "settings-font-preset-3"); // Menlo
-    click_target(vcx, "settings-font-size-inc");
-    click_target(vcx, "settings-font-size-inc");
-    click_target(vcx, "settings-line-height-inc");
-    click_target(vcx, "settings-line-height-inc");
-    click_target(vcx, "settings-cell-width-inc");
-    click_target(vcx, "settings-cell-width-inc");
-    // Scroll Appearance body to reach Scroll & Notification controls cleanly.
-    view.update(vcx, |v, cx| {
-        v.settings_appearance_scroll.scroll_to_bottom();
-        cx.notify();
-    });
-    draw_frame(vcx);
-    click_target(vcx, "settings-scroll-lines-inc");
-    click_target(vcx, "settings-scroll-lines-inc");
-    click_target(vcx, "settings-natural-scroll");
-    click_target(vcx, "settings-sound-glass");
-    click_target(vcx, "settings-notify-complete");
-    click_target(vcx, "settings-notify-focused");
+    click_in_settings(&view, vcx, "settings-theme-paper_light");
+    click_in_settings(&view, vcx, "settings-font-preset-3"); // Menlo
+    click_in_settings(&view, vcx, "settings-font-size-inc");
+    click_in_settings(&view, vcx, "settings-font-size-inc");
+    click_in_settings(&view, vcx, "settings-line-height-inc");
+    click_in_settings(&view, vcx, "settings-line-height-inc");
+    click_in_settings(&view, vcx, "settings-cell-width-inc");
+    click_in_settings(&view, vcx, "settings-cell-width-inc");
+    click_in_settings(&view, vcx, "settings-scroll-lines-inc");
+    click_in_settings(&view, vcx, "settings-scroll-lines-inc");
+    click_in_settings(&view, vcx, "settings-natural-scroll");
+    click_in_settings(&view, vcx, "settings-sound-glass");
+    click_in_settings(&view, vcx, "settings-notify-complete");
+    click_in_settings(&view, vcx, "settings-notify-focused");
 
     view.read_with(vcx, |v, _| {
         let active = v.prefs_session.active();
@@ -3003,7 +2998,7 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
     );
 
     // 3. Click Cancel -> closes Settings, reverts live UI cleanly, writes NOTHING to disk!
-    click_target(vcx, "settings-prefs-cancel");
+    click_in_settings(&view, vcx, "settings-prefs-cancel");
     view.read_with(vcx, |v, _| {
         assert!(!v.settings_open);
         assert!(!v.prefs_session.is_dirty());
@@ -3021,44 +3016,33 @@ fn gui_regression_f34_preferences_live_preview_cancel_save_and_restart_reload(
     // 4. Re-open Settings -> Reset Defaults preview test -> edit -> Save -> persists & reloads!
     vcx.simulate_keystrokes("cmd-,");
     draw_frame(vcx);
-    click_target(vcx, "settings-tab-appearance");
-    view.update(vcx, |v, cx| {
-        v.settings_appearance_scroll
-            .set_offset(point(px(0.0), px(0.0)));
-        cx.notify();
-    });
-    draw_frame(vcx);
-    click_target(vcx, "settings-theme-nord");
+    click_in_settings(&view, vcx, "settings-nav-appearance");
+    click_in_settings(&view, vcx, "settings-theme-nord");
     assert_eq!(
         view.read_with(vcx, |v, _| v.prefs_session.active().theme_id),
         ThemePreset::Nord
     );
-    click_target(vcx, "settings-prefs-reset");
+    click_in_settings(&view, vcx, "settings-prefs-reset");
     assert_eq!(
         view.read_with(vcx, |v, _| v.prefs_session.active().theme_id),
         ThemePreset::BlackGold
     );
 
-    click_target(vcx, "settings-theme-solarized_dark");
-    click_target(vcx, "settings-font-preset-3"); // Menlo
-    click_target(vcx, "settings-font-size-inc");
-    click_target(vcx, "settings-font-size-inc");
-    click_target(vcx, "settings-font-size-inc"); // 16px
-    click_target(vcx, "settings-line-height-inc");
-    click_target(vcx, "settings-line-height-inc");
-    click_target(vcx, "settings-line-height-inc"); // 1.50x
-    click_target(vcx, "settings-cell-width-inc");
-    click_target(vcx, "settings-cell-width-inc"); // 1.10x
-    view.update(vcx, |v, cx| {
-        v.settings_appearance_scroll.scroll_to_bottom();
-        cx.notify();
-    });
-    draw_frame(vcx);
-    click_target(vcx, "settings-scroll-lines-inc"); // 4
-    click_target(vcx, "settings-sound-ping");
-    click_target(vcx, "settings-notify-complete");
+    click_in_settings(&view, vcx, "settings-theme-solarized_dark");
+    click_in_settings(&view, vcx, "settings-font-preset-3"); // Menlo
+    click_in_settings(&view, vcx, "settings-font-size-inc");
+    click_in_settings(&view, vcx, "settings-font-size-inc");
+    click_in_settings(&view, vcx, "settings-font-size-inc"); // 16px
+    click_in_settings(&view, vcx, "settings-line-height-inc");
+    click_in_settings(&view, vcx, "settings-line-height-inc");
+    click_in_settings(&view, vcx, "settings-line-height-inc"); // 1.50x
+    click_in_settings(&view, vcx, "settings-cell-width-inc");
+    click_in_settings(&view, vcx, "settings-cell-width-inc"); // 1.10x
+    click_in_settings(&view, vcx, "settings-scroll-lines-inc"); // 4
+    click_in_settings(&view, vcx, "settings-sound-ping");
+    click_in_settings(&view, vcx, "settings-notify-complete");
 
-    click_target(vcx, "settings-prefs-save");
+    click_in_settings(&view, vcx, "settings-prefs-save");
     assert!(!view.read_with(vcx, |v, _| v.settings_open));
     assert!(prefs_path.exists(), "Save must persist preferences.json");
 
@@ -3120,7 +3104,7 @@ fn gui_regression_f64_black_gold_preview_cancel_and_save(cx: &mut TestAppContext
         resize_window(vcx, w, h);
         vcx.simulate_keystrokes("cmd-,");
         draw_frame(vcx);
-        click_target(vcx, "settings-tab-appearance");
+        click_target(vcx, "settings-nav-appearance");
         click_target(vcx, "settings-theme-black_gold");
         assert_eq!(
             view.read_with(vcx, |v, _| v.theme()),
@@ -3332,7 +3316,7 @@ fn gui_regression_f34_corrupt_preferences_recovers_warns_and_preserves_file_unti
     vcx.simulate_keystrokes("cmd-,");
     draw_frame(vcx);
     require_bounds(vcx, "settings-prefs-warning-summary");
-    click_target(vcx, "settings-tab-appearance");
+    click_target(vcx, "settings-nav-appearance");
 
     for (w, h) in [(1280.0, 820.0), (720.0, 520.0)] {
         resize_window(vcx, w, h);

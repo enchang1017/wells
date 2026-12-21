@@ -3,15 +3,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualContext, VisualTestContext, px, size,
-};
+use gpui::{Entity, TestAppContext, VisualContext, VisualTestContext, px, size};
 use wells_core::migrate::{MigrateEnv, herdr_chord_to_wells, mapped_wells_actions};
 use wells_core::{RuntimePaths, pid_path_for_socket};
 use wells_test_harness::TestSandbox;
 
+use super::WellsAppView;
 use super::herdr_import::ImportConfirm;
-use super::{HIT_TARGETS, WellsAppView};
+use super::settings::SettingsSection;
+use super::settings::test_support::click_in_settings;
+
+const SECTION: SettingsSection = SettingsSection::Import;
 use crate::keymap::{ActionRegistry, KeyChord, ShortcutAction};
 
 const TEMPLATE: &str =
@@ -74,7 +76,7 @@ impl Fixture {
                 runtime, None, keymap, prefs, window, cx,
             );
             view.enable_herdr_import(env, None);
-            view.open_settings();
+            view.open_settings_section(SECTION);
             view
         });
         let handle = vcx.window_handle();
@@ -91,13 +93,9 @@ fn draw(cx: &mut VisualTestContext) {
     });
 }
 
-fn bounds(selector: &str) -> Option<Bounds<Pixels>> {
-    HIT_TARGETS.with(|targets| targets.borrow().get(selector).copied())
-}
-
-fn click(cx: &mut VisualTestContext, selector: &str) {
-    let target = bounds(selector).unwrap_or_else(|| panic!("{selector} is not on screen"));
-    cx.simulate_click(target.center(), Modifiers::none());
+fn click(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, selector: &str) {
+    draw(cx);
+    click_in_settings(view, cx, selector);
     draw(cx);
 }
 
@@ -190,7 +188,7 @@ fn import_and_undo_need_a_confirm_click(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let herdr_before = herdr_template_bytes(&fixture);
     let (view, cx) = fixture.open(cx);
-    click(cx, "settings-herdr-open");
+    click(&view, cx, "settings-herdr-open");
     wait_until(&view, cx, "plan", |v| v.herdr_import.plan.is_some());
 
     assert_action_only_asks(&view, cx);
@@ -198,11 +196,11 @@ fn import_and_undo_need_a_confirm_click(cx: &mut TestAppContext) {
         !fixture.template().exists(),
         "the action alone never writes"
     );
-    click(cx, "settings-herdr-cancel");
+    click(&view, cx, "settings-herdr-cancel");
     assert!(!fixture.template().exists());
 
-    click(cx, "settings-herdr-apply");
-    click(cx, "settings-herdr-confirm");
+    click(&view, cx, "settings-herdr-apply");
+    click(&view, cx, "settings-herdr-confirm");
     wait_until(&view, cx, "import", |v| notice(v).starts_with("Imported 2"));
     assert!(fixture.template().exists());
     view.read_with(cx, |v, _| {
@@ -214,9 +212,9 @@ fn import_and_undo_need_a_confirm_click(cx: &mut TestAppContext) {
     });
 
     wait_until(&view, cx, "undo button", |v| v.herdr_import.undo_available);
-    click(cx, "settings-herdr-undo");
+    click(&view, cx, "settings-herdr-undo");
     assert!(fixture.template().exists(), "undo waits for confirm");
-    click(cx, "settings-herdr-confirm");
+    click(&view, cx, "settings-herdr-confirm");
     wait_until(&view, cx, "undo", |v| notice(v).starts_with("Undid"));
     assert!(!fixture.template().exists());
     assert!(!fixture.env.wells.keymap_path.exists());

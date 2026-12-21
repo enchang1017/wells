@@ -1,39 +1,47 @@
-//! Settings › Workspace › Provider history (F59, ADR-0043): opt in per provider, rescan, forget.
+//! Settings › Import › Provider history (F59, ADR-0043): opt in per provider, rescan, forget.
 
-use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, rgb};
+use gpui::{AnyElement, Context, Div, Stateful, div, prelude::*};
 use wells_core::provider_history::Provider;
 
 use super::WellsAppView;
-use super::team_workspace::button;
+use super::settings::widgets::{action, group, info_line, row, switch};
+use crate::theme::ThemePalette;
 
 impl WellsAppView {
     pub(super) fn render_history_import_settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let palette = self.theme();
-        let section = div()
+        let p = self.theme();
+        let mut rows = self.history_source_rows(p, cx);
+        rows.push(self.history_action_row(p, cx));
+        div()
             .id("settings-provider-history")
             .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.text_muted))
-                    .child("History import (read-only):"),
-            );
-        section.child(self.render_history_settings_buttons(cx))
+            .flex_col()
+            .gap_2()
+            .child(group(p, "Agent history", rows))
+            .when_some(
+                self.panels.provider_history.notice.clone(),
+                |section, text| {
+                    section.child(info_line(
+                        p,
+                        "settings-history-notice",
+                        p.text_secondary,
+                        text,
+                    ))
+                },
+            )
     }
 
-    fn history_source_label(&self, provider: Provider) -> String {
+    fn history_source_description(&self, provider: Provider) -> String {
         let ui = &self.panels.provider_history;
         let state = ui.index.source(provider);
-        let mark = if state.enabled { "✓" } else { "○" };
         if !state.enabled {
-            return format!("{mark} {}", provider.label());
+            return format!(
+                "Read {} sessions from this Mac (read-only).",
+                provider.label()
+            );
         }
         if state.root_missing {
-            return format!("{mark} {} (folder not found)", provider.label());
+            return "On, but its history folder was not found.".to_owned();
         }
         let count = ui
             .index
@@ -41,65 +49,63 @@ impl WellsAppView {
             .iter()
             .filter(|e| e.provider == provider)
             .count();
-        format!("{mark} {} ({count})", provider.label())
+        format!("On · {count} sessions imported.")
     }
 
-    fn history_source_toggles(&self, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
-        let mut row = div().flex().flex_wrap().items_center().gap_1();
+    fn history_source_rows(&self, p: ThemePalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
         for provider in Provider::ALL {
             let enabled = self.panels.provider_history.index.enabled(provider);
-            row = row.child(
-                button(
-                    chrome,
-                    format!("settings-history-{}", provider.id()),
-                    self.history_source_label(provider),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            let toggle = switch(p, format!("settings-history-{}", provider.id()), enabled)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if let Err(err) = view.set_history_source(provider, !enabled, cx) {
                         view.panels.provider_history.notice = Some(err);
                     }
                     cx.notify();
-                })),
+                }));
+            rows.push(
+                row(
+                    p,
+                    provider.label(),
+                    self.history_source_description(provider),
+                    toggle,
+                )
+                .into_any_element(),
             );
         }
-        row
+        rows
     }
 
-    fn render_history_settings_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
-        let ui = &self.panels.provider_history;
-        let row = self.history_source_toggles(cx);
-        row.when(ui.index.any_enabled(), |row| {
-            row.child(
-                button(chrome, "settings-history-rescan", "Rescan now")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.start_history_scan(cx);
-                        cx.notify();
-                    })),
-            )
-        })
-        .child(
-            button(chrome, "settings-history-forget", "Forget imported")
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|view, _, _, cx| {
-                    if let Err(err) = view.forget_imported_history() {
-                        view.panels.provider_history.notice = Some(err);
-                    }
-                    cx.notify();
-                })),
+    fn history_action_row(&self, p: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let any_enabled = self.panels.provider_history.index.any_enabled();
+        let buttons =
+            div()
+                .flex()
+                .gap_1()
+                .when(any_enabled, |row| {
+                    row.child(action(p, "settings-history-rescan", "Rescan now").on_click(
+                        cx.listener(|view, _, _, cx| {
+                            view.start_history_scan(cx);
+                            cx.notify();
+                        }),
+                    ))
+                })
+                .child(
+                    action(p, "settings-history-forget", "Forget imported").on_click(cx.listener(
+                        |view, _, _, cx| {
+                            if let Err(err) = view.forget_imported_history() {
+                                view.panels.provider_history.notice = Some(err);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                );
+        row(
+            p,
+            "Imported sessions",
+            "Rescan picks up new sessions. Forget clears Wells' index and turns every source off.",
+            buttons,
         )
-        .when_some(ui.notice.clone(), |row, notice| {
-            row.child(
-                div()
-                    .id("settings-history-notice")
-                    .debug_selector(|| "settings-history-notice".to_owned())
-                    .text_xs()
-                    .text_color(rgb(chrome.accent_amber))
-                    .child(notice),
-            )
-        })
+        .into_any_element()
     }
 }

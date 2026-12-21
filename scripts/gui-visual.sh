@@ -19,6 +19,10 @@ case "$mode" in
     out_dir="${2:-/tmp/wells-radar-visual}"
     WELLS_DISABLE_NOTIFICATIONS=1 cargo run -p wells-app --features gui-visual --bin wells-radar-visual -- --out-dir "$out_dir"
     ;;
+  settings)
+    out_dir="${2:-/tmp/wells-settings-visual}"
+    WELLS_DISABLE_NOTIFICATIONS=1 cargo run -p wells-app --features gui-visual --bin wells-settings-visual -- --out-dir "$out_dir"
+    ;;
   native)
     WELLS_BIN=/usr/bin/false SHELL=/bin/false WELLS_DISABLE_NOTIFICATIONS=1 cargo run -p wells-app --features gui-visual --bin wells-gui-visual -- compare
     ;;
@@ -26,7 +30,7 @@ case "$mode" in
     WELLS_BIN=/usr/bin/false SHELL=/bin/false WELLS_DISABLE_NOTIFICATIONS=1 cargo run -p wells-app --features gui-visual --bin wells-gui-visual -- update
     ;;
   *)
-    echo "usage: $0 [headless|e2e [out-dir]|git [out-dir]|radar [out-dir]|native|update]" >&2
+    echo "usage: $0 [headless|e2e [out-dir]|git [out-dir]|radar [out-dir]|settings [out-dir]|native|update]" >&2
     exit 2
     ;;
 esac

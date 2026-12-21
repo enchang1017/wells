@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
-    Context, Div, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, ScrollHandle,
-    SharedString, Window, div, point, prelude::*, px, rgb,
+    Context, Div, FontWeight, Image, ImageFormat, KeyDownEvent, ScrollHandle, SharedString, Window,
+    div, point, prelude::*, px, rgb,
 };
 
 use super::team_model::{self, Destination, Surface, Team};
@@ -1687,28 +1687,6 @@ pub(super) fn button(
             .child(label),
         target,
     )
-}
-
-pub(super) fn setting_row(
-    chrome: super::ThemePalette,
-    id: &'static str,
-    label: &'static str,
-    checked: bool,
-    cx: &mut Context<WellsAppView>,
-    update: fn(&mut WellsAppView),
-) -> gpui::Stateful<Div> {
-    button(
-        chrome,
-        id,
-        format!("{}  {}", if checked { "✓" } else { "○" }, label),
-    )
-    .debug_selector(move || id.into())
-    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    .on_click(cx.listener(move |view, _, _, cx| {
-        update(view);
-        view.save_layout();
-        cx.notify();
-    }))
 }
 
 pub(super) fn status_dot(color: u32) -> Div {

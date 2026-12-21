@@ -2,9 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualContext, VisualTestContext, px, size,
-};
+use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualContext, VisualTestContext, px, size};
 use wells_core::distribution::UpdateMode;
 use wells_core::update::{
     DEFAULT_FEED, UpdateEnv, UpdateSettings, UpdateTools, load_update_settings,
@@ -14,8 +12,13 @@ use wells_test_harness::{
     FakeApp, FakeRelease, TestSandbox, installed_version, write_fake_codesign,
 };
 
-use super::update_settings::update_details_text;
+use super::settings::SettingsSection;
+use super::settings::test_support::click_in_settings;
+use super::update_settings::update_feed_text;
+use super::updates_ui::background_summary;
 use super::{HIT_TARGETS, WellsAppView};
+
+const SECTION: SettingsSection = SettingsSection::Updates;
 
 struct Fixture {
     sandbox: TestSandbox,
@@ -75,7 +78,7 @@ impl Fixture {
         let (view, vcx) = cx.add_window_view(|window, cx| {
             let mut view = WellsAppView::new_for_ui_test(runtime, None, window, cx);
             view.enable_updates(env, cx);
-            view.open_settings();
+            view.open_settings_section(SECTION);
             view
         });
         let handle = vcx.window_handle();
@@ -96,9 +99,9 @@ fn bounds(selector: &str) -> Option<Bounds<Pixels>> {
     HIT_TARGETS.with(|targets| targets.borrow().get(selector).copied())
 }
 
-fn click(cx: &mut VisualTestContext, selector: &str) {
-    let target = bounds(selector).unwrap_or_else(|| panic!("{selector} is not on screen"));
-    cx.simulate_click(target.center(), Modifiers::none());
+fn click(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, selector: &str) {
+    draw(cx);
+    click_in_settings(view, cx, selector);
     draw(cx);
 }
 
@@ -136,13 +139,13 @@ fn settings_change_the_policy_and_check_install_and_roll_back(cx: &mut TestAppCo
             == Some("0.1.0+aaa")
     });
 
-    click(cx, "settings-update-mode-notify");
-    click(cx, "settings-update-network");
+    click(&view, cx, "settings-update-mode-notify");
+    click(&view, cx, "settings-update-network");
     let saved = load_update_settings(&fixture.env.config_dir).expect("saved");
     assert_eq!(saved.mode, UpdateMode::Notify);
     assert!(saved.allow_network);
 
-    click(cx, "settings-update-check");
+    click(&view, cx, "settings-update-check");
     wait_until(&view, cx, "check", |v| {
         notice(v).contains("0.2.0+bbb is available")
     });
@@ -155,7 +158,7 @@ fn settings_change_the_policy_and_check_install_and_roll_back(cx: &mut TestAppCo
         Some("0.1.0+aaa")
     );
 
-    click(cx, "settings-update-apply");
+    click(&view, cx, "settings-update-apply");
     wait_until(&view, cx, "install", |v| {
         notice(v).contains("Installed Wells 0.2.0+bbb")
     });
@@ -167,7 +170,7 @@ fn settings_change_the_policy_and_check_install_and_roll_back(cx: &mut TestAppCo
         bounds("settings-update-rollback").is_some()
     });
 
-    click(cx, "settings-update-rollback");
+    click(&view, cx, "settings-update-rollback");
     wait_until(&view, cx, "rollback", |v| {
         notice(v).starts_with("Rolled back")
     });
@@ -196,7 +199,7 @@ fn manual_mode_never_starts_a_background_check(cx: &mut TestAppContext) {
             .exists()
     );
 
-    click(cx, "settings-update-mode-notify");
+    click(&view, cx, "settings-update-mode-notify");
     cx.executor().advance_clock(Duration::from_secs(31));
     wait_until(&view, cx, "background notify", |v| {
         v.updates.banner.is_some()
@@ -211,7 +214,7 @@ fn manual_mode_never_starts_a_background_check(cx: &mut TestAppContext) {
 fn the_banner_installs_an_ad_hoc_release_on_click(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (view, cx) = fixture.open(cx);
-    click(cx, "settings-update-check");
+    click(&view, cx, "settings-update-check");
     wait_until(&view, cx, "banner", |v| {
         v.updates
             .banner
@@ -229,7 +232,7 @@ fn the_banner_installs_an_ad_hoc_release_on_click(cx: &mut TestAppContext) {
         cx.notify();
     });
     draw(cx);
-    click(cx, "update-banner-install");
+    click(&view, cx, "update-banner-install");
     wait_until(&view, cx, "install from the banner", |v| {
         notice(v).contains("Installed Wells 0.2.0+bbb")
     });
@@ -246,23 +249,21 @@ fn the_banner_installs_an_ad_hoc_release_on_click(cx: &mut TestAppContext) {
 
 #[test]
 fn settings_describe_the_default_feed_and_background_checks() {
-    let defaults = update_details_text(&UpdateSettings::default(), None);
-    assert!(defaults.contains(DEFAULT_FEED), "{defaults}");
-    assert!(defaults.contains("default: latest GitHub release"));
-    assert!(defaults.contains("background checks on"));
-    assert!(defaults.contains("rollback copy: none"));
+    let defaults = UpdateSettings::default();
+    let feed = update_feed_text(&defaults);
+    assert!(feed.contains(DEFAULT_FEED), "{feed}");
+    assert!(feed.contains("default: latest GitHub release"));
+    assert!(background_summary(&defaults).contains("background checks on"));
     let offline = UpdateSettings {
         allow_network: false,
         feed: Some("/opt/wells/dist".to_owned()),
         ..UpdateSettings::default()
     };
-    let text = update_details_text(&offline, Some("0.1.0+aaa"));
-    assert!(text.contains("Feed: /opt/wells/dist ·"), "{text}");
-    assert!(text.contains("background network checks off"));
-    assert!(text.contains("rollback copy: 0.1.0+aaa"));
+    assert_eq!(update_feed_text(&offline), "/opt/wells/dist");
+    assert!(background_summary(&offline).contains("background network checks off"));
     let manual = UpdateSettings {
         mode: UpdateMode::Manual,
         ..UpdateSettings::default()
     };
-    assert!(update_details_text(&manual, None).contains("background checks off"));
+    assert!(background_summary(&manual).contains("background checks off"));
 }

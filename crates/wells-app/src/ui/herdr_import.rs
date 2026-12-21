@@ -1,4 +1,4 @@
-//! Settings › Workspace › Import from Herdr (F51, ADR-0045): the same plan as
+//! Settings › Import › Herdr (F51, ADR-0045): the same plan as
 //! `wells migrate herdr`, applied or undone only after a Confirm click.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,7 @@ use wells_core::migrate::{
     latest_active_journal, read_layout_view, rollback_last,
 };
 
-use super::{SettingsTab, WellsAppView};
+use super::{SettingsSection, WellsAppView};
 use crate::keymap::{EffectiveKeymap, ShortcutAction};
 use crate::preferences::AppPreferences;
 
@@ -135,10 +135,7 @@ impl WellsAppView {
     }
 
     pub(super) fn open_herdr_import(&mut self, cx: &mut Context<Self>) {
-        if !self.settings_open {
-            self.open_settings();
-        }
-        self.settings_tab = SettingsTab::Workspace;
+        self.open_settings_section(SettingsSection::Import);
         self.herdr_import.open = true;
         self.refresh_herdr_plan(cx);
     }

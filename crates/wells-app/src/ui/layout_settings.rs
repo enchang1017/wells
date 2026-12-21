@@ -1,85 +1,85 @@
-//! Settings › Workspace › Layout section (F47, ADR-0034).
+//! Settings › Layouts (F47, ADR-0034).
 
-use gpui::{Context, Div, MouseButton, Stateful, div, prelude::*, rgb};
+use gpui::{AnyElement, Context, Div, Stateful, div, prelude::*};
 
 use super::WellsAppView;
-use super::team_workspace::button;
-use crate::layout_profiles::{DockSlot, LayoutChange, LayoutProfiles, ProfileSummary};
+use super::settings::widgets::{
+    action, copy_button, detail_row, group, notice, row, segment, short_path, stacked_row, switch,
+};
+use crate::layout_profiles::{DockSlot, LayoutChange, LayoutProfiles, PANEL_RADAR, ProfileSummary};
+use crate::theme::ThemePalette;
 
 type LayoutEdit = fn(&mut LayoutProfiles) -> Result<LayoutChange, String>;
 
 fn summary_label(summary: &ProfileSummary) -> String {
-    let marker = if summary.active { "●" } else { "○" };
-    let kind = if summary.builtin { " · built-in" } else { "" };
-    let problem = if summary.problem.is_some() {
-        " ⚠"
+    if summary.problem.is_some() {
+        format!("{} ⚠", summary.name)
     } else {
-        ""
-    };
-    format!("{marker} {}{kind}{problem}", summary.name)
+        summary.name.clone()
+    }
 }
 
 impl WellsAppView {
     pub(super) fn render_layout_settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let palette = self.theme();
-        let profiles = &self.layouts.profiles;
-        let active = profiles.active();
-        let sizes = DockSlot::ALL
-            .iter()
-            .map(|slot| format!("{} {:.0}px", slot.id(), active.docks.get(*slot).size))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let folder = profiles.dir().map_or_else(
-            || "no layouts folder".to_owned(),
-            |dir| dir.display().to_string(),
-        );
-        div()
-            .id("settings-layout")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.text_muted))
-                    .child(format!("Layout — {}", active.name)),
-            )
-            .child(self.render_layout_choices(cx))
-            .child(self.render_layout_buttons(cx))
-            .child(self.render_layout_panel_toggles(cx))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.text_muted))
-                    .child(format!("{sizes} — drag a dock edge to resize · {folder}")),
-            )
-            .when_some(self.layouts.warning(), |section, warning| {
-                section.child(
-                    div()
-                        .id("settings-layout-warning")
-                        .debug_selector(|| "settings-layout-warning".to_owned())
-                        .text_xs()
-                        .text_color(rgb(palette.accent_amber))
-                        .child(warning),
-                )
-            })
+        let p = self.theme();
+        let mut page = div().id("settings-layout").flex().flex_col().gap_5();
+        if let Some(warning) = self.layouts.warning() {
+            page = page.child(notice(
+                p,
+                "settings-layout-warning",
+                p.accent_amber,
+                warning,
+                None,
+            ));
+        }
+        page.child(self.render_layout_profile_group(p, cx))
+            .child(group(p, "Panels", self.render_layout_panel_rows(p, cx)))
+            .child(self.render_layout_details(p, cx))
     }
 
-    fn render_layout_choices(&self, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
+    fn render_layout_profile_group(&self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
+        let profiles = &self.layouts.profiles;
+        let kind = if profiles.is_builtin_active() {
+            "built-in"
+        } else {
+            "custom"
+        };
+        group(
+            p,
+            "Layout",
+            vec![
+                stacked_row(
+                    p,
+                    "Active layout",
+                    format!(
+                        "{} ({kind}). Pick another to switch instantly.",
+                        profiles.active_name()
+                    ),
+                    self.render_layout_choices(p, cx),
+                )
+                .into_any_element(),
+                row(
+                    p,
+                    "Manage",
+                    "Copy, restore or remove the active layout, or re-read the files.",
+                    self.render_layout_buttons(cx),
+                )
+                .into_any_element(),
+            ],
+        )
+    }
+
+    fn render_layout_choices(&self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
         let mut row = div().flex().flex_wrap().gap_1();
         for (index, summary) in self.layouts.profiles.summaries().into_iter().enumerate() {
             let name = summary.name.clone();
             let usable = summary.problem.is_none();
-            let mut choice = button(
-                chrome,
+            let mut choice = segment(
+                p,
                 format!("settings-layout-choice-{index}"),
                 summary_label(&summary),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-            if summary.active {
-                choice = choice.bg(rgb(chrome.bg_active));
-            }
+                summary.active,
+            );
             if usable {
                 choice = choice.on_click(cx.listener(move |view, _, _, cx| {
                     let result = view.layouts.profiles.switch(Some(&name));
@@ -99,13 +99,11 @@ impl WellsAppView {
         edit: LayoutEdit,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        button(self.workspace_chrome(), id, label)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |view, _, _, cx| {
-                let result = edit(&mut view.layouts.profiles);
-                view.apply_layout_result(result);
-                cx.notify();
-            }))
+        action(self.theme(), id, label).on_click(cx.listener(move |view, _, _, cx| {
+            let result = edit(&mut view.layouts.profiles);
+            view.apply_layout_result(result);
+            cx.notify();
+        }))
     }
 
     fn render_layout_buttons(&self, cx: &mut Context<Self>) -> Div {
@@ -132,40 +130,74 @@ impl WellsAppView {
             ));
         }
         row.child(
-            button(
-                self.workspace_chrome(),
-                "settings-layout-reload",
-                "Reload files",
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.reload_layout_profiles();
-                cx.notify();
-            })),
+            action(self.theme(), "settings-layout-reload", "Reload").on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.reload_layout_profiles();
+                    cx.notify();
+                },
+            )),
         )
     }
 
-    fn render_layout_panel_toggles(&self, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
+    fn render_layout_panel_rows(&self, p: ThemePalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let docks = &self.layouts.profiles.active().docks;
-        let mut row = div().flex().flex_wrap().gap_1();
+        let mut rows = Vec::new();
         for spec in self.layouts.profiles.registry().all() {
+            if spec.id == PANEL_RADAR {
+                continue;
+            }
             let placed = docks.dock_of(&spec.id);
-            let label = match placed {
-                Some(slot) => format!("✓ {} ({})", spec.title, slot.id()),
-                None => format!("○ {}", spec.title),
+            let description = match placed {
+                Some(slot) => format!("Shown in the {} dock.", slot.id()),
+                None => "Hidden in this layout.".to_owned(),
             };
             let panel = spec.id.clone();
-            row = row.child(
-                button(chrome, format!("settings-layout-panel-{}", spec.id), label)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        let result = view.layouts.profiles.toggle_panel(&panel, None);
-                        view.apply_layout_result(result);
-                        cx.notify();
-                    })),
-            );
+            let toggle = switch(
+                p,
+                format!("settings-layout-panel-{}", spec.id),
+                placed.is_some(),
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let result = view.layouts.profiles.toggle_panel(&panel, None);
+                view.apply_layout_result(result);
+                cx.notify();
+            }));
+            rows.push(row(p, spec.title.clone(), description, toggle).into_any_element());
         }
-        row
+        rows
+    }
+
+    fn render_layout_details(&self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
+        let active = self.layouts.profiles.active();
+        let sizes = DockSlot::ALL
+            .iter()
+            .map(|slot| format!("{} {:.0}", slot.id(), active.docks.get(*slot).size))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let folder = self.layouts.profiles.dir().map(|dir| short_path(&dir));
+        let copy = self.layouts.profiles.dir().map(|dir| {
+            copy_button(
+                p,
+                "settings-layout-copy-folder",
+                dir.display().to_string(),
+                cx,
+            )
+        });
+        group(
+            p,
+            "Details",
+            vec![
+                detail_row(p, "Dock sizes (px)", sizes, None).into_any_element(),
+                detail_row(
+                    p,
+                    "Layouts folder",
+                    folder.unwrap_or_else(|| "Not configured".to_owned()),
+                    copy,
+                )
+                .into_any_element(),
+                detail_row(p, "Resize", "Drag a dock edge in the workspace.", None)
+                    .into_any_element(),
+            ],
+        )
     }
 }

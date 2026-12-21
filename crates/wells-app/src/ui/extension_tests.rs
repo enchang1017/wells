@@ -215,10 +215,11 @@ fn approved_extension_panel_renders_in_a_dock_and_buttons_invoke_actions(cx: &mu
 }
 
 fn click_in_settings(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, selector: &str) {
-    view.update(cx, |v, _| v.open_settings());
+    view.update(cx, |v, _| {
+        v.open_settings_section(super::settings::SettingsSection::Extensions);
+    });
     draw(cx);
-    let target = bounds(selector).unwrap_or_else(|| panic!("{selector} is not rendered"));
-    cx.simulate_click(target.center(), Modifiers::none());
+    super::settings::test_support::click_in_settings(view, cx, selector);
 }
 
 fn wait_dead(pid: u32) {
