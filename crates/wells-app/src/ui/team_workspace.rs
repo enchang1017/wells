@@ -668,6 +668,24 @@ impl WellsAppView {
         }
     }
 
+    fn launch_agent_label(&self, compact: bool, chrome: super::ThemePalette) -> Div {
+        let shortcut = launch_agent_shortcut(&self.keymap, compact);
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(if compact { "+" } else { "+ Agent" })
+            .when_some(shortcut, |label, keys| {
+                label.child(
+                    div()
+                        .id("workspace-open-folder-shortcut")
+                        .text_xs()
+                        .text_color(rgb(chrome.text_muted))
+                        .child(keys),
+                )
+            })
+    }
+
     pub(super) fn render_team_sidebar(
         &self,
         teams: &[Team<'_>],
@@ -777,7 +795,7 @@ impl WellsAppView {
                         button(
                             chrome,
                             "workspace-open-folder",
-                            if compact { "+" } else { "+ Agent" },
+                            self.launch_agent_label(compact, chrome),
                         )
                         .tooltip(|_, cx| {
                             cx.new(|_| SimpleTooltip("Launch an agent in this Space's folder"))
@@ -2117,9 +2135,33 @@ impl gpui::Render for TextTooltip {
     }
 }
 
+fn launch_agent_shortcut(keymap: &EffectiveKeymap, compact: bool) -> Option<String> {
+    if compact {
+        return None;
+    }
+    keymap.badge_for_action(ShortcutAction::NewSession)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_add_agent_button_shows_the_current_new_session_shortcut() {
+        let defaults = EffectiveKeymap::defaults();
+        assert_eq!(
+            launch_agent_shortcut(&defaults, false).as_deref(),
+            Some("⌘N")
+        );
+        assert_eq!(launch_agent_shortcut(&defaults, true), None);
+
+        let raw = r#"{"version": 1, "bindings": {"session.new": "cmd+shift+a"}}"#;
+        let custom = EffectiveKeymap::load_from_str(raw, std::path::Path::new("keymap.json"));
+        assert_eq!(
+            launch_agent_shortcut(&custom.keymap, false).as_deref(),
+            Some("⌘⇧A")
+        );
+    }
 
     #[test]
     fn graph_places_parent_between_children_with_separate_sibling_rows() {
