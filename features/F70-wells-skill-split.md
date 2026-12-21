@@ -1,7 +1,7 @@
-# F70 — Wells Skill 拆分與升級提示
+# F70 — Wells Skill 拆分、評估、一鍵安裝與升級提示
 
 - **Status**: `pending`
-- **Dependencies**: F42, F50, F68, F69
+- **Dependencies**: F42, F50, F68, F69，以及 v2 設計系統（[docs/design/brief-v2.md](../docs/design/brief-v2.md) 的 Hallmark mockup 定案後才做 App 介面）
 - **ADR**: [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md)
 - **備註**：內建 `wells` 不受 F68 的「Auto-sync personal skills」影響，升級一律經由下列提示由使用者確認。
 
@@ -16,16 +16,32 @@
 crates/wells-core/assets/skills/wells/
 ├── SKILL.md                        # ≤ 150 行
 └── references/
-    ├── teams.md                    # 原 §1 Team Lead、recipe
-    ├── waiting-and-io.md           # 原 §2 wait、read、send、events
-    ├── sub-agents.md               # 原 §5 run --parent、template、supervise、deliver
-    ├── layout-and-desktop.md       # 原 §6 Space、分頁、分割、wells desktop
-    ├── notifications-and-cleanup.md# 原 §3、§7、§8
-    ├── history-and-revive.md       # 原 §4
+    ├── teams-and-sub-agents.md     # 原 §1、§2、§5：Team Lead、recipe、wait/read/send、run --parent、supervise、deliver
+    ├── layout-and-desktop.md       # 原 §6（現行 210 行，佔全檔 43%）
+    ├── recovery-and-cleanup.md     # 原 §3、§4、§7、§8：needs_you、通知、hash 與 revive、清理
     ├── api.md                      # 原 §9 結構化 API
     └── workflows.md                # F69：內建 workflow 與 wells workflow run
 ```
-主檔內容：frontmatter（`name: wells`、精簡後的 description）、一段用途說明、Agent Operating Rules（原 §11）、最常用的指令（`run`、`team create|spawn|status`、`wait`、`read`、`send`、`report`、`supervise`、`attention`、`workflow run`）、參考檔索引表（「需要做 X 時讀 references/Y.md」）、Discovery & Setup（原 §10，改為 `wells skill sync`）。
+參考檔維持 4～5 份，不再細拆：檔案越多，agent 越難判斷該讀哪一份。
+
+主檔順序（依 skill-creator review，2026-12-21）：
+1. frontmatter：`name: wells`，description 改寫（見下節）。
+2. **操作規則放最前面**（原 §11），每條附一句「為什麼」，不只寫 Always。
+3. **「如果你是 worker」**短段：怎麼回報狀態、`needs_you` 怎麼叫人、做完怎麼把結果交回 lead（`WELLS_PARENT_SESSION_ID`）、不要動別人的 session。不另做 `wells-worker` skill，因為兩個描述相近的 skill 會互搶觸發；lead 開 worker 時另由 F69 把必要規則放進第一則訊息。
+4. 最常用的指令（`run`、`team create|spawn|status`、`wait`、`read`、`send`、`report`、`supervise`、`attention`、`workflow run`），以「想做 X → 用 Y」的決策表呈現。
+5. 參考檔索引表（「需要做 X 時讀 references/Y.md」）、Discovery & Setup（原 §10，改為 `wells skill sync`）。
+
+### Description 與觸發
+現行 description 是功能清單，用內部術語（PTY sessions、supervise child sessions），缺少使用者實際的說法，也沒有說「在 Wells 裡就該用」。改寫方向：
+- 開頭說明 agent 在 Wells 裡（環境有 `WELLS_SESSION_ID`）時就應參考此 skill。
+- 加入使用者語言：「開幾個 agent 平行做」「叫 Codex review」「等它做完／做完通知我」「我卡住需要你決定」「看另一個終端機的輸出」。
+- 依 skill-creator 建議寫得積極一點，避免該用時沒用。
+
+### Skill 評估（skill-creator 流程）
+doc_lint 只證明指令語法正確，不證明 agent 會做對事。F70 以 skill-creator 流程驗證：
+- **觸發評估**：約 20 句真實請求（8～10 句應觸發、8～10 句近似但不該觸發，例如一般 git、一般 shell 問題），由使用者審過後跑 description 最佳化（`scripts.run_loop`），取 held-out 分數最佳的版本。
+- **任務評估**：至少 3 題，例如「開兩個 worker 在各自 worktree 平行實作再合併」「卡住需要人核准」「worker 把結果交回 lead」；新版與舊版 skill 各跑一次，比較正確率、時間與 token，並用 eval viewer 給使用者看結果。
+- 這兩種評估會在使用者機器上執行真實的 `claude -p`，需事先告知用量；它們不納入 repo 的自動測試（專案測試不得執行真實 agent CLI），結果與評估集存放於 `docs/skills-evals/`。
 
 ### doc_lint 與內容測試
 - `wells-core::skills::builtin` 提供 `WELLS_SKILL_FILES: &[(&str, &str)]`；doc_lint 逐檔解析所有 `wells` 指令，失敗訊息帶檔名。
@@ -51,6 +67,7 @@ run `wells skill sync --only wells` to update outdated copies; use --force to ba
 - 有 `outdated`：頂部橫幅（沿用 `render_top_warning`，`skills-update-banner`）：「Wells skill is out of date for Shared, Claude Code (installed 0.2.0, current 0.3.0).」按鈕 Update（`skills-update-banner-apply`，只同步 outdated 的目標）、Review（`skills-update-banner-review`，打開 Settings › Skills 並選取 `wells`）、Later（`skills-update-banner-later`，記下 `skills_notice_dismissed_version`）。
 - 只有 `modified`：不顯示橫幅，Settings › Skills 的 `wells` 列顯示 edited 與「Replace with 0.3.0…」（先備份，需確認）。
 - 全部 `missing`：不顯示橫幅；Settings › Skills 顯示 Install。
+- **一鍵安裝**：Settings › Skills 的 `wells` 列提供「Install for all agents」主按鈕，一次寫入所有偵測到的 agent 目錄（Claude Code、Codex、Antigravity、共用 `~/.agents`），並可展開逐一勾選目標；同時提供「Install Claude hooks」（`wells hooks install claude` 的等價動作，先顯示將寫入的內容並需確認）。安裝結果逐目標顯示 up_to_date／skipped（手寫或已修改）／failed。介面依 v2 設計系統實作，不沿用現行樣式。
 - Team 工作區既有的 `wells skill print` 提示改為 `wells skill sync --only wells`。
 
 ### 升級提示（CLI）
@@ -62,7 +79,9 @@ run `wells skill sync --only wells` to update outdated copies; use --force to ba
 
 ## Definition of Done
 
-- [ ] Wells Skill 拆成主檔＋8 個參考檔，內容與現行版本等價（沒有遺漏的指令或章節）
+- [ ] Wells Skill 拆成主檔＋4～5 個參考檔，內容與現行版本等價（沒有遺漏的指令或章節）；操作規則在最前、含 worker 段落
+- [ ] description 改寫並通過觸發評估（held-out 分數優於現行版本）；至少 3 題任務評估新版不劣於舊版，結果存於 `docs/skills-evals/`
+- [ ] Settings › Skills 一鍵安裝（全部 agent／逐一勾選）與 Claude hooks 安裝，依 v2 設計系統實作
 - [ ] doc_lint 涵蓋所有檔案，並有長度、連結與孤立檔檢查
 - [ ] `wells skill print --file|--all`；`status` 的五種狀態與文字／JSON 輸出
 - [ ] `LEGACY_WELLS_SKILL_SHA256` 含所有已發行版本，並有測試防止發行時漏加
