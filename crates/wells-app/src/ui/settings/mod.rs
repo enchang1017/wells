@@ -81,7 +81,9 @@ impl SettingsSection {
             Self::Shortcuts => "Search actions and rebind their keyboard shortcuts.",
             Self::Layouts => "Saved arrangements of docks and the panels inside them.",
             Self::Extensions => "Sandboxed extensions run only after you approve them.",
-            Self::DevTools => "Read-only Kubernetes and Docker sources for the Dev Tools page.",
+            Self::DevTools => {
+                "A read-only view of your Kubernetes cluster and local Docker containers."
+            }
             Self::Import => {
                 "Bring sessions and history in from other tools. Sources stay untouched."
             }

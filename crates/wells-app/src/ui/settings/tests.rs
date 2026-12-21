@@ -146,3 +146,24 @@ fn general_switches_toggle_the_workspace_panels_and_radar(cx: &mut TestAppContex
     drop(view);
     sandbox.assert_no_leaks().expect("zero leaks");
 }
+
+#[gpui::test]
+fn dev_tools_settings_show_only_errors_not_stale_status(cx: &mut TestAppContext) {
+    let mut sandbox = TestSandbox::new().expect("sandbox");
+    let (view, cx) = open(&sandbox, cx, 1280.0, 820.0);
+    view.update(cx, |v, _| {
+        v.open_settings();
+        v.panels.devtools.notice = Some("Docker is on (read-only).".to_owned());
+    });
+    click_in_settings(&view, cx, "settings-nav-devtools");
+    assert!(target_bounds("settings-devtools-error").is_none());
+    view.update(cx, |v, _| {
+        v.panels.devtools.settings_error = Some("cannot save devtools.json".to_owned());
+    });
+    draw(cx);
+    assert!(target_bounds("settings-devtools-error").is_some());
+    click_in_settings(&view, cx, "settings-devtools-open");
+    assert!(view.read_with(cx, |v, _| v.panels.devtools.open && !v.settings_open));
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}

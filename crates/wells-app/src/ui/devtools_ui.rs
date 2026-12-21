@@ -149,6 +149,7 @@ pub(super) struct DevToolsUi {
     pub(super) log_dir: Option<PathBuf>,
     pub(super) env_override: Option<DevToolsEnv>,
     pub(super) notice: Option<String>,
+    pub(super) settings_error: Option<String>,
     pub(super) contexts: Load<KubeContexts>,
     pub(super) context: Option<String>,
     pub(super) namespace: String,
@@ -175,6 +176,7 @@ impl DevToolsUi {
         Self {
             config_dir,
             config: loaded.config,
+            settings_error: loaded.warning.clone(),
             notice: loaded.warning,
             log_dir: Some(log_dir.to_path_buf()),
             ..Self::default()
