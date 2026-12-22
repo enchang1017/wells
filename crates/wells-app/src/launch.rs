@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 
 use wells_core::AgentAdapter;
 use wells_protocol::AgentKind;
@@ -77,6 +78,19 @@ pub fn compose_daemon_path(shell_path: Option<&str>, gui_path: &str) -> String {
     }
 }
 
+const PATH_MARKER: &str = "__WELLS_PATH__";
+
+const USER_TOOL_DIRS: [&str; 8] = [
+    ".local/bin",
+    ".claude/local",
+    ".npm-global/bin",
+    ".bun/bin",
+    ".volta/bin",
+    ".cargo/bin",
+    "Library/pnpm",
+    ".opencode/bin",
+];
+
 /// Environment overlay applied when this process auto-starts `wells-core`.
 pub fn daemon_launch_env() -> BTreeMap<String, String> {
     let gui = std::env::var("PATH").unwrap_or_default();
@@ -84,8 +98,10 @@ pub fn daemon_launch_env() -> BTreeMap<String, String> {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "/bin/zsh".to_owned());
-    let shell_path = login_shell_path(Path::new(&shell), Duration::from_secs(2));
-    let merged = compose_daemon_path(shell_path.as_deref(), &gui);
+    let shell_path = login_shell_path(Path::new(&shell), Duration::from_secs(3));
+    let composed = compose_daemon_path(shell_path.as_deref(), &gui);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let merged = merge_paths(&composed, &user_tool_path(home.as_deref()));
     let mut env = BTreeMap::new();
     if !merged.is_empty() {
         env.insert("PATH".to_owned(), merged);
@@ -93,13 +109,47 @@ pub fn daemon_launch_env() -> BTreeMap<String, String> {
     env
 }
 
-/// Runs `shell -lc 'printf %s "$PATH"'` and returns the printed value.
+/// Existing per-user CLI install directories that shell startup files usually add to `PATH`.
+pub fn user_tool_path(home: Option<&Path>) -> String {
+    let Some(home) = home else {
+        return String::new();
+    };
+    USER_TOOL_DIRS
+        .iter()
+        .map(|dir| home.join(dir))
+        .filter(|dir| dir.is_dir())
+        .filter_map(|dir| dir.to_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// `PATH` from an interactive login shell (so `~/.zshrc` is read), else from a plain login shell.
 pub fn login_shell_path(shell: &Path, timeout: Duration) -> Option<String> {
+    let script = format!(r#"printf '\n{PATH_MARKER}%s{PATH_MARKER}\n' "$PATH""#);
+    run_shell_for_path(shell, "-ilc", &script, timeout)
+        .or_else(|| run_shell_for_path(shell, "-lc", &script, timeout))
+}
+
+/// Extracts the `PATH` printed between markers, ignoring anything startup files wrote around it.
+pub fn parse_shell_path(output: &str) -> Option<String> {
+    let start = output.find(PATH_MARKER)? + PATH_MARKER.len();
+    let len = output[start..].find(PATH_MARKER)?;
+    let path = output[start..start + len].trim();
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+fn run_shell_for_path(
+    shell: &Path,
+    flags: &str,
+    script: &str,
+    timeout: Duration,
+) -> Option<String> {
     let mut child = Command::new(shell)
-        .args(["-lc", r#"printf %s "$PATH""#])
+        .args([flags, script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
@@ -110,11 +160,11 @@ pub fn login_shell_path(shell: &Path, timeout: Duration) -> Option<String> {
         let _ = tx.send(buf);
     });
     match rx.recv_timeout(timeout) {
-        Ok(path) if !path.trim().is_empty() => {
+        Ok(output) => {
             let _ = child.wait();
-            Some(path.trim().to_owned())
+            parse_shell_path(&output)
         }
-        _ => {
+        Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
             None
@@ -249,7 +299,7 @@ mod tests {
         let script = dir.join("fake-shell");
         fs::write(
             &script,
-            "#!/bin/sh\nprintf '%s' '/from-login-shell:/usr/bin'\n",
+            "#!/bin/sh\ncase \"$1\" in -ilc) echo 'zshrc banner'; printf '__WELLS_PATH__%s__WELLS_PATH__' '/from-zshrc:/usr/bin';; *) exit 1;; esac\n",
         )
         .expect("script");
         let mut perms = fs::metadata(&script).expect("meta").permissions();
@@ -257,7 +307,7 @@ mod tests {
         fs::set_permissions(&script, perms).expect("chmod");
 
         let path = login_shell_path(&script, Duration::from_secs(2)).expect("path");
-        assert_eq!(path, "/from-login-shell:/usr/bin");
+        assert_eq!(path, "/from-zshrc:/usr/bin");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -287,5 +337,49 @@ mod tests {
         assert!(!gate.should_attempt(&bin));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_shell_path_ignores_startup_noise_and_requires_markers() {
+        assert_eq!(
+            parse_shell_path("motd\n__WELLS_PATH__/a:/b__WELLS_PATH__\nbye").as_deref(),
+            Some("/a:/b")
+        );
+        assert_eq!(parse_shell_path("/a:/b"), None);
+        assert_eq!(parse_shell_path("__WELLS_PATH____WELLS_PATH__"), None);
+    }
+
+    #[test]
+    fn login_shell_path_falls_back_to_a_plain_login_shell() {
+        let sandbox = wells_test_harness::TestSandbox::new().expect("sandbox");
+        let script = sandbox.root_dir().join("fake-shell");
+        fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in -lc) printf '__WELLS_PATH__%s__WELLS_PATH__' '/login-only';; *) exit 1;; esac\n",
+        )
+        .expect("script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(
+            login_shell_path(&script, Duration::from_secs(2)).as_deref(),
+            Some("/login-only")
+        );
+    }
+
+    #[test]
+    fn user_tool_path_lists_only_existing_install_dirs() {
+        let sandbox = wells_test_harness::TestSandbox::new().expect("sandbox");
+        let home = sandbox.root_dir().join("home");
+        fs::create_dir_all(home.join(".local/bin")).expect("local bin");
+        fs::create_dir_all(home.join(".bun/bin")).expect("bun bin");
+        let path = user_tool_path(Some(&home));
+        assert_eq!(
+            path,
+            format!(
+                "{}:{}",
+                home.join(".local/bin").display(),
+                home.join(".bun/bin").display()
+            )
+        );
+        assert_eq!(user_tool_path(None), "");
     }
 }
