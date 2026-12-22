@@ -106,7 +106,7 @@ jobs:
           **Install the app**
           1. Download \`Wells-${VERSION}-macos-arm64.dmg\` and \`SHA256SUMS\`, then optionally check them: \`shasum -a 256 -c SHA256SUMS --ignore-missing\`.
           2. Open the DMG and drag **Wells** onto **Applications**.
-          3. First open: in Finder, right-click (or Control-click) Wells in Applications, choose **Open**, then **Open** again. Or run \`xattr -dr com.apple.quarantine /Applications/Wells.app\` once.
+          3. First open: macOS blocks it once. Go to **System Settings › Privacy & Security**, scroll down and click **Open Anyway**. Or run \`xattr -dr com.apple.quarantine /Applications/Wells.app\` once.
 
           **Install the CLI**
           \`\`\`bash
