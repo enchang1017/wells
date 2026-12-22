@@ -158,7 +158,7 @@ Wells runs on Apple Silicon Macs with macOS 14 or later. Each release ships the 
 
 1. Open the [latest release](https://github.com/enchang1017/wells/releases/latest) and download `Wells-<version>-macos-arm64.dmg`. To check the download, also get `SHA256SUMS` and run `shasum -a 256 -c SHA256SUMS --ignore-missing` in the download folder.
 2. Open the DMG and drag **Wells** onto **Applications**.
-3. Open it the first time. Releases are ad hoc signed and **not notarized** (Wells has no Apple Developer ID yet), so macOS blocks a plain double-click. In Finder, right-click (or Control-click) Wells in Applications, choose **Open**, then **Open** again. Or remove the quarantine flag once:
+3. Open it the first time. Releases are ad hoc signed and **not notarized** (Wells has no Apple Developer ID yet), so macOS blocks it the first time. Open **System Settings › Privacy & Security**, scroll down and click **Open Anyway** (on macOS 14 you can also right-click Wells in Applications and choose **Open**). Or remove the quarantine flag once:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Wells.app
