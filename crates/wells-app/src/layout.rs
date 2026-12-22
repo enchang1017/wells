@@ -210,6 +210,13 @@ pub struct WorkspaceTab {
     /// Currently focused leaf pane within this tab.
     #[serde(default = "unset_pane_id")]
     pub focused_pane: PaneId,
+    /// Tool pinned into this tab (ADR-0050); `None` for a terminal tab.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::tool_tab::deserialize_tool"
+    )]
+    pub tool: Option<crate::tool_tab::ToolKind>,
 }
 
 fn unset_pane_id() -> PaneId {
@@ -344,6 +351,7 @@ impl Default for WorkspaceLayout {
                         session_id: None,
                     },
                     focused_pane: initial_pane,
+                    tool: None,
                 }],
                 active_tab: 0,
             }],
@@ -592,6 +600,7 @@ fn migrate_legacy_layout(
         zoomed_pane: None,
         root,
         focused_pane,
+        tool: None,
     };
     (vec![tab], 0, 2, (pane_count + 1) as u64)
 }
@@ -1392,6 +1401,7 @@ impl WorkspaceLayout {
                         session_id: None,
                     },
                     focused_pane: pane_id,
+                    tool: None,
                 }],
                 active_tab: 0,
             });
@@ -1484,6 +1494,7 @@ impl WorkspaceLayout {
                         session_id: None,
                     },
                     focused_pane: pane_id,
+                    tool: None,
                 });
             }
 
@@ -1681,6 +1692,7 @@ impl WorkspaceLayout {
                     session_id: None,
                 },
                 focused_pane: pane_id,
+                tool: None,
             }],
             active_tab: 0,
         });
@@ -2011,6 +2023,7 @@ impl WorkspaceLayout {
                 session_id: None,
             },
             focused_pane: pane_id,
+            tool: None,
         });
         space.active_tab = space.tabs.len() - 1;
         (tab_id, pane_id)
@@ -2186,6 +2199,7 @@ impl WorkspaceLayout {
                     session_id: None,
                 },
                 focused_pane: repl_pane_id,
+                tool: None,
             });
             self.spaces[src_space_idx].active_tab = 0;
             Some(repl_pane_id)

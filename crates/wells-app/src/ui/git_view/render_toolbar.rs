@@ -296,15 +296,6 @@ impl WellsAppView {
             .child(self.render_repo_title(team).flex_1())
             .child(self.render_mode_toggle(cx))
             .child(self.render_toolbar_actions(cx))
-            .child(
-                button(chrome, "close-workspace-surface", "Back to Terminal").on_click(
-                    cx.listener(|view, _, window, cx| {
-                        view.focus_handle.focus(window, cx);
-                        view.show_terminal();
-                        cx.notify();
-                    }),
-                ),
-            )
     }
 
     pub(super) fn render_git_running(&self, cx: &mut Context<Self>) -> Option<Div> {

@@ -5,7 +5,7 @@ use crate::layout::PaneId;
 
 impl WellsAppView {
     pub(super) fn fill_empty_visible_panes(&mut self) -> bool {
-        if !self.state.daemon_connected {
+        if !self.state.daemon_connected || self.state.layout.active_tool().is_some() {
             return false;
         }
         let empty: Vec<PaneId> = self

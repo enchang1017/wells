@@ -28,6 +28,7 @@ fn tab(id: u64, pane: u64, session: Option<&str>) -> SharedTab {
         title: None,
         pinned: false,
         root: leaf(pane, session),
+        tool: None,
     }
 }
 

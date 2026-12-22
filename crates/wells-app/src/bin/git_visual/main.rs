@@ -256,6 +256,20 @@ async fn changes_steps(run: &Run, cx: &mut AsyncApp) -> Result<()> {
     })
 }
 
+async fn pinned_steps(run: &Run, cx: &mut AsyncApp) -> Result<()> {
+    run.with_view(cx, |v, cx| {
+        v.git_visual_close_overlays();
+        v.git_visual_pin(cx);
+    })?;
+    wait_ready(cx, run.window, "pinned tab").await?;
+    run.shot(
+        cx,
+        "13-pinned-tab.png",
+        "Git pinned as a tab next to the terminal tabs",
+    )
+    .await
+}
+
 async fn not_repo_steps(run: &Run, cx: &mut AsyncApp, plain: &Path, repo: &Path) -> Result<()> {
     let (plain, repo) = (plain.display().to_string(), repo.display().to_string());
     run.with_view(cx, |v, cx| {
@@ -319,6 +333,7 @@ fn main() {
                 })?;
                 graph_steps(&run, cx).await?;
                 changes_steps(&run, cx).await?;
+                pinned_steps(&run, cx).await?;
                 menu_steps(&run, cx).await?;
                 conflict_steps(&run, cx, &seeded.conflict).await?;
                 not_repo_steps(&run, cx, &plain, &seeded.repo).await

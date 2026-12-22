@@ -16,7 +16,7 @@ use wells_protocol::{
 use wells_test_harness::{TestSandbox, wait_for_file, write_script};
 
 use super::{HIT_TARGETS, WellsAppView};
-use crate::review::{DiffState, ForgeKind, ForgeState};
+use crate::review::{ForgeKind, ForgeState, PatchSource};
 
 const RECORD_ARGS: &str = "printf '%s\\n' \"$@\" > \"${0%/*}/$(/usr/bin/basename \"$0\").args\"";
 
@@ -112,13 +112,6 @@ fn bounds(selector: &str) -> Option<Bounds<Pixels>> {
     HIT_TARGETS.with(|targets| targets.borrow().get(selector).copied())
 }
 
-fn click(cx: &mut VisualTestContext, selector: &str) {
-    draw(cx);
-    let target = bounds(selector).unwrap_or_else(|| panic!("`{selector}` is not rendered"));
-    cx.simulate_click(target.center(), gpui::Modifiers::none());
-    settle(cx);
-}
-
 fn run(
     view: &Entity<WellsAppView>,
     cx: &mut VisualTestContext,
@@ -171,20 +164,20 @@ fn cmd_shift_e_opens_the_folder_in_the_editor_and_shows_its_changes(cx: &mut Tes
     fixture.fake("code", "exit 0");
     let (view, cx) = fixture.open(cx);
     use_folder(&view, cx, &repo);
-    assert!(bounds("dock-panel-git").is_none());
+    assert!(bounds("git-view").is_none());
 
     cx.simulate_keystrokes("cmd-shift-e");
     settle(cx);
     assert_eq!(fixture.recorded("code").trim(), repo.display().to_string());
     let banner = view.read_with(cx, |v, _| v.state.status_banner.clone());
     assert!(banner.unwrap_or_default().contains("in VS Code"));
-    assert!(bounds("dock-panel-git").is_some());
-    assert!(bounds("git-source").is_some() && bounds("git-branch").is_some());
+    assert!(bounds("tool-popup").is_some() && bounds("git-view").is_some());
+    let mode = view.read_with(cx, |v, _| v.panels.workbench.mode);
+    assert_eq!(mode, super::git_view::GitMode::Changes);
     file_index(&view, cx, "a.txt");
     file_index(&view, cx, "new.txt");
     let forge = view.read_with(cx, |v, _| v.panels.review.repo.forge.clone());
     assert_eq!(forge, Some(ForgeState::NoRemote));
-    assert!(bounds("git-pr-note").is_some());
     assert_eq!(selection(&view, cx).git_branch.as_deref(), Some("main"));
 
     let err =
@@ -193,33 +186,36 @@ fn cmd_shift_e_opens_the_folder_in_the_editor_and_shows_its_changes(cx: &mut Tes
     assert!(err.message.contains("does not exist"), "{}", err.message);
 }
 
+fn shown_diff(
+    view: &Entity<WellsAppView>,
+    cx: &mut VisualTestContext,
+) -> Option<(PatchSource, String, bool)> {
+    view.read_with(cx, |v, _| {
+        v.panels.workbench.diff.as_ref().map(|d| {
+            let ok = matches!(d.patch, Some(Ok(_)));
+            (d.source.clone(), d.path.clone(), ok)
+        })
+    })
+}
+
 #[gpui::test]
-fn clicking_a_changed_file_shows_its_bounded_diff(cx: &mut TestAppContext) {
+fn show_diff_opens_the_file_in_the_git_popup(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let repo = fixture.repo("diffs");
     let big: String = (0..3000).map(|i| format!("row {i}\n")).collect();
     std::fs::write(repo.join("big.txt"), big).expect("big");
     let (view, cx) = fixture.open(cx);
     use_folder(&view, cx, &repo);
-    run(&view, cx, "panel.focus", &[("panel", "git")]).expect("focus git");
+    run(&view, cx, "git.open_view", &[]).expect("open git");
 
-    let index = file_index(&view, cx, "a.txt");
-    click(cx, &format!("git-file-{index}"));
-    assert!(bounds("git-diff-body").is_some() && bounds("git-diff-header").is_some());
-    let Some(DiffState::Diff(diff)) = view.read_with(cx, |v, _| v.panels.review.diff.state.clone())
-    else {
-        panic!("expected a diff");
-    };
-    assert_eq!((diff.added, diff.removed), (1, 0));
-    assert!(diff.lines.iter().any(|l| l.text == "+two"));
+    run(&view, cx, "git.show_diff", &[("file", "a.txt")]).expect("diff");
+    let expected = (PatchSource::Unstaged, "a.txt".to_owned(), true);
+    assert_eq!(shown_diff(&view, cx), Some(expected));
+    assert!(bounds("tool-popup").is_some());
 
     run(&view, cx, "git.show_diff", &[("file", "big.txt")]).expect("big diff");
-    let Some(DiffState::Diff(diff)) = view.read_with(cx, |v, _| v.panels.review.diff.state.clone())
-    else {
-        panic!("expected the untracked diff");
-    };
-    assert_eq!(diff.lines.len(), crate::review::DIFF_MAX_LINES);
-    assert!(diff.hidden() > 2000 && diff.added == 3000);
+    let expected = (PatchSource::Untracked, "big.txt".to_owned(), true);
+    assert_eq!(shown_diff(&view, cx), Some(expected));
 
     let err = run(&view, cx, "git.show_diff", &[("file", "nope.txt")]).expect_err("unknown");
     assert!(
@@ -227,9 +223,6 @@ fn clicking_a_changed_file_shows_its_bounded_diff(cx: &mut TestAppContext) {
         "{}",
         err.message
     );
-    click(cx, "git-diff-close");
-    assert!(bounds("git-diff-body").is_none());
-    assert!(view.read_with(cx, |v, _| v.panels.review.diff.selected.is_none()));
 }
 
 #[gpui::test]
@@ -242,7 +235,7 @@ fn pr_status_uses_gh_read_only_and_explains_missing_login(cx: &mut TestAppContex
     );
     let (view, cx) = fixture.open(cx);
     use_folder(&view, cx, &repo);
-    run(&view, cx, "panel.focus", &[("panel", "git")]).expect("focus");
+    run(&view, cx, "git.open_view", &[]).expect("open git");
     let forge = view.read_with(cx, |v, _| v.panels.review.repo.forge.clone());
     assert_eq!(forge, Some(ForgeState::CliMissing(ForgeKind::GitHub)));
     let err = run(&view, cx, "git.open_pr", &[]).expect_err("no gh");
@@ -275,7 +268,7 @@ fn pr_status_uses_gh_read_only_and_explains_missing_login(cx: &mut TestAppContex
     );
     let gh_args = fixture.recorded("gh");
     assert!(gh_args.starts_with("pr\nview\n--json"), "{gh_args}");
-    click(cx, "git-pr");
+    run(&view, cx, "git.open_pr", &[]).expect("open pr");
     assert_eq!(
         fixture.recorded("open").trim(),
         "https://github.com/o/r/pull/12"

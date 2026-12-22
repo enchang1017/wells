@@ -151,16 +151,13 @@ fn review_layout_stacks_builtin_and_new_panels_in_dock_order(cx: &mut TestAppCon
     let fixture = Fixture::new();
     let (view, cx) = fixture.open(cx);
     assert!(
-        bounds("dock-panel-git").is_none(),
+        bounds("dock-panel-inbox").is_none(),
         "Default has no F49 panels"
     );
     run(&view, cx, "layout.switch", &[("name", "Review")]).expect("review");
-    let (inspector, git, inbox) = (
-        top("inspector-panel"),
-        top("dock-panel-git"),
-        top("dock-panel-inbox"),
-    );
-    assert!(inspector < git && git < inbox, "{inspector} {git} {inbox}");
+    let (inspector, inbox) = (top("inspector-panel"), top("dock-panel-inbox"));
+    assert!(inspector < inbox, "{inspector} {inbox}");
+    assert!(bounds("dock-panel-git").is_none(), "Git Changes is retired");
     assert!(bounds("dock-right").is_some());
     assert!(top("quick-reply-input") < top("dock-panel-output"));
     assert!(bounds("output-empty").is_some());
@@ -169,13 +166,27 @@ fn review_layout_stacks_builtin_and_new_panels_in_dock_order(cx: &mut TestAppCon
     assert!(top("workspace-titlebar") < top("dock-panel-spaces"));
     assert!(bounds("space-node-0").is_some());
 
-    let before = bounds("dock-panel-git").expect("git").size.height.as_f32();
-    click(cx, "panel-collapse-git");
-    let after = bounds("dock-panel-git").expect("git").size.height.as_f32();
+    let before = bounds("dock-panel-inbox")
+        .expect("inbox")
+        .size
+        .height
+        .as_f32();
+    click(cx, "panel-collapse-inbox");
+    let after = bounds("dock-panel-inbox")
+        .expect("inbox")
+        .size
+        .height
+        .as_f32();
     assert!(after < before && after < 40.0, "{before} → {after}");
-    assert!(bounds("git-empty").is_none() && bounds("git-summary").is_none());
-    click(cx, "panel-collapse-git");
-    assert!(bounds("dock-panel-git").expect("git").size.height.as_f32() > 40.0);
+    click(cx, "panel-collapse-inbox");
+    assert!(
+        bounds("dock-panel-inbox")
+            .expect("inbox")
+            .size
+            .height
+            .as_f32()
+            > 40.0
+    );
 }
 
 #[gpui::test]
@@ -320,7 +331,9 @@ fn mark_all_read_updates_badge_and_actions_report_errors(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn panel_lifecycle_follows_layout_toggles_and_git_handles_empty_dirs(cx: &mut TestAppContext) {
+fn panel_lifecycle_follows_layout_toggles_and_the_git_badge_handles_empty_dirs(
+    cx: &mut TestAppContext,
+) {
     let fixture = Fixture::new();
     let (view, cx) = fixture.open(cx);
     let empty = fixture.sandbox.root_dir().join("empty");
@@ -328,28 +341,26 @@ fn panel_lifecycle_follows_layout_toggles_and_git_handles_empty_dirs(cx: &mut Te
     view.update(cx, |v, _| {
         v.state.layout.spaces[0].default_cwd = Some(empty.display().to_string());
     });
-    let focused = run(&view, cx, "panel.focus", &[("panel", "git")]).expect("focus git");
-    assert!(focused.selection.inspector_open);
+    let focused = run(&view, cx, "panel.focus", &[("panel", "output")]).expect("focus output");
     assert_eq!(focused.selection.layout.as_deref(), Some("Default Copy"));
     cx.run_until_parked();
     draw(cx);
     let note = view.read_with(cx, |v, _| v.panels.git.state.clone());
     assert!(
         matches!(note, Some(crate::panels::GitPanelState::NotRepo(_))),
-        "{note:?}"
+        "the badge loader still reads the empty folder: {note:?}"
     );
-    assert!(bounds("git-empty").is_some());
 
-    run(&view, cx, "layout.toggle_panel", &[("panel", "git")]).expect("hide");
-    assert!(bounds("dock-panel-git").is_none());
+    run(&view, cx, "layout.toggle_panel", &[("panel", "output")]).expect("hide");
+    assert!(bounds("dock-panel-output").is_none());
     run(
         &view,
         cx,
         "layout.toggle_panel",
-        &[("panel", "git"), ("dock", "bottom")],
+        &[("panel", "output"), ("dock", "bottom")],
     )
     .expect("bottom");
-    assert!(bounds("dock-bottom").is_some() && bounds("dock-panel-git").is_some());
+    assert!(bounds("dock-bottom").is_some() && bounds("dock-panel-output").is_some());
     run(
         &view,
         cx,
@@ -358,7 +369,7 @@ fn panel_lifecycle_follows_layout_toggles_and_git_handles_empty_dirs(cx: &mut Te
     )
     .expect("hide qr");
     assert!(
-        bounds("dock-panel-git").is_some(),
+        bounds("dock-panel-output").is_some(),
         "bottom row without quick reply"
     );
 }

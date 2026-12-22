@@ -61,3 +61,4 @@
 | [ADR-0047](./ADR-0047-skills-workflows-and-sync.md) | 三層 Skill：Wells Skill 拆分、Workflow Skill 與 Wells 管理的自訂 Skill 同步（F68、F69、F70） | Accepted | 2026-12-21 |
 | [ADR-0048](./ADR-0048-radar-panel-and-team-sidebar-layers.md) | Radar 面板（團隊與 agent 注意力總覽、藍色提示）與分層的團隊側欄（修訂 ADR-0036 的 Default 右側停駐區） | Accepted | 2026-12-21 |
 | [ADR-0049](./ADR-0049-ai-usage-quota-panel.md) | AI 用量額度面板：先讀本機、使用者逐家打開才查官方用量（F72） | Accepted | 2026-12-22 |
+| [ADR-0050](./ADR-0050-tool-popup-and-pinned-tool-tabs.md) | ⌘P 工具彈出視窗與釘選成分頁的工具，取代 Git 整頁與 Git Changes 面板（F73） | Accepted | 2026-12-22 |

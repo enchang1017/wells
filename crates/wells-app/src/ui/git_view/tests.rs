@@ -63,15 +63,16 @@ fn check_toggles(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) {
     assert!(view.read_with(cx, |v, _| v.panels.issues.open));
     view.update(cx, |v, _| v.panels.issues.close());
 
-    run(view, cx, "panel.focus", &[("panel", "git")]).expect("focus git");
-    click(cx, "git-open-full-view");
-    assert!(view.read_with(cx, |v, _| v.git_view_open()));
+    settle(cx);
+    assert!(view.read_with(cx, |v, _| v.tools.popup.is_none()));
+    assert!(run(view, cx, "panel.focus", &[("panel", "git")]).is_err());
     run(view, cx, "git.open_view", &[]).expect("action");
     assert!(view.read_with(cx, |v, _| v.git_view_open()));
+    assert!(bounds("tool-popup").is_some());
 }
 
 #[gpui::test]
-fn git_segment_top_icons_dock_button_and_cmd_shift_g_open_the_full_view(cx: &mut TestAppContext) {
+fn git_segment_top_icons_and_cmd_shift_g_open_the_git_popup(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let repo = fixture.repo("app");
     std::fs::write(repo.join("new.txt"), "n\n").expect("new");

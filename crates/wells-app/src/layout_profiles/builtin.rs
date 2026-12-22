@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use super::model::{DockConfig, Docks, LAYOUT_PROFILE_VERSION, LayoutProfile};
-use super::panels::{
-    PANEL_GIT, PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT, PANEL_QUICK_REPLY, PANEL_TEAMS,
-};
+use super::panels::{PANEL_INBOX, PANEL_INSPECTOR, PANEL_OUTPUT, PANEL_QUICK_REPLY, PANEL_TEAMS};
 
 pub const BUILTIN_DEFAULT: &str = "Default";
 pub const BUILTIN_FOCUS: &str = "Focus";
@@ -33,11 +31,7 @@ fn profile(name: &str, left: bool, right: bool, right_width: f32) -> LayoutProfi
 
 fn review() -> LayoutProfile {
     let mut review = profile(BUILTIN_REVIEW, true, true, REVIEW_RIGHT_WIDTH);
-    review.docks.right = DockConfig::new(
-        true,
-        REVIEW_RIGHT_WIDTH,
-        &[PANEL_INSPECTOR, PANEL_GIT, PANEL_INBOX],
-    );
+    review.docks.right = DockConfig::new(true, REVIEW_RIGHT_WIDTH, &[PANEL_INSPECTOR, PANEL_INBOX]);
     review.docks.bottom = DockConfig::new(
         true,
         REVIEW_BOTTOM_HEIGHT,

@@ -12,7 +12,8 @@ use wells_test_harness::TestSandbox;
 use super::*;
 use crate::layout::SplitAxis;
 use crate::layout_profiles::{
-    BUILTIN_PANEL_IDS, DockSlot, LayoutProfiles, PANEL_GIT, PANEL_INBOX, PanelRegistry, PanelSpec,
+    BUILTIN_PANEL_IDS, DockSlot, LayoutProfiles, PANEL_INBOX, PANEL_OUTPUT, PanelRegistry,
+    PanelSpec,
 };
 use crate::remote::SessionKey;
 use crate::state::AppState;
@@ -443,11 +444,11 @@ fn locating_targets_reports_entries_that_are_no_longer_available() {
         Located::Gone(_)
     ));
     let git = InboxTarget::Panel {
-        id: PANEL_GIT.to_owned(),
+        id: PANEL_OUTPUT.to_owned(),
     };
     assert_eq!(
         locate_target(&git, &state, &panels),
-        Located::Panel(PANEL_GIT.to_owned())
+        Located::Panel(PANEL_OUTPUT.to_owned())
     );
     assert_eq!(
         locate_target(&InboxTarget::None, &state, &panels),
@@ -466,10 +467,12 @@ fn panel_lifecycle_register_show_hide_unregister_and_reregister() {
     let shown = profiles.toggle_panel(PANEL_INBOX, None).expect("show");
     assert_eq!(shown.reveal, Some(DockSlot::Right));
     assert_eq!(profiles.active().docks.right.panels, ["inspector", "inbox"]);
-    profiles.toggle_panel(PANEL_GIT, None).expect("show git");
+    profiles
+        .toggle_panel(PANEL_OUTPUT, Some(DockSlot::Right))
+        .expect("show output");
     assert_eq!(
         profiles.active().docks.right.panels,
-        ["inspector", "inbox", "git"],
+        ["inspector", "inbox", "output"],
         "stack keeps insertion order"
     );
     profiles.toggle_panel(PANEL_INBOX, None).expect("hide");
@@ -493,9 +496,9 @@ fn panel_lifecycle_register_show_hide_unregister_and_reregister() {
     assert!(!profiles.active().docks.left.has_panel("ext:demo.main"));
 
     profiles
-        .toggle_panel(PANEL_GIT, Some(DockSlot::Bottom))
+        .toggle_panel(PANEL_OUTPUT, Some(DockSlot::Bottom))
         .expect("move");
-    assert!(profiles.active().docks.bottom.has_panel(PANEL_GIT));
+    assert!(profiles.active().docks.bottom.has_panel(PANEL_OUTPUT));
     profiles.resize(DockSlot::Bottom, 100.0).expect("resize");
     let hidden = profiles.show_dock(DockSlot::Bottom).expect("noop");
     assert!(hidden.message.contains("visible"));

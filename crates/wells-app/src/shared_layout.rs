@@ -27,6 +27,13 @@ pub struct SharedTab {
     pub pinned: bool,
     /// Split tree with pane ids and mounted session ids.
     pub root: SplitNode,
+    /// Tool pinned into this tab (ADR-0050); `None` for a terminal tab.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::tool_tab::deserialize_tool"
+    )]
+    pub tool: Option<crate::tool_tab::ToolKind>,
 }
 
 /// One shared Space: identity, name, machine, folder, and ordered tabs.
@@ -118,6 +125,7 @@ impl SharedLayout {
                         title: tab.title.clone(),
                         pinned: tab.pinned,
                         root: tab.root.clone(),
+                        tool: tab.tool,
                     })
                     .collect(),
             })
@@ -264,6 +272,7 @@ impl ViewState {
             zoomed_pane,
             root: tab.root.clone(),
             focused_pane,
+            tool: tab.tool,
         }
     }
 

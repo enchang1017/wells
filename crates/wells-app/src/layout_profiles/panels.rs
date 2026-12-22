@@ -5,19 +5,19 @@ pub const PANEL_INSPECTOR: &str = "inspector";
 pub const PANEL_QUICK_REPLY: &str = "quick_reply";
 pub const PANEL_SPACES: &str = "spaces";
 pub const PANEL_AGENTS: &str = "agents";
-pub const PANEL_GIT: &str = "git";
 pub const PANEL_OUTPUT: &str = "output";
 pub const PANEL_INBOX: &str = "inbox";
 pub const PANEL_DEVTOOLS: &str = "devtools";
 pub const PANEL_RADAR: &str = "radar";
 
-pub const BUILTIN_PANEL_IDS: [&str; 10] = [
+pub const RETIRED_PANEL_IDS: [&str; 1] = ["git"];
+
+pub const BUILTIN_PANEL_IDS: [&str; 9] = [
     PANEL_TEAMS,
     PANEL_INSPECTOR,
     PANEL_QUICK_REPLY,
     PANEL_SPACES,
     PANEL_AGENTS,
-    PANEL_GIT,
     PANEL_OUTPUT,
     PANEL_INBOX,
     PANEL_DEVTOOLS,
@@ -75,11 +75,6 @@ impl PanelRegistry {
                 PanelSpec::new(PANEL_QUICK_REPLY, "Quick Reply", &[DockSlot::Bottom]),
                 PanelSpec::new(PANEL_SPACES, "Spaces", &[DockSlot::Left, DockSlot::Right]),
                 PanelSpec::new(PANEL_AGENTS, "Agents", &[DockSlot::Left, DockSlot::Right]),
-                PanelSpec::new(
-                    PANEL_GIT,
-                    "Git Changes",
-                    &[DockSlot::Right, DockSlot::Left, DockSlot::Bottom],
-                ),
                 PanelSpec::new(
                     PANEL_OUTPUT,
                     "Output",

@@ -84,6 +84,7 @@
 | **F70** | Wells Skill 拆分、評估、一鍵安裝與升級提示 | Phase 12 | F42, F50, F68, F69, v2 設計 | `pending` | [F70-wells-skill-split.md](./F70-wells-skill-split.md) |
 | **F71** | Settings 重新設計：固定尺寸與左側導覽 | Design | F34, F47, F61 | `done` | [F71-settings-redesign.md](./F71-settings-redesign.md) |
 | **F72** | AI 用量額度面板（5 小時／7 天剩餘量） | Phase 12 | F71 | `done` | [F72-ai-usage-quota-panel.md](./F72-ai-usage-quota-panel.md) |
+| **F73** | ⌘P 工具彈出視窗與釘選成分頁 | Phase 12 | F49, F52, F57, F58, F59, F67 | `done` | [F73-tool-popup-pin.md](./F73-tool-popup-pin.md) |
 
 ---
 
@@ -202,6 +203,7 @@ flowchart LR
     F56 --> F58
     F56 --> F66
     F66 --> F67
+    F67 --> F73
     F39 --> F59
     F49 --> F59
     F17 --> F68
@@ -233,4 +235,4 @@ F55–F59 補上本機 Herdr 設定使用的復原分頁、開發工具、工作
 
 ## Skill 三層（F68–F70）
 
-依 [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md) 規劃：Wells Skill（內建）、Workflow Skill（內建多 agent 工作流）、Custom Skill（使用者自己的，由 Wells 同步到各 agent 的 skills 目錄）。F68 在 ⌘P 工具彈出視窗／釘選（tool popup/pin）工作完成之後才開工。順序為 ADR-0047 → F68 → F69 → F70：F68 建立目錄、同步帳本、信任與 Settings › Skills，F69 的 workflow 是放在同一套目錄裡的 skill，F70 的拆分與升級提示需要 F68 的多檔同步與版本狀態，並把 F69 的 workflow 寫進參考檔。
+依 [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md) 規劃：Wells Skill（內建）、Workflow Skill（內建多 agent 工作流）、Custom Skill（使用者自己的，由 Wells 同步到各 agent 的 skills 目錄）。F68 原本排在 ⌘P 工具彈出視窗／釘選之後；該工作已由 F73 完成，F68 依依賴圖即可開工。順序為 ADR-0047 → F68 → F69 → F70：F68 建立目錄、同步帳本、信任與 Settings › Skills，F69 的 workflow 是放在同一套目錄裡的 skill，F70 的拆分與升級提示需要 F68 的多檔同步與版本狀態，並把 F69 的 workflow 寫進參考檔。

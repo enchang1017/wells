@@ -3,7 +3,7 @@
 - **Status**: `pending`
 - **Dependencies**: F17, F42, F61；Settings › Skills 介面等 v2 設計系統（[brief-v2](../docs/design/brief-v2.md)）定案後依其實作
 - **ADR**: [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md)
-- **開工時機**：在 ⌘P 工具彈出視窗／釘選（tool popup/pin）工作完成之後
+- **開工時機**：原本排在 ⌘P 工具彈出視窗／釘選之後；該工作已由 F73 完成，依依賴可開工
 
 ## 目標
 

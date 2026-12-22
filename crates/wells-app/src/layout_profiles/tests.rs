@@ -48,7 +48,21 @@ fn builtins_are_named_and_slot_based() {
         review.docks.bottom.panels,
         vec![PANEL_QUICK_REPLY, "output"]
     );
-    assert_eq!(review.docks.right.panels, vec!["inspector", "git", "inbox"]);
+    assert_eq!(review.docks.right.panels, vec!["inspector", "inbox"]);
+}
+
+#[test]
+fn retired_git_panel_in_an_old_profile_loads_quietly_and_is_kept() {
+    let registry = PanelRegistry::with_builtins();
+    assert!(registry.get("git").is_none());
+    let raw = r#"{"name":"Old","docks":{"right":{"panels":["inspector","git","inbox"]}}}"#;
+    let parsed = parse_profile(raw, &registry).expect("parse");
+    assert!(parsed.profile.docks.right.has_panel("git"));
+    assert!(
+        !parsed.notes.iter().any(|n| n.contains("`git`")),
+        "{:?}",
+        parsed.notes
+    );
 }
 
 #[test]
@@ -225,7 +239,7 @@ fn toggle_panel_validates_ids_and_docks() {
         .expect_err("unknown");
     assert!(
         err.contains(
-            "known: teams, inspector, quick_reply, spaces, agents, git, output, inbox, devtools"
+            "known: teams, inspector, quick_reply, spaces, agents, output, inbox, devtools"
         ),
         "{err}"
     );

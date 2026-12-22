@@ -279,7 +279,10 @@ impl WellsAppView {
         surface: Surface,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let selected = self.surface == surface;
+        let selected = match &surface {
+            Surface::Git(team) => self.git_view_open() && self.tool_team() == Some(team.as_str()),
+            other => self.surface == *other,
+        };
         let destination = Destination::Surface(surface);
         let target = format!("team-{title}-{id}");
         with_hit_target(

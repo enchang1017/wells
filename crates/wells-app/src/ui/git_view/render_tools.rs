@@ -7,6 +7,7 @@ use gpui::{
 use super::super::team_workspace::{TextTooltip, button};
 use super::super::{WellsAppView, with_hit_target};
 use super::widgets::stop;
+use crate::tool_tab::ToolKind;
 
 pub(in crate::ui) static GIT_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
@@ -97,11 +98,13 @@ impl WellsAppView {
         .size(px(28.0))
         .justify_center()
         .when(!available, |b| b.opacity(GREYED))
-        .when(self.panels.issues.open, |b| b.bg(rgb(chrome.bg_active)))
+        .when(self.tool_shown(ToolKind::Jira), |b| {
+            b.bg(rgb(chrome.bg_active))
+        })
         .tooltip(move |_, cx| cx.new(|_| TextTooltip(tip.clone())).into())
         .on_click(cx.listener(|view, _, window, cx| {
             view.focus_handle.focus(window, cx);
-            view.open_issues(None, cx);
+            view.toggle_tool(ToolKind::Jira, cx);
             cx.notify();
         }))
     }

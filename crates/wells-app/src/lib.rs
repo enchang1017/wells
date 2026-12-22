@@ -32,6 +32,7 @@ pub mod shared_layout;
 pub mod state;
 pub mod terminal;
 pub mod theme;
+pub mod tool_tab;
 pub mod ui;
 
 pub use address::{

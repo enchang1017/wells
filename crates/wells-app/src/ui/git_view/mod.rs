@@ -45,8 +45,8 @@ use std::time::{Duration, Instant};
 use gpui::UniformListScrollHandle;
 
 use super::WellsAppView;
-use super::team_model::{Destination, Surface};
 use crate::review::{ForgeState, LogScope, OpReport, WorkingStatus};
+use crate::tool_tab::ToolKind;
 
 pub(in crate::ui) use actions::is_git_view_action;
 pub(in crate::ui) use model::{
@@ -113,7 +113,7 @@ impl GitWorkbench {
         self.snapshot().map(|s| s.log.as_ref())
     }
 
-    fn force_reload(&mut self) {
+    pub(in crate::ui) fn force_reload(&mut self) {
         self.loaded_at = None;
     }
 
@@ -152,21 +152,20 @@ impl GitWorkbench {
 
 impl WellsAppView {
     pub(in crate::ui) fn git_view_open(&self) -> bool {
-        matches!(self.surface, Surface::Git(_))
+        self.tool_shown(ToolKind::Git)
     }
 
     pub(in crate::ui) fn open_git_view(&mut self) {
-        let team = self
-            .selected_team_id()
-            .map(str::to_owned)
-            .unwrap_or_default();
-        self.select_destination(&Destination::Surface(Surface::Git(team)));
+        if !self.git_view_open() {
+            self.show_tool_popup(ToolKind::Git, None);
+        }
         self.panels.workbench.force_reload();
     }
 
     pub(in crate::ui) fn toggle_git_view(&mut self) {
-        if self.git_view_open() {
-            self.show_terminal();
+        if self.tools.popup == Some(ToolKind::Git) {
+            self.tools.popup = None;
+            self.tools.team = None;
         } else {
             self.open_git_view();
         }

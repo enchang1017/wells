@@ -62,7 +62,7 @@ fn the_mode_toggle_swaps_graph_and_changes_and_is_kept_across_reopen(cx: &mut Te
     assert!(bounds("git-changes-placeholder").is_some());
     assert!(bounds("git-commit").is_some() && bounds("git-summary").is_some());
 
-    click(cx, "close-workspace-surface");
+    click(cx, "tool-popup-close");
     assert!(view.read_with(cx, |v, _| !v.git_view_open()));
     cx.simulate_keystrokes("cmd-shift-g");
     settle(cx);
@@ -226,21 +226,20 @@ fn a_folder_that_is_not_a_repo_names_the_path_and_offers_space_repos(cx: &mut Te
 }
 
 #[gpui::test]
-fn focusing_the_git_dock_panel_only_flashes_its_banner(cx: &mut TestAppContext) {
+fn the_retired_git_panel_cannot_be_focused_and_git_opens_as_a_popup(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let repo = fixture.repo("banner");
     let (view, cx) = fixture.open(cx);
     use_folder(&view, cx, &repo);
-    run(&view, cx, "panel.focus", &[("panel", "git")]).expect("focus git");
-    run(&view, cx, "panel.focus", &[("panel", "git")]).expect("focus git again");
-    let banner = view.read_with(cx, |v, _| v.state.status_banner.clone());
-    assert_eq!(banner.as_deref(), Some("Showing Git Changes"));
-    click(cx, "git-open-full-view");
-    let later = Instant::now() + Duration::from_secs(5);
-    let expired = view.update(cx, |v, _| v.state.expire_banner(later));
-    assert!(expired, "the transient banner expires");
-    assert!(view.read_with(cx, |v, _| v.git_view_open()
-        && v.state.status_banner.is_none()));
+    let err = run(&view, cx, "panel.focus", &[("panel", "git")]).expect_err("retired");
+    assert!(
+        err.message.contains("unknown panel `git`"),
+        "{}",
+        err.message
+    );
+    run(&view, cx, "git.open_view", &[]).expect("open git");
+    assert!(view.read_with(cx, |v, _| v.git_view_open()));
+    assert!(bounds("tool-popup").is_some() && graph_shown());
 }
 
 fn banner(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Option<String> {

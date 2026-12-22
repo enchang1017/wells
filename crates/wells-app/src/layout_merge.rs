@@ -168,6 +168,7 @@ fn merge_tab(base: Option<&SharedTab>, mine: &SharedTab, theirs: &SharedTab) -> 
         title: pick(base.map(|b| &b.title), &mine.title, &theirs.title),
         pinned: pick(base.map(|b| &b.pinned), &mine.pinned, &theirs.pinned),
         root: pick(base.map(|b| &b.root), &mine.root, &theirs.root),
+        tool: pick(base.map(|b| &b.tool), &mine.tool, &theirs.tool),
     }
 }
 
@@ -255,6 +256,7 @@ fn rehome_lost_sessions(
                     pane_id: ids.next_pane_id(),
                     session_id: Some(session.clone()),
                 },
+                tool: None,
             };
             target_space(merged, my_space).tabs.push(tab);
             rehomed.push(session);

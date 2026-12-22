@@ -158,6 +158,10 @@ impl WellsAppView {
         let _ = self.run_git_search(query, cx);
     }
 
+    pub fn git_visual_pin(&mut self, cx: &mut Context<Self>) {
+        self.pin_tool_popup(cx);
+    }
+
     pub fn git_visual_close_overlays(&mut self) {
         while self.git_escape() {}
     }

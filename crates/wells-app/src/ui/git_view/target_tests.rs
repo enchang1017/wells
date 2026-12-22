@@ -155,7 +155,7 @@ fn editor_target(fixture: &Fixture) -> String {
 }
 
 #[gpui::test]
-fn the_dock_panel_and_cmd_shift_e_follow_the_same_folder_rule(cx: &mut TestAppContext) {
+fn the_git_popup_and_cmd_shift_e_follow_the_same_folder_rule(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let space = fixture.repo("space-dock");
     let elsewhere = fixture.repo("shell-cwd");
@@ -171,7 +171,7 @@ fn the_dock_panel_and_cmd_shift_e_follow_the_same_folder_rule(cx: &mut TestAppCo
         "⌘⇧E opens the Space folder"
     );
     assert!(panel_dir(&view, cx).is_some_and(|d| same(&d, &space)));
-    assert!(bounds("git-source").is_some());
+    assert!(bounds("tool-popup").is_some() && bounds("git-view").is_some());
 
     add_team(&view, cx, &team_repo.display().to_string());
     view.update(cx, |v, _| {

@@ -13,6 +13,7 @@ use crate::keymap::{
     ActionContext, ActionRegistry, EffectiveKeymap, KeyChord, ShortcutAction, action_matches_terms,
 };
 use crate::layout::SpaceId;
+use crate::tool_tab::ToolKind;
 
 const CARD_WIDTH: f32 = 226.0;
 const CARD_HEIGHT: f32 = 108.0;
@@ -69,10 +70,10 @@ enum PaletteTarget {
     Space(SpaceId),
     Destination(Destination),
     WorkspaceTab(u64),
-    History,
     Action(ShortcutAction),
     MoveTabToSpace(SpaceId),
     ReopenClosedTab(u64),
+    Tool(ToolKind),
 }
 
 pub(super) struct PaletteResult {
@@ -120,6 +121,9 @@ impl WellsAppView {
     }
 
     pub(super) fn selected_team_id(&self) -> Option<&str> {
+        if let Some(team) = self.tool_team() {
+            return Some(team);
+        }
         let session_id = match &self.surface {
             Surface::Dashboard(id) | Surface::Workflow(id) => return Some(id),
             Surface::Git(id) => return Some(id.as_str()).filter(|id| !id.is_empty()),
@@ -154,9 +158,13 @@ impl WellsAppView {
                     self.focus_session_in_workspace(session_id.clone());
                 }
             }
+            Destination::Surface(Surface::Git(id)) => {
+                self.folded_teams.remove(id);
+                self.show_tool_popup(ToolKind::Git, Some(id.clone()));
+            }
             Destination::Surface(surface) => {
                 self.record_recent_destination(target.clone());
-                if let Surface::Dashboard(id) | Surface::Workflow(id) | Surface::Git(id) = surface {
+                if let Surface::Dashboard(id) | Surface::Workflow(id) = surface {
                     self.folded_teams.remove(id);
                 }
                 self.surface = surface.clone();
@@ -310,10 +318,6 @@ impl WellsAppView {
                     self.palette.open = false;
                 }
             }
-            PaletteTarget::History => {
-                self.palette.open = false;
-                self.toggle_history_drawer();
-            }
             PaletteTarget::MoveTabToSpace(space_id) => {
                 self.palette.open = false;
                 self.move_active_tab_to_space(space_id);
@@ -325,6 +329,10 @@ impl WellsAppView {
             PaletteTarget::ReopenClosedTab(id) => {
                 self.palette.open = false;
                 self.reopen_closed_tab(Some(*id));
+            }
+            PaletteTarget::Tool(kind) => {
+                self.palette.open = false;
+                self.open_tool(*kind, cx);
             }
         }
     }
@@ -411,6 +419,7 @@ impl WellsAppView {
                     insert_unique_result(&mut results, &mut seen, result);
                 }
             }
+            let tools_at = results.len();
             if results.is_empty() {
                 for team in teams {
                     for member in &team.members {
@@ -427,8 +436,12 @@ impl WellsAppView {
                     }
                 }
             }
+            let tail = results.split_off(tools_at);
+            results.extend(tool_results(&[]));
+            results.extend(tail);
             return results;
         }
+        results.extend(tool_results(&terms));
 
         let lower_query = query.to_lowercase();
         let dashboard_explicit = lower_query.contains("dashboard");
@@ -523,19 +536,6 @@ impl WellsAppView {
         }
         for result in self.closed_tab_palette_results(&terms) {
             insert_unique_result(&mut results, &mut seen, result);
-        }
-        if lower_query.contains("history") {
-            let target = PaletteTarget::History;
-            insert_unique_result(
-                &mut results,
-                &mut seen,
-                PaletteResult {
-                    title: "History".to_owned(),
-                    detail: "Search sessions and revive teams".to_owned(),
-                    badge: "View".to_owned(),
-                    target,
-                },
-            );
         }
         results
     }
@@ -710,7 +710,7 @@ impl WellsAppView {
                         if self.palette.mode == PaletteMode::Actions {
                             "Search actions by name or shortcut".to_owned()
                         } else {
-                            "Search Space, Team, folder, tab, or Agent · > Actions".to_owned()
+                            "Search Space, Team, folder, tab, Agent, or tool · > Actions".to_owned()
                         }
                     } else {
                         format!("{}▏", self.palette.query)
@@ -749,6 +749,10 @@ impl WellsAppView {
                     )
                 })
                 .children(results.into_iter().enumerate().map(|(index, hit)| {
+                    let tool = match hit.target {
+                        PaletteTarget::Tool(kind) => Some(kind),
+                        _ => None,
+                    };
                     let target = hit.target;
                     super::with_hit_target(
                         div()
@@ -793,7 +797,13 @@ impl WellsAppView {
                                     .text_xs()
                                     .text_color(rgb(chrome.accent))
                                     .child(hit.badge),
-                            ),
+                            )
+                            .when_some(tool, |row, kind| {
+                                row.child(super::with_hit_target(
+                                    div().flex_none(),
+                                    format!("palette-tool-{}", kind.slug()),
+                                ))
+                            }),
                         format!("workspace-palette-result-{index}"),
                     )
                 })),
@@ -1471,6 +1481,19 @@ pub(super) fn readable_team_label(team: &Team<'_>, teams: &[Team<'_>]) -> String
         .position(|candidate| candidate.id == team.id)
         .map_or(1, |index| index + 1);
     format!("{base} · {folder} · {ordinal}")
+}
+
+fn tool_results(terms: &[String]) -> Vec<PaletteResult> {
+    ToolKind::ALL
+        .into_iter()
+        .filter(|kind| kind.matches(terms))
+        .map(|kind| PaletteResult {
+            title: kind.label().to_owned(),
+            detail: format!("Tools · {}", kind.description()),
+            badge: "Tool".to_owned(),
+            target: PaletteTarget::Tool(kind),
+        })
+        .collect()
 }
 
 #[cfg(test)]

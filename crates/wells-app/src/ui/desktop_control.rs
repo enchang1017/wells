@@ -283,7 +283,11 @@ impl WellsAppView {
             .clone()
             .or_else(|| session.as_ref().and_then(|s| s.name.clone()))
             .unwrap_or_else(|| format!("Tab {}", tab_index + 1));
-        let (surface, surface_team) = surface_parts(&self.surface);
+        let (surface, surface_team) = if self.git_view_open() {
+            ("git", self.tool_team().map(str::to_owned))
+        } else {
+            surface_parts(&self.surface)
+        };
         let (git_branch, review) = self.review_selection();
         let issue = self.issue_selection();
         DesktopSelection {

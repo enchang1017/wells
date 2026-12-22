@@ -142,7 +142,7 @@ pub(super) const GIT_ACTION_SPECS: &[RawActionSpec] = &[
             "git.open_view",
             ShortcutAction::GitOpenView,
             "Open Git Workbench",
-            "Show the full-page Git view (stage, commit, branches, history, stashes, push and PRs)",
+            "Open the Git popup (stage, commit, branches, history, stashes, push and PRs)",
             NO_PARAMS,
         )
     },

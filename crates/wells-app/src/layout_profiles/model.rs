@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::builtin;
-use super::panels::{PanelRegistry, validate_panel_id};
+use super::panels::{PanelRegistry, RETIRED_PANEL_IDS, validate_panel_id};
 
 pub const LAYOUT_PROFILE_VERSION: u32 = 1;
 pub const MAX_PROFILE_NAME_CHARS: usize = 64;
@@ -292,6 +292,7 @@ fn validate_panels(
                     ));
                 }
                 Some(_) => {}
+                None if RETIRED_PANEL_IDS.contains(&panel.as_str()) => {}
                 None => notes.push(format!(
                     "unknown panel `{panel}` in the {} dock is kept but not shown",
                     slot.id()

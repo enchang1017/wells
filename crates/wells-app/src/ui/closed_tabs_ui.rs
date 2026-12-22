@@ -196,6 +196,7 @@ impl WellsAppView {
             zoomed_pane: entry.zoomed_pane.and_then(mapped),
             root,
             focused_pane,
+            tool: None,
         };
         let tab_id = tab.id;
         let space = &mut layout.spaces[space_idx];

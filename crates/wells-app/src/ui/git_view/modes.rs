@@ -3,7 +3,7 @@ use gpui::{Context, PathPromptOptions};
 use super::super::WellsAppView;
 use super::super::space_scope::display_folder;
 use super::{FolderPick, GitMode};
-use crate::review::PatchSource;
+use crate::review::{ChangeKind, PatchSource};
 
 pub(in crate::ui) type PickFolder = fn(&mut WellsAppView, String, &mut Context<WellsAppView>);
 
@@ -15,6 +15,37 @@ const fn working_tree(source: &PatchSource) -> bool {
 }
 
 impl WellsAppView {
+    pub(in crate::ui) fn show_git_changes(
+        &mut self,
+        file: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.open_git_view();
+        self.refresh_git_workbench(false, cx);
+        self.set_git_mode(GitMode::Changes);
+        let Some(file) = file else {
+            return Ok(());
+        };
+        let source = self.working_source(file)?;
+        self.open_git_diff(source, file.to_owned(), cx);
+        Ok(())
+    }
+
+    fn working_source(&self, file: &str) -> Result<PatchSource, String> {
+        let status = self
+            .panels
+            .workbench
+            .status()
+            .ok_or_else(|| "Git is still reading the status; try again".to_owned())?;
+        let unstaged = status.unstaged.iter().find(|c| c.path == file);
+        match unstaged.map(|c| c.kind) {
+            Some(ChangeKind::Untracked) => Ok(PatchSource::Untracked),
+            Some(_) => Ok(PatchSource::Unstaged),
+            None if status.staged.iter().any(|c| c.path == file) => Ok(PatchSource::Staged),
+            None => Err(format!("{file} is not among the listed changes")),
+        }
+    }
+
     pub(in crate::ui) fn set_git_mode(&mut self, mode: GitMode) {
         let bench = &mut self.panels.workbench;
         bench.mode = mode;

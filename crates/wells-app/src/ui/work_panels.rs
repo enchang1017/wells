@@ -1,17 +1,17 @@
-//! Git changes and work output panels (F49): background `git status` with a deadline and
-//! a file cap, and a bounded, read-only tail of the selected session's output.
+//! Git status loader for the top-bar badge (F49, retired panel ADR-0050) and a bounded,
+//! read-only tail of the selected session's output.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Div, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, Div, MouseButton, div, prelude::*, rgb};
 
 use super::team_workspace::button;
 use super::{WellsAppView, with_hit_target};
 use crate::backend::BackendCommand;
 use crate::panels::{
-    GitFile, GitLoadOptions, GitPanelState, OUTPUT_LINE_CHARS, OUTPUT_TAIL_LINES, OutputTail,
-    OutputTarget, load_git_changes, resolve_output_target, tail_lines,
+    GitLoadOptions, GitPanelState, OUTPUT_LINE_CHARS, OUTPUT_TAIL_LINES, OutputTail, OutputTarget,
+    load_git_changes, resolve_output_target, tail_lines,
 };
 use crate::remote::SessionKey;
 
@@ -96,7 +96,6 @@ impl WellsAppView {
         git.state = Some(state);
         git.loading = false;
         git.loaded_at = Some(Instant::now());
-        self.sync_diff_with_git();
     }
 
     pub(super) fn pin_output(&mut self, key: Option<SessionKey>) {
@@ -173,98 +172,7 @@ fn note(chrome: &super::ThemePalette, selector: &str, text: String) -> Div {
     )
 }
 
-fn git_message(state: Option<&GitPanelState>, loading: bool) -> Option<String> {
-    let message = match state {
-        None if loading => "Reading git status…".to_owned(),
-        None => "Git status not loaded yet".to_owned(),
-        Some(GitPanelState::NoFolder) => {
-            "No folder: focus a session or give the Space a folder".to_owned()
-        }
-        Some(GitPanelState::Missing(dir)) => format!("{dir} does not exist"),
-        Some(GitPanelState::NotRepo(dir)) => format!("{dir} is not a git repository"),
-        Some(GitPanelState::TimedOut { dir, after }) => format!(
-            "git status in {dir} took longer than {}s; showing nothing",
-            after.as_secs()
-        ),
-        Some(GitPanelState::Failed(err)) => format!("git failed: {err}"),
-        Some(GitPanelState::Changes { .. }) => return None,
-    };
-    Some(message)
-}
-
 impl WellsAppView {
-    pub(super) fn render_git_body(&self, cx: &mut Context<Self>) -> Div {
-        let chrome = self.workspace_chrome();
-        let body = div().flex().flex_col();
-        if let Err(alias) = self.git_target_dir() {
-            let text = format!("Git changes are shown for local Spaces only ({alias} is remote)");
-            return body.child(note(&chrome, "git-empty", text));
-        }
-        let git = &self.panels.git;
-        let body = if git.dir.is_some() {
-            body.child(self.render_review_rows(cx))
-        } else {
-            body
-        };
-        if let Some(text) = git_message(git.state.as_ref(), git.loading) {
-            return body.child(note(&chrome, "git-empty", text));
-        }
-        let Some(GitPanelState::Changes { changes, .. }) = &git.state else {
-            return body;
-        };
-        let branch = changes.branch.clone().unwrap_or_else(|| "(unknown)".into());
-        let summary = match changes.total {
-            0 => format!("{branch} · working tree clean"),
-            n => format!("{branch} · {n} changed"),
-        };
-        let mut body = body.child(note(&chrome, "git-summary", summary));
-        for (index, file) in changes.files.iter().enumerate() {
-            body = body.child(self.render_git_file(index, file, cx));
-        }
-        if changes.hidden() > 0 || !changes.complete {
-            let more = if changes.complete {
-                format!("+{} more", changes.hidden())
-            } else {
-                format!("+{} more (output capped)", changes.hidden())
-            };
-            body = body.child(note(&chrome, "git-more", more));
-        }
-        body.children(self.render_git_diff(cx))
-    }
-
-    fn render_git_file(
-        &self,
-        index: usize,
-        file: &GitFile,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let chrome = self.workspace_chrome();
-        let selector = format!("git-file-{index}");
-        let selected = self.panels.review.diff.selected.as_ref() == Some(file);
-        let pick = file.clone();
-        let color = match file.code.trim() {
-            "??" => chrome.text_muted,
-            c if c.contains('D') => chrome.accent_red,
-            c if c.contains('A') => chrome.accent_emerald,
-            _ => chrome.accent_amber,
-        };
-        button(chrome, selector, file.path.clone())
-            .gap_2()
-            .when(selected, |row| row.bg(rgb(chrome.bg_active)))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(20.0))
-                    .text_color(rgb(color))
-                    .child(file.code.replace(' ', "·")),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.select_git_file(pick.clone(), cx);
-                cx.notify();
-            }))
-    }
-
     pub(super) fn render_output_body(&self, cx: &mut Context<Self>) -> Div {
         let chrome = self.workspace_chrome();
         let pinned = self.panels.output.pinned.is_some();

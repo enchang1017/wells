@@ -794,14 +794,14 @@ const PARAM_ISSUES_BROWSER: &[ActionParamSpec] = &[ActionParamSpec {
 const PARAM_PANEL_FOCUS: &[ActionParamSpec] = &[ActionParamSpec {
     name: "panel",
     kind: "string",
-    description: "Panel id to show, expand and reveal (e.g. inbox, git, output)",
+    description: "Panel id to show, expand and reveal (e.g. inbox, output, devtools)",
     required: true,
 }];
 const PARAM_LAYOUT_TOGGLE_PANEL: &[ActionParamSpec] = &[
     ActionParamSpec {
         name: "panel",
         kind: "string",
-        description: "Panel id (teams, inspector, quick_reply, spaces, agents, git, output, inbox, devtools or ext:<name>.<panel>)",
+        description: "Panel id (teams, inspector, quick_reply, spaces, agents, output, inbox, devtools or ext:<name>.<panel>)",
         required: true,
     },
     ActionParamSpec {
@@ -852,7 +852,7 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         id: "palette.go_to",
         action: ShortcutAction::OpenPalette,
         title: "Quick Go To",
-        description: "Jump to a Space, Team, tab, or running Agent",
+        description: "Jump to a Space, Team, tab, running Agent, or tool",
         context: ActionContext::Global,
         params: NO_PARAMS,
         default_chord: Some("cmd+p"),
@@ -1562,7 +1562,7 @@ const RAW_ACTION_SPECS: &[RawActionSpec] = &[
         id: "git.show_diff",
         action: ShortcutAction::GitShowDiff,
         title: "Show Git Changes",
-        description: "Show the git panel and, with a file, its unified diff",
+        description: "Open Git in Changes mode and, with a file, its diff",
         context: ActionContext::Workspace,
         params: PARAM_GIT_SHOW_DIFF,
         default_chord: None,

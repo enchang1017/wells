@@ -1,5 +1,5 @@
 //! IDE jump, per-repository review state and the sidebar branch cache (F56, ADR-0037):
-//! background branch/worktree/PR loads, per-file diff selection and the `git.*` actions.
+//! background branch and PR loads and the `git.*` actions.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -9,11 +9,9 @@ use gpui::Context;
 
 use super::WellsAppView;
 use crate::keymap::ShortcutAction;
-use crate::layout_profiles::PANEL_GIT;
-use crate::panels::{GitFile, GitPanelState};
 use crate::review::{
-    BranchStatus, DiffState, ForgeState, ReviewOptions, Worktree, launch, load_branch_status,
-    load_file_diff, load_forge_state, load_worktrees, plan_open_in_editor, plan_open_url,
+    BranchStatus, ForgeState, ReviewOptions, launch, load_branch_status, load_forge_state,
+    plan_open_in_editor, plan_open_url,
 };
 
 const REPO_REFRESH: Duration = Duration::from_secs(30);
@@ -24,7 +22,6 @@ const SIDEBAR_MAX_DIRS: usize = 24;
 pub(super) struct RepoView {
     pub(super) dir: Option<String>,
     pub(super) branch: Option<Result<BranchStatus, String>>,
-    pub(super) worktrees: Vec<Worktree>,
     pub(super) forge: Option<ForgeState>,
     pub(super) forge_loading: bool,
     loaded_at: Option<Instant>,
@@ -32,19 +29,9 @@ pub(super) struct RepoView {
 }
 
 #[derive(Default)]
-pub(super) struct DiffView {
-    pub(super) selected: Option<GitFile>,
-    pub(super) state: Option<DiffState>,
-    pub(super) loading: bool,
-    dir: Option<String>,
-    generation: u64,
-}
-
-#[derive(Default)]
 pub(super) struct ReviewUi {
     pub(super) options: ReviewOptions,
     pub(super) repo: RepoView,
-    pub(super) diff: DiffView,
     pub(super) branches: HashMap<String, (Option<BranchStatus>, Instant)>,
     branch_loading: bool,
 }
@@ -71,16 +58,12 @@ pub(super) const fn is_review_action(action: ShortcutAction) -> bool {
 
 struct RepoSnapshot {
     branch: Result<BranchStatus, String>,
-    worktrees: Vec<Worktree>,
 }
 
 fn load_repo(dir: &Path, options: &ReviewOptions) -> RepoSnapshot {
-    let branch = load_branch_status(dir, options);
-    let worktrees = match &branch {
-        Ok(_) => load_worktrees(dir, options).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    RepoSnapshot { branch, worktrees }
+    RepoSnapshot {
+        branch: load_branch_status(dir, options),
+    }
 }
 
 impl WellsAppView {
@@ -101,7 +84,6 @@ impl WellsAppView {
         repo.loaded_at = Some(Instant::now());
         if changed {
             repo.branch = None;
-            repo.worktrees.clear();
             repo.forge = None;
         }
         let Some(dir) = dir else {
@@ -150,7 +132,6 @@ impl WellsAppView {
         }
         let ok = snapshot.branch.is_ok();
         repo.branch = Some(snapshot.branch);
-        repo.worktrees = snapshot.worktrees;
         repo.forge_loading = ok;
         ok
     }
@@ -170,66 +151,6 @@ impl WellsAppView {
 
     pub(super) fn review_branch(&self) -> Option<&BranchStatus> {
         self.panels.review.repo.branch.as_ref()?.as_ref().ok()
-    }
-
-    pub(super) fn select_git_file(&mut self, file: GitFile, cx: &mut Context<Self>) {
-        let Some(dir) = self.panels.git.dir.clone() else {
-            return;
-        };
-        let has_commits = self.review_branch().is_none_or(|b| b.has_commits);
-        let diff = &mut self.panels.review.diff;
-        diff.generation += 1;
-        diff.selected = Some(file.clone());
-        diff.dir = Some(dir.clone());
-        diff.state = None;
-        diff.loading = true;
-        let generation = diff.generation;
-        let options = self.panels.review.options.clone();
-        cx.spawn(async move |this, cx| {
-            let state = cx
-                .background_executor()
-                .spawn(async move { load_file_diff(Path::new(&dir), &file, has_commits, &options) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.apply_diff_state(generation, state);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn apply_diff_state(&mut self, generation: u64, state: DiffState) {
-        let diff = &mut self.panels.review.diff;
-        if diff.generation == generation {
-            diff.state = Some(state);
-            diff.loading = false;
-        }
-    }
-
-    pub(super) fn close_diff(&mut self) {
-        let diff = &mut self.panels.review.diff;
-        diff.generation += 1;
-        diff.selected = None;
-        diff.state = None;
-        diff.loading = false;
-    }
-
-    pub(super) fn sync_diff_with_git(&mut self) {
-        let dir = self.panels.git.dir.clone();
-        let diff = &self.panels.review.diff;
-        let Some(selected) = diff.selected.as_ref() else {
-            return;
-        };
-        let still_listed = match &self.panels.git.state {
-            Some(GitPanelState::Changes { changes, .. }) => {
-                changes.files.iter().any(|f| f.path == selected.path)
-            }
-            Some(_) => false,
-            None => true,
-        };
-        if diff.dir != dir || !still_listed {
-            self.close_diff();
-        }
     }
 }
 
@@ -318,29 +239,17 @@ impl WellsAppView {
         Ok(message)
     }
 
-    fn open_editor_and_changes(&mut self, path: Option<&str>) -> Result<(), String> {
+    fn open_editor_and_changes(
+        &mut self,
+        path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let message = self.open_in_editor(path)?;
         if path.is_none() {
-            self.focus_panel(PANEL_GIT)?;
+            self.show_git_changes(None, cx)?;
             self.force_review_refresh();
         }
         self.flash_git(&message);
-        Ok(())
-    }
-
-    fn show_diff(&mut self, file: Option<&str>, cx: &mut Context<Self>) -> Result<(), String> {
-        self.focus_panel(PANEL_GIT)?;
-        let Some(file) = file else {
-            return Ok(());
-        };
-        let found = match &self.panels.git.state {
-            Some(GitPanelState::Changes { changes, .. }) => {
-                changes.files.iter().find(|f| f.path == file).cloned()
-            }
-            _ => None,
-        };
-        let found = found.ok_or_else(|| format!("{file} is not among the listed changes"))?;
-        self.select_git_file(found, cx);
         Ok(())
     }
 
@@ -349,7 +258,7 @@ impl WellsAppView {
         let pr = match &repo.forge {
             Some(state) => state.pull_request().ok_or_else(|| state.summary())?,
             None if repo.forge_loading => return Err("PR/MR status is still loading".to_owned()),
-            None => return Err("PR/MR status is not loaded: show the git panel first".to_owned()),
+            None => return Err("PR/MR status is not loaded: open Git (⌘⇧G) first".to_owned()),
         };
         let (url, reference) = (pr.url.clone(), pr.reference());
         let plan = plan_open_url(&self.panels.review.options, &url)?;
@@ -366,10 +275,10 @@ impl WellsAppView {
     ) -> Option<Result<(), String>> {
         let result = match action {
             ShortcutAction::GitOpenInEditor => {
-                self.open_editor_and_changes(params.get("path").map(String::as_str))
+                self.open_editor_and_changes(params.get("path").map(String::as_str), cx)
             }
             ShortcutAction::GitShowDiff => {
-                self.show_diff(params.get("file").map(String::as_str), cx)
+                self.show_git_changes(params.get("file").map(String::as_str), cx)
             }
             ShortcutAction::GitOpenPr => self.open_pull_request(),
             _ => return None,

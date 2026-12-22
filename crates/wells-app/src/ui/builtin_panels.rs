@@ -195,10 +195,8 @@ impl WellsAppView {
         self.tick_devtools(cx);
         self.refresh_git_panel(false, cx);
         self.refresh_jira_availability();
-        if self.panel_visible(crate::layout_profiles::PANEL_GIT) {
-            self.refresh_review(false, cx);
-        }
         if self.git_view_open() {
+            self.refresh_review(false, cx);
             self.refresh_git_workbench(false, cx);
         }
         if self.panel_visible(crate::layout_profiles::PANEL_TEAMS) {

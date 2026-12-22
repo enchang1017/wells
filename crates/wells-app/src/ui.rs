@@ -133,7 +133,6 @@ mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
 mod remote_view;
-mod review_panel;
 #[cfg(test)]
 mod review_tests;
 mod review_ui;
@@ -146,6 +145,10 @@ mod team_header;
 mod team_model;
 mod team_sidebar;
 mod team_workspace;
+mod tool_popup;
+#[cfg(test)]
+mod tool_popup_tests;
+mod tool_popup_view;
 mod update_settings;
 #[cfg(test)]
 mod update_tests;
@@ -332,6 +335,7 @@ pub struct WellsAppView {
     surface: Surface,
     folded_teams: HashSet<String>,
     palette: Palette,
+    tools: tool_popup::ToolHost,
     agents_panel: AgentsPanelState,
     recent_destinations: Vec<Destination>,
     skill_open: bool,
@@ -724,6 +728,7 @@ impl WellsAppView {
             surface: Surface::Terminal,
             folded_teams: HashSet::new(),
             palette: Palette::default(),
+            tools: tool_popup::ToolHost::default(),
             agents_panel: AgentsPanelState::default(),
             recent_destinations: Vec::new(),
             skill_open: false,
@@ -1201,6 +1206,10 @@ impl WellsAppView {
 
     fn close_tab_by_index(&mut self, index: usize, window: &mut Window) {
         self.dragging_split = None;
+        if self.state.layout.demote_sole_tool_tab(index) {
+            self.save_layout();
+            return;
+        }
         let scope = self.state.layout.active_space().scope();
         let keys = Self::keys_in_scope(&scope, self.state.layout.session_ids_in_tab(index));
         let closed = self.capture_closing_tab(index);
@@ -1650,6 +1659,7 @@ impl WellsAppView {
 
     pub(super) fn close_overlays(&mut self) {
         self.palette.open = false;
+        self.tools.close_all();
         self.agents_panel.open = false;
         self.skill_open = false;
         if self.settings_open && self.prefs_session.cancel() {
@@ -2727,6 +2737,9 @@ impl WellsAppView {
             self.state.quick_reply.push_str(&single_line);
             return;
         }
+        if self.shown_tool().is_some() {
+            return;
+        }
         if let Some(pane_id) = terminal_input_target(&self.state, &self.surface) {
             if let Some(rt) = self.panes.get_mut(&pane_id) {
                 rt.selection = None;
@@ -2898,6 +2911,9 @@ impl WellsAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.dispatch_tool_shortcut(action, window, cx) {
+            return true;
+        }
         let terminal_ready =
             from_palette || (self.surface.is_terminal() && !self.state.history.open);
         match action {
@@ -3070,6 +3086,9 @@ impl WellsAppView {
         if self.handle_tab_rename_modal_key(event, cx) {
             return;
         }
+        if self.handle_tool_chord(event, window, cx) {
+            return;
+        }
         if self.handle_issues_key(event, cx) {
             return;
         }
@@ -3077,6 +3096,9 @@ impl WellsAppView {
             return;
         }
         if self.handle_git_view_key(event, cx) {
+            return;
+        }
+        if self.handle_tool_popup_key(event, cx) {
             return;
         }
 
@@ -3425,11 +3447,15 @@ impl WellsAppView {
                 });
                 let agent_visual = focused_session.map(|s| self.state.agent_visual_for(s));
 
-                let label = workspace_tab_label(
-                    tab.title.as_deref(),
-                    focused_session.and_then(|session| session.name.as_deref()),
-                    idx + 1,
-                );
+                let tool = tab.tool;
+                let label = match tool {
+                    Some(kind) => kind.label().to_owned(),
+                    None => workspace_tab_label(
+                        tab.title.as_deref(),
+                        focused_session.and_then(|session| session.name.as_deref()),
+                        idx + 1,
+                    ),
+                };
 
                 let tab_id = tab.id;
                 let tab_bounds_map = self.tab_bounds.clone();
@@ -3533,6 +3559,16 @@ impl WellsAppView {
                                 .bg(rgb(chrome.accent_emerald)),
                         )
                     })
+                    .when_some(tool, |pill, kind| {
+                        pill.child(with_hit_target(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(chrome.accent))
+                                .child(kind.glyph()),
+                            format!("tool-tab-{}", kind.slug()),
+                        ))
+                    })
                     .when_some(agent_visual, |pill, vis| {
                         pill.child(
                             div()
@@ -3569,7 +3605,7 @@ impl WellsAppView {
                                 }),
                         )
                     })
-                    .when(tab_count > 1 && !is_pinned, |pill| {
+                    .when((tab_count > 1 || tool.is_some()) && !is_pinned, |pill| {
                         pill.child(with_hit_target(
                             div()
                                 .id(ElementId::Name(SharedString::from(format!(
@@ -5371,7 +5407,7 @@ impl WellsAppView {
         )
     }
 
-    fn render_history_drawer(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn render_history_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let chrome = self.workspace_chrome();
         let drawer = &self.state.history;
         let active_tab = drawer.tab;
@@ -5622,270 +5658,255 @@ impl WellsAppView {
 
         let is_empty = list_content.is_empty();
 
-        div()
-            .id("history-drawer-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(chrome.overlay_scrim))
-            .occlude()
-            .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
-            .flex()
-            .flex_row()
-            .justify_end()
-            .on_click(cx.listener(|view, _, window, cx| {
-                view.state.history.close();
-                view.focus_handle.focus(window, cx);
-                cx.notify();
-            }))
-            .child(with_hit_target(
-                div()
-                    .id("history-drawer-panel")
-                    .debug_selector(|| "history-drawer-panel".to_owned())
-                    .w(px(if active_tab == HistoryTab::All {
-                        980.0
-                    } else {
-                        620.0
-                    }))
-                    .max_w_full()
-                    .h_full()
-                    .bg(rgb(chrome.bg_elevated))
-                    .border_l_1()
-                    .border_color(rgb(chrome.border))
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    // Drawer header.
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(rgb(chrome.border))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(chrome.text_primary))
-                                            .child("Agent History & Team Revive"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(chrome.text_muted))
-                                            .child("Tab switch · Type to filter · Esc close"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(with_hit_target(
-                                        div()
-                                            .id("history-refresh-btn")
-                                            .debug_selector(|| "history-refresh-btn".to_owned())
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgb(chrome.bg_input))
-                                            .border_1()
-                                            .border_color(rgb(chrome.border))
-                                            .text_xs()
-                                            .text_color(rgb(chrome.text_secondary))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|view, _, _window, cx| {
-                                                cx.stop_propagation();
-                                                view.state.history.loading = true;
-                                                view.backend.send(BackendCommand::RefreshHistory);
-                                                cx.notify();
-                                            }))
-                                            .child("Refresh"),
-                                        "history-refresh-btn",
-                                    ))
-                                    .child(with_hit_target(
-                                        div()
-                                            .id("history-close-btn")
-                                            .debug_selector(|| "history-close-btn".to_owned())
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgb(chrome.bg_input))
-                                            .border_1()
-                                            .border_color(rgb(chrome.border))
-                                            .text_xs()
-                                            .text_color(rgb(chrome.text_secondary))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                cx.stop_propagation();
-                                                view.state.history.close();
-                                                view.focus_handle.focus(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .child("Close"),
-                                        "history-close-btn",
-                                    )),
-                            ),
-                    )
-                    // Tabs + Search bar.
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_3()
-                            .border_b_1()
-                            .border_color(rgb(chrome.border_subtle))
-                            .child(div().flex().flex_row().items_center().gap_2().children(
-                                HistoryTab::ALL.into_iter().map(|tab| {
-                                    let selected = tab == active_tab;
-                                    let count = match tab {
-                                        HistoryTab::All => self.merged_history_count(),
-                                        HistoryTab::Sessions => drawer.sessions.len(),
-                                        HistoryTab::Teams => drawer.teams.len(),
-                                    };
-                                    let tab_selector = format!("hist-tab-{}", tab.label());
-                                    with_hit_target(
-                                        div()
-                                            .id(ElementId::Name(SharedString::from(
-                                                tab_selector.clone(),
-                                            )))
-                                            .debug_selector({
-                                                let tab_selector = tab_selector.clone();
-                                                move || tab_selector.clone()
-                                            })
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(if selected {
-                                                rgb(chrome.accent)
-                                            } else {
-                                                rgb(chrome.border)
-                                            })
-                                            .bg(if selected {
-                                                rgb(chrome.bg_active)
-                                            } else {
-                                                rgb(chrome.bg_input)
-                                            })
-                                            .text_xs()
-                                            .font_weight(if selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if selected {
-                                                rgb(chrome.accent)
-                                            } else {
-                                                rgb(chrome.text_secondary)
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |view, _, _window, cx| {
-                                                cx.stop_propagation();
-                                                view.state.history.tab = tab;
-                                                cx.notify();
-                                            }))
-                                            .child(format!("{} ({count})", tab.label())),
-                                        tab_selector,
-                                    )
-                                }),
-                            ))
-                            .child(with_hit_target(
-                                self.apply_mono_font(div())
-                                    .id("history-search-input")
-                                    .debug_selector(|| "history-search-input".to_owned())
-                                    .h(px(32.0))
-                                    .px_3()
-                                    .rounded_md()
-                                    .bg(rgb(chrome.bg_input))
-                                    .border_1()
-                                    .border_color(if drawer.search_focused {
-                                        rgb(chrome.accent)
-                                    } else {
-                                        rgb(chrome.border)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_xs()
-                                    .text_color(if drawer.query.is_empty() {
-                                        rgb(chrome.text_muted)
-                                    } else {
-                                        rgb(chrome.text_primary)
-                                    })
-                                    .cursor_text()
-                                    .on_click(cx.listener(|view, _, _window, cx| {
-                                        cx.stop_propagation();
-                                        view.state.history.search_focused = true;
-                                        cx.notify();
-                                    }))
-                                    .child(query_display),
-                                "history-search-input",
-                            )),
-                    )
-                    // Results list.
-                    .child(
-                        div()
-                            .id("history-results-scroll")
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .p_3()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .when(drawer.loading, |list| {
-                                list.child(
+        with_hit_target(
+            div()
+                .id("history-drawer-panel")
+                .debug_selector(|| "history-drawer-panel".to_owned())
+                .w(px(if active_tab == HistoryTab::All {
+                    980.0
+                } else {
+                    620.0
+                }))
+                .max_w_full()
+                .h_full()
+                .bg(rgb(chrome.bg_elevated))
+                .border_l_1()
+                .border_color(rgb(chrome.border))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                // Drawer header.
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(rgb(chrome.border))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(chrome.text_primary))
+                                        .child("Agent History & Team Revive"),
+                                )
+                                .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(chrome.text_muted))
-                                        .child("Loading persisted history..."),
-                                )
-                            })
-                            .when(!drawer.loading && is_empty, |list| {
-                                list.child(
+                                        .child("Tab switch · Type to filter · Esc close"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(with_hit_target(
                                     div()
-                                        .p_4()
+                                        .id("history-refresh-btn")
+                                        .debug_selector(|| "history-refresh-btn".to_owned())
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(chrome.bg_input))
+                                        .border_1()
+                                        .border_color(rgb(chrome.border))
+                                        .text_xs()
+                                        .text_color(rgb(chrome.text_secondary))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|view, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            view.state.history.loading = true;
+                                            view.backend.send(BackendCommand::RefreshHistory);
+                                            cx.notify();
+                                        }))
+                                        .child("Refresh"),
+                                    "history-refresh-btn",
+                                ))
+                                .child(with_hit_target(
+                                    div()
+                                        .id("history-close-btn")
+                                        .debug_selector(|| "history-close-btn".to_owned())
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(chrome.bg_input))
+                                        .border_1()
+                                        .border_color(rgb(chrome.border))
+                                        .text_xs()
+                                        .text_color(rgb(chrome.text_secondary))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            cx.stop_propagation();
+                                            view.state.history.close();
+                                            view.focus_handle.focus(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Close"),
+                                    "history-close-btn",
+                                )),
+                        ),
+                )
+                // Tabs + Search bar.
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .border_b_1()
+                        .border_color(rgb(chrome.border_subtle))
+                        .child(div().flex().flex_row().items_center().gap_2().children(
+                            HistoryTab::ALL.into_iter().map(|tab| {
+                                let selected = tab == active_tab;
+                                let count = match tab {
+                                    HistoryTab::All => self.merged_history_count(),
+                                    HistoryTab::Sessions => drawer.sessions.len(),
+                                    HistoryTab::Teams => drawer.teams.len(),
+                                };
+                                let tab_selector = format!("hist-tab-{}", tab.label());
+                                with_hit_target(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(
+                                            tab_selector.clone(),
+                                        )))
+                                        .debug_selector({
+                                            let tab_selector = tab_selector.clone();
+                                            move || tab_selector.clone()
+                                        })
+                                        .px_3()
+                                        .py_1()
                                         .rounded_md()
                                         .border_1()
-                                        .border_color(rgb(chrome.border_subtle))
+                                        .border_color(if selected {
+                                            rgb(chrome.accent)
+                                        } else {
+                                            rgb(chrome.border)
+                                        })
+                                        .bg(if selected {
+                                            rgb(chrome.bg_active)
+                                        } else {
+                                            rgb(chrome.bg_input)
+                                        })
                                         .text_xs()
-                                        .text_color(rgb(chrome.text_muted))
-                                        .child("No matching historical records."),
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if selected {
+                                            rgb(chrome.accent)
+                                        } else {
+                                            rgb(chrome.text_secondary)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |view, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            view.state.history.tab = tab;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("{} ({count})", tab.label())),
+                                    tab_selector,
                                 )
-                            })
-                            .children(list_content),
-                    )
-                    // Feedback banner inside drawer.
-                    .when_some(self.state.status_banner.clone(), |panel, banner| {
-                        panel.child(
-                            div()
-                                .px_4()
-                                .py_2()
-                                .border_t_1()
-                                .border_color(rgb(chrome.border))
-                                .bg(rgb(chrome.bg_surface))
+                            }),
+                        ))
+                        .child(with_hit_target(
+                            self.apply_mono_font(div())
+                                .id("history-search-input")
+                                .debug_selector(|| "history-search-input".to_owned())
+                                .h(px(32.0))
+                                .px_3()
+                                .rounded_md()
+                                .bg(rgb(chrome.bg_input))
+                                .border_1()
+                                .border_color(if drawer.search_focused {
+                                    rgb(chrome.accent)
+                                } else {
+                                    rgb(chrome.border)
+                                })
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_xs()
-                                .text_color(rgb(chrome.accent_emerald))
-                                .child(banner),
-                        )
-                    }),
-                "history-drawer-panel",
-            ))
+                                .text_color(if drawer.query.is_empty() {
+                                    rgb(chrome.text_muted)
+                                } else {
+                                    rgb(chrome.text_primary)
+                                })
+                                .cursor_text()
+                                .on_click(cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    view.state.history.search_focused = true;
+                                    cx.notify();
+                                }))
+                                .child(query_display),
+                            "history-search-input",
+                        )),
+                )
+                // Results list.
+                .child(
+                    div()
+                        .id("history-results-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when(drawer.loading, |list| {
+                            list.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(chrome.text_muted))
+                                    .child("Loading persisted history..."),
+                            )
+                        })
+                        .when(!drawer.loading && is_empty, |list| {
+                            list.child(
+                                div()
+                                    .p_4()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(chrome.border_subtle))
+                                    .text_xs()
+                                    .text_color(rgb(chrome.text_muted))
+                                    .child("No matching historical records."),
+                            )
+                        })
+                        .children(list_content),
+                )
+                // Feedback banner inside drawer.
+                .when_some(self.state.status_banner.clone(), |panel, banner| {
+                    panel.child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(rgb(chrome.border))
+                            .bg(rgb(chrome.bg_surface))
+                            .text_xs()
+                            .text_color(rgb(chrome.accent_emerald))
+                            .child(banner),
+                    )
+                }),
+            "history-drawer-panel",
+        )
     }
 
     fn render_quick_reply_bar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -6023,7 +6044,9 @@ impl EntityInputHandler for WellsAppView {
             || self.state.history.open
             || self.state.banner_reply_focused
             || self.state.quick_reply_focused
-            || terminal_input_target(&self.state, &self.surface).is_some()
+            || self.git_text_focus().is_some()
+            || (self.shown_tool().is_none()
+                && terminal_input_target(&self.state, &self.surface).is_some())
     }
 
     fn text_for_range(
@@ -6157,6 +6180,7 @@ impl Render for WellsAppView {
         }
         self.ensure_pane_runtimes();
         self.tick_panels(cx);
+        self.sync_tools(cx);
         self.split_bounds.borrow_mut().clear();
         self.tab_bounds.borrow_mut().clear();
         self.redact_regions.borrow_mut().clear();
@@ -6198,7 +6222,10 @@ impl Render for WellsAppView {
                                 .min_h(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .child(self.render_workspace_panes(cx))
+                                .child(match self.tab_tool() {
+                                    Some(kind) => self.render_tool_tab(kind, cx),
+                                    None => self.render_workspace_panes(cx),
+                                })
                                 .when_some(self.render_bottom_dock(compact, cx), |column, dock| {
                                     column.child(dock)
                                 }),
@@ -6272,12 +6299,8 @@ impl Render for WellsAppView {
                         body.child(self.render_workspace_status(compact))
                     }),
             )
-            .when(self.state.history.open, |root| {
-                root.child(desktop_control::redactable(
-                    self.render_history_drawer(cx),
-                    desktop_control::REDACT_HISTORY,
-                    &self.redact_regions,
-                ))
+            .when_some(self.tools.popup, |root, kind| {
+                root.child(self.render_tool_popup(kind, cx))
             })
             .when(self.palette.open, |root| {
                 root.child(desktop_control::redactable(
@@ -6299,20 +6322,6 @@ impl Render for WellsAppView {
                 root.child(
                     workspace_overlay("tab-rename-overlay").child(self.render_tab_rename_modal(cx)),
                 )
-            })
-            .when(self.panels.issues.open, |root| {
-                root.child(desktop_control::redactable(
-                    workspace_overlay("issues-overlay").child(self.render_issues(cx)),
-                    desktop_control::REDACT_ISSUES,
-                    &self.redact_regions,
-                ))
-            })
-            .when(self.panels.devtools.open, |root| {
-                root.child(desktop_control::redactable(
-                    workspace_overlay("devtools-overlay").child(self.render_devtools_page(cx)),
-                    desktop_control::REDACT_DEVTOOLS,
-                    &self.redact_regions,
-                ))
             })
             .when(self.agents_panel.open, |root| {
                 root.child(desktop_control::redactable(
