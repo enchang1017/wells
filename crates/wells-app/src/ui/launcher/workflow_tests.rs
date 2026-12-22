@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualContext, VisualTestContext, px, size};
 use wells_core::skills::SkillsEnv;
 use wells_core::{RuntimePaths, pid_path_for_socket};
+use wells_protocol::AgentKind;
 use wells_protocol::desktop::{DesktopCall, DesktopRunActionParams};
 use wells_test_harness::TestSandbox;
 
@@ -148,7 +149,11 @@ fn preview(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Vec<Strin
 fn launcher_lists_workflows_and_starts_one_with_fake_clis(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (view, cx) = fixture.open(cx);
-    view.update(cx, |v, _| v.open_launcher(None));
+    view.update(cx, |v, _| {
+        v.open_launcher(None);
+        v.launcher.installed_agents =
+            Some([AgentKind::Claude, AgentKind::Codex, AgentKind::Shell].into());
+    });
     settle(cx);
     click(cx, "launcher-mode-workflow");
     let names: Vec<String> = view.read_with(cx, |v, _| {
