@@ -3943,3 +3943,6 @@ fn gui_regression_f30_reconnect_deduplicates_notifications_and_preserves_read_st
     drop(view);
     sandbox.assert_no_leaks().expect("zero leaks");
 }
+
+#[path = "pane_float_tests.rs"]
+mod pane_float_tests;

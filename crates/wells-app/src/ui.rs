@@ -103,6 +103,7 @@ mod layout_settings;
 mod layout_sync;
 #[cfg(test)]
 mod layout_tests;
+mod pane_float;
 #[cfg(test)]
 mod panel_tests;
 mod panel_views;
@@ -4501,13 +4502,7 @@ impl WellsAppView {
                 AgentState::Blocked | AgentState::Error
             ) || session.process.is_exited()
         });
-        let show_header = !single_pane
-            || is_zoomed
-            || exceptional
-            || can_close_pane
-            || self.has_non_empty_selection(pane_id)
-            || !follow_tail
-            || is_spawning;
+        let show_header = !single_pane || is_zoomed || exceptional || can_close_pane || is_spawning;
 
         let zoom_badge = is_zoomed.then(|| {
             with_hit_target(
@@ -4673,69 +4668,10 @@ impl WellsAppView {
                             .gap_2()
                             .flex_none()
                             .when(self.has_non_empty_selection(pane_id), |row| {
-                                row.child(with_hit_target(
-                                    div()
-                                        .id(ElementId::Name(SharedString::from(format!(
-                                            "pane-copy-btn-{}",
-                                            pane_id.0
-                                        ))))
-                                        .debug_selector(move || {
-                                            format!("pane-copy-btn-{}", pane_id.0)
-                                        })
-                                        .px_2()
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(rgba(chrome.sky_tint(0x24)))
-                                        .border_1()
-                                        .border_color(rgba(chrome.sky_tint(0x77)))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(chrome.accent))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(rgba(chrome.sky_tint(0x38))))
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            cx.stop_propagation();
-                                            view.focus_handle.focus(window, cx);
-                                            view.state.layout.focus_pane(pane_id);
-                                            if view.copy_pane_selection(pane_id, cx) {
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child("Copy ⌘C"),
-                                    format!("pane-copy-btn-{}", pane_id.0),
-                                ))
+                                row.child(self.pane_copy_button(pane_id, chrome, cx))
                             })
                             .when(!follow_tail, |row| {
-                                row.child(with_hit_target(
-                                    div()
-                                        .id(ElementId::Name(SharedString::from(format!(
-                                            "pane-bottom-btn-{}",
-                                            pane_id.0
-                                        ))))
-                                        .debug_selector(move || {
-                                            format!("pane-bottom-btn-{}", pane_id.0)
-                                        })
-                                        .px_2()
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(rgba(chrome.sky_tint(0x1F)))
-                                        .border_1()
-                                        .border_color(rgba(chrome.sky_tint(0x66)))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(chrome.accent))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(rgba(chrome.sky_tint(0x33))))
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            cx.stop_propagation();
-                                            view.focus_handle.focus(window, cx);
-                                            view.state.layout.focus_pane(pane_id);
-                                            view.snap_pane_to_bottom(pane_id);
-                                            cx.notify();
-                                        }))
-                                        .child("↓ Bottom"),
-                                    format!("pane-bottom-btn-{}", pane_id.0),
-                                ))
+                                row.child(self.pane_bottom_button(pane_id, chrome, cx))
                             })
                             .when(!single_pane, |row| {
                                 row.child(
@@ -4789,6 +4725,9 @@ impl WellsAppView {
 
         let restore_card = self.render_restore_placeholder(pane_id, cx);
         let has_restore_card = restore_card.is_some();
+        let float_actions = (!show_header && !show_search_bar)
+            .then(|| self.render_pane_float_actions(pane_id, chrome, follow_tail, cx))
+            .flatten();
         let body = if session.is_some()
             && let Some(rt) = self.panes.get(&pane_id)
         {
@@ -4980,6 +4919,7 @@ impl WellsAppView {
                             .child(preedit),
                     )
                 })
+                .when_some(float_actions, |wrap, actions| wrap.child(actions))
                 .when(show_search_bar, |wrap| {
                     wrap.child(self.render_terminal_search_bar(cx))
                 })
