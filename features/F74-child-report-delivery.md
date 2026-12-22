@@ -21,3 +21,6 @@ lead 用 Wells 開 worker 時，worker 做完一輪就要讓 lead 知道，而�
 - [x] 整合測試：假 agent（整串輸入視為貼上）收到 `wells send` / `wells deliver` 各送出一次、bracketed 模式送出、`/bin/sh` 只執行一次、子工作 `done` 後父工作收到 `[wells] child … done` 並送出。
 - [x] Wells Skill 更新，doc lint 通過。
 - [x] pre-commit（fmt、clippy、unit、integration）通過。
+
+## 後續（F70 一併修正）
+- Wells.app 的 Quick reply（底部輸入列、Needs You 橫幅回覆、建議選項）與 `wells reply` 走 `session.quick_reply`，原本把文字與 Enter 一次寫入 PTY，長回覆會被 Claude Code／Codex 當成貼上卡在輸入框。現在兩個字元以上的回覆改走 F74 的送出流程（文字 → 等回顯 → 單獨 Enter → 檢查並重按），單鍵回覆（如 `y`、`1`）與 `--no-enter` 維持原本一次寫入。單元測試 `session_quick_reply::tests`、整合測試 `quick_reply_submits_long_text_once_into_paste_detecting_agent`。

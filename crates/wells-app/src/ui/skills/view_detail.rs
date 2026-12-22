@@ -1,5 +1,5 @@
 use gpui::{AnyElement, Context, Div, FontWeight, PathPromptOptions, div, prelude::*, px, rgb};
-use wells_core::skills::{Scope, SkillSource, TargetId, TrustState, status_for};
+use wells_core::skills::{Scope, SkillSource, TargetId, TrustState, WELLS_SKILL_NAME, status_for};
 
 use crate::theme::ThemePalette;
 use crate::ui::WellsAppView;
@@ -24,6 +24,9 @@ impl WellsAppView {
             rows.push(detail_row(p, "Invalid", reason.clone(), None).into_any_element());
         }
         rows.extend(self.target_detail_rows(p, source));
+        if source.scope == Scope::Builtin && source.name == WELLS_SKILL_NAME {
+            rows.extend(self.render_wells_install_rows(p, cx));
+        }
         if let Some(trust) = self.skills.trust_state(source) {
             rows.push(self.trust_row(p, trust, cx).into_any_element());
         }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use super::legacy::{DirState, dir_status, install_into_dir};
+use super::legacy::{DirState, dir_status, install_into_dir, print_payload};
 use super::{OnOff, ScopeArg, SkillCommand, SkillTarget};
 
 #[derive(Parser)]
@@ -149,12 +149,26 @@ fn install_and_status_keep_their_flags() {
     ));
     assert!(matches!(
         parse(&["print"]),
-        SkillCommand::Print { file: None }
+        SkillCommand::Print {
+            file: None,
+            all: false
+        }
     ));
     assert!(matches!(
         parse(&["print", "--file", "SKILL.md"]),
-        SkillCommand::Print { file: Some(_) }
+        SkillCommand::Print {
+            file: Some(_),
+            all: false
+        }
     ));
+    assert!(matches!(
+        parse(&["print", "--all"]),
+        SkillCommand::Print {
+            file: None,
+            all: true
+        }
+    ));
+    assert!(fails(&["print", "--all", "--file", "SKILL.md"]));
 }
 
 #[test]
@@ -185,4 +199,30 @@ fn install_dir_writes_whole_wells_folder_and_reports_like_before() {
     );
     assert!(install_into_dir(Path::new(""), false).is_err());
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn print_payload_serves_main_one_reference_or_everything_and_rejects_escapes() {
+    let main = print_payload(None, false).expect("main");
+    assert_eq!(main, wells_core::skills::EMBEDDED_SKILL_MD.as_bytes());
+    let api = print_payload(Some("references/api.md"), false).expect("api");
+    assert_eq!(
+        Some(api.as_slice()),
+        wells_core::skills::wells_skill_text("references/api.md").map(str::as_bytes)
+    );
+    for bad in [
+        "../SKILL.md",
+        "references/../SKILL.md",
+        "/etc/passwd",
+        "nope.md",
+    ] {
+        let err = print_payload(Some(bad), false).expect_err(bad);
+        assert!(err.contains("references/api.md"), "{err}");
+    }
+    let all = String::from_utf8(print_payload(None, true).expect("all")).expect("utf8");
+    assert!(all.starts_with(wells_core::skills::EMBEDDED_SKILL_MD));
+    for (rel, text) in wells_core::skills::WELLS_SKILL_FILES {
+        assert!(all.contains(text), "{rel}");
+    }
+    assert!(all.contains("<!-- wells skill file: references/workflows.md -->"));
 }

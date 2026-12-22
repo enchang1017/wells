@@ -4033,7 +4033,10 @@ mod tests {
         assert!(matches!(
             print_cmd.command,
             Some(Commands::Skill {
-                action: skill::SkillCommand::Print { file: None }
+                action: skill::SkillCommand::Print {
+                    file: None,
+                    all: false
+                }
             })
         ));
 

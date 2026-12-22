@@ -339,39 +339,6 @@ fn auto_toggle_only_writes_config() {
 }
 
 #[test]
-fn legacy_wells_skill_is_outdated_then_taken_over() {
-    let env = Env::new();
-    let printed = env.run(&["print"]);
-    assert!(printed.status.success());
-    let installed = env.global(".claude/skills", "wells").join("SKILL.md");
-    write(
-        &installed,
-        &String::from_utf8(printed.stdout).expect("utf8"),
-    );
-    let (_, status) = env.json(&["status", "--target", "claude", "--json"]);
-    assert_eq!(status["targets"][0]["status"], "outdated");
-    let out = env.run(&["install", "--target", "claude"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let (_, status) = env.json(&["status", "--target", "claude", "--json"]);
-    assert_eq!(status["targets"][0]["status"], "up_to_date");
-    let entries: Vec<String> = fs::read_dir(installed.parent().expect("dir"))
-        .expect("read")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
-    let mut sorted = entries.clone();
-    sorted.sort();
-    assert_eq!(
-        sorted,
-        vec![".wells-managed.json", "SKILL.md"],
-        "no leftovers"
-    );
-}
-
-#[test]
 fn reserved_names_are_rejected_on_add() {
     let env = Env::new();
     let folder = env.skill_folder("wells-mine", "Mine");

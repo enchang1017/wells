@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use wells_core::skills::WELLS_SKILL_FILES;
 use wells_core::skills::builtin::{WELLS_FILES, builtin_file};
 
 use crate::hooks::write_file_atomically;
@@ -30,22 +31,55 @@ impl DirState {
     }
 }
 
-pub fn handle_print(file: Option<&str>) -> ExitCode {
+pub fn print_payload(file: Option<&str>, all: bool) -> Result<Vec<u8>, String> {
+    if all {
+        return Ok(all_files_text().into_bytes());
+    }
     let rel = file.unwrap_or(SKILL_FILE_NAME);
-    let Some(bytes) = builtin_file(SKILL_DIR_NAME, rel) else {
-        let known: Vec<&str> = WELLS_FILES.iter().map(|(path, _)| *path).collect();
-        eprintln!(
-            "error: the built-in wells skill has no {rel}; files: {}",
-            known.join(", ")
-        );
-        return ExitCode::from(2);
+    builtin_file(SKILL_DIR_NAME, rel)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| {
+            let known: Vec<&str> = WELLS_FILES.iter().map(|(path, _)| *path).collect();
+            format!(
+                "the built-in wells skill has no {rel}; files: {}",
+                known.join(", ")
+            )
+        })
+}
+
+fn all_files_text() -> String {
+    WELLS_SKILL_FILES
+        .iter()
+        .enumerate()
+        .map(|(index, (rel, text))| {
+            let body = if *rel == SKILL_FILE_NAME {
+                (*text).to_owned()
+            } else {
+                format!("<!-- wells skill file: {rel} -->\n\n{text}")
+            };
+            if index == 0 {
+                body
+            } else {
+                format!("\n{body}")
+            }
+        })
+        .collect()
+}
+
+pub fn handle_print(file: Option<&str>, all: bool) -> ExitCode {
+    let bytes = match print_payload(file, all) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
     };
     let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+    match stdout.write_all(&bytes).and_then(|()| stdout.flush()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.kind() == ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: failed writing {rel} to stdout: {err}");
+            eprintln!("error: failed writing the skill to stdout: {err}");
             ExitCode::FAILURE
         }
     }

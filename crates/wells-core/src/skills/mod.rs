@@ -8,6 +8,7 @@ mod frontmatter;
 mod fsio;
 mod ledger;
 mod marker;
+mod notice;
 mod placement;
 mod plan;
 mod project;
@@ -26,6 +27,8 @@ mod tests_apply;
 mod tests_catalog;
 #[cfg(test)]
 mod tests_plan;
+#[cfg(test)]
+mod tests_wells_skill;
 
 use std::fmt;
 
@@ -35,7 +38,10 @@ pub use apply::{
     ApplyContext, ApplyOutcome, ApplyReport, ApplyResult, apply_sync, copy_skill_folder,
 };
 pub use auto::{AUTO_SYNC_DEBOUNCE_MS, AutoSyncDebouncer, NotifyDedupe, personal_fingerprints};
-pub use builtin::{EMBEDDED_SKILL_MD, LEGACY_WELLS_SKILL_SHA256, WELLS_SKILL_NAME};
+pub use builtin::{
+    EMBEDDED_SKILL_MD, LEGACY_WELLS_SKILL_SHA256, WELLS_SKILL_FILES, WELLS_SKILL_NAME,
+    wells_skill_text,
+};
 pub use catalog::{
     Catalog, SkillKind, SkillSource, WORKFLOW_FILE, project_skills_dir, scan_catalog,
     scan_dir_source,
@@ -45,6 +51,10 @@ pub use env::{ENV_WELLS_SKILLS_DIR, SkillsEnv, project_root_for};
 pub use frontmatter::{Frontmatter, parse_frontmatter};
 pub use ledger::{Ledger, LedgerEntry, load_ledger, save_ledger};
 pub use marker::{MARKER_FILE, Marker};
+pub use notice::{
+    SkillNotice, WellsTargetState, outdated_hint, outdated_targets, skill_notice, targets_with,
+    wells_states_in_plan, wells_target_states,
+};
 pub use placement::{Placement, PlacementFilter, PlacementInput, Want, build_placements};
 pub use plan::{Action, PlanItem, SyncPlan, plan_sync};
 pub use project::{append_exclude_lines, git_exclude_path, resolve_project_root};

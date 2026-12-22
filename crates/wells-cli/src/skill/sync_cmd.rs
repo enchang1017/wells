@@ -8,6 +8,8 @@ use wells_core::skills::{
     compute_plan, run_sync, status_for,
 };
 
+use wells_core::BINARY_VERSION;
+
 use super::SkillTarget;
 use super::context::{Ctx, targets};
 use super::legacy::{EMBEDDED_SKILL_MD, print_json};
@@ -142,6 +144,7 @@ pub fn status(target: SkillTarget, as_json: bool) -> Result<bool, String> {
     if as_json {
         print_json(&json!({
             "expected_bytes": EMBEDDED_SKILL_MD.len(),
+            "current_version": BINARY_VERSION,
             "targets": wells_rows,
             "skills": other_rows,
         }));
@@ -171,6 +174,7 @@ fn wells_rows(
                 "target": target.as_str(),
                 "path": path,
                 "status": status.legacy_status(),
+                "installed_version": item.and_then(|i| i.from_version.clone()),
                 "bytes": bytes,
             })
         })
@@ -187,16 +191,34 @@ fn skill_row(item: &PlanItem) -> Value {
     })
 }
 
+fn installed_note(row: &Value) -> String {
+    let version = row["installed_version"].as_str();
+    match (row["status"].as_str(), version) {
+        (Some("outdated"), Some("legacy")) => " installed by an older Wells".to_owned(),
+        (Some("outdated"), Some(v)) => format!(" installed {v}"),
+        (Some("modified"), Some(v)) => format!(" edited after {v}; not updated automatically"),
+        _ => String::new(),
+    }
+}
+
 fn print_status_lines(wells: &[Value], others: &[Value]) {
+    println!("wells (built-in {BINARY_VERSION})");
     for row in wells {
         let size = row["bytes"]
             .as_u64()
             .map_or_else(|| "not installed".to_owned(), |n| format!("{n} bytes"));
         println!(
-            "[{}] {} -> {} ({size})",
+            "[{}] {} -> {} ({size}){}",
             row["status"].as_str().unwrap_or("-"),
             row["target"].as_str().unwrap_or("-"),
             row["path"].as_str().unwrap_or("-"),
+            installed_note(row),
+        );
+    }
+    let has = |status: &str| wells.iter().any(|r| r["status"].as_str() == Some(status));
+    if has("outdated") || has("modified") {
+        println!(
+            "run `wells skill sync --only wells` to update outdated copies; use --force to back up and replace modified ones"
         );
     }
     for row in others {

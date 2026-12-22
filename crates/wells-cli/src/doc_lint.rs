@@ -2,7 +2,7 @@ use clap::Parser;
 use clap::error::ErrorKind;
 
 use crate::Cli;
-use wells_core::skills::EMBEDDED_SKILL_MD;
+use wells_core::skills::WELLS_SKILL_FILES;
 use wells_core::skills::builtin::BUILTIN_SKILLS;
 
 const HERDR_MIGRATION_MD: &str = include_str!("../../../docs/herdr-migration.md");
@@ -281,8 +281,12 @@ mod tests {
                 linted += 1;
             }
         }
-        assert!(linted >= 1);
-        assert!(wells_invocations(EMBEDDED_SKILL_MD).len() > 60);
+        assert!(linted >= WELLS_SKILL_FILES.len());
+        let total: usize = WELLS_SKILL_FILES
+            .iter()
+            .map(|(_, text)| wells_invocations(text).len())
+            .sum();
+        assert!(total > 60, "only {total} wells commands across the skill");
     }
 
     #[test]
@@ -303,16 +307,29 @@ mod tests {
         assert!(counts.iter().all(|count| *count > 0));
     }
 
+    fn in_any_file(needle: &str) -> bool {
+        WELLS_SKILL_FILES
+            .iter()
+            .any(|(_, text)| text.contains(needle))
+    }
+
     #[test]
     fn embedded_skill_covers_f42_workflow_sections() {
         for heading in [
-            "## 5. Sub-Agents: Spawn, Supervise, Collect",
-            "## 6. Layout: Spaces, Tabs, Splits and the Desktop App",
-            "## 7. Notifications & Attention",
-            "## 8. Cleanup",
-            "## 9. Structured API Reference",
+            "## Acting as a Cross-Agent Team Lead",
+            "## Non-Polling Blocking Waits, Screen Reading & Input",
+            "## Human Escalation (`Needs You`)",
+            "## Session Hash Hygiene & Fast Revival",
+            "## Sub-Agents: Spawn, Supervise, Collect",
+            "## Layout: Spaces, Tabs, Splits and the Desktop App",
+            "## Notifications & Attention",
+            "## Cleanup",
+            "## Structured API Reference",
+            "## Discovery & Setup",
+            "## Operating rules",
+            "## If you are a worker",
         ] {
-            assert!(EMBEDDED_SKILL_MD.contains(heading), "missing {heading}");
+            assert!(in_any_file(heading), "missing {heading}");
         }
         for needle in [
             "wells supervise --parent",
@@ -326,8 +343,12 @@ mod tests {
             "layout.watch",
             "desktop.run_action",
             "WELLS_PARENT_SESSION_ID",
+            "wells workflow run",
+            "wells history merged",
+            "wells session bind-hash",
+            "wells jira login",
         ] {
-            assert!(EMBEDDED_SKILL_MD.contains(needle), "missing {needle}");
+            assert!(in_any_file(needle), "missing {needle}");
         }
     }
 }

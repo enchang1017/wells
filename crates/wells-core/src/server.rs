@@ -334,7 +334,7 @@ impl DaemonState {
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
             method::SESSION_QUICK_REPLY => match req.parse_params::<SessionQuickReplyParams>() {
-                Ok(params) => match self.sessions.quick_reply(params) {
+                Ok(params) => match self.sessions.quick_reply(params).await {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
                     Err(err) => error_outcome(req.id, err),
                 },

@@ -1,0 +1,22 @@
+[
+  {"query": "開三個 agent 平行把這三個 crate 的 clippy 警告修掉，各自在自己的 worktree", "should_trigger": true},
+  {"query": "ask codex to review my last commit and tell me when it's done", "should_trigger": true},
+  {"query": "start a claude worker to fix the flaky test in session.rs and wait until it finishes", "should_trigger": true},
+  {"query": "what is the other terminal (t3) printing right now?", "should_trigger": true},
+  {"query": "I'm a worker in a Wells team and I finished the parser change, how do I hand the result back to the lead?", "should_trigger": true},
+  {"query": "I need the user to decide between applying or aborting the migration before I continue", "should_trigger": true},
+  {"query": "run the write + review workflow on 'add retry to the webhook sender'", "should_trigger": true},
+  {"query": "split the window and open a new tab in Wells for the api space", "should_trigger": true},
+  {"query": "bring back yesterday's codex session for this repo", "should_trigger": true},
+  {"query": "kill the background build session I started earlier and clean up", "should_trigger": true},
+  {"query": "rebase my feature branch onto main and fix the conflicts", "should_trigger": false},
+  {"query": "write a bash loop that retries curl five times with backoff", "should_trigger": false},
+  {"query": "how do I list tmux sessions and attach to one", "should_trigger": false},
+  {"query": "explain what this Rust lifetime error means", "should_trigger": false},
+  {"query": "set up a GitHub Actions workflow that runs cargo test on macOS", "should_trigger": false},
+  {"query": "why is my zsh prompt slow to start", "should_trigger": false},
+  {"query": "create a git worktree for the hotfix branch", "should_trigger": false},
+  {"query": "summarize the open Jira issues assigned to me", "should_trigger": false},
+  {"query": "write unit tests for the OSC 7501 parser", "should_trigger": false},
+  {"query": "convert this docker-compose file to Kubernetes manifests", "should_trigger": false}
+]

@@ -3,6 +3,7 @@ mod auto;
 mod jobs;
 #[cfg(test)]
 mod tests;
+mod upgrade;
 mod view;
 mod view_detail;
 
@@ -94,6 +95,7 @@ pub(super) struct SkillsUi {
     pub(super) selected: Option<(Scope, String)>,
     pub(super) preview: Option<SyncPlan>,
     pub(super) confirm_remove: bool,
+    pub(super) confirm_replace: bool,
     pub(super) trust_review: bool,
     pub(super) busy: bool,
     pub(super) notice: Option<String>,

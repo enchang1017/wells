@@ -131,3 +131,29 @@ async fn child_done_report_is_submitted_into_parent_conversation() {
     assert_eq!(lead.matches("SUBMITTED:").count(), 1, "{lead}");
     assert!(!lead.contains("[paste]"), "{lead}");
 }
+
+#[tokio::test]
+async fn quick_reply_submits_long_text_once_into_paste_detecting_agent() {
+    let mut sandbox = TestSandbox::new().expect("sandbox");
+    sandbox.start_wells_daemon(wells_bin()).expect("daemon");
+    spawn_paste_agent(&mut sandbox, "asker", &[], false);
+    wait_for_screen(&sandbox, "asker", "READY").await;
+
+    run_ok(
+        &sandbox,
+        &[
+            "reply",
+            "asker",
+            "apply the migration, then rerun the tests",
+        ],
+    );
+
+    let content = wait_for_screen(
+        &sandbox,
+        "asker",
+        "SUBMITTED:apply the migration, then rerun the tests",
+    )
+    .await;
+    assert_eq!(content.matches("SUBMITTED:").count(), 1, "{content}");
+    assert!(!content.contains("[paste]"), "{content}");
+}

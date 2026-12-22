@@ -18,6 +18,8 @@ pub struct SkillsConfig {
     pub disabled: BTreeSet<String>,
     #[serde(default)]
     pub auto_sync_personal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_notice_dismissed_version: Option<String>,
 }
 
 const fn schema_one() -> u32 {
@@ -35,6 +37,7 @@ impl Default for SkillsConfig {
             targets: all_targets(),
             disabled: BTreeSet::new(),
             auto_sync_personal: false,
+            skills_notice_dismissed_version: None,
         }
     }
 }
@@ -66,6 +69,13 @@ impl SkillsConfig {
             next.targets.remove(&target);
         }
         next
+    }
+
+    pub fn with_notice_dismissed(&self, version: &str) -> Self {
+        Self {
+            skills_notice_dismissed_version: Some(version.to_owned()),
+            ..self.clone()
+        }
     }
 
     pub fn with_auto_sync(&self, on: bool) -> Self {

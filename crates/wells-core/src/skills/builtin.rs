@@ -9,8 +9,6 @@ pub struct BuiltinSkill {
     pub files: BuiltinFiles,
 }
 
-pub const WELLS_FILES: BuiltinFiles = &[("SKILL.md", EMBEDDED_SKILL_MD.as_bytes())];
-
 macro_rules! asset {
     ($skill:literal, $rel:literal) => {
         (
@@ -19,6 +17,33 @@ macro_rules! asset {
         )
     };
 }
+
+macro_rules! wells_text {
+    ($rel:literal) => {
+        (
+            $rel,
+            include_str!(concat!("../../assets/skills/wells/", $rel)),
+        )
+    };
+}
+
+pub const WELLS_SKILL_FILES: &[(&str, &str)] = &[
+    ("SKILL.md", EMBEDDED_SKILL_MD),
+    wells_text!("references/api.md"),
+    wells_text!("references/layout-and-desktop.md"),
+    wells_text!("references/recovery-and-cleanup.md"),
+    wells_text!("references/teams-and-sub-agents.md"),
+    wells_text!("references/workflows.md"),
+];
+
+pub const WELLS_FILES: BuiltinFiles = &[
+    asset!("wells", "SKILL.md"),
+    asset!("wells", "references/api.md"),
+    asset!("wells", "references/layout-and-desktop.md"),
+    asset!("wells", "references/recovery-and-cleanup.md"),
+    asset!("wells", "references/teams-and-sub-agents.md"),
+    asset!("wells", "references/workflows.md"),
+];
 
 pub const PARALLEL_FILES: BuiltinFiles = &[
     asset!("wells-parallel", "SKILL.md"),
@@ -106,4 +131,11 @@ pub fn builtin_file(name: &str, rel: &str) -> Option<&'static [u8]> {
 
 pub fn is_legacy_wells_hash(sha256: &str) -> bool {
     LEGACY_WELLS_SKILL_SHA256.contains(&sha256)
+}
+
+pub fn wells_skill_text(rel: &str) -> Option<&'static str> {
+    WELLS_SKILL_FILES
+        .iter()
+        .find(|(path, _)| *path == rel)
+        .map(|(_, text)| *text)
 }

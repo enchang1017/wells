@@ -18,14 +18,13 @@ use wells_protocol::{
     SessionDeliverResult, SessionGetResult, SessionId, SessionInfo, SessionKillParams,
     SessionKillResult, SessionLabelParams, SessionLabelResult, SessionListParams,
     SessionListResult, SessionMeta, SessionParentNotifyParams, SessionParentNotifyResult,
-    SessionPreserveParams, SessionPreserveResult, SessionQuickReplyParams, SessionQuickReplyResult,
-    SessionReadParams, SessionReadResult, SessionRecoverParams, SessionRecoverResult,
-    SessionRemoveParams, SessionRemoveResult, SessionReportParams, SessionReportResult,
-    SessionResizeParams, SessionResizeResult, SessionSnapshotNotification, SessionSpawnParams,
-    SessionSpawnResult, SessionSuperviseCancelParams, SessionSuperviseCancelResult,
-    SessionSuperviseParams, SessionSuperviseResult, SessionUpdateMetaParams,
-    SessionUpdateMetaResult, SessionWaitParams, SessionWaitResult, SkippedRecoveryInfo,
-    SuperviseStatus, TeamRole, WaitCondition,
+    SessionPreserveParams, SessionPreserveResult, SessionReadParams, SessionReadResult,
+    SessionRecoverParams, SessionRecoverResult, SessionRemoveParams, SessionRemoveResult,
+    SessionReportParams, SessionReportResult, SessionResizeParams, SessionResizeResult,
+    SessionSnapshotNotification, SessionSpawnParams, SessionSpawnResult,
+    SessionSuperviseCancelParams, SessionSuperviseCancelResult, SessionSuperviseParams,
+    SessionSuperviseResult, SessionUpdateMetaParams, SessionUpdateMetaResult, SessionWaitParams,
+    SessionWaitResult, SkippedRecoveryInfo, SuperviseStatus, TeamRole, WaitCondition,
 };
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
@@ -35,7 +34,6 @@ use crate::delivery::{
     is_user_typing_draft, next_delivery_id,
 };
 use crate::error::CoreError;
-use crate::keys::encode_send_payload;
 use crate::osc_recovery::{
     ENV_OSC7577_TOKEN, OscRecoveryEvent, OscRecoveryScanner, generate_osc7577_token,
     verify_osc7577_mac,
@@ -59,6 +57,8 @@ use crate::team::{TeamStore, validate_team_id};
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
+#[path = "session_quick_reply.rs"]
+mod session_quick_reply;
 #[path = "session_submit.rs"]
 mod session_submit;
 
@@ -2054,81 +2054,6 @@ impl SessionManager {
         }
         Ok(SessionReportResult {
             session_id: entry.id.clone(),
-            status: current,
-        })
-    }
-
-    /// Sends a quick reply to a running session's PTY stdin, clears any active attention state,
-    /// and transitions its semantic status back to [`AgentState::Working`].
-    pub fn quick_reply(
-        &self,
-        params: SessionQuickReplyParams,
-    ) -> Result<SessionQuickReplyResult, JsonRpcError> {
-        let payload = encode_send_payload(Some(params.text.as_str()), &[], !params.no_enter)
-            .map_err(|err| JsonRpcError::invalid_params(err.to_string()))?;
-        if payload.is_empty() {
-            return Err(JsonRpcError::invalid_params(
-                "session.quick_reply requires non-empty text when no_enter is true",
-            ));
-        }
-
-        let entry = self.lookup_entry_live(&params.target)?;
-        if entry.is_exited() {
-            return Err(JsonRpcError::session_already_exited(&params.target));
-        }
-
-        {
-            let mut pty_guard = entry.pty.lock().expect("session pty mutex poisoned");
-            let Some(pty) = pty_guard.as_mut() else {
-                return Err(JsonRpcError::session_already_exited(&params.target));
-            };
-            pty.writer.write_all(&payload).map_err(|err| {
-                if entry.is_exited() {
-                    JsonRpcError::session_already_exited(&params.target)
-                } else {
-                    JsonRpcError::internal_error(format!("failed to write to PTY stdin: {err}"))
-                }
-            })?;
-            pty.writer.flush().map_err(|err| {
-                if entry.is_exited() {
-                    JsonRpcError::session_already_exited(&params.target)
-                } else {
-                    JsonRpcError::internal_error(format!("failed to flush PTY stdin: {err}"))
-                }
-            })?;
-        }
-
-        let (previous, current, changed) = {
-            let mut guard = entry.state.lock().expect("session state mutex poisoned");
-            guard.last_output_at = Instant::now();
-            let previous = guard.status.clone();
-            let changed = previous.state != AgentState::Working
-                || previous.attention.is_some()
-                || previous.message.is_some();
-            if changed {
-                guard.status.state = AgentState::Working;
-                guard.status.message = None;
-                guard.status.attention = None;
-                guard.status.updated_at_ms = current_unix_ms();
-            }
-            let current = guard.status.clone();
-            (previous, current, changed)
-        };
-
-        if changed {
-            let timestamp_ms = current.updated_at_ms;
-            self.emit_event(DaemonEvent::SessionStatusChanged {
-                session_id: entry.id.clone(),
-                name: entry.name.clone(),
-                previous,
-                current: current.clone(),
-                timestamp_ms,
-            });
-        }
-
-        Ok(SessionQuickReplyResult {
-            session_id: entry.id.clone(),
-            bytes_written: payload.len(),
             status: current,
         })
     }

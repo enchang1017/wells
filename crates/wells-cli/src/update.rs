@@ -261,6 +261,7 @@ fn run_request(
     json: bool,
 ) -> ExitCode {
     let sessions_live = daemon_status(&ctx.socket).is_some_and(|s| s.running_session_count > 0);
+    let user_install = install && matches!(trigger, Trigger::User);
     let request = UpdateRequest {
         trigger,
         package,
@@ -271,9 +272,23 @@ fn run_request(
     match run_update(&ctx.env, &ctx.settings, &request) {
         Ok(outcome) => {
             print(json, &outcome, || outcome.message.clone());
+            if user_install && outcome.plan == "apply" {
+                print_skill_hint(json);
+            }
             exit_for(&outcome)
         }
         Err(err) => fail(&err),
+    }
+}
+
+fn print_skill_hint(json: bool) {
+    let Some(hint) = crate::skill::wells_outdated_hint() else {
+        return;
+    };
+    if json {
+        eprintln!("{hint}");
+    } else {
+        println!("{hint}");
     }
 }
 

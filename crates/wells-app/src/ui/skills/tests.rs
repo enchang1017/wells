@@ -340,3 +340,6 @@ fn auto_sync_updates_personal_copies_skips_edits_and_ignores_project(cx: &mut Te
     idle(&view, cx);
     assert_eq!(view.read_with(cx, |v, _| skills_entries(v)), 2);
 }
+
+#[path = "tests_upgrade.rs"]
+mod upgrade;

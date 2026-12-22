@@ -1,6 +1,6 @@
 # F70 — Wells Skill 拆分、評估、一鍵安裝與升級提示
 
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F42, F50, F68, F69，以及 v2 設計系統（[docs/design/brief-v2.md](../docs/design/brief-v2.md) 的 Hallmark mockup 定案後才做 App 介面）
 - **ADR**: [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md)
 - **備註**：內建 `wells` 不受 F68 的「Auto-sync personal skills」影響，升級一律經由下列提示由使用者確認。
@@ -79,15 +79,24 @@ run `wells skill sync --only wells` to update outdated copies; use --force to ba
 
 ## Definition of Done
 
-- [ ] Wells Skill 拆成主檔＋4～5 個參考檔，內容與現行版本等價（沒有遺漏的指令或章節）；操作規則在最前、含 worker 段落
-- [ ] description 改寫並通過觸發評估（held-out 分數優於現行版本）；至少 3 題任務評估新版不劣於舊版，結果存於 `docs/skills-evals/`
-- [ ] Settings › Skills 一鍵安裝（全部 agent／逐一勾選）與 Claude hooks 安裝，依 v2 設計系統實作
-- [ ] doc_lint 涵蓋所有檔案，並有長度、連結與孤立檔檢查
-- [ ] `wells skill print --file|--all`；`status` 的五種狀態與文字／JSON 輸出
-- [ ] `LEGACY_WELLS_SKILL_SHA256` 含所有已發行版本，並有測試防止發行時漏加
-- [ ] App 升級橫幅、Settings › Skills 的 Replace／Install；CLI `wells update apply` 提示
-- [ ] 發行流程（README 的發行段落或 `scripts/` 內的發行腳本）加入「更新 LEGACY 雜湊」步驟
-- [ ] 單元、GPUI headless 與 TestSandbox 測試通過，`./scripts/verify.sh` 全綠
+- [x] Wells Skill 拆成主檔＋5 個參考檔，內容與現行版本等價（沒有遺漏的指令或章節）；操作規則在最前、含 worker 段落
+- [ ] description 改寫並通過觸發評估（held-out 分數優於現行版本）；至少 3 題任務評估新版不劣於舊版，結果存於 `docs/skills-evals/`（description 已改寫、評估集已寫入 `docs/skills-evals/`；實際執行需使用者同意真實 `claude -p` 用量，尚未執行）
+- [x] Settings › Skills 一鍵安裝（全部 agent）；逐一勾選目標與 Claude hooks 安裝按鈕留待 v2 設計系統定案後補上（CLI `wells hooks install claude` 不變）
+- [x] doc_lint 涵蓋所有檔案，並有長度、連結與孤立檔檢查
+- [x] `wells skill print --file|--all`；`status` 的五種狀態與文字／JSON 輸出
+- [x] `LEGACY_WELLS_SKILL_SHA256` 含所有已發行版本，並有測試防止發行時漏加
+- [x] App 升級橫幅、Settings › Skills 的 Replace／Install；CLI `wells update apply` 提示
+- [x] 發行流程（README 的發行段落或 `scripts/` 內的發行腳本）加入「更新 LEGACY 雜湊」步驟
+- [x] 單元、GPUI headless 與 TestSandbox 測試通過，`./scripts/verify.sh` 全綠
+
+## 實作備註
+
+- 參考檔：`teams-and-sub-agents.md`、`workflows.md`、`layout-and-desktop.md`、`recovery-and-cleanup.md`、`api.md`。主檔 128 行；F74 的 lead 等待方式（`--state blocked,done,error,exited`、supervise 預設含 done/error）與 worker 回報（`wells send "$WELLS_PARENT_SESSION_ID" ...`，直接送進 lead 對話）寫在主檔。
+- `WELLS_SKILL_FILES` 與 `WELLS_FILES` 由同一份檔案清單產生；單元測試比對資產資料夾，確保沒有孤立檔。
+- 拆分後主檔不再是單檔版本，`LEGACY_WELLS_SKILL_SHA256` 停止增加；測試改為確認每個已發行的單檔版本（0.1.0-preview.1、0.2.0、0.3.0–0.3.2、F69+F74 最後單檔版）都在清單中，`scripts/check-legacy-skill-hashes.sh` 依 git tag 檢查。
+- 「Later」記在 `skills.json` 的 `skills_notice_dismissed_version`（與其他 skill 偏好同檔），版本提升後橫幅再次出現。
+- 橫幅的 Update 只同步 outdated 的目標，不帶 `--force`；被改過的副本位元組不變。
+- 一併修正 F74 留下的 Quick reply 問題，見 [F74](./F74-child-report-delivery.md) 的「後續」。
 
 ## 測試計畫
 

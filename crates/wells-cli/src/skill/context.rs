@@ -28,6 +28,13 @@ impl Ctx {
         })
     }
 
+    pub fn resolve_global() -> Result<Self, String> {
+        Ok(Self {
+            env: SkillsEnv::from_process(&state_dir())?,
+            project_root: None,
+        })
+    }
+
     pub fn load(&self) -> Result<Loaded, String> {
         let loaded = load_state(&self.env, self.project_root.as_deref())?;
         if let Some(warning) = &loaded.config_warning {

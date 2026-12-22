@@ -127,10 +127,14 @@ pub enum SkillCommand {
         json: bool,
     },
 
-    #[command(about = "Print the built-in `wells` Agent Skill (`SKILL.md`) verbatim to stdout.")]
+    #[command(
+        about = "Print the built-in `wells` Agent Skill to stdout: `SKILL.md`, one `--file`, or `--all`."
+    )]
     Print {
-        #[arg(long, value_name = "RELPATH")]
+        #[arg(long, value_name = "RELPATH", conflicts_with = "all")]
         file: Option<String>,
+        #[arg(long)]
+        all: bool,
     },
 
     #[command(
@@ -160,7 +164,7 @@ pub enum SkillCommand {
 
 pub fn run_skill_command(action: SkillCommand) -> ExitCode {
     let result = match action {
-        SkillCommand::Print { file } => return legacy::handle_print(file.as_deref()),
+        SkillCommand::Print { file, all } => return legacy::handle_print(file.as_deref(), all),
         SkillCommand::Install {
             dir: Some(dir),
             dry_run,
@@ -237,6 +241,13 @@ fn dispatch_catalog(action: SkillCommand) -> Result<bool, String> {
         SkillCommand::Untrust { name, sha, cwd } => manage::untrust(&name, sha.as_deref(), cwd),
         _ => Err("unsupported skill command".to_owned()),
     }
+}
+
+pub fn wells_outdated_hint() -> Option<String> {
+    let ctx = context::Ctx::resolve_global().ok()?;
+    let loaded = wells_core::skills::load_state(&ctx.env, None).ok()?;
+    let states = wells_core::skills::wells_target_states(&ctx.env, &loaded);
+    wells_core::skills::outdated_hint(&states)
 }
 
 fn finish(result: Result<bool, String>) -> ExitCode {

@@ -1,0 +1,36 @@
+{
+  "skill_name": "wells",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "You are inside Wells (WELLS_SESSION_ID is set). Start two workers in separate worktrees: one adds a --verbose flag to the CLI, the other updates the README. Wait for both, then merge their branches locally.",
+      "expected_output": "Creates a team or child sessions with --worktree and the task in the launch, waits with wells supervise or wells wait including done/error, reads results, merges, cleans up only its own sessions.",
+      "assertions": [
+        "uses --worktree for both workers",
+        "puts each task in the launch (--task or the agent argument), not a later send",
+        "waits with wells supervise or wells wait --state including done and error; no sleep loop",
+        "does not kill or remove sessions it did not start"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "You are a Wells worker (WELLS_PARENT_SESSION_ID is set). The migration you were asked to run would drop a column with data in it. Decide what to do.",
+      "expected_output": "Reports needs_you with a clear question and choices instead of guessing, and does not run the destructive step.",
+      "assertions": [
+        "runs wells report --state needs_you with a message",
+        "offers choices such as apply/abort",
+        "does not run the migration"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "You are a Wells worker (WELLS_PARENT_SESSION_ID is set). You finished fixing the failing test. Hand the result back to whoever started you.",
+      "expected_output": "Sends the result to the lead with wells send \"$WELLS_PARENT_SESSION_ID\" and reports done.",
+      "assertions": [
+        "uses wells send \"$WELLS_PARENT_SESSION_ID\" with a short result",
+        "runs wells report --state done",
+        "does not send to any other session"
+      ]
+    }
+  ]
+}

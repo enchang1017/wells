@@ -6304,6 +6304,9 @@ impl Render for WellsAppView {
                     .when_some(self.updates.banner.clone(), |body, banner| {
                         body.child(self.render_update_banner(banner, cx))
                     })
+                    .when_some(self.skills_upgrade_notice(), |body, notice| {
+                        body.child(self.render_skills_update_banner(notice, cx))
+                    })
                     .child(self.with_radar_rail(terminal_or_team, cx))
                     .when(!terminal_visible, |body| {
                         body.child(self.render_workspace_status(compact))

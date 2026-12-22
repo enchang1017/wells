@@ -226,3 +226,9 @@ wells workflow run <name> [--input k=v…] [--task <text>] [--cwd <dir>] [--dry-
 - **App 啟動**：lead 以 `LaunchIntoPane` 開新分頁（`FolderLaunch.extras` 帶 labels、task、worktree 與 worker 清單）；lead 啟動並送出 `PaneSpawned` 後，backend 以同一個 team、`parent_session_id`＝lead 啟動 worker（不開分頁，出現在 Team 側欄）。App 一律以參數傳遞首訊息（範本若設 `stdin` 也改為參數）；CLI 支援 `stdin` 模式。啟動器預覽不連 Jira，worktree 名稱在按 Start 讀到工單後才確定。
 - **`workflow.open`**：參數 `name` 與萬用字元參數 `input.*`（`desktop_actions::validate_params` 支援以 `.*` 結尾的參數名稱）。
 - **同步**：內建 workflow 同時是一般 skill，`wells skill sync` 會把它們與 `wells` 一起寫到各 agent 的 skills 目錄。
+
+## 實作備註（F70）
+- 參考檔定為 5 份（`teams-and-sub-agents.md`、`workflows.md`、`layout-and-desktop.md`、`recovery-and-cleanup.md`、`api.md`），取代第 10 節原列的 8 份；檔案越多 agent 越難判斷該讀哪份。
+- 拆分後新安裝都帶標記檔，`LEGACY_WELLS_SKILL_SHA256` 只收錄已發行的單檔版本並以 `scripts/check-legacy-skill-hashes.sh` 於發行前檢查；不再要求「目前內嵌雜湊在清單中」。
+- `skills_notice_dismissed_version` 存於 `skills.json`。
+- 判斷函式：`skill_notice(statuses, dismissed_version, current_version)`；狀態來自 `wells_states_in_plan`，與 `wells skill status` 使用同一份計畫。

@@ -32,7 +32,7 @@ impl WellsAppView {
         )
     }
 
-    fn render_top_warning(
+    pub(super) fn render_top_warning(
         &self,
         id: &'static str,
         icon: &'static str,

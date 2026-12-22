@@ -5,7 +5,6 @@ use std::path::Path;
 use super::test_support::{Fixture, chmod, skill_md, write, write_skill};
 use super::trust::check_sha_prefix;
 use super::*;
-use crate::osc_recovery::sha256_hex;
 
 #[test]
 fn names_follow_the_agent_skills_pattern() {
@@ -81,11 +80,10 @@ fn frontmatter_requires_matching_name_and_description() {
 }
 
 #[test]
-fn builtin_wells_frontmatter_parses_and_current_hash_is_legacy_listed() {
+fn builtin_wells_frontmatter_parses() {
     let fm = parse_frontmatter(EMBEDDED_SKILL_MD, "wells").expect("builtin frontmatter");
     assert!(!fm.description.is_empty());
-    assert!(LEGACY_WELLS_SKILL_SHA256.contains(&sha256_hex(EMBEDDED_SKILL_MD.as_bytes()).as_str()));
-    assert!(LEGACY_WELLS_SKILL_SHA256.iter().all(|h| h.len() == 64));
+    assert!(fm.description.len() <= 1024);
 }
 
 #[test]

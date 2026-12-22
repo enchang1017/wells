@@ -828,7 +828,7 @@ impl WellsAppView {
             .child(
                 self.apply_mono_font(div())
                     .p_3().text_sm().rounded_md().bg(rgb(chrome.bg_input))
-                    .child("wells skill print"),
+                    .child("wells skill sync --only wells"),
             )
             .child(
                 div().text_sm().text_color(rgb(chrome.text_secondary))
@@ -839,7 +839,7 @@ impl WellsAppView {
                     .child(
                         button(chrome, "workspace-skill-copy", "Copy Skill command")
                             .on_click(cx.listener(|_, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string("wells skill print".to_owned()));
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string("wells skill sync --only wells".to_owned()));
                             })),
                     )
                     .child(

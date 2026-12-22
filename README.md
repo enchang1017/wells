@@ -196,6 +196,10 @@ wells skill sync --only wells
 wells hooks install claude
 ```
 
+### Releasing
+
+Before tagging a release, run `./scripts/check-legacy-skill-hashes.sh`. Wells upgrades an old single-file `wells/SKILL.md` that has no `.wells-managed.json` marker only when its hash is in `LEGACY_WELLS_SKILL_SHA256` (`crates/wells-core/src/skills/builtin.rs`); the script lists every released single-file skill and fails if one is missing. Since the split into `SKILL.md` plus `references/` (F70), new installs carry the marker, so the list only grows if a single-file version is ever released again.
+
 ## Quick Start
 
 ### 1. Lead a Cross-Agent Team from One Main Session
