@@ -30,6 +30,7 @@ pub(super) enum SettingsSection {
     General,
     Appearance,
     Shortcuts,
+    Skills,
     Layouts,
     Extensions,
     DevTools,
@@ -39,10 +40,11 @@ pub(super) enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
+        Self::Skills,
         Self::Layouts,
         Self::Extensions,
         Self::DevTools,
@@ -56,6 +58,7 @@ impl SettingsSection {
             Self::General => "general",
             Self::Appearance => "appearance",
             Self::Shortcuts => "shortcuts",
+            Self::Skills => "skills",
             Self::Layouts => "layouts",
             Self::Extensions => "extensions",
             Self::DevTools => "devtools",
@@ -70,6 +73,7 @@ impl SettingsSection {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Shortcuts => "Shortcuts",
+            Self::Skills => "Skills",
             Self::Layouts => "Layouts",
             Self::Extensions => "Extensions",
             Self::DevTools => "Dev Tools",
@@ -84,6 +88,9 @@ impl SettingsSection {
             Self::General => "Choose which parts of the workspace are shown.",
             Self::Appearance => "Theme, terminal text, scrolling and alerts. Changes preview live.",
             Self::Shortcuts => "Search actions and rebind their keyboard shortcuts.",
+            Self::Skills => {
+                "Your skills, copied into each agent's skills folder. Folders you wrote by hand are never touched."
+            }
             Self::Layouts => "Saved arrangements of docks and the panels inside them.",
             Self::Extensions => "Sandboxed extensions run only after you approve them.",
             Self::DevTools => {
@@ -101,7 +108,9 @@ impl SettingsSection {
 
     const fn group(self) -> &'static str {
         match self {
-            Self::General | Self::Appearance | Self::Shortcuts | Self::Layouts => "Workspace",
+            Self::General | Self::Appearance | Self::Shortcuts | Self::Skills | Self::Layouts => {
+                "Workspace"
+            }
             Self::Extensions | Self::DevTools | Self::Import | Self::Usage => "Integrations",
             Self::Updates => "App",
         }
@@ -328,9 +337,15 @@ impl WellsAppView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.select_settings_section(section);
+                if section == SettingsSection::Skills {
+                    view.refresh_skills(cx);
+                }
                 cx.notify();
             }));
-        with_hit_target(item, id)
+        with_hit_target(
+            with_hit_target(item, id),
+            format!("settings-tab-{}", section.id()),
+        )
     }
 
     fn render_settings_page(&mut self, p: ThemePalette, cx: &mut Context<Self>) -> Div {
@@ -384,6 +399,7 @@ impl WellsAppView {
                 self.render_history_import_settings(cx).into_any_element(),
             ],
             SettingsSection::Usage => self.render_usage_page(p, cx),
+            SettingsSection::Skills => self.render_skills_page(p, cx),
             SettingsSection::Updates => vec![self.render_update_settings(cx).into_any_element()],
             SettingsSection::Appearance | SettingsSection::Shortcuts => Vec::new(),
         }

@@ -79,7 +79,7 @@
 | **F65** | Black Gold 墨黑底色 | Design | F64 | `done` | [F65-ink-black.md](./F65-ink-black.md) |
 | **F66** | 完整 Git 工作台 | Phase 11 | F56 | `done` | [F66-git-workbench.md](./F66-git-workbench.md) |
 | **F67** | Git graph 單一畫面視圖 | Phase 11 | F66 | `done` | [F67-git-graph-view.md](./F67-git-graph-view.md) |
-| **F68** | 自訂 Skill 管理與同步 | Phase 12 | F17, F42, F61 | `pending` | [F68-custom-skills.md](./F68-custom-skills.md) |
+| **F68** | 自訂 Skill 管理與同步 | Phase 12 | F17, F42, F61 | `done` | [F68-custom-skills.md](./F68-custom-skills.md) |
 | **F69** | Workflow Skill：內建多 Agent 工作流 | Phase 12 | F16, F36, F58, F66, F68 | `pending` | [F69-workflow-skills.md](./F69-workflow-skills.md) |
 | **F70** | Wells Skill 拆分、評估、一鍵安裝與升級提示 | Phase 12 | F42, F50, F68, F69, v2 設計 | `pending` | [F70-wells-skill-split.md](./F70-wells-skill-split.md) |
 | **F71** | Settings 重新設計：固定尺寸與左側導覽 | Design | F34, F47, F61 | `done` | [F71-settings-redesign.md](./F71-settings-redesign.md) |

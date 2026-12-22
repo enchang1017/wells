@@ -477,12 +477,16 @@ it). Without the app running, the team stays listed until revived or used again.
 wells schema
 wells schema --compact
 wells agents ls --json
+wells skill ls --json
 wells skill status --json
-wells skill install --target all
+wells skill sync --dry-run
+wells skill sync --only wells
 wells hooks install claude
 wells hooks test --json
 wells server status
 ```
+
+Skills live in `~/.config/wells/skills/<name>/` (personal) and `<repo>/.wells/skills/<name>/` (project). `wells skill sync` copies them into each agent's skills folder and marks every folder it writes with `.wells-managed.json`; folders without that marker are never changed or deleted, even with `--force`. Project skills sync only after the user reviews them with `wells skill show <name>` and runs `wells skill trust <name> --sha <prefix>`; never trust a project skill on the user's behalf. Names `wells` and `wells-*` are reserved for built-in skills. `wells skill install` remains an alias for `wells skill sync --only wells`.
 
 ---
 

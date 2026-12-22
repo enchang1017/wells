@@ -1,6 +1,6 @@
 # F68 — 自訂 Skill 管理與同步
 
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F17, F42, F61；Settings › Skills 介面等 v2 設計系統（[brief-v2](../docs/design/brief-v2.md)）定案後依其實作
 - **ADR**: [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md)
 - **開工時機**：原本排在 ⌘P 工具彈出視窗／釘選之後；該工作已由 F73 完成，依依賴可開工
@@ -94,17 +94,17 @@ trust: not trusted
 
 ## Definition of Done
 
-- [ ] ADR-0047 狀態改為 Accepted
-- [ ] `wells-core::skills` 的 catalog、sync、trust 完成；內建 `wells` skill 改由 `apply_sync` 寫出，既有 `wells skill install|status|print` 行為與輸出相容
-- [ ] `wells skill ls|show|add|remove|enable|disable|trust|untrust|sync` 完成，`--dry-run` 不寫任何檔案，`--json` 輸出穩定
-- [ ] 手寫 skill（沒有標記）在任何情況下都不被修改或刪除，包括 `--force`
-- [ ] 專案 skill 未受信任時不同步；內容改變後信任失效；只寫入專案層並更新 `.git/info/exclude`
-- [ ] Settings › Skills 分頁與上述元素、桌面動作完成
-- [ ] 自動同步：預設關閉；開啟後只在 App 執行時同步 personal skill，跳過 modified／unmanaged 並通知，專案 skill 永不自動同步
-- [ ] `wells`／`wells-*` 名稱在 personal 與 project 都被拒絕
-- [ ] `crates/wells-cli/assets` 的 doc_lint 改為讀取 core 的內建檔案，仍涵蓋 Wells Skill
-- [ ] SKILL.md 的「Discovery & Setup」與 README 更新為新指令
-- [ ] 單元、GPUI headless 與 TestSandbox 測試通過，`./scripts/verify.sh` 全綠
+- [x] ADR-0047 狀態改為 Accepted
+- [x] `wells-core::skills` 的 catalog、sync、trust 完成；內建 `wells` skill 改由 `apply_sync` 寫出，既有 `wells skill install|status|print` 行為與輸出相容
+- [x] `wells skill ls|show|add|remove|enable|disable|trust|untrust|sync` 完成，`--dry-run` 不寫任何檔案，`--json` 輸出穩定
+- [x] 手寫 skill（沒有標記）在任何情況下都不被修改或刪除，包括 `--force`
+- [x] 專案 skill 未受信任時不同步；內容改變後信任失效；只寫入專案層並更新 `.git/info/exclude`
+- [x] Settings › Skills 分頁與上述元素、桌面動作完成
+- [x] 自動同步：預設關閉；開啟後只在 App 執行時同步 personal skill，跳過 modified／unmanaged 並通知，專案 skill 永不自動同步
+- [x] `wells`／`wells-*` 名稱在 personal 與 project 都被拒絕
+- [x] `crates/wells-cli/assets` 的 doc_lint 改為讀取 core 的內建檔案，仍涵蓋 Wells Skill
+- [x] SKILL.md 的「Discovery & Setup」與 README 更新為新指令
+- [x] 單元、GPUI headless 與 TestSandbox 測試通過，`./scripts/verify.sh` 全綠
 
 ## 測試計畫
 

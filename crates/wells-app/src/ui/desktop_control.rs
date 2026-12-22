@@ -398,6 +398,11 @@ impl WellsAppView {
                 .run_migrate_action(action, params, cx)
                 .map(|result| result.map_err(action_failed));
         }
+        if super::skills::is_skills_action(action) {
+            return self
+                .run_skills_action(action, params, cx)
+                .map(|result| result.map_err(action_failed));
+        }
         if super::devtools_ui::is_devtools_action(action) {
             return self
                 .run_devtools_action(action, params, cx)

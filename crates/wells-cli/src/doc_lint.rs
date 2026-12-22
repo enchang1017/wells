@@ -2,7 +2,8 @@ use clap::Parser;
 use clap::error::ErrorKind;
 
 use crate::Cli;
-use crate::skill::EMBEDDED_SKILL_MD;
+use wells_core::skills::EMBEDDED_SKILL_MD;
+use wells_core::skills::builtin::BUILTIN_SKILLS;
 
 const HERDR_MIGRATION_MD: &str = include_str!("../../../docs/herdr-migration.md");
 
@@ -266,12 +267,21 @@ mod tests {
 
     #[test]
     fn embedded_skill_commands_parse_with_the_real_cli() {
-        let failures = lint_markdown(EMBEDDED_SKILL_MD);
-        assert!(
-            failures.is_empty(),
-            "SKILL.md drift:\n{}",
-            failures.join("\n")
-        );
+        let mut linted = 0;
+        for skill in BUILTIN_SKILLS {
+            for (rel, bytes) in skill.files.iter().filter(|(rel, _)| rel.ends_with(".md")) {
+                let text = std::str::from_utf8(bytes).expect("built-in skill files are UTF-8");
+                let failures = lint_markdown(text);
+                assert!(
+                    failures.is_empty(),
+                    "{}/{rel} drift:\n{}",
+                    skill.name,
+                    failures.join("\n")
+                );
+                linted += 1;
+            }
+        }
+        assert!(linted >= 1);
         assert!(wells_invocations(EMBEDDED_SKILL_MD).len() > 60);
     }
 

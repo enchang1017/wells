@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn action_ids_in_skill_and_migration_docs_exist_in_the_registry() {
         let docs = [
-            include_str!("../../wells-cli/assets/SKILL.md"),
+            include_str!("../../wells-core/assets/skills/wells/SKILL.md"),
             include_str!("../../../docs/herdr-migration.md"),
         ];
         let ids: Vec<String> = docs

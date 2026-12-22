@@ -16,6 +16,7 @@ mod devtools_actions;
 mod git_actions;
 mod history_actions;
 mod migrate_actions;
+mod skills_actions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -203,6 +204,9 @@ pub enum ShortcutAction {
     MigrateHerdrPreview,
     MigrateHerdrApply,
     MigrateRollback,
+    SkillsOpen,
+    SkillsSyncPreview,
+    SkillsSync,
 }
 
 impl ShortcutAction {
@@ -1647,6 +1651,7 @@ impl ActionRegistry {
                     .chain(history_actions::HISTORY_ACTION_SPECS)
                     .chain(devtools_actions::DEVTOOLS_ACTION_SPECS)
                     .chain(migrate_actions::MIGRATE_ACTION_SPECS)
+                    .chain(skills_actions::SKILLS_ACTION_SPECS)
                     .map(|raw| ActionSpec {
                         id: raw.id,
                         action: raw.action,
@@ -2354,6 +2359,9 @@ mod tests {
             ShortcutAction::MigrateHerdrPreview,
             ShortcutAction::MigrateHerdrApply,
             ShortcutAction::MigrateRollback,
+            ShortcutAction::SkillsOpen,
+            ShortcutAction::SkillsSyncPreview,
+            ShortcutAction::SkillsSync,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2487,7 +2495,10 @@ mod tests {
                 | ShortcutAction::DevToolsRemoveEntry
                 | ShortcutAction::MigrateHerdrPreview
                 | ShortcutAction::MigrateHerdrApply
-                | ShortcutAction::MigrateRollback => {}
+                | ShortcutAction::MigrateRollback
+                | ShortcutAction::SkillsOpen
+                | ShortcutAction::SkillsSyncPreview
+                | ShortcutAction::SkillsSync => {}
             }
         }
         variants

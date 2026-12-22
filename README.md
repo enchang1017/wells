@@ -80,7 +80,8 @@ Designate any session as **Team Lead** (e.g., `agy`) and let it spawn, monitor, 
 
 ### 3. Agent-Native `wells skill` &amp; Multi-Agent Hooks
 Teach any local coding agent how to orchestrate a `wells` team in one command:
-- `wells skill install --target all` installs the embedded cross-agent orchestration `SKILL.md` into `~/.agents/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, and `~/.gemini/antigravity/skills/`.
+- `wells skill sync` copies the built-in `wells` skill plus your own skills into `~/.agents/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, and `~/.gemini/antigravity/skills/`. Personal skills live in `~/.config/wells/skills/<name>/`; project skills in `<repo>/.wells/skills/<name>/` sync only after `wells skill show` + `wells skill trust --sha`, and only into the repo's `.claude/skills` and `.agents/skills` (added to `.git/info/exclude`).
+- Every folder Wells writes carries `.wells-managed.json`; folders you wrote by hand are never changed or deleted, even with `--force`, and edited copies are skipped until you pass `--force` (which backs them up first). Preview with `wells skill sync --dry-run`, or use Settings › Skills in the app (optional auto-sync of personal skills while the app is open). `wells skill install` remains an alias for `sync --only wells`.
 - `wells hooks install <agent>` installs safe, atomic, backup-protected hooks (supporting `claude`, `codex`, `gemini`, `opencode`, `cursor`, and `agy`) with `wells hooks ingest` forwarding stdin `session_id` / `thread_id` automatically.
 
 ### 4. Human-in-the-Loop `Needs You` &amp; Silent-Stuck Detection
@@ -191,7 +192,7 @@ The following commands are optional. Run only the integrations you want to enabl
 
 ```bash
 wells server launchd install
-wells skill install --target all
+wells skill sync --only wells
 wells hooks install claude
 ```
 
@@ -264,7 +265,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | **Cross-Agent Teams** | `wells team create`, `wells team ls`, `wells team status`, `wells team spawn [--worktree]`, `wells team msg`, `wells team broadcast`, `wells team handoff`, `wells team promote`, `wells team revive`, `wells team up <recipe>` |
 | **Needs You** | `wells attention [--team <team>] [--json]`, `wells reply <target> <text> [--no-enter]` |
 | **History &amp; Hashes** | `wells history [--agent] [--team] [--cwd] [--limit]`, `wells history sources\|scan\|merged\|show\|forget`, `wells resume <target>`, `wells session bind-hash <target> <hash>`, `wells logs <target>`, `wells agents ls` |
-| **Skills &amp; Hooks** | `wells skill print \| install \| status`, `wells hooks print \| install \| test \| ingest` |
+| **Skills &amp; Hooks** | `wells skill ls \| show \| add \| remove \| enable \| disable \| trust \| untrust \| sync \| status \| print \| install`, `wells hooks print \| install \| test \| ingest` |
 | **Daemon &amp; Remote** | `wells server start \| stop \| status \| launchd install \| uninstall`, `wells machine add \| ls \| rm`, `wells ui`, `wells schema` |
 | **Desktop App** | `wells desktop windows`, `wells desktop state [--window ID]`, `wells desktop actions [--available]`, `wells desktop run <action-id> [-p K=V]`, `wells desktop screenshot <path.png> [--redact]`, `wells desktop diagnose` (all `--json`) |
 

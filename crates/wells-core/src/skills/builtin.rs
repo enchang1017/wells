@@ -1,0 +1,50 @@
+pub const WELLS_SKILL_NAME: &str = "wells";
+
+pub const EMBEDDED_SKILL_MD: &str = include_str!("../../assets/skills/wells/SKILL.md");
+
+pub type BuiltinFiles = &'static [(&'static str, &'static [u8])];
+
+pub struct BuiltinSkill {
+    pub name: &'static str,
+    pub files: BuiltinFiles,
+}
+
+pub const WELLS_FILES: BuiltinFiles = &[("SKILL.md", EMBEDDED_SKILL_MD.as_bytes())];
+
+pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[BuiltinSkill {
+    name: WELLS_SKILL_NAME,
+    files: WELLS_FILES,
+}];
+
+pub const LEGACY_WELLS_SKILL_SHA256: &[&str] = &[
+    "2a6b2fcec3ede96bd6a24a80ce652808540014a57645dc3926f7900bdda394f2",
+    "2c9e1747f29d8bcece87b38fe967153bb7d5232e4b17bac5879b5133b41e8dc7",
+    "36088f5e44d2fd14d5b5a05596880126c61c55eb545b9c795a539ee41c9a3797",
+    "3786a5d1a2be878d16b4d09de7b04512fa61c621dc6a26a0167c9309fd7e0d01",
+    "391c94b6d6c6e8c897eaa0f488f054f081ed93cdbb0f12848b599d4fe6755074",
+    "6b09ca4926ba586de794b2391d387334609202863e7e754f2445806b8dcdb3cf",
+    "7f5da5e511a707d65dd89461cc4ad09ae4dd9cac23a6692bc6249c3d3b34aa78",
+    "86f444eabd7cafb702916fffe787683454a977e468a367d14738ed436c692060",
+    "98469eff0b520de40d6254610e1ccf8de58d40d82512a28f222b7625b76694a7",
+    "a888e8a3ff63db8bc4c9e8cdea6e78e85de5053c3e9049a5d3e3088ead77d5ad",
+    "ba71e79aa60b627c08e0e8cdc9dcfdfdfabd35f5b53474743268e7e48250f95e",
+    "bd65a393b224c25cd56c7ae951d4a58d79e4330eb0c82f5c2de5ca0f4154ee64",
+    "f7ec0ca73edcf99a6f16cb98e52c62824513577d8516b320d41e6c9b761ac1a4",
+    "f974bc2b7a09bbc0483991e6d2bb83142d3c9775498b888614b0c194b6021c9a",
+];
+
+pub fn builtin(name: &str) -> Option<&'static BuiltinSkill> {
+    BUILTIN_SKILLS.iter().find(|skill| skill.name == name)
+}
+
+pub fn builtin_file(name: &str, rel: &str) -> Option<&'static [u8]> {
+    builtin(name)?
+        .files
+        .iter()
+        .find(|(path, _)| *path == rel)
+        .map(|(_, bytes)| *bytes)
+}
+
+pub fn is_legacy_wells_hash(sha256: &str) -> bool {
+    LEGACY_WELLS_SKILL_SHA256.contains(&sha256)
+}

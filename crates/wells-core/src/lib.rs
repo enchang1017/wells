@@ -31,6 +31,7 @@ pub mod quota;
 pub mod recovery;
 pub mod server;
 pub mod session;
+pub mod skills;
 pub mod statefile;
 pub mod stuck;
 pub mod supervision;

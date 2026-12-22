@@ -137,6 +137,7 @@ mod remote_view;
 mod review_tests;
 mod review_ui;
 mod settings;
+mod skills;
 mod space_scope;
 mod space_switcher;
 mod spaces;
@@ -361,6 +362,7 @@ pub struct WellsAppView {
     extensions: extensions_ui::ExtensionsUi,
     updates: updates_ui::UpdatesUi,
     herdr_import: herdr_import::HerdrImportUi,
+    skills: skills::SkillsUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
     panels: builtin_panels::PanelsUi,
     quota: quota_ui::QuotaUi,
@@ -390,6 +392,7 @@ impl WellsAppView {
         let migrate_socket = paths.socket_path.clone();
         let migrate_state_dir = paths.state_dir.clone();
         let quota_state_dir = paths.state_dir.clone();
+        let skills_env = wells_core::skills::SkillsEnv::from_process(&paths.state_dir);
         let mut view = Self::new_with_backend(
             paths,
             layout_path,
@@ -410,6 +413,9 @@ impl WellsAppView {
         }
         if let Ok(env) = wells_core::migrate::MigrateEnv::from_process(migrate_state_dir, None) {
             view.enable_herdr_import(env, Some(migrate_socket));
+        }
+        if let Ok(env) = skills_env {
+            view.enable_skills(env, cx);
         }
         if let Some(sources) = wells_core::quota::LocalSources::from_env(&quota_state_dir) {
             let env = quota_ui::QuotaEnv {
@@ -754,6 +760,7 @@ impl WellsAppView {
             extensions: extensions_ui::ExtensionsUi::default(),
             updates: updates_ui::UpdatesUi::default(),
             herdr_import: herdr_import::HerdrImportUi::default(),
+            skills: skills::SkillsUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
             panels: builtin_panels::PanelsUi::with_options(review_options, &ledger_dir, &log_dir),
             quota: quota_ui::QuotaUi::default(),
@@ -3035,6 +3042,9 @@ impl WellsAppView {
             }
             action if herdr_import::is_migrate_action(action) => {
                 return self.dispatch_migrate_palette_action(action, cx);
+            }
+            action if skills::is_skills_action(action) => {
+                return self.dispatch_skills_palette_action(action, cx);
             }
             action if git_view::is_git_view_action(action) => {
                 return self.dispatch_git_view_palette_action(action, cx);

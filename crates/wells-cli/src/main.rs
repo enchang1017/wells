@@ -619,7 +619,7 @@ enum Commands {
         action: HooksCommand,
     },
 
-    /// Print, install, or inspect the built-in `wells` Agent Skill (`SKILL.md`).
+    /// Manage built-in, personal and project Agent Skills and sync them to coding agents.
     Skill {
         #[command(subcommand)]
         action: skill::SkillCommand,
@@ -4022,7 +4022,7 @@ mod tests {
         assert!(matches!(
             print_cmd.command,
             Some(Commands::Skill {
-                action: skill::SkillCommand::Print
+                action: skill::SkillCommand::Print { file: None }
             })
         ));
 

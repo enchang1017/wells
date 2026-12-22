@@ -59,7 +59,7 @@ A 採用選項 3；B 採用選項 3；C 採用選項 2。
 ### 3. 同步模型（複製＋標記＋帳本）
 - **目標目錄**：
   - Built-in 與 personal → 全域：`~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/antigravity/skills`（沿用 `SkillTarget`）。
-  - Project → 只寫專案層：`<repo>/.claude/skills`、`<repo>/.agents/skills`、`<repo>/.codex/skills`，絕不寫到全域目錄；寫入時把這些路徑加入 `<repo>/.git/info/exclude`（與 F58 處理 `/.worktrees/` 相同），不弄髒 `git status`。Antigravity 只有全域目錄，專案 skill 不寫給它。各 agent 是否實際讀取這些專案層路徑列為待驗證（見文末）。
+  - Project → 只寫專案層：`<repo>/.claude/skills`、`<repo>/.agents/skills`（`<repo>/.codex/skills` 經驗證不被 Codex 讀取，已移除，見文末），絕不寫到全域目錄；寫入時把這些路徑加入 `<repo>/.git/info/exclude`（與 F58 處理 `/.worktrees/` 相同），不弄髒 `git status`。Antigravity 只有全域目錄，專案 skill 不寫給它。各 agent 實際讀取的路徑已於 F68 驗證（見文末）。
 - **標記**：Wells 寫出的每個資料夾含 `.wells-managed.json`：`{"managed_by":"wells","name":"pr-checklist","scope":"personal","source":"/Users/…/.config/wells/skills/pr-checklist","version":"0.3.0","tree_sha256":"…"}`。
 - **帳本**：`<state_dir>/skills/ledger.json`，每筆 `{target_root, name, scope, version, files: {relpath: sha256}, written_at_ms}`，原子寫入。
 - **每個（skill，目標）的狀態**（純函式 `plan_sync(sources, targets_snapshot, ledger) -> SyncPlan`）：
@@ -200,5 +200,20 @@ wells workflow run <name> [--input k=v…] [--task <text>] [--cwd <dir>] [--dry-
   - **TestSandbox 整合**：`wells skill sync` 在沙盒 `HOME` 中建立、更新、跳過手改、`--force` 備份、不碰手寫 skill、移除停用者；專案 skill 未受信任時被擋、信任後只寫入專案層並更新 `.git/info/exclude`；`wells workflow run wells-write-review` 以假 `claude`／`codex` 起隊（team 成員、共享 worktree、首訊息內容）；`wells-parallel` 的 lead 首訊息與 worktree；`wells-parallel` 的整合分支名稱；未受信任的專案 workflow 被拒；名為 `wells-*` 的專案 workflow 被標示 invalid；舊版 `wells/SKILL.md` 升級後為 `up_to_date` 且無殘留。每個 feature 3–8 條路徑。
   - **GPUI headless**：Settings › Skills 的清單、狀態、Sync preview 不寫檔、Sync now 才寫；Review & trust 需 Confirm；啟動器 workflow 欄位與 Start；升級橫幅 Update／Later；`skills.sync` 與 `workflow.open` 動作只打開確認或啟動器。
 
-## 待驗證
-1. 專案層 skills 目錄是否被各 agent 讀取：假設 Claude Code 讀 `<repo>/.claude/skills`、共用 `<repo>/.agents/skills`、Codex 讀 `<repo>/.codex/skills`；Antigravity 只用全域 `~/.gemini/antigravity/skills`。實作 F68 前以各 CLI 的公開文件確認，不以執行真實 CLI 驗證；若某路徑不成立，只從預設目標中移除，格式與同步規則不變。
+## 已驗證（F68，2026-12-22，依各工具公開文件，未執行真實 CLI）
+| 工具 | 全域（使用者）目錄 | 專案目錄 | 來源 |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude/skills/<name>/SKILL.md` | `<repo>/.claude/skills/<name>/SKILL.md` | https://code.claude.com/docs/en/skills |
+| Codex | `~/.agents/skills`（另有 `/etc/codex/skills` 與內建）；舊版的 `~/.codex/skills` 已不在官方文件中 | 從 cwd 到 repo 根的每一層 `.agents/skills` | https://developers.openai.com/codex/skills 、https://developers.openai.com/codex/concepts/customization |
+| Antigravity | 新版 `~/.gemini/config/skills`；舊路徑 `~/.gemini/antigravity/skills` 仍受支援 | `<workspace>/.agents/skills`（舊 `.agent/skills` 仍相容） | https://antigravity.google/docs/skills |
+| 共用 `.agents` 慣例 | `~/.agents/skills`（Codex 讀取） | `<repo>/.agents/skills`（Codex、Antigravity 讀取） | 同上 |
+
+結論與實作：
+- **專案層目標只保留 `<repo>/.claude/skills` 與 `<repo>/.agents/skills`**。`<repo>/.codex/skills` 不被 Codex 讀取，已從預設目標移除；Codex 與 Antigravity 透過 `<repo>/.agents/skills` 取得專案 skill。格式與同步規則不變。
+- 全域目標維持四個（`agents`、`claude`、`codex`、`agy`），路徑與 ADR-0011 相同，以免破壞既有安裝；`~/.codex/skills` 與 `~/.gemini/antigravity/skills` 屬舊路徑但無害。是否改寫到 `~/.gemini/config/skills` 留給後續 feature 決定。
+
+## 實作備註（F68）
+- **自動同步的變更偵測**：不新增 FSEvents 相依套件，改為 App 執行期間每秒讀取 personal 來源資料夾的中繼資料指紋（相對路徑、大小、mtime、mode），與擴充目錄的做法相同；去抖 2 秒、只處理變更的 skill 等規則不變。成本為每秒一次小型目錄走訪，只在開啟自動同步時進行。
+- **建立時的寫入順序**：新建資料夾時先寫一份標記，再寫內容、最後重寫標記與帳本。中途失敗時資料夾有標記但帳本沒有紀錄，下次 `plan_sync` 判為 `modified`（而非 `unmanaged`），`--force` 會先備份再覆寫。
+- **不移除的情況**：來源變成 invalid（例如 frontmatter 打錯）或專案 skill 內容改變而失去信任時，既有副本保留，不視為「來源已刪除」。關閉某個目標只停止同步，不刪除該目標中的副本。
+- **`install --dir`** 保持原本只比對位元組、整個覆寫 `wells` 資料夾的行為；不帶 `--dir` 時為 `sync --only wells`，被手改的副本回報 `skipped`，沒有標記的資料夾回報 `conflict`，兩者皆以結束碼 1 結束。
