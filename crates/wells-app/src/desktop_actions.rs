@@ -115,10 +115,12 @@ pub fn validate_params(
     spec: &ActionSpec,
     raw: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, String> {
-    if let Some(unknown) = raw
-        .keys()
-        .find(|key| !spec.params.iter().any(|param| param.name == key.as_str()))
-    {
+    if let Some(unknown) = raw.keys().find(|key| {
+        !spec
+            .params
+            .iter()
+            .any(|param| param_matches(param.name, key))
+    }) {
         let accepted: Vec<&str> = spec.params.iter().map(|param| param.name).collect();
         return Err(if accepted.is_empty() {
             format!("unknown parameter `{unknown}` (this action takes no parameters)")
@@ -130,7 +132,14 @@ pub fn validate_params(
         });
     }
     let mut validated = implied_params(spec);
-    for param in spec.params {
+    for param in spec.params.iter().filter(|p| p.name.ends_with(".*")) {
+        for (key, value) in raw.iter().filter(|(k, _)| param_matches(param.name, k)) {
+            let normalized = validate_kind(param.kind, value)
+                .map_err(|message| format!("parameter `{key}`: {message}"))?;
+            validated.insert(key.clone(), normalized);
+        }
+    }
+    for param in spec.params.iter().filter(|p| !p.name.ends_with(".*")) {
         let Some(value) = raw.get(param.name) else {
             if param.required && !validated.contains_key(param.name) {
                 return Err(format!("missing required parameter `{}`", param.name));
@@ -150,6 +159,13 @@ pub fn validate_params(
         validated.insert(param.name.to_owned(), normalized);
     }
     Ok(validated)
+}
+
+fn param_matches(declared: &str, key: &str) -> bool {
+    match declared.strip_suffix('*') {
+        Some(prefix) => key.len() > prefix.len() && key.starts_with(prefix),
+        None => declared == key,
+    }
 }
 
 fn implied_params(spec: &ActionSpec) -> BTreeMap<String, String> {

@@ -878,6 +878,9 @@ pub struct TeamRecipeMember {
     /// Optional per-member working directory override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Optional F36 template name supplying command, args, labels and the first-message body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 /// Reusable team blueprint loaded from `~/.config/wells/teams/<recipe>.json`.
@@ -1717,6 +1720,7 @@ mod tests {
                 worktree: false,
                 command: None,
                 cwd: None,
+                template: Some("lead".to_owned()),
             }),
             workers: vec![TeamRecipeMember {
                 agent: AgentKind::Claude,
@@ -1730,6 +1734,7 @@ mod tests {
                     "sleep 1".to_owned(),
                 ]),
                 cwd: None,
+                template: None,
             }],
         };
 

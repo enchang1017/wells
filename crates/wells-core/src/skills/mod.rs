@@ -16,6 +16,7 @@ mod snapshot;
 mod status;
 mod tree;
 mod trust;
+pub mod workflow;
 
 #[cfg(test)]
 mod test_support;

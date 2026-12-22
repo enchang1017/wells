@@ -72,6 +72,21 @@ wells team revive <team-name> --json
 wells team up <recipe-name> --cwd /path/to/repo --json
 ```
 
+### Workflows (a lead skill + a team recipe, started in one step)
+Built-in workflows: `wells-parallel` (split a task across workers in worktrees, merge locally),
+`wells-write-review` (implementer + reviewer rounds), `wells-bug-hunt` (competing hypotheses),
+`wells-issue-to-pr` (Jira issue to a local commit; the PR is confirmed in Wells.app). A workflow
+folder is a skill with `workflow.json` + `team.json` (a recipe whose members may name a
+`template`); put your own in `~/.config/wells/skills/` or `<repo>/.wells/skills/` (project ones
+need `wells skill trust`).
+
+```bash
+wells workflow ls
+wells workflow show wells-write-review --task "Add retry to the webhook sender"
+wells workflow run wells-write-review --task "Add retry to the webhook sender" --input reviewer=codex --dry-run
+wells workflow run wells-bug-hunt --input symptom="Crash on save" --json
+```
+
 ---
 
 ## 2. Non-Polling Blocking Waits, Screen Reading & Input

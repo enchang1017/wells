@@ -462,3 +462,40 @@ fn team_header_shows_the_branch_issue_and_opens_it(cx: &mut TestAppContext) {
         err.message
     );
 }
+
+#[gpui::test]
+fn start_with_workflow_prefills_the_issue_in_the_launcher(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    fixture.login();
+    let repo = fixture.repo();
+    let root = fixture.sandbox.root_dir().to_path_buf();
+    let env = wells_core::skills::SkillsEnv {
+        home: root.join("home"),
+        personal_dir: root.join("config/skills"),
+        config_path: root.join("config/skills.json"),
+        state_dir: fixture.sandbox.state_dir().join("skills"),
+    };
+    let (view, cx) = fixture.open(cx);
+    view.update(cx, |v, _| {
+        v.state.layout.spaces[0].default_cwd = Some(repo.display().to_string());
+        v.state.daemon_connected = true;
+        v.skills.env = Some(env);
+    });
+    run(&view, cx, "issues.open", &[]).expect("open");
+    click(cx, "issues-start-workflow");
+    view.read_with(cx, |v, _| {
+        assert!(v.launcher.open, "launcher opened");
+        let form = v.launcher.workflow.as_ref().expect("workflow mode");
+        assert_eq!(
+            form.entry().map(|e| e.source.name.as_str()),
+            Some("wells-issue-to-pr")
+        );
+        assert_eq!(form.values.get("issue").map(String::as_str), Some("AB-1"));
+        assert!(v.launcher.last_workflow_launch.is_none());
+    });
+    assert!(
+        !repo.join(".worktrees").exists(),
+        "prefilling creates no worktree"
+    );
+    assert!(fixture.jira.writes().is_empty());
+}

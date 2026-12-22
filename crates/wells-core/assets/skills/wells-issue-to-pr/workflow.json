@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "title": "Jira issue to PR",
+  "recipe": "team.json",
+  "worktree": "team",
+  "requires": ["git", "jira"],
+  "inputs": [
+    {"name": "issue", "required": true, "pattern": "^[A-Z][A-Z0-9_]*-[0-9]+$", "description": "Jira issue key, e.g. AB-123"}
+  ]
+}

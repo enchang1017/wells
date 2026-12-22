@@ -1,0 +1,9 @@
+{
+  "name": "bug-hunt-{{slug}}",
+  "lead": {
+    "agent": "claude",
+    "name": "lead",
+    "task": "{{symptom}}"
+  },
+  "workers": []
+}

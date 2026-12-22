@@ -575,7 +575,7 @@ async fn handle_template_run(paths: RuntimePaths, opts: TemplateRunOptions) -> E
 /// Guarantees:
 /// - Never double-sends or retries on timeout, early exit, or send failure.
 /// - Returns an explicit, inspectable [`FirstMessageOutcome`].
-async fn deliver_first_message_stdin(
+pub(crate) async fn deliver_first_message_stdin(
     client: &mut DaemonClient,
     mut events_sub: EventSubscription,
     session_id: &SessionId,

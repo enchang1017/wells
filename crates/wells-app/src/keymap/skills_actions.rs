@@ -1,4 +1,19 @@
-use super::{ActionContext, NO_PARAMS, RawActionSpec, ShortcutAction};
+use super::{ActionContext, ActionParamSpec, NO_PARAMS, RawActionSpec, ShortcutAction};
+
+const WORKFLOW_PARAMS: &[ActionParamSpec] = &[
+    ActionParamSpec {
+        name: "name",
+        kind: "string",
+        description: "Workflow to select, e.g. wells-write-review",
+        required: false,
+    },
+    ActionParamSpec {
+        name: "input.*",
+        kind: "string",
+        description: "Prefilled workflow input, e.g. input.task=Add retry",
+        required: false,
+    },
+];
 
 const fn spec(
     id: &'static str,
@@ -37,4 +52,13 @@ pub(super) const SKILLS_ACTION_SPECS: &[RawActionSpec] = &[
         "Sync Skills…",
         "Ask in the app to sync skills; writing needs a Sync now click",
     ),
+    RawActionSpec {
+        params: WORKFLOW_PARAMS,
+        ..spec(
+            "workflow.open",
+            ShortcutAction::WorkflowOpen,
+            "Start Workflow…",
+            "Open the launcher in Workflow mode, optionally prefilled; starting needs a Start click",
+        )
+    },
 ];

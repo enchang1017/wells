@@ -217,3 +217,12 @@ wells workflow run <name> [--input k=v…] [--task <text>] [--cwd <dir>] [--dry-
 - **建立時的寫入順序**：新建資料夾時先寫一份標記，再寫內容、最後重寫標記與帳本。中途失敗時資料夾有標記但帳本沒有紀錄，下次 `plan_sync` 判為 `modified`（而非 `unmanaged`），`--force` 會先備份再覆寫。
 - **不移除的情況**：來源變成 invalid（例如 frontmatter 打錯）或專案 skill 內容改變而失去信任時，既有副本保留，不視為「來源已刪除」。關閉某個目標只停止同步，不刪除該目標中的副本。
 - **`install --dir`** 保持原本只比對位元組、整個覆寫 `wells` 資料夾的行為；不帶 `--dir` 時為 `sync --only wells`，被手改的副本回報 `skipped`，沒有標記的資料夾回報 `conflict`，兩者皆以結束碼 1 結束。
+
+## 實作備註（F69）
+- **內建 workflow 資料夾**：內建 workflow 只存在於 binary，給 lead 的「workflow 資料夾路徑」是啟動時寫出的 `<state_dir>/skills/workflows/<name>/`（內容相同才略過），讓 lead 能讀 `templates/` 與 `references/`。Personal／project workflow 直接用來源資料夾。
+- **Lead 首訊息的佔位字**：SKILL.md 本文中的 `<team>` 與 `<輸入名稱>`（如 `<worker_agent>`）在 lead 首訊息中換成實際值；檔案本身維持可被 doc_lint 解析的佔位寫法。
+- **`{{slug}}`**：取自 `task`，沒有 `task` 時取第一個必填輸入（例如 `wells-bug-hunt` 的 `symptom`）。`worktree: team` 的資料夾為 `<repo>/.worktrees/wells-<team>`、分支 `wells/<team>/team`（`<team>` 經 `slugify_team_component` 縮短）；需要 Jira 的 workflow 改用 F58 的 `<KEY>-<slug>` 作為資料夾與分支。
+- **F58 共用**：`wells-core::issues` 提供 `ensure_issue_worktree`／`ensure_named_worktree`（透過 `GitRun` trait，App 以 `ReviewOptions` 實作，CLI 用 `SystemGit`）與 `plan_issue_start`；`plan_open_issue` 仍在 App。
+- **App 啟動**：lead 以 `LaunchIntoPane` 開新分頁（`FolderLaunch.extras` 帶 labels、task、worktree 與 worker 清單）；lead 啟動並送出 `PaneSpawned` 後，backend 以同一個 team、`parent_session_id`＝lead 啟動 worker（不開分頁，出現在 Team 側欄）。App 一律以參數傳遞首訊息（範本若設 `stdin` 也改為參數）；CLI 支援 `stdin` 模式。啟動器預覽不連 Jira，worktree 名稱在按 Start 讀到工單後才確定。
+- **`workflow.open`**：參數 `name` 與萬用字元參數 `input.*`（`desktop_actions::validate_params` 支援以 `.*` 結尾的參數名稱）。
+- **同步**：內建 workflow 同時是一般 skill，`wells skill sync` 會把它們與 `wells` 一起寫到各 agent 的 skills 目錄。

@@ -1,0 +1,9 @@
+{
+  "name": "{{issue}}",
+  "lead": {
+    "agent": "claude",
+    "name": "lead",
+    "task": "Work on Jira issue {{issue}}"
+  },
+  "workers": []
+}

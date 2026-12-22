@@ -12,6 +12,7 @@ mod jira;
 mod launchd;
 mod logs;
 mod machine;
+mod member_spawn;
 mod migrate;
 mod provider_history;
 mod quota;
@@ -22,6 +23,7 @@ mod team;
 mod templates;
 mod transport;
 mod update;
+mod workflow;
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -623,6 +625,12 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: skill::SkillCommand,
+    },
+
+    /// List, preview and start multi-agent workflows (built-in `wells-*` and your own).
+    Workflow {
+        #[command(subcommand)]
+        action: workflow::WorkflowCommand,
     },
 
     /// Launch the interactive Terminal UI dashboard (Attention Inbox + live preview).
@@ -1503,6 +1511,9 @@ fn main() -> ExitCode {
             }
         },
         Some(Commands::Skill { action }) => skill::run_skill_command(action),
+        Some(Commands::Workflow { action }) => {
+            workflow::run_workflow_command(cli.socket, autostart, action)
+        }
         Some(Commands::Ui) => run_client_command(cli.socket, autostart, move |paths| async move {
             let detach_byte = attach::parse_detach_key(attach::DEFAULT_DETACH_KEY)
                 .expect("default detach key must be valid");

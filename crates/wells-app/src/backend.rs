@@ -68,6 +68,7 @@ pub struct FolderLaunch {
     pub name: Option<String>,
     pub command: Vec<String>,
     pub agent_kind: Option<AgentKind>,
+    pub extras: Option<Box<crate::workflow_launch::LaunchExtras>>,
 }
 
 /// Canonical folder and active teams that use that directory.
@@ -1214,6 +1215,7 @@ async fn dispatch_command(
             let cols = if cols == 0 { stored_cols } else { cols };
             let rows = if rows == 0 { stored_rows } else { rows };
             pane_sizes.insert(pane_id, (cols, rows));
+            let mut workers: Vec<crate::workflow_launch::WorkerLaunch> = Vec::new();
             let (mut params, pending_team, retry) = match spawn_command {
                 BackendCommand::SpawnIntoPane {
                     name, command, cwd, ..
@@ -1243,6 +1245,11 @@ async fn dispatch_command(
                     )
                 }
                 BackendCommand::LaunchIntoPane { request, .. } => {
+                    workers = request
+                        .extras
+                        .as_ref()
+                        .map(|extras| extras.workers.clone())
+                        .unwrap_or_default();
                     let live = live_session_ids(conn).await;
                     match prepare_folder_launch(config, request.clone(), &live) {
                         Ok((params, team)) => (params, team, None),
@@ -1334,12 +1341,26 @@ async fn dispatch_command(
                 }
             };
 
+            let worker_team = pending_team.as_ref().map(|team| team.record.clone());
             let team_update = pending_team.map(|team| team.add_member(spawned.id.clone()));
             let target = spawned.id.as_str().to_owned();
+            let lead_id = spawned.id.clone();
             let _ = event_tx.send(BackendEvent::PaneSpawned {
                 pane_id,
                 session: Box::new(spawned),
             });
+            if let Some(record) = worker_team.as_ref().filter(|_| !workers.is_empty()) {
+                crate::workflow_launch::spawn_workers(
+                    &mut conn.rpc_client,
+                    &config.paths,
+                    record,
+                    &lead_id,
+                    &workers,
+                    config.daemon_env.get("PATH").map(String::as_str),
+                    event_tx,
+                )
+                .await;
+            }
             if let Some(update) = team_update {
                 if let Err(err) = update {
                     let _ = event_tx.send(BackendEvent::Banner(format!(
@@ -2170,6 +2191,9 @@ fn prepare_folder_launch(
         agent_kind: request.agent_kind,
         ..Default::default()
     };
+    if let Some(extras) = &request.extras {
+        extras.apply_to_lead(&mut params);
+    }
     let launcher_path = config.daemon_env.get("PATH").map(String::as_str);
     resolve_adapter_executable(&mut params, &cwd, launcher_path)?;
     if request.destination == LaunchDestination::Standalone {
@@ -2222,7 +2246,7 @@ fn prepare_folder_launch(
     ))
 }
 
-fn resolve_adapter_executable(
+pub(crate) fn resolve_adapter_executable(
     params: &mut SessionSpawnParams,
     cwd: &str,
     launcher_path: Option<&str>,

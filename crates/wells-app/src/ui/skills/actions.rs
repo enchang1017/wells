@@ -9,7 +9,10 @@ use crate::ui::settings::SettingsSection;
 pub(in crate::ui) const fn is_skills_action(action: ShortcutAction) -> bool {
     matches!(
         action,
-        ShortcutAction::SkillsOpen | ShortcutAction::SkillsSyncPreview | ShortcutAction::SkillsSync
+        ShortcutAction::SkillsOpen
+            | ShortcutAction::SkillsSyncPreview
+            | ShortcutAction::SkillsSync
+            | ShortcutAction::WorkflowOpen
     )
 }
 
@@ -22,11 +25,14 @@ impl WellsAppView {
     pub(in crate::ui) fn run_skills_action(
         &mut self,
         action: ShortcutAction,
-        _params: &BTreeMap<String, String>,
+        params: &BTreeMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Option<Result<(), String>> {
         if !is_skills_action(action) {
             return None;
+        }
+        if action == ShortcutAction::WorkflowOpen {
+            return Some(self.run_workflow_open_action(params));
         }
         if self.skills.env.is_none() {
             return Some(Err("Skills are unavailable in this window".to_owned()));

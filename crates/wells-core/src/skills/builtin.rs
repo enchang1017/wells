@@ -11,10 +11,66 @@ pub struct BuiltinSkill {
 
 pub const WELLS_FILES: BuiltinFiles = &[("SKILL.md", EMBEDDED_SKILL_MD.as_bytes())];
 
-pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[BuiltinSkill {
-    name: WELLS_SKILL_NAME,
-    files: WELLS_FILES,
-}];
+macro_rules! asset {
+    ($skill:literal, $rel:literal) => {
+        (
+            $rel,
+            include_bytes!(concat!("../../assets/skills/", $skill, "/", $rel)).as_slice(),
+        )
+    };
+}
+
+pub const PARALLEL_FILES: BuiltinFiles = &[
+    asset!("wells-parallel", "SKILL.md"),
+    asset!("wells-parallel", "team.json"),
+    asset!("wells-parallel", "templates/worker.md"),
+    asset!("wells-parallel", "workflow.json"),
+];
+
+pub const WRITE_REVIEW_FILES: BuiltinFiles = &[
+    asset!("wells-write-review", "SKILL.md"),
+    asset!("wells-write-review", "team.json"),
+    asset!("wells-write-review", "templates/implementer.md"),
+    asset!("wells-write-review", "templates/reviewer.md"),
+    asset!("wells-write-review", "workflow.json"),
+];
+
+pub const BUG_HUNT_FILES: BuiltinFiles = &[
+    asset!("wells-bug-hunt", "SKILL.md"),
+    asset!("wells-bug-hunt", "references/evidence-report.md"),
+    asset!("wells-bug-hunt", "team.json"),
+    asset!("wells-bug-hunt", "templates/investigator.md"),
+    asset!("wells-bug-hunt", "workflow.json"),
+];
+
+pub const ISSUE_TO_PR_FILES: BuiltinFiles = &[
+    asset!("wells-issue-to-pr", "SKILL.md"),
+    asset!("wells-issue-to-pr", "team.json"),
+    asset!("wells-issue-to-pr", "workflow.json"),
+];
+
+pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
+    BuiltinSkill {
+        name: WELLS_SKILL_NAME,
+        files: WELLS_FILES,
+    },
+    BuiltinSkill {
+        name: "wells-bug-hunt",
+        files: BUG_HUNT_FILES,
+    },
+    BuiltinSkill {
+        name: "wells-issue-to-pr",
+        files: ISSUE_TO_PR_FILES,
+    },
+    BuiltinSkill {
+        name: "wells-parallel",
+        files: PARALLEL_FILES,
+    },
+    BuiltinSkill {
+        name: "wells-write-review",
+        files: WRITE_REVIEW_FILES,
+    },
+];
 
 pub const LEGACY_WELLS_SKILL_SHA256: &[&str] = &[
     "2a6b2fcec3ede96bd6a24a80ce652808540014a57645dc3926f7900bdda394f2",
@@ -22,6 +78,7 @@ pub const LEGACY_WELLS_SKILL_SHA256: &[&str] = &[
     "36088f5e44d2fd14d5b5a05596880126c61c55eb545b9c795a539ee41c9a3797",
     "3786a5d1a2be878d16b4d09de7b04512fa61c621dc6a26a0167c9309fd7e0d01",
     "391c94b6d6c6e8c897eaa0f488f054f081ed93cdbb0f12848b599d4fe6755074",
+    "472383ab281b3d5af0b9c5155b19c26200b6f12b1de4c02462bfc957c3bab810",
     "6b09ca4926ba586de794b2391d387334609202863e7e754f2445806b8dcdb3cf",
     "7f5da5e511a707d65dd89461cc4ad09ae4dd9cac23a6692bc6249c3d3b34aa78",
     "86f444eabd7cafb702916fffe787683454a977e468a367d14738ed436c692060",

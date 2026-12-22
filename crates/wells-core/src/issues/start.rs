@@ -1,14 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use wells_core::jira::{Issue, first_message, is_issue_key, normalize_base_url};
-use wells_core::templates::{
+use crate::jira::{Issue, first_message};
+use crate::templates::{
     AgentTemplate, FirstMessageMode, TemplateFormat, TemplateScope, load_template,
     render_template_preview_with_registry,
 };
-use wells_core::{AgentRegistry, CoreError};
+use crate::{AgentRegistry, CoreError};
 use wells_protocol::AgentKind;
-
-use crate::review::{OpenPlan, ReviewOptions, plan_open_url};
 
 pub const ISSUE_TEMPLATE: &str = "issue";
 
@@ -73,22 +71,5 @@ pub fn plan_issue_start(
         agent_kind: preview.agent_kind,
         first_message,
         template: source,
-    })
-}
-
-pub fn plan_open_issue(options: &ReviewOptions, site: &str, key: &str) -> Result<OpenPlan, String> {
-    if !is_issue_key(key) {
-        return Err(format!("{key:?} is not a Jira issue key"));
-    }
-    let site = normalize_base_url(site)?;
-    let url = format!("{site}/browse/{key}");
-    if url.starts_with("https://") {
-        return plan_open_url(options, &url);
-    }
-    let program = options.find("open").ok_or("`open` is not on PATH")?;
-    Ok(OpenPlan {
-        program,
-        args: vec![url],
-        label: "browser".to_owned(),
     })
 }

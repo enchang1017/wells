@@ -1,0 +1,9 @@
+{
+  "name": "parallel-{{slug}}",
+  "lead": {
+    "agent": "claude",
+    "name": "lead",
+    "task": "{{task}}"
+  },
+  "workers": []
+}

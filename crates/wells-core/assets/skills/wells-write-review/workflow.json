@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "title": "Write + review",
+  "recipe": "team.json",
+  "worktree": "team",
+  "requires": ["git"],
+  "inputs": [
+    {"name": "task", "required": true, "description": "What to implement"},
+    {"name": "implementer", "default": "claude", "choices": ["claude", "codex", "gemini", "agy"], "description": "Agent CLI that writes the change (the lead)"},
+    {"name": "reviewer", "default": "codex", "choices": ["codex", "claude", "gemini", "agy"], "description": "Agent CLI that reviews each round"},
+    {"name": "max_rounds", "default": "3", "pattern": "^[1-9]$", "description": "Review rounds before handing over to you"}
+  ]
+}

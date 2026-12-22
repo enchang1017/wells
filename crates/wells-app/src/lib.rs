@@ -34,6 +34,7 @@ pub mod terminal;
 pub mod theme;
 pub mod tool_tab;
 pub mod ui;
+pub mod workflow_launch;
 
 pub use address::{
     AddressJumpOutcome, is_valid_short_address, parse_session_address_token, resolve_address_target,

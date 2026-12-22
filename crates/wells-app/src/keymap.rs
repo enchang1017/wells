@@ -207,6 +207,7 @@ pub enum ShortcutAction {
     SkillsOpen,
     SkillsSyncPreview,
     SkillsSync,
+    WorkflowOpen,
 }
 
 impl ShortcutAction {
@@ -2362,6 +2363,7 @@ mod tests {
             ShortcutAction::SkillsOpen,
             ShortcutAction::SkillsSyncPreview,
             ShortcutAction::SkillsSync,
+            ShortcutAction::WorkflowOpen,
         ];
         for i in 1..=9 {
             variants.push(ShortcutAction::SelectTab(i));
@@ -2498,7 +2500,8 @@ mod tests {
                 | ShortcutAction::MigrateRollback
                 | ShortcutAction::SkillsOpen
                 | ShortcutAction::SkillsSyncPreview
-                | ShortcutAction::SkillsSync => {}
+                | ShortcutAction::SkillsSync
+                | ShortcutAction::WorkflowOpen => {}
             }
         }
         variants

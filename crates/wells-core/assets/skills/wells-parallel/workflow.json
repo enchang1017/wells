@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "title": "Parallel implementation",
+  "recipe": "team.json",
+  "worktree": "none",
+  "requires": ["git"],
+  "inputs": [
+    {"name": "task", "required": true, "description": "What to build, split across workers"},
+    {"name": "workers", "default": "3", "pattern": "^[1-6]$", "description": "How many workers to start (1-6)"},
+    {"name": "worker_agent", "default": "claude", "choices": ["claude", "codex", "gemini", "agy"], "description": "Agent CLI for every worker"}
+  ]
+}

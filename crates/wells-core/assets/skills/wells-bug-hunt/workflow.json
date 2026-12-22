@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "title": "Bug investigation",
+  "recipe": "team.json",
+  "worktree": "none",
+  "requires": ["git"],
+  "inputs": [
+    {"name": "symptom", "required": true, "description": "What goes wrong, with an error or steps if you have them"},
+    {"name": "hypotheses", "default": "3", "pattern": "^[2-5]$", "description": "How many competing hypotheses to test (2-5)"},
+    {"name": "agents", "default": "claude,codex", "pattern": "^[a-z]+(,[a-z]+)*$", "description": "Agent CLIs to rotate across investigators"}
+  ]
+}

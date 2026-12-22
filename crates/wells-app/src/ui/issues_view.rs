@@ -297,6 +297,19 @@ impl WellsAppView {
             cx.notify();
         })))
         .child(
+            stop(button(
+                *chrome,
+                "issues-start-workflow",
+                "Start with workflow…",
+            ))
+            .on_click(cx.listener(|view, _, _, cx| {
+                if let Err(err) = view.start_issue_with_workflow() {
+                    view.panels.issues.notice = Some((err, true));
+                }
+                cx.notify();
+            })),
+        )
+        .child(
             stop(button(*chrome, "issues-open", "Open ↗")).on_click(cx.listener(
                 move |view, _, _, cx| {
                     if let Err(err) = view.open_issue_in_browser(Some(&open_key)) {

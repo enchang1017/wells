@@ -192,10 +192,15 @@ fn builtin_source(skill: &BuiltinSkill) -> SkillSource {
         .and_then(|text| parse_frontmatter(text, skill.name).ok())
         .map(|fm| fm.description)
         .unwrap_or_default();
+    let kind = if files.iter().any(|f| f.rel == WORKFLOW_FILE) {
+        SkillKind::Workflow
+    } else {
+        SkillKind::Skill
+    };
     SkillSource {
         name: skill.name.to_owned(),
         scope: Scope::Builtin,
-        kind: SkillKind::Skill,
+        kind,
         description,
         origin: PathBuf::from(format!("<built-in>/{}", skill.name)),
         tree_sha256: tree_sha256(&files),

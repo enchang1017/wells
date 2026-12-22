@@ -1736,6 +1736,7 @@ async fn app_folder_launch_attaches_lead_and_joins_the_selected_same_folder_team
         name: None,
         command,
         agent_kind: None,
+        extras: None,
     };
     let send = |pane_id, request| {
         assert!(backend.send(BackendCommand::LaunchIntoPane {
@@ -3443,4 +3444,111 @@ async fn f30_real_daemon_subagent_unread_and_reconnect_deduplication() {
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero sandbox leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_launch_starts_the_lead_in_a_pane_and_workers_under_it() {
+    use wells_app::backend::{FolderLaunch, LaunchDestination};
+    use wells_app::workflow_launch::{LaunchExtras, WorkerLaunch};
+
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let cwd = sandbox.root_dir().join("project");
+    fs::create_dir(&cwd).expect("create folder");
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: Default::default(),
+        remote: None,
+    });
+    wait_for_launcher_event(&backend, "daemon connection", |event| {
+        matches!(event, BackendEvent::Connected(true)).then_some(())
+    })
+    .await;
+    let sleep = || vec!["/bin/sleep".to_owned(), "30".to_owned()];
+    let worker = WorkerLaunch {
+        name: Some("reviewer".to_owned()),
+        command: sleep(),
+        cwd: cwd.to_str().unwrap().to_owned(),
+        agent_kind: AgentKind::Shell,
+        labels: [("wells.workflow".to_owned(), "demo".to_owned())].into(),
+        task_summary: Some("Review".to_owned()),
+        worktree_path: None,
+    };
+    assert!(backend.send(BackendCommand::LaunchIntoPane {
+        pane_id: PaneId(9),
+        request: FolderLaunch {
+            cwd: cwd.to_str().unwrap().into(),
+            destination: LaunchDestination::NewTeam("demo-team".into()),
+            name: Some("lead".into()),
+            command: sleep(),
+            agent_kind: None,
+            extras: Some(Box::new(LaunchExtras {
+                labels: [("wells.workflow".to_owned(), "demo".to_owned())].into(),
+                task_summary: Some("Lead".to_owned()),
+                worktree_path: None,
+                workers: vec![worker],
+            })),
+        },
+        cols: 80,
+        rows: 24,
+    }));
+    let lead = wait_for_launcher_event(&backend, "lead spawned", |event| {
+        if let BackendEvent::PaneSpawned {
+            pane_id: PaneId(9),
+            session,
+        } = event
+        {
+            return Some(session);
+        }
+        None
+    })
+    .await;
+    assert_eq!(lead.meta.role, TeamRole::Lead);
+    assert_eq!(
+        lead.labels.get("wells.workflow").map(String::as_str),
+        Some("demo")
+    );
+    wait_for_launcher_event(&backend, "workers banner", |event| {
+        matches!(event, BackendEvent::Banner(text) if text.starts_with("Started 1 worker"))
+            .then_some(())
+    })
+    .await;
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("rpc");
+    let sessions = rpc
+        .session_list(&SessionListParams {
+            include_exited: false,
+        })
+        .await
+        .expect("list")
+        .sessions;
+    let reviewer = sessions
+        .iter()
+        .find(|s| s.name.as_deref() == Some("reviewer"))
+        .expect("worker spawned");
+    assert_eq!(reviewer.meta.parent_session_id.as_ref(), Some(&lead.id));
+    assert_eq!(reviewer.meta.team_id, lead.meta.team_id);
+    assert_eq!(reviewer.meta.role, TeamRole::Worker);
+    let store = TeamStore::open(&paths).expect("store");
+    let team = store
+        .load(lead.meta.team_id.as_deref().expect("team"))
+        .unwrap()
+        .expect("team record");
+    assert_eq!(team.member_session_ids.len(), 2);
+    for id in [&lead.id, &reviewer.id] {
+        let _ = rpc
+            .session_kill(&SessionKillParams {
+                target: id.to_string(),
+                grace_ms: Some(100),
+                force: true,
+            })
+            .await;
+    }
+    drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
 }

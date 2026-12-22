@@ -431,7 +431,7 @@ fn replace_issue(issues: &mut IssuesUi, fresh: Issue) {
 }
 
 impl WellsAppView {
-    fn issue_repo_dir(&self) -> Result<String, String> {
+    pub(super) fn issue_repo_dir(&self) -> Result<String, String> {
         let space = self.state.layout.active_space();
         if let Some(alias) = space.scope().alias() {
             return Err(format!(
@@ -539,6 +539,7 @@ impl WellsAppView {
             name: None,
             command: plan.command,
             agent_kind: Some(plan.agent_kind),
+            extras: None,
         };
         self.panels.issues.last_start = Some(request.clone());
         let verb = if tree.created { "created" } else { "reused" };

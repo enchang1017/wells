@@ -1,6 +1,6 @@
 # F69 — Workflow Skill：內建多 Agent 工作流
 
-- **Status**: `pending`
+- **Status**: `done`
 - **Dependencies**: F16, F36, F58, F66, F68
 - **ADR**: [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md)
 
@@ -110,13 +110,13 @@ watch: wells team status write-review-add-retry-to-the-webh
 
 ## Definition of Done
 
-- [ ] `wells-core::skills::workflow`：解析、輸入驗證與代入、起隊計畫；`TeamRecipeMember.template`；`wells team up` 相容
-- [ ] 四個內建 workflow 的 SKILL.md、workflow.json、team.json、範本完成，所有 `wells` 指令通過 doc_lint
-- [ ] F58 的工單讀取與 worktree 建立移到 `wells-core`，App 行為不變
-- [ ] `wells workflow ls|show|run`（含 `--dry-run`、`--json`）完成
-- [ ] 啟動器 Workflow 模式、工單浮層的 Start with workflow、`workflow.open` 動作完成
-- [ ] Wells Skill 加入 workflow 說明（F70 拆分後放在 `references/workflows.md`）
-- [ ] 單元、GPUI headless 與 TestSandbox 測試通過，`./scripts/verify.sh` 全綠
+- [x] `wells-core::skills::workflow`：解析、輸入驗證與代入、起隊計畫；`TeamRecipeMember.template`；`wells team up` 相容
+- [x] 四個內建 workflow 的 SKILL.md、workflow.json、team.json、範本完成，所有 `wells` 指令通過 doc_lint
+- [x] F58 的工單讀取與 worktree 建立移到 `wells-core`，App 行為不變
+- [x] `wells workflow ls|show|run`（含 `--dry-run`、`--json`）完成
+- [x] 啟動器 Workflow 模式、工單浮層的 Start with workflow、`workflow.open` 動作完成
+- [x] Wells Skill 加入 workflow 說明（F70 拆分後放在 `references/workflows.md`）
+- [x] 單元、GPUI headless 與 TestSandbox 測試通過，`./scripts/verify.sh` 全綠
 
 ## 測試計畫
 

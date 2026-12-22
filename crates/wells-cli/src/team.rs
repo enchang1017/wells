@@ -4,6 +4,8 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use serde_json::{Value, json};
+use wells_core::default_personal_templates_dir;
+use wells_core::skills::workflow::plan_recipe_member;
 use wells_core::{
     AgentRegistry, DEFAULT_HANDOFF_LINES, DaemonClient, GitWorktreeOutcome, HistoryFilter,
     ReviveTeamOverride, RuntimePaths, SessionRecord, TeamHierarchy, TeamMemberSnapshot,
@@ -18,6 +20,7 @@ use wells_protocol::{
 };
 
 use crate::logs::format_timestamp_utc;
+use crate::member_spawn::{MemberSpawn, spawn_member};
 use crate::warn_on_version_mismatch;
 
 #[derive(Debug, Subcommand)]
@@ -547,7 +550,7 @@ pub async fn handle_resume(
     ExitCode::SUCCESS
 }
 
-async fn ensure_daemon_ready(
+pub(crate) async fn ensure_daemon_ready(
     paths: &RuntimePaths,
     socket_override: Option<&Path>,
     autostart: bool,
@@ -1685,6 +1688,7 @@ async fn handle_team_up(
     let mut lead_session: Option<SessionInfo> = None;
     if let Some(ref lead_spec) = recipe.lead {
         match spawn_recipe_member(
+            &paths,
             &mut client,
             &store,
             &registry,
@@ -1709,6 +1713,7 @@ async fn handle_team_up(
     for worker_spec in &recipe.workers {
         let role = worker_spec.role.unwrap_or(TeamRole::Worker);
         match spawn_recipe_member(
+            &paths,
             &mut client,
             &store,
             &registry,
@@ -1772,6 +1777,7 @@ async fn handle_team_up(
 
 #[allow(clippy::too_many_arguments)]
 async fn spawn_recipe_member(
+    paths: &RuntimePaths,
     client: &mut DaemonClient,
     store: &TeamStore,
     registry: &AgentRegistry,
@@ -1782,6 +1788,14 @@ async fn spawn_recipe_member(
     parent_session_id: Option<SessionId>,
 ) -> Result<SessionInfo, String> {
     let base_cwd = member.cwd.as_deref().unwrap_or(default_cwd).to_owned();
+    let personal = default_personal_templates_dir();
+    let planned = plan_recipe_member(
+        member,
+        role,
+        Path::new(&base_cwd),
+        personal.as_deref(),
+        registry,
+    )?;
     let (spawn_cwd, worktree_path) = if member.worktree {
         let slug = member.name.clone().unwrap_or_else(|| {
             format!("{}-{:04x}", member.agent.as_str(), now_epoch_ms() & 0xffff)
@@ -1793,43 +1807,8 @@ async fn spawn_recipe_member(
     } else {
         (base_cwd, None)
     };
-
-    let command = resolve_member_command(
-        registry,
-        &member.agent,
-        member.command.clone().unwrap_or_default(),
-    );
-
-    let spawned = client
-        .session_spawn(&SessionSpawnParams {
-            name: member.name.clone(),
-            command,
-            cwd: Some(spawn_cwd),
-            env: BTreeMap::new(),
-            cols: None,
-            rows: None,
-            agent_kind: Some(member.agent.clone()),
-            team_id: Some(team.team_id.clone()),
-            team_name: Some(team.name.clone()),
-            role: Some(role),
-            parent_session_id: if role == TeamRole::Lead {
-                None
-            } else {
-                parent_session_id
-            },
-            agent_session_hash: None,
-            task_summary: member.task.clone(),
-            worktree_path,
-            labels: BTreeMap::new(),
-        })
-        .await
-        .map_err(|err| err.to_string())?
-        .session;
-
-    store
-        .add_member(&team.team_id, spawned.id.clone(), role == TeamRole::Lead)
-        .map_err(|err| err.to_string())?;
-    Ok(spawned)
+    let spec = MemberSpawn::from_planned(&planned, spawn_cwd, worktree_path);
+    spawn_member(paths, client, store, team, &spec, parent_session_id).await
 }
 
 async fn fetch_live_sessions_best_effort(paths: &RuntimePaths) -> Vec<SessionInfo> {

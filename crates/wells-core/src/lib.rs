@@ -12,6 +12,7 @@ pub mod error;
 pub mod extensions;
 pub mod files;
 pub mod handshake;
+pub mod issues;
 pub mod jira;
 pub mod keys;
 pub mod launchd;

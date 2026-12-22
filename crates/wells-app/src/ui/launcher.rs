@@ -9,6 +9,10 @@ use crate::state::split_command_line;
 use folders::with_trailing_slash;
 
 mod folders;
+mod workflow;
+#[cfg(test)]
+mod workflow_tests;
+mod workflow_view;
 
 fn default_launcher_agent(
     adapters: &[wells_core::AgentAdapter],
@@ -69,6 +73,8 @@ pub(super) struct Launcher {
     error: Option<String>,
     folder_suggestions: super::folder_complete::FolderSuggestions,
     folder_highlight: Option<usize>,
+    pub(super) workflow: Option<workflow::WorkflowForm>,
+    pub(super) last_workflow_launch: Option<FolderLaunch>,
 }
 
 impl Default for Launcher {
@@ -96,6 +102,8 @@ impl Default for Launcher {
             error: None,
             folder_suggestions: Default::default(),
             folder_highlight: None,
+            workflow: None,
+            last_workflow_launch: None,
         }
     }
 }
@@ -233,6 +241,7 @@ impl Launcher {
             name: (!name.is_empty()).then(|| name.to_owned()),
             command,
             agent_kind: self.agent.clone(),
+            extras: None,
         })
     }
 }
@@ -366,6 +375,9 @@ impl WellsAppView {
                 }
             }
             Err(message) => launcher.error = Some(message),
+        }
+        if self.launcher.workflow.is_some() {
+            self.reload_launcher_workflows();
         }
     }
 
@@ -597,6 +609,10 @@ impl WellsAppView {
             return true;
         }
         let key = &event.keystroke;
+        if self.launcher.workflow.is_some() && self.handle_workflow_key(key, cx) {
+            cx.notify();
+            return true;
+        }
         if self.handle_folder_key(key.key.as_str(), key.modifiers.shift) {
             cx.notify();
             return true;
@@ -610,7 +626,10 @@ impl WellsAppView {
             }
             "v" if key.modifiers.platform => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.launcher_edit(Some(&text.replace(['\r', '\n'], " ")));
+                    let text = text.replace(['\r', '\n'], " ");
+                    if !self.paste_workflow_text(&text) {
+                        self.launcher_edit(Some(&text));
+                    }
                 }
             }
             "enter" | "return" => self.submit_launcher(),
@@ -636,6 +655,7 @@ impl WellsAppView {
         let chrome = self.workspace_chrome();
         let launcher = &self.launcher;
         let adopting = launcher.adopt_session_id.is_some();
+        let workflow_mode = launcher.workflow.is_some() && !adopting;
         let pending = launcher.pending_pane.is_some() || launcher.pending_adoption;
         let can_submit = !pending
             && !launcher.checking
@@ -695,12 +715,17 @@ impl WellsAppView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if adopting {
                                 "Add Existing Session to Team"
+                            } else if workflow_mode {
+                                "Start Workflow"
                             } else if launcher.require_preferred_team {
                                 "Add Teammate"
                             } else {
                                 "Open Folder"
                             }),
                     )
+                    .when(!adopting, |form| {
+                        form.child(self.render_launcher_mode_toggle(cx))
+                    })
                     .when(!adopting, |form| {
                         form.child(
                             div()
@@ -734,11 +759,19 @@ impl WellsAppView {
                             .flatten(),
                         |form, list| form.child(list),
                     )
-                    .when_some(launcher.inspected.as_ref(), |form, folder| {
-                        form.child(self.render_launcher_destinations(&folder.teams, adopting, cx))
-                    })
+                    .when_some(
+                        launcher.inspected.as_ref().filter(|_| !workflow_mode),
+                        |form, folder| {
+                            form.child(self.render_launcher_destinations(
+                                &folder.teams,
+                                adopting,
+                                cx,
+                            ))
+                        },
+                    )
                     .when(
                         launcher.inspected.is_some()
+                            && !workflow_mode
                             && launcher.destination == Destination::NewTeam,
                         |form| {
                             form.child(self.launcher_input(
@@ -750,19 +783,25 @@ impl WellsAppView {
                             ))
                         },
                     )
-                    .when(!adopting, |form| {
+                    .when(!adopting && !workflow_mode, |form| {
                         form.child(self.render_launcher_agents(cx))
                     })
-                    .when(!adopting && launcher.agent.is_none(), |form| {
-                        form.child(self.launcher_input(
-                            LauncherField::Command,
-                            "Command",
-                            &launcher.command,
-                            "Executable and arguments",
-                            cx,
-                        ))
+                    .when(workflow_mode, |form| {
+                        form.child(self.render_launcher_workflow(cx))
                     })
-                    .when(!adopting, |form| {
+                    .when(
+                        !adopting && !workflow_mode && launcher.agent.is_none(),
+                        |form| {
+                            form.child(self.launcher_input(
+                                LauncherField::Command,
+                                "Command",
+                                &launcher.command,
+                                "Executable and arguments",
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(!adopting && !workflow_mode, |form| {
                         form.child(self.launcher_input(
                             LauncherField::Name,
                             "Session Name",
@@ -805,14 +844,19 @@ impl WellsAppView {
                                         }
                                     })),
                             )
-                            .child(
-                                launcher_button(chrome, "launcher-submit", can_submit)
-                                    .child(action)
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.submit_launcher();
-                                        cx.notify();
-                                    })),
-                            ),
+                            .when(!workflow_mode, |row| {
+                                row.child(
+                                    launcher_button(chrome, "launcher-submit", can_submit)
+                                        .child(action)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.submit_launcher();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(workflow_mode, |row| {
+                                row.child(self.render_workflow_start_button(cx))
+                            }),
                     ),
                 "folder-launcher",
             ))
@@ -886,6 +930,9 @@ impl WellsAppView {
                         if view.launcher.pending_pane.is_none() && !view.launcher.pending_adoption {
                             view.focus_handle.focus(window, cx);
                             view.launcher.focus(field);
+                            if let Some(form) = view.launcher.workflow.as_mut() {
+                                form.focus = None;
+                            }
                             cx.notify();
                         }
                     }))

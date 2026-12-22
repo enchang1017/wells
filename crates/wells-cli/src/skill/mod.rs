@@ -1,4 +1,4 @@
-mod context;
+pub(crate) mod context;
 mod legacy;
 mod list;
 mod manage;

@@ -58,7 +58,10 @@ fn sync_writes_every_target_with_marker_and_ledger_then_is_unchanged() {
         );
     }
     let ledger = load_ledger(&fx.env.ledger_path()).expect("ledger");
-    assert_eq!(ledger.entries.len(), 8);
+    assert_eq!(
+        ledger.entries.len(),
+        4 * (1 + super::builtin::BUILTIN_SKILLS.len())
+    );
     let second = sync(&fx, PlacementFilter::default(), false, None);
     assert!(
         second

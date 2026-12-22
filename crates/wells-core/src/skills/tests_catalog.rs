@@ -210,7 +210,7 @@ fn catalog_scans_three_layers_with_project_over_personal() {
         let s = catalog
             .skills
             .iter()
-            .find(|s| s.name == reserved)
+            .find(|s| s.name == reserved && s.scope != Scope::Builtin)
             .expect(reserved);
         assert!(
             s.invalid
