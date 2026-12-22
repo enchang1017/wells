@@ -402,7 +402,7 @@ enum Commands {
         #[arg(long)]
         any: bool,
 
-        /// Watched conditions (repeatable or comma-separated; defaults to exited,blocked).
+        /// Watched conditions (repeatable or comma-separated; defaults to exited,blocked,done,error).
         #[arg(long = "state", value_name = "STATE", value_delimiter = ',')]
         states: Vec<WaitCondition>,
 

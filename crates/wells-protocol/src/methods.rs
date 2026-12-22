@@ -641,7 +641,7 @@ pub struct SessionSuperviseParams {
     /// Completion semantics (`all` default, or `any`).
     #[serde(default)]
     pub mode: SuperviseMode,
-    /// Watched conditions (defaults to `[Exited, Blocked]` when empty).
+    /// Watched conditions (defaults to `[Exited, Blocked, Done, Error]` when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<WaitCondition>,
     /// Optional terminal output condition (substring or regex) watched across all children.

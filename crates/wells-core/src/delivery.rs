@@ -293,7 +293,8 @@ pub(crate) struct DeliveryResolution {
 /// Pending FIFO delivery item waiting behind an active user draft or earlier queued deliveries.
 pub(crate) struct QueuedDelivery {
     pub delivery_id: String,
-    pub payload: Vec<u8>,
+    pub text: String,
+    pub submit: bool,
     pub idempotency_key: Option<String>,
     pub quiet_window: Duration,
     pub allow_while_blocked: bool,
@@ -357,6 +358,7 @@ impl DeliveryQueueInner {
 pub(crate) struct DeliveryState {
     pub inner: Mutex<DeliveryQueueInner>,
     pub wake: Notify,
+    pub submit_lock: tokio::sync::Mutex<()>,
 }
 
 impl DeliveryState {
@@ -637,7 +639,8 @@ mod tests {
         let (tx2, mut rx2) = oneshot::channel();
         inner.queue.push_back(QueuedDelivery {
             delivery_id: "dlv-1".into(),
-            payload: b"first\r".to_vec(),
+            text: "first".to_owned(),
+            submit: true,
             idempotency_key: Some("k1".into()),
             quiet_window: Duration::from_millis(500),
             allow_while_blocked: false,
@@ -646,7 +649,8 @@ mod tests {
         });
         inner.queue.push_back(QueuedDelivery {
             delivery_id: "dlv-2".into(),
-            payload: b"second\r".to_vec(),
+            text: "second".to_owned(),
+            submit: true,
             idempotency_key: Some("k2".into()),
             quiet_window: Duration::from_millis(500),
             allow_while_blocked: false,

@@ -277,6 +277,26 @@ impl TerminalScreen {
         self.parser.screen().hide_cursor()
     }
 
+    /// Returns `true` when the running program has enabled bracketed paste mode (`DECSET 2004`).
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
+    /// Returns the rendered text of the row above the cursor and the cursor row.
+    pub fn cursor_rows(&self) -> (String, String) {
+        let screen = self.parser.screen();
+        let (row, _) = screen.cursor_position();
+        let cols = screen.size().1;
+        let mut rows = screen
+            .rows(0, cols)
+            .skip(usize::from(row.saturating_sub(1)));
+        let first = rows.next().unwrap_or_default();
+        if row == 0 {
+            return (String::new(), first);
+        }
+        (first, rows.next().unwrap_or_default())
+    }
+
     /// Returns a reference to the underlying bounded raw byte ring buffer.
     pub fn raw_buffer(&self) -> &RawRingBuffer {
         &self.raw
@@ -654,6 +674,21 @@ mod tests {
         assert!(!ns.bracketed_paste());
         assert!(!ns.application_cursor());
         assert!(ns.contents().contains("shell prompt$"));
+    }
+
+    #[test]
+    fn cursor_rows_and_bracketed_paste_reflect_live_input_line() {
+        let mut screen = TerminalScreen::new(40, 6);
+        assert_eq!(screen.cursor_rows(), (String::new(), String::new()));
+        assert!(!screen.bracketed_paste());
+        screen.process(b"output line\r\n$ echo hi");
+        assert_eq!(
+            screen.cursor_rows(),
+            ("output line".to_owned(), "$ echo hi".to_owned())
+        );
+        screen.process(b"\x1b[?2004h\r\nhi\r\n$ ");
+        assert!(screen.bracketed_paste());
+        assert_eq!(screen.cursor_rows(), ("hi".to_owned(), "$ ".to_owned()));
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub mod session;
 pub mod skills;
 pub mod statefile;
 pub mod stuck;
+pub mod submit;
 pub mod supervision;
 pub mod team;
 pub mod templates;
@@ -177,8 +178,8 @@ pub use supervision::{
     ParentNotificationKind, SuperviseDecision, build_progress_report, classify_child_status,
     evaluate_supervision, extract_last_non_empty_line, extract_process_exit, format_child_label,
     format_parent_notification_text, is_child_failed, next_supervision_id,
-    parent_notification_idempotency_key, sanitize_single_line,
-    should_notify_parent_on_status_change, summarize_interrupt_report,
+    parent_notification_for_status_change, parent_notification_idempotency_key,
+    sanitize_single_line, summarize_interrupt_report,
 };
 pub use team::{
     DEFAULT_HANDOFF_LINES, ENV_WELLS_TEAMS_CONFIG_DIR, GitWorktreeOutcome, HistoryFilter,

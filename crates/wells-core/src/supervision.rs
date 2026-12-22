@@ -16,8 +16,12 @@ use wells_protocol::{
 use crate::session::{SessionManager, match_wait_conditions};
 
 /// Default watched conditions used by `session.supervise` when `params.states` is empty.
-pub const DEFAULT_SUPERVISE_CONDITIONS: [WaitCondition; 2] =
-    [WaitCondition::Exited, WaitCondition::Blocked];
+pub const DEFAULT_SUPERVISE_CONDITIONS: [WaitCondition; 4] = [
+    WaitCondition::Exited,
+    WaitCondition::Blocked,
+    WaitCondition::Done,
+    WaitCondition::Error,
+];
 
 /// Default setting for automatic draft-safe parent session notifications on child events.
 pub const DEFAULT_PARENT_NOTIFY_ENABLED: bool = true;
@@ -419,18 +423,42 @@ pub enum ParentNotificationKind {
         /// Timestamp when attention started (used for idempotency deduplication).
         since_ms: u64,
     },
+    ChildFinished {
+        state: AgentState,
+        message: Option<String>,
+        since_ms: u64,
+    },
 }
 
-/// Returns `true` when a status transition into `Blocked` should emit a parent notification
-/// (avoids spamming on unchanged repeated `Blocked` heartbeats).
-pub fn should_notify_parent_on_status_change(
+pub fn parent_notification_for_status_change(
     previous: &AgentStatus,
     current: &AgentStatus,
-) -> bool {
-    if current.state != AgentState::Blocked {
-        return false;
+    timestamp_ms: u64,
+) -> Option<ParentNotificationKind> {
+    let entered = previous.state != current.state || previous.message != current.message;
+    if !entered {
+        return None;
     }
-    previous.state != AgentState::Blocked || previous.message != current.message
+    match current.state {
+        AgentState::Blocked => Some(ParentNotificationKind::ChildBlocked {
+            message: current.message.clone(),
+            since_ms: current
+                .attention
+                .as_ref()
+                .map(|a| a.since_ms)
+                .unwrap_or(timestamp_ms),
+        }),
+        AgentState::Done | AgentState::Error => Some(ParentNotificationKind::ChildFinished {
+            state: current.state,
+            message: current.message.clone(),
+            since_ms: if current.updated_at_ms > 0 {
+                current.updated_at_ms
+            } else {
+                timestamp_ms
+            },
+        }),
+        AgentState::Idle | AgentState::Working => None,
+    }
 }
 
 /// Formats a concise, single-line, control-character-free notification sent to the parent session
@@ -453,14 +481,34 @@ pub fn format_parent_notification_text(
                 format!("[wells] child {label} exited")
             }
         }
-        ParentNotificationKind::ChildBlocked { message, .. } => match message
-            .as_deref()
-            .map(|m| sanitize_single_line(m, MAX_PARENT_NOTIFY_REASON_CHARS))
-            .filter(|m| !m.is_empty())
-        {
-            Some(reason) => format!("[wells] child {label} needs_you: {reason}"),
-            None => format!("[wells] child {label} needs_you"),
-        },
+        ParentNotificationKind::ChildBlocked { message, .. } => {
+            with_reason(format!("[wells] child {label} needs_you"), message)
+        }
+        ParentNotificationKind::ChildFinished { state, message, .. } => with_reason(
+            format!("[wells] child {label} {}", agent_state_word(*state)),
+            message,
+        ),
+    }
+}
+
+fn with_reason(head: String, message: &Option<String>) -> String {
+    match message
+        .as_deref()
+        .map(|m| sanitize_single_line(m, MAX_PARENT_NOTIFY_REASON_CHARS))
+        .filter(|m| !m.is_empty())
+    {
+        Some(reason) => format!("{head}: {reason}"),
+        None => head,
+    }
+}
+
+fn agent_state_word(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Idle => "idle",
+        AgentState::Working => "working",
+        AgentState::Blocked => "needs_you",
+        AgentState::Done => "done",
+        AgentState::Error => "error",
     }
 }
 
@@ -475,6 +523,13 @@ pub fn parent_notification_idempotency_key(
         ParentNotificationKind::ChildExited { .. } => {
             format!("parent-notify:exit:{}", child_id.as_str())
         }
+        ParentNotificationKind::ChildFinished {
+            state, since_ms, ..
+        } => format!(
+            "parent-notify:{}:{}:{since_ms}",
+            agent_state_word(*state),
+            child_id.as_str()
+        ),
         ParentNotificationKind::ChildBlocked { message, since_ms } => {
             let reason_tag = message
                 .as_deref()
@@ -565,23 +620,12 @@ async fn handle_parent_notification_event(sessions: &SessionManager, event: Daem
             current,
             timestamp_ms,
         } => {
-            if !should_notify_parent_on_status_change(&previous, &current) {
+            let Some(kind) =
+                parent_notification_for_status_change(&previous, &current, timestamp_ms)
+            else {
                 return;
-            }
-            let since_ms = current
-                .attention
-                .as_ref()
-                .map(|a| a.since_ms)
-                .unwrap_or(timestamp_ms);
-            (
-                session_id,
-                name,
-                ParentNotificationKind::ChildBlocked {
-                    message: current.message,
-                    since_ms,
-                },
-                timestamp_ms,
-            )
+            };
+            (session_id, name, kind, timestamp_ms)
         }
         DaemonEvent::SessionSpawned { .. }
         | DaemonEvent::SessionMetaUpdated { .. }
@@ -1109,14 +1153,96 @@ mod tests {
             message: Some("Different prompt?".into()),
             ..AgentStatus::default()
         };
-        assert!(should_notify_parent_on_status_change(&working, &blocked_a));
-        assert!(!should_notify_parent_on_status_change(
-            &blocked_a, &blocked_a
-        ));
-        assert!(should_notify_parent_on_status_change(
-            &blocked_a, &blocked_b
-        ));
-        assert!(!should_notify_parent_on_status_change(&blocked_a, &working));
+        let notify = |prev: &AgentStatus, cur: &AgentStatus| {
+            parent_notification_for_status_change(prev, cur, 42).is_some()
+        };
+        assert!(notify(&working, &blocked_a));
+        assert!(!notify(&blocked_a, &blocked_a));
+        assert!(notify(&blocked_a, &blocked_b));
+        assert!(!notify(&blocked_a, &working));
+    }
+
+    #[test]
+    fn parent_notification_fires_once_per_done_or_error_transition() {
+        let sid = SessionId("child-1".into());
+        let working = AgentStatus {
+            state: AgentState::Working,
+            ..AgentStatus::default()
+        };
+        let done = AgentStatus {
+            state: AgentState::Done,
+            message: Some("Refactor finished\nall tests green".into()),
+            updated_at_ms: 7_000,
+            ..AgentStatus::default()
+        };
+        let error = AgentStatus {
+            state: AgentState::Error,
+            message: None,
+            updated_at_ms: 9_000,
+            ..AgentStatus::default()
+        };
+        let idle = AgentStatus {
+            state: AgentState::Idle,
+            ..AgentStatus::default()
+        };
+
+        let kind = parent_notification_for_status_change(&working, &done, 1)
+            .expect("working -> done notifies");
+        assert_eq!(
+            kind,
+            ParentNotificationKind::ChildFinished {
+                state: AgentState::Done,
+                message: Some("Refactor finished\nall tests green".into()),
+                since_ms: 7_000,
+            }
+        );
+        assert_eq!(
+            format_parent_notification_text(&sid, Some("t2"), Some("worker"), &kind),
+            "[wells] child worker (t2) done: Refactor finished all tests green"
+        );
+        assert_eq!(
+            parent_notification_idempotency_key(&sid, &kind, 1),
+            "parent-notify:done:child-1:7000"
+        );
+
+        assert!(parent_notification_for_status_change(&done, &done, 2).is_none());
+        assert!(parent_notification_for_status_change(&done, &idle, 2).is_none());
+        assert!(parent_notification_for_status_change(&done, &working, 2).is_none());
+
+        let err_kind = parent_notification_for_status_change(&working, &error, 3)
+            .expect("working -> error notifies");
+        assert_eq!(
+            format_parent_notification_text(&sid, Some("t2"), None, &err_kind),
+            "[wells] child t2 error"
+        );
+        assert_eq!(
+            parent_notification_idempotency_key(&sid, &err_kind, 3),
+            "parent-notify:error:child-1:9000"
+        );
+
+        let later_done = AgentStatus {
+            updated_at_ms: 12_000,
+            ..done.clone()
+        };
+        let later_kind = parent_notification_for_status_change(&working, &later_done, 4)
+            .expect("second turn done notifies");
+        assert_ne!(
+            parent_notification_idempotency_key(&sid, &later_kind, 4),
+            parent_notification_idempotency_key(&sid, &kind, 1)
+        );
+    }
+
+    #[test]
+    fn default_supervise_conditions_cover_agent_completion() {
+        assert_eq!(
+            DEFAULT_SUPERVISE_CONDITIONS,
+            [
+                WaitCondition::Exited,
+                WaitCondition::Blocked,
+                WaitCondition::Done,
+                WaitCondition::Error,
+            ]
+        );
     }
 
     #[test]

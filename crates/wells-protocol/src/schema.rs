@@ -537,7 +537,7 @@ fn base_schema() -> Value {
                     param("targets", false, "Explicit list of child targets (short address, name, ID, or unique prefix).", json!({ "type": "array", "items": { "type": "string" } })),
                     param("parent", false, "Parent session target; when targets is empty, supervises all children of parent.", json!({ "type": "string" })),
                     param("mode", false, "Completion semantics: all (default) or any.", json!({ "$ref": "#/components/schemas/SuperviseMode" })),
-                    param("states", false, "Watched conditions (defaults to [exited, blocked]).", json!({ "type": "array", "items": { "$ref": "#/components/schemas/WaitCondition" } })),
+                    param("states", false, "Watched conditions (defaults to [exited, blocked, done, error]).", json!({ "type": "array", "items": { "$ref": "#/components/schemas/WaitCondition" } })),
                     param("output_match", false, "Optional substring or regex output condition across watched children.", json!({ "$ref": "#/components/schemas/OutputCondition" })),
                     param("timeout_ms", false, "Optional supervision deadline in milliseconds.", json!({ "type": "integer", "minimum": 0 })),
                     param("report_interval_ms", false, "Optional periodic progress report interval in milliseconds.", json!({ "type": "integer", "minimum": 1 })),

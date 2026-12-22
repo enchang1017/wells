@@ -175,8 +175,11 @@ wells template ls --json
 wells template show reviewer --task "Review src/x.rs"
 wells template run reviewer "Review src/x.rs only" --bg --name review --json   # check first_message.sent
 
-# Wait for all children of a parent (exit 0 done, 1 a child failed, 2 needs you, 3 output matched, 124 timeout)
+# Wait for all children of a parent (default states: exited,blocked,done,error)
+# (exit 0 done, 1 a child failed, 2 needs you, 3 output matched, 124 timeout)
 wells supervise --parent "$WELLS_SESSION_ID" --timeout-ms 600000 --json
+# Wait on one agent worker: agent CLIs stay alive after a turn, so include done
+wells wait fix-test --state blocked,done,error,exited --timeout 600 --json
 # Return on the first child that finishes or needs you
 wells supervise --parent "$WELLS_SESSION_ID" --any --json
 # Wait for output such as a server becoming ready
@@ -190,8 +193,14 @@ wells supervise-cancel --interrupt --json
 ```
 
 Children report back with `wells send "$WELLS_PARENT_SESSION_ID" "<result>"`.
-Wells also notifies the parent when a child exits or needs you, through the
-draft-safe delivery queue; turn that off with `wells parent-notify --off`.
+Wells also notifies the parent when a child turns `done` or `error`, exits, or
+needs you (`[wells] child <name> (<addr>) done: <message>`), so a lead hears
+about agent workers that finish a turn without exiting. Notifications and
+`wells send`/`wells deliver` type the text first and press Enter separately,
+then re-press Enter if the text is still sitting in the input line, so the
+report lands in the lead's conversation instead of as a draft. Delivery only
+waits while a person is actively typing in that pane. Turn notifications off
+with `wells parent-notify --off`.
 Children never end with their parent, so clean them up explicitly (section 8).
 
 Use `wells deliver` instead of `wells send` for automated messages to a session a

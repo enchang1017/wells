@@ -185,6 +185,41 @@ else:
         self.write_executable(name, script)
     }
 
+    pub fn write_paste_detecting_agent(&self, name: &str) -> Result<PathBuf> {
+        let script = r#"#!/usr/bin/env python3
+import os, sys, tty
+
+fd = sys.stdin.fileno()
+tty.setraw(fd)
+bracketed = "--bracketed" in sys.argv
+
+def w(s):
+    os.write(1, s.encode())
+
+if bracketed:
+    w("\x1b[?2004h")
+w("READY\r\n> ")
+buf = ""
+while True:
+    data = os.read(fd, 65536)
+    if not data:
+        break
+    text = data.decode("utf-8", "replace")
+    if text == "\r":
+        if buf:
+            w("\r\nSUBMITTED:" + buf + "\r\n> ")
+            buf = ""
+        continue
+    text = text.replace("\x1b[200~", "").replace("\x1b[201~", "")
+    if "\r" in text:
+        w("[paste]")
+    text = text.replace("\r", " ")
+    buf += text
+    w(text)
+"#;
+        self.write_executable(name, script)
+    }
+
     /// Writes a stubborn process tree that ignores `SIGTERM` and spawns a background child `sleep`,
     /// writing the child PID to `child_pid_file` so tests can verify process-group `SIGKILL` cleanup.
     pub fn write_stubborn_tree(&self, name: &str, child_pid_file: &Path) -> Result<PathBuf> {

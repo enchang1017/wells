@@ -297,7 +297,7 @@ impl DaemonState {
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
             method::SESSION_SEND => match req.parse_params::<SessionSendParams>() {
-                Ok(params) => match self.sessions.send(params) {
+                Ok(params) => match self.sessions.send(params).await {
                     Ok(result) => typed_ok_outcome(req.id, &result, false),
                     Err(err) => error_outcome(req.id, err),
                 },
