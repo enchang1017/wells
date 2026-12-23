@@ -63,3 +63,4 @@
 | [ADR-0049](./ADR-0049-ai-usage-quota-panel.md) | AI 用量額度面板：先讀本機、使用者逐家打開才查官方用量（F72） | Accepted | 2026-12-22 |
 | [ADR-0050](./ADR-0050-tool-popup-and-pinned-tool-tabs.md) | ⌘P 工具彈出視窗與釘選成分頁的工具，取代 Git 整頁與 Git Changes 面板（F73） | Accepted | 2026-12-22 |
 | [ADR-0051](./ADR-0051-child-report-submission.md) | 子工作回報直達父工作：done/error 通知、文字與 Enter 分段送出並驗證、supervise 預設含 done（修訂 ADR-0021、ADR-0022） | Accepted | 2026-12-22 |
+| [ADR-0052](./ADR-0052-team-revive-selection-and-session-auto-titles.md) | 團隊復原只帶回非手動結束的成員、死亡成員留在團隊視圖、Session 自動標題（F75，修訂 ADR-0011、ADR-0012） | Accepted | 2026-12-23 |

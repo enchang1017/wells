@@ -46,6 +46,7 @@ use crate::recovery::{
     auto_recovery_disabled_from_env, is_valid_recovery_hash, parse_command_tokens,
     resolve_executable_in_path, resolve_recovery_record, validate_recovery_plan,
 };
+use crate::session_title::AutoTitleSlot;
 use crate::stuck::{STUCK_TRAILING_LINES, should_infer_needs_you};
 use crate::supervision::{
     CompiledOutputCondition, DEFAULT_PARENT_NOTIFY_ENABLED, DEFAULT_SUPERVISE_CONDITIONS,
@@ -413,6 +414,7 @@ struct SessionEntry {
     exit_persisted: Arc<AtomicBool>,
     exit_persist_failed: AtomicBool,
     exit_notify: Arc<Notify>,
+    auto_title: AutoTitleSlot,
 }
 
 impl SessionEntry {
@@ -1046,6 +1048,7 @@ impl SessionManager {
             exit_persisted: Arc::new(AtomicBool::new(false)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::clone(&exit_notify),
+            auto_title: AutoTitleSlot::new(self.sink.store.clone(), name.is_none()),
         });
 
         // Re-check duplicate name atomically when inserting in case of concurrent spawns.
@@ -1973,6 +1976,7 @@ impl SessionManager {
             let obs = delivery_inner.draft.observe_input(bytes, Instant::now());
             obs.draft_cleared || obs.paste_ended || !delivery_inner.queue.is_empty()
         };
+        entry.auto_title.observe(&entry.id, bytes);
 
         if should_wake {
             entry.delivery.wake();
@@ -3745,6 +3749,7 @@ impl SessionManager {
             exit_persisted: Arc::new(AtomicBool::new(already_exited)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
+            auto_title: AutoTitleSlot::default(),
         });
         self.sessions
             .lock()
@@ -3961,6 +3966,8 @@ fn write_entry_pty_bytes(
             JsonRpcError::internal_error(format!("failed to flush PTY stdin: {err}"))
         }
     })?;
+    drop(pty_guard);
+    entry.auto_title.observe(&entry.id, payload);
     Ok(payload.len())
 }
 
@@ -4675,6 +4682,7 @@ mod tests {
             exit_persisted: Arc::new(AtomicBool::new(true)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
+            auto_title: AutoTitleSlot::default(),
         });
         mgr.sessions
             .lock()
@@ -4766,6 +4774,7 @@ mod tests {
             exit_persisted: Arc::new(AtomicBool::new(true)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
+            auto_title: AutoTitleSlot::default(),
         });
         mgr.sessions
             .lock()
@@ -4902,6 +4911,7 @@ mod tests {
                 exit_persisted: Arc::new(AtomicBool::new(false)),
                 exit_persist_failed: AtomicBool::new(false),
                 exit_notify: Arc::new(Notify::new()),
+                auto_title: AutoTitleSlot::default(),
             });
             mgr.sessions.lock().expect("lock").insert(id, entry);
         }
@@ -5049,6 +5059,7 @@ mod tests {
             exit_persisted: Arc::new(AtomicBool::new(already_exited)),
             exit_persist_failed: AtomicBool::new(false),
             exit_notify: Arc::new(Notify::new()),
+            auto_title: AutoTitleSlot::default(),
         });
         mgr.sessions
             .lock()

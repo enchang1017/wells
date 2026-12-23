@@ -6,15 +6,19 @@ use std::process::Command;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use wells_core::team_revive::{
+    ReviveInputs, ReviveSummary, TeamRevivePlan, member_label, plan_team_revive, revive_override,
+    revive_parent,
+};
 use wells_core::{
-    AgentRegistry, CoreError, DaemonClient, HistoryFilter, ReviveTeamOverride, RuntimePaths,
-    SessionRecord, TeamStore, build_revive_spawn_params, now_epoch_ms, query_history, read_json,
-    record_path, scan_records,
+    AgentRegistry, CoreError, DaemonClient, HistoryFilter, RuntimePaths, SessionRecord, TeamRecord,
+    TeamStore, build_revive_spawn_params, now_epoch_ms, query_history, read_json, record_path,
+    scan_records, scan_recovery_records,
 };
 use wells_protocol::{
     DaemonEvent, EventsNotification, EventsSubscribeParams, SessionId, SessionKillParams,
     SessionListParams, SessionQuickReplyParams, SessionReadParams, SessionRemoveParams,
-    SessionSendParams, SessionSpawnParams, TeamRole, error_code,
+    SessionSendParams, SessionSpawnParams, error_code,
 };
 
 use crate::state::{Action, DashboardState, GitSummary, timeline_from_record};
@@ -532,126 +536,86 @@ impl DashboardController {
             .ok_or_else(|| CoreError::TeamNotFound {
                 target: team_id.to_owned(),
             })?;
-
-        let scan = scan_records(&self.paths.state_dir)?;
-        let record_by_id: HashMap<&SessionId, &SessionRecord> =
-            scan.records.iter().map(|r| (&r.id, r)).collect();
-
-        let live_list = self
+        let records = scan_records(&self.paths.state_dir)?.records;
+        let recovery = scan_recovery_records(&self.paths.state_dir)?.records;
+        let live = self
             .rpc_client
             .session_list(&SessionListParams {
                 include_exited: true,
             })
+            .await?
+            .sessions;
+        let plan = plan_team_revive(
+            &ReviveInputs {
+                team: &team,
+                records: &records,
+                recovery: &recovery,
+                live: &live,
+            },
+            |dir| Path::new(dir).is_dir(),
+        );
+        let mut summary = ReviveSummary::from_plan(&plan);
+        let lead = self
+            .revive_candidates(&store, &team, &plan, &mut summary)
             .await?;
-        let live_by_id: HashMap<SessionId, wells_protocol::SessionInfo> = live_list
-            .sessions
-            .into_iter()
-            .map(|s| (s.id.clone(), s))
-            .collect();
-
-        // Order lead first, then all remaining unique members.
-        let mut ordered_members: Vec<(SessionId, bool)> = Vec::new();
-        let mut seen: HashSet<SessionId> = HashSet::new();
-        if let Some(ref lead_id) = team.lead_session_id
-            && seen.insert(lead_id.clone())
-        {
-            ordered_members.push((lead_id.clone(), true));
-        }
-        for member_id in &team.member_session_ids {
-            if seen.insert(member_id.clone()) {
-                ordered_members.push((member_id.clone(), false));
-            }
-        }
-
-        let mut effective_lead_id: Option<SessionId> = team
-            .lead_session_id
-            .as_ref()
-            .filter(|id| live_by_id.get(*id).is_some_and(|s| s.process.is_running()))
-            .cloned();
-        let mut id_remap: HashMap<SessionId, SessionId> = HashMap::new();
-        let mut revived_ids: Vec<SessionId> = Vec::new();
-        let mut skipped_running = 0usize;
-
-        for (old_id, is_lead) in ordered_members {
-            if live_by_id
-                .get(&old_id)
-                .is_some_and(|live| live.process.is_running())
-            {
-                skipped_running += 1;
-                continue;
-            }
-            let Some(record) = record_by_id.get(&old_id).copied() else {
-                continue;
-            };
-
-            if live_by_id
-                .get(&old_id)
-                .is_some_and(|exited| exited.process.is_exited())
-            {
-                let _ = self
-                    .rpc_client
-                    .session_remove(&SessionRemoveParams {
-                        target: old_id.to_string(),
-                        force: false,
-                    })
-                    .await;
-            }
-
-            let remapped_parent = if is_lead {
-                None
-            } else {
-                record
-                    .meta
-                    .parent_session_id
-                    .as_ref()
-                    .and_then(|p| id_remap.get(p).cloned())
-                    .or_else(|| effective_lead_id.clone())
-            };
-
-            let spec = build_revive_spawn_params(
-                record,
-                self.state.registry(),
-                None,
-                None,
-                Some(ReviveTeamOverride {
-                    team_id: team.team_id.clone(),
-                    team_name: team.name.clone(),
-                    role: Some(if is_lead {
-                        TeamRole::Lead
-                    } else {
-                        TeamRole::Worker
-                    }),
-                    parent_session_id: remapped_parent,
-                }),
-            );
-
-            let spawned = self
-                .rpc_client
-                .session_spawn(&spec.spawn_params)
-                .await?
-                .session;
-            store.replace_member(&team.team_id, &old_id, spawned.id.clone(), is_lead)?;
-
-            if is_lead {
-                effective_lead_id = Some(spawned.id.clone());
-            }
-            id_remap.insert(old_id, spawned.id.clone());
-            revived_ids.push(spawned.id);
-        }
-
         self.sync_initial().await?;
-        if let Some(focus_id) = effective_lead_id.or_else(|| revived_ids.first().cloned()) {
+        if let Some(focus_id) = lead {
             self.state.select_by_id(&focus_id);
             let _ = self.refresh_selected_preview().await;
             self.refresh_selected_inspector();
         }
-        self.state.set_banner(format!(
-            "Revived team {} ({} started, {} already running)",
-            team.name,
-            revived_ids.len(),
-            skipped_running
-        ));
+        self.state.set_banner(summary.banner(&team.name));
         Ok(())
+    }
+
+    async fn revive_candidates(
+        &mut self,
+        store: &TeamStore,
+        team: &TeamRecord,
+        plan: &TeamRevivePlan,
+        summary: &mut ReviveSummary,
+    ) -> Result<Option<SessionId>, CoreError> {
+        let mut remap: HashMap<SessionId, SessionId> = HashMap::new();
+        let mut lead = team.lead_session_id.clone();
+        let mut first = None;
+        for candidate in &plan.revive {
+            if candidate.remove_exited_entry {
+                let _ = self
+                    .rpc_client
+                    .session_remove(&SessionRemoveParams {
+                        target: candidate.old_id.to_string(),
+                        force: false,
+                    })
+                    .await;
+            }
+            let parent = revive_parent(candidate, &remap, lead.as_ref());
+            let overrides = revive_override(team, candidate, parent);
+            let mut spec = build_revive_spawn_params(
+                &candidate.record,
+                self.state.registry(),
+                None,
+                None,
+                Some(overrides),
+            );
+            spec.spawn_params.name = candidate.name.clone();
+            let spawned = match self.rpc_client.session_spawn(&spec.spawn_params).await {
+                Ok(res) => res.session.id,
+                Err(err) => {
+                    summary
+                        .failures
+                        .push(format!("{}: {err}", member_label(&candidate.record)));
+                    continue;
+                }
+            };
+            store.replace_member(&team.team_id, &candidate.old_id, spawned.clone(), true)?;
+            if candidate.is_lead {
+                lead = Some(spawned.clone());
+            }
+            first.get_or_insert_with(|| spawned.clone());
+            remap.insert(candidate.old_id.clone(), spawned);
+            summary.started += 1;
+        }
+        Ok(lead.filter(|id| remap.values().any(|v| v == id)).or(first))
     }
 
     fn load_history_record(&self, session_id: &SessionId) -> Result<SessionRecord, CoreError> {

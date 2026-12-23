@@ -338,6 +338,7 @@ mod tests {
             meta: SessionMeta::default(),
             last_resume_command: None,
             removed_at_ms: Some(5_000),
+            auto_title: None,
             events: vec![
                 AuditEntry {
                     timestamp_ms: 1_000,
@@ -392,6 +393,7 @@ Events:
         let lost = SessionRecord {
             name: None,
             removed_at_ms: None,
+            auto_title: None,
             dropped_events: 7,
             process: ProcessState::Exited {
                 exit_code: None,

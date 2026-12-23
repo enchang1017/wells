@@ -86,6 +86,7 @@
 | **F72** | AI 用量額度面板（5 小時／7 天剩餘量） | Phase 12 | F71 | `done` | [F72-ai-usage-quota-panel.md](./F72-ai-usage-quota-panel.md) |
 | **F73** | ⌘P 工具彈出視窗與釘選成分頁 | Phase 12 | F49, F52, F57, F58, F59, F67 | `done` | [F73-tool-popup-pin.md](./F73-tool-popup-pin.md) |
 | **F74** | 子工作回報直達父工作：done 通知與分段送出 | Phase 12 | F37, F38, F68 | `done` | [F74-child-report-delivery.md](./F74-child-report-delivery.md) |
+| **F75** | 團隊復原修正、死亡成員顯示與 History 自動命名 | Phase 12 | F16, F20, F22, F39, F59 | `done` | [F75-team-revive-and-history-names.md](./F75-team-revive-and-history-names.md) |
 
 ---
 
@@ -207,6 +208,11 @@ flowchart LR
     F67 --> F73
     F38 --> F74
     F68 --> F74
+    F16 --> F75
+    F20 --> F75
+    F22 --> F75
+    F39 --> F75
+    F59 --> F75
     F39 --> F59
     F49 --> F59
     F17 --> F68

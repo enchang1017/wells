@@ -12,9 +12,9 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use wells_core::{
-    AgentRegistry, AttachEvent, AttachWriter, CoreError, DaemonClient, ReviveTeamOverride,
-    RuntimePaths, SessionRecord, TeamRecord, TeamStore, build_revive_spawn_params,
-    git_status_short, read_json, record_path, resolve_record, scan_records, team_record_path,
+    AgentRegistry, AttachEvent, AttachWriter, CoreError, DaemonClient, RuntimePaths, SessionRecord,
+    TeamRecord, TeamStore, build_revive_spawn_params, git_status_short, read_json, record_path,
+    resolve_record, scan_records, team_record_path,
 };
 use wells_protocol::{
     AgentKind, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, EventsNotification, EventsSubscribeParams,
@@ -33,6 +33,9 @@ use crate::remote::{
 use crate::restore_spawn::{ResumePrep, ResumeSpawn};
 use crate::state::{GitSummary, InspectorData, TimelineEntry};
 use crate::terminal::TERMINAL_SCROLLBACK_LINES;
+
+#[path = "backend_team_revive.rs"]
+mod team_revive;
 
 /// Environment variable overriding the `wells` CLI binary path used for daemon auto-start.
 pub const ENV_WELLS_BIN: &str = "WELLS_BIN";
@@ -1475,7 +1478,7 @@ async fn dispatch_command(
             handle_revive_session(config, event_tx, conn, session_id, shutdown_rx).await
         }
         BackendCommand::ReviveTeam { team_id } => {
-            handle_revive_team(config, event_tx, conn, team_id, shutdown_rx).await
+            team_revive::handle_revive_team(config, event_tx, conn, team_id, shutdown_rx).await
         }
         BackendCommand::SendRawInput { pane_id, bytes } => {
             if bytes.is_empty() {
@@ -1867,176 +1870,6 @@ async fn handle_revive_session(
             Dispatch::Done
         }
     }
-}
-
-async fn handle_revive_team(
-    config: &AppBackendConfig,
-    event_tx: &std_mpsc::Sender<BackendEvent>,
-    conn: &mut ConnectedSession,
-    team_id: String,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Dispatch {
-    let paths = config.paths.clone();
-    let team_lookup = team_id.clone();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let store = TeamStore::open(&paths)?;
-        let team = store.find_team(&team_lookup)?;
-        let scan = scan_records(&paths.state_dir)?;
-        Ok::<(TeamRecord, Vec<SessionRecord>), CoreError>((team, scan.records))
-    })
-    .await;
-
-    let (team, persisted) = match loaded {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => {
-            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
-            return Dispatch::Done;
-        }
-        Err(err) => {
-            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
-            return Dispatch::Done;
-        }
-    };
-
-    let live_sessions = match with_shutdown(
-        shutdown_rx,
-        conn.rpc_client.session_list(&SessionListParams {
-            include_exited: true,
-        }),
-    )
-    .await
-    {
-        Err(()) => return Dispatch::Shutdown,
-        Ok(Ok(res)) => res.sessions,
-        Ok(Err(err)) if is_connection_broken(&err) => {
-            return Dispatch::Disconnected(Some(BackendCommand::ReviveTeam { team_id }));
-        }
-        Ok(Err(err)) => {
-            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
-            return Dispatch::Done;
-        }
-    };
-
-    let store = match TeamStore::open(&config.paths) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = event_tx.send(BackendEvent::Banner(format!("Revive team failed: {err}")));
-            return Dispatch::Done;
-        }
-    };
-
-    let registry = AgentRegistry::load_default();
-    let live_by_id: HashMap<&SessionId, &SessionInfo> =
-        live_sessions.iter().map(|s| (&s.id, s)).collect();
-    let record_by_id: HashMap<&SessionId, &SessionRecord> =
-        persisted.iter().map(|r| (&r.id, r)).collect();
-
-    // Order members: Lead first, then Workers in team order.
-    let mut ordered_members: Vec<(SessionId, bool)> = Vec::new();
-    let mut seen: HashSet<SessionId> = HashSet::new();
-    if let Some(ref lead_id) = team.lead_session_id
-        && seen.insert(lead_id.clone())
-    {
-        ordered_members.push((lead_id.clone(), true));
-    }
-    for member_id in &team.member_session_ids {
-        if seen.insert(member_id.clone()) {
-            ordered_members.push((member_id.clone(), false));
-        }
-    }
-
-    let mut revived_count = 0usize;
-    let mut skipped_count = 0usize;
-    let mut id_remap: HashMap<SessionId, SessionId> = HashMap::new();
-    let mut effective_lead_id: Option<SessionId> = team.lead_session_id.clone();
-
-    for (old_id, is_lead) in ordered_members {
-        if let Some(live) = live_by_id.get(&old_id)
-            && live.process.is_running()
-        {
-            skipped_count += 1;
-            continue;
-        }
-
-        let Some(record) = record_by_id.get(&old_id).copied() else {
-            continue;
-        };
-
-        if let Some(exited) = live_by_id.get(&old_id)
-            && exited.process.is_exited()
-        {
-            let _ = with_shutdown(
-                shutdown_rx,
-                conn.rpc_client.session_remove(&SessionRemoveParams {
-                    target: old_id.to_string(),
-                    force: false,
-                }),
-            )
-            .await;
-        }
-
-        let remapped_parent = if is_lead {
-            None
-        } else {
-            record
-                .meta
-                .parent_session_id
-                .as_ref()
-                .and_then(|p| id_remap.get(p).cloned())
-                .or_else(|| effective_lead_id.clone())
-        };
-
-        let spec = build_revive_spawn_params(
-            record,
-            &registry,
-            None,
-            None,
-            Some(ReviveTeamOverride {
-                team_id: team.team_id.clone(),
-                team_name: team.name.clone(),
-                role: Some(if is_lead {
-                    TeamRole::Lead
-                } else {
-                    TeamRole::Worker
-                }),
-                parent_session_id: remapped_parent,
-            }),
-        );
-
-        let spawned = match with_shutdown(
-            shutdown_rx,
-            conn.rpc_client.session_spawn(&spec.spawn_params),
-        )
-        .await
-        {
-            Err(()) => return Dispatch::Shutdown,
-            Ok(Ok(res)) => res.session,
-            Ok(Err(err)) if is_connection_broken(&err) => {
-                return Dispatch::Disconnected(Some(BackendCommand::ReviveTeam { team_id }));
-            }
-            Ok(Err(err)) => {
-                let _ = event_tx.send(BackendEvent::Banner(format!(
-                    "Revive team {} partial error: {err}",
-                    team.name
-                )));
-                continue;
-            }
-        };
-
-        let _ = store.replace_member(&team.team_id, &old_id, spawned.id.clone(), is_lead);
-        if is_lead {
-            effective_lead_id = Some(spawned.id.clone());
-        }
-        id_remap.insert(old_id, spawned.id.clone());
-        revived_count += 1;
-    }
-
-    let _ = event_tx.send(BackendEvent::Banner(format!(
-        "Revived team {}: {revived_count} started ({skipped_count} running)",
-        team.name
-    )));
-    spawn_refresh_history(config.paths.clone(), event_tx.clone());
-    Dispatch::Done
 }
 
 fn archive_team(paths: &RuntimePaths, event_tx: &std_mpsc::Sender<BackendEvent>, team_id: &str) {

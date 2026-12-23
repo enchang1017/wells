@@ -420,6 +420,7 @@ fn record(id: &str, kind: AgentKind, hash: Option<&str>, cwd: &str, at: u64) -> 
         },
         last_resume_command: None,
         removed_at_ms: None,
+        auto_title: None,
         events: vec![AuditEntry {
             timestamp_ms: at + 7,
             kind: AuditKind::Spawned { pid: None },
@@ -524,4 +525,34 @@ fn resume_lines_quote_folders_and_use_each_adapters_resume_flag() {
     assert_eq!(format_utc_minutes(0), "1970-01-01 00:00Z");
     let ms = parse_rfc3339_ms("2026-12-20T13:45:59Z").expect("ms");
     assert_eq!(format_utc_minutes(ms), "2026-12-20 13:45Z");
+}
+
+#[test]
+fn merged_titles_use_auto_title_then_imported_prompt_then_agent_and_folder() {
+    let mut auto = record("w1", AgentKind::Claude, Some("conv-a"), "/w/app", 10);
+    auto.name = None;
+    auto.auto_title = Some("fix revive".into());
+    let mut unnamed = record("w2", AgentKind::Claude, Some("conv-b"), "/w/app", 20);
+    unnamed.name = None;
+    let mut shell = record("w3", AgentKind::Shell, None, "/w/api", 30);
+    shell.name = None;
+    let entries = vec![
+        imported(Provider::Claude, "conv-a", "/w/app", 11),
+        imported(Provider::Claude, "conv-b", "/w/app", 21),
+    ];
+    let rows = merge_rows(&[auto, unnamed, shell], &entries, &AgentRegistry::builtin());
+    let title = |handle: &str| {
+        rows.iter()
+            .find(|row| row.handle() == handle)
+            .map(|row| row.title.clone())
+            .expect(handle)
+    };
+    assert_eq!(title("claude:conv-a"), "fix revive");
+    assert_eq!(title("claude:conv-b"), "conv-b prompt");
+    assert!(title("wells:w3").ends_with(" · api"));
+    let query = HistoryFilter {
+        query: "FIX REVIVE".into(),
+        ..HistoryFilter::default()
+    };
+    assert_eq!(filter_rows(&rows, &query).len(), 1);
 }

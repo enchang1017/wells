@@ -2406,6 +2406,7 @@ mod tests {
                 "hash-claude-1".into(),
             ]),
             removed_at_ms: None,
+            auto_title: None,
             events: Vec::new(),
             dropped_events: 0,
         };
@@ -2431,6 +2432,7 @@ mod tests {
             },
             last_resume_command: None,
             removed_at_ms: None,
+            auto_title: None,
             events: Vec::new(),
             dropped_events: 0,
         };

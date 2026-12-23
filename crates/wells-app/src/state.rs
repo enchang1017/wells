@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use wells_core::session_title::record_title;
 use wells_core::{AgentRegistry, AuditEntry, AuditKind, SessionRecord, TeamRecord};
 use wells_protocol::{
     AgentKind, AgentState, DaemonEvent, ProcessState, SessionId, SessionInfo, TeamRole,
@@ -460,49 +461,30 @@ impl HistoryDrawerState {
 
     /// Returns historical sessions matching `self.query` in newest-first order.
     pub fn filtered_sessions<'a>(&'a self, registry: &AgentRegistry) -> Vec<&'a SessionRecord> {
+        self.titled_sessions(registry, |_| None)
+            .into_iter()
+            .map(|(rec, _)| rec)
+            .collect()
+    }
+
+    /// Returns matching historical sessions with their display titles, newest first.
+    /// `imported` supplies an opt-in provider transcript title for a record.
+    pub fn titled_sessions<'a>(
+        &'a self,
+        registry: &AgentRegistry,
+        imported: impl Fn(&SessionRecord) -> Option<String>,
+    ) -> Vec<(&'a SessionRecord, String)> {
         let needle = self.query.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return self.sessions.iter().collect();
-        }
         self.sessions
             .iter()
-            .filter(|rec| {
-                let kind = rec
-                    .meta
-                    .agent_kind
-                    .clone()
-                    .unwrap_or_else(|| registry.detect_from_command(&rec.command));
-                rec.id.as_str().to_ascii_lowercase().contains(&needle)
-                    || rec
-                        .name
-                        .as_deref()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
-                    || rec.cwd.to_ascii_lowercase().contains(&needle)
-                    || kind.as_str().to_ascii_lowercase().contains(&needle)
-                    || rec
-                        .meta
-                        .team_name
-                        .as_deref()
-                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-                    || rec
-                        .meta
-                        .team_id
-                        .as_deref()
-                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-                    || rec
-                        .meta
-                        .agent_session_hash
-                        .as_deref()
-                        .is_some_and(|h| h.to_ascii_lowercase().contains(&needle))
-                    || rec
-                        .meta
-                        .task_summary
-                        .as_deref()
-                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-                    || rec
-                        .command
-                        .iter()
-                        .any(|arg| arg.to_ascii_lowercase().contains(&needle))
+            .map(|rec| {
+                let title = record_title(rec, registry, imported(rec).as_deref());
+                (rec, title)
+            })
+            .filter(|(rec, title)| {
+                needle.is_empty()
+                    || title.to_ascii_lowercase().contains(&needle)
+                    || record_matches(rec, registry, &needle)
             })
             .collect()
     }
@@ -526,6 +508,29 @@ impl HistoryDrawerState {
             })
             .collect()
     }
+}
+
+fn record_matches(rec: &SessionRecord, registry: &AgentRegistry, needle: &str) -> bool {
+    let kind = rec
+        .meta
+        .agent_kind
+        .clone()
+        .unwrap_or_else(|| registry.detect_from_command(&rec.command));
+    let meta = &rec.meta;
+    [
+        Some(rec.id.as_str()),
+        rec.name.as_deref(),
+        Some(rec.cwd.as_str()),
+        Some(kind.as_str()),
+        meta.team_name.as_deref(),
+        meta.team_id.as_deref(),
+        meta.agent_session_hash.as_deref(),
+        meta.task_summary.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(rec.command.iter().map(String::as_str))
+    .any(|field| field.to_ascii_lowercase().contains(needle))
 }
 
 /// Modal input draft for spawning a new managed session (`+ New Session`).
@@ -2161,6 +2166,7 @@ mod tests {
                 "hash-111111".into(),
             ]),
             removed_at_ms: None,
+            auto_title: None,
             events: Vec::new(),
             dropped_events: 0,
         };
@@ -2189,6 +2195,7 @@ mod tests {
             },
             last_resume_command: None,
             removed_at_ms: None,
+            auto_title: None,
             events: Vec::new(),
             dropped_events: 0,
         };
@@ -2245,6 +2252,41 @@ mod tests {
         drawer.close();
         assert!(!drawer.open);
         assert!(!drawer.search_focused);
+    }
+
+    #[test]
+    fn history_titles_use_auto_titles_and_search_matches_them() {
+        let registry = AgentRegistry::builtin();
+        let mut titled =
+            SessionRecord::from_spawn(&mk_session("s-1", AgentState::Done, true, 1, 1), 1);
+        titled.name = None;
+        titled.auto_title = Some("fix the revive bug".into());
+        let mut plain =
+            SessionRecord::from_spawn(&mk_session("s-2", AgentState::Done, true, 2, 2), 2);
+        plain.name = None;
+        let mut drawer = HistoryDrawerState::default();
+        drawer.apply_loaded(vec![titled, plain], Vec::new());
+
+        let imported =
+            |rec: &SessionRecord| (rec.id.as_str() == "s-2").then(|| "from transcript".to_owned());
+        let titles: Vec<String> = drawer
+            .titled_sessions(&registry, imported)
+            .into_iter()
+            .map(|(_, title)| title)
+            .collect();
+        assert_eq!(titles, vec!["from transcript", "fix the revive bug"]);
+
+        drawer.push_str("REVIVE bug");
+        let matched: Vec<&str> = drawer
+            .titled_sessions(&registry, imported)
+            .into_iter()
+            .map(|(rec, _)| rec.id.as_str())
+            .collect();
+        assert_eq!(matched, vec!["s-1"]);
+        drawer.clear_query();
+        drawer.push_str("transcript");
+        assert_eq!(drawer.titled_sessions(&registry, imported).len(), 1);
+        assert!(drawer.filtered_sessions(&registry).is_empty());
     }
 
     #[test]

@@ -9,6 +9,7 @@ use wells_protocol::{AgentKind, ProcessState};
 use super::{ImportedSession, Provider};
 use crate::adapters::AgentRegistry;
 use crate::persist::SessionRecord;
+use crate::session_title::{explicit_title, fallback_title};
 
 const WELLS_ONLY: &str = "wells";
 
@@ -38,6 +39,8 @@ pub struct HistoryRow {
     pub wells: Option<WellsSide>,
     pub imported: Option<ImportedSession>,
     pub title: String,
+    #[serde(skip)]
+    pub named: bool,
     pub cwd: Option<String>,
     pub last_activity_ms: u64,
 }
@@ -118,17 +121,16 @@ fn wells_row(record: &SessionRecord, registry: &AgentRegistry) -> HistoryRow {
             id: side.session_id.clone(),
         },
     };
-    let title = record
-        .name
-        .clone()
-        .or_else(|| record.meta.task_summary.clone())
-        .unwrap_or_else(|| side.session_id.chars().take(8).collect());
+    let explicit = explicit_title(record);
+    let named = explicit.is_some();
+    let title = explicit.unwrap_or_else(|| fallback_title(record, registry));
     HistoryRow {
         key,
         provider: Provider::from_agent_kind(&kind),
         agent_kind: kind,
         original_id: hash,
         title,
+        named,
         cwd: Some(side.cwd.clone()),
         last_activity_ms: side.last_activity_ms,
         wells: Some(side),
@@ -163,10 +165,11 @@ fn add_imported(rows: &mut BTreeMap<RowKey, HistoryRow>, entry: &ImportedSession
         wells: None,
         imported: None,
         title: entry.session_id.chars().take(8).collect(),
+        named: false,
         cwd: None,
         last_activity_ms: 0,
     });
-    if let Some(title) = entry.title.clone().filter(|_| row.wells.is_none()) {
+    if let Some(title) = entry.title.clone().filter(|_| !row.named) {
         row.title = title;
     }
     if row.cwd.is_none() {

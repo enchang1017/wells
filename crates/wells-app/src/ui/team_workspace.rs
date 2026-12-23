@@ -855,7 +855,11 @@ impl WellsAppView {
         let chrome = self.workspace_chrome();
         match &self.surface {
             Surface::Dashboard(id) | Surface::Workflow(id) => {
-                let team = teams.iter().find(|team| team.id == Some(id));
+                let team = teams
+                    .iter()
+                    .find(|team| team.id == Some(id))
+                    .map(|team| team_model::with_ended_members(team, &self.state));
+                let team = team.as_ref();
                 let workflow = matches!(&self.surface, Surface::Workflow(_));
                 div()
                     .flex_1()
@@ -1168,6 +1172,7 @@ impl WellsAppView {
                                     let member_title = member.title.clone();
                                     div()
                                         .id(format!("dashboard-member-{target:?}"))
+                                        .when(member.ended, |row| row.opacity(0.55))
                                         .flex()
                                         .items_center()
                                         .gap_3()
@@ -1306,6 +1311,7 @@ impl WellsAppView {
                             let member_title = member.title.clone();
                             div()
                                 .id(format!("workflow-member-{target:?}"))
+                                .when(member.ended, |card| card.opacity(0.55))
                                 .absolute()
                                 .left(px(node.x))
                                 .top(px(node.y))

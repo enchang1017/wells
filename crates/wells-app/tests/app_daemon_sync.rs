@@ -936,36 +936,24 @@ async fn app_backend_loads_history_inspector_and_revives_session_and_team() {
         &mut state,
         &mut grid,
         &mut seen_snapshot,
-        "whole team revived with lead and worker linked",
+        "team revive leaves manually killed members down",
         |state, _, _| {
-            let new_lead = state.sessions.iter().find(|s| {
-                s.id != orig_lead.id
-                    && s.name.as_deref() == Some("crew-lead")
-                    && s.process.is_running()
-                    && s.meta.role == TeamRole::Lead
-                    && s.meta.agent_session_hash.as_deref() == Some("hash-lead-1001")
-            });
-            let Some(lead_sess) = new_lead else {
-                return false;
-            };
-            state.sessions.iter().any(|s| {
-                s.id != revived_worker_1_id
-                    && s.name.as_deref() == Some("crew-worker")
-                    && s.process.is_running()
-                    && s.meta.role == TeamRole::Worker
-                    && s.meta.agent_session_hash.as_deref() == Some("hash-worker-2002")
-                    && s.meta.parent_session_id.as_ref() == Some(&lead_sess.id)
-            })
+            state.status_banner.as_deref()
+                == Some("Revived team Revive Crew: 0 started, 2 skipped (manually stopped)")
         },
     )
     .await;
+    assert!(state.sessions.iter().all(|s| s.process.is_exited()));
 
     let updated_team = team_store
         .load(&team.team_id)
         .expect("load updated team")
         .expect("team exists");
-    assert_ne!(updated_team.lead_session_id, Some(orig_lead.id));
-    assert_eq!(updated_team.member_session_ids.len(), 2);
+    assert_eq!(updated_team.lead_session_id, Some(orig_lead.id.clone()));
+    assert_eq!(
+        updated_team.member_session_ids,
+        vec![orig_lead.id, revived_worker_1_id]
+    );
 
     drop(backend);
     stop_sandbox_daemon(&paths, server_task).await;

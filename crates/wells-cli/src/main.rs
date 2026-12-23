@@ -20,6 +20,7 @@ mod recovery;
 mod skill;
 mod supervision;
 mod team;
+mod team_revive;
 mod templates;
 mod transport;
 mod update;

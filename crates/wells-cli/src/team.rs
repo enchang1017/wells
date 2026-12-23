@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -8,11 +8,10 @@ use wells_core::default_personal_templates_dir;
 use wells_core::skills::workflow::plan_recipe_member;
 use wells_core::{
     AgentRegistry, DEFAULT_HANDOFF_LINES, DaemonClient, GitWorktreeOutcome, HistoryFilter,
-    ReviveTeamOverride, RuntimePaths, SessionRecord, TeamHierarchy, TeamMemberSnapshot,
-    TeamMessage, TeamMessageKind, TeamRecipeMember, TeamRecord, TeamStore, build_handoff_payload,
-    build_revive_spawn_params, create_git_worktree, ensure_running, format_team_message,
-    git_status_short, load_team_recipe, now_epoch_ms, query_history, resolve_record, scan_records,
-    sessions_dir,
+    RuntimePaths, SessionRecord, TeamHierarchy, TeamMemberSnapshot, TeamMessage, TeamMessageKind,
+    TeamRecipeMember, TeamRecord, TeamStore, build_handoff_payload, build_revive_spawn_params,
+    create_git_worktree, ensure_running, format_team_message, git_status_short, load_team_recipe,
+    now_epoch_ms, query_history, resolve_record, scan_records, sessions_dir,
 };
 use wells_protocol::{
     AgentKind, ProcessState, SessionId, SessionInfo, SessionListParams, SessionReadParams,
@@ -225,25 +224,6 @@ impl TeamListItem {
 }
 
 #[derive(Debug)]
-struct RevivedMemberSummary {
-    resumed_from: SessionId,
-    used_native_hash: bool,
-    command: Vec<String>,
-    session: SessionInfo,
-}
-
-impl RevivedMemberSummary {
-    fn to_json(&self) -> Value {
-        json!({
-            "resumed_from": self.resumed_from,
-            "used_native_hash": self.used_native_hash,
-            "command": self.command,
-            "session": self.session,
-        })
-    }
-}
-
-#[derive(Debug)]
 struct BroadcastDelivery {
     session_id: SessionId,
     name: Option<String>,
@@ -386,7 +366,7 @@ pub fn run_team_command(
                 {
                     return code;
                 }
-                handle_team_revive(paths, team, json).await
+                crate::team_revive::handle_team_revive(paths, team, json).await
             }
             TeamCommand::Up { recipe, cwd, json } => {
                 if let Err(code) =
@@ -1424,201 +1404,6 @@ async fn handle_team_promote(
             "promoted {new_lead_id} to Team Lead of {} ({})",
             updated_team.name, updated_team.team_id
         );
-    }
-    ExitCode::SUCCESS
-}
-
-async fn handle_team_revive(paths: RuntimePaths, team_target: String, as_json: bool) -> ExitCode {
-    let store = match TeamStore::open(&paths) {
-        Ok(store) => store,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let team = match store.find_team(&team_target) {
-        Ok(team) => team,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut client = match DaemonClient::connect(&paths.socket_path).await {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let live_sessions = match client
-        .session_list(&SessionListParams {
-            include_exited: true,
-        })
-        .await
-    {
-        Ok(res) => res.sessions,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let persisted = match scan_records(&paths.state_dir) {
-        Ok(scan) => scan.records,
-        Err(err) => {
-            eprintln!("error: failed to read session records: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let registry = AgentRegistry::load_default();
-
-    let live_by_id: HashMap<&SessionId, &SessionInfo> =
-        live_sessions.iter().map(|s| (&s.id, s)).collect();
-    let record_by_id: HashMap<&SessionId, &SessionRecord> =
-        persisted.iter().map(|r| (&r.id, r)).collect();
-
-    // Order members: Lead first, then Workers in team order.
-    let mut ordered_members: Vec<(SessionId, bool)> = Vec::new();
-    let mut seen: HashSet<SessionId> = HashSet::new();
-    if let Some(ref lead_id) = team.lead_session_id
-        && seen.insert(lead_id.clone())
-    {
-        ordered_members.push((lead_id.clone(), true));
-    }
-    for member_id in &team.member_session_ids {
-        if seen.insert(member_id.clone()) {
-            ordered_members.push((member_id.clone(), false));
-        }
-    }
-
-    let mut skipped: Vec<SessionId> = Vec::new();
-    let mut revived: Vec<RevivedMemberSummary> = Vec::new();
-    let mut id_remap: HashMap<SessionId, SessionId> = HashMap::new();
-    let mut effective_lead_id: Option<SessionId> = team.lead_session_id.clone();
-
-    for (old_id, is_lead) in ordered_members {
-        if let Some(live) = live_by_id.get(&old_id)
-            && live.process.is_running()
-        {
-            skipped.push(old_id);
-            continue;
-        }
-
-        let Some(record) = record_by_id.get(&old_id).copied() else {
-            eprintln!(
-                "warning: skipping member {old_id} in team {} (no persisted session record found)",
-                team.name
-            );
-            continue;
-        };
-
-        // Remove exited daemon entry holding this ID/name before spawning its replacement.
-        if let Some(exited) = live_by_id.get(&old_id)
-            && exited.process.is_exited()
-        {
-            let _ = client
-                .session_remove(&SessionRemoveParams {
-                    target: old_id.to_string(),
-                    force: false,
-                })
-                .await;
-        }
-
-        let remapped_parent = if is_lead {
-            None
-        } else {
-            record
-                .meta
-                .parent_session_id
-                .as_ref()
-                .and_then(|p| id_remap.get(p).cloned())
-                .or_else(|| effective_lead_id.clone())
-        };
-
-        let spec = build_revive_spawn_params(
-            record,
-            &registry,
-            None,
-            None,
-            Some(ReviveTeamOverride {
-                team_id: team.team_id.clone(),
-                team_name: team.name.clone(),
-                role: Some(if is_lead {
-                    TeamRole::Lead
-                } else {
-                    TeamRole::Worker
-                }),
-                parent_session_id: remapped_parent,
-            }),
-        );
-
-        let spawned = match client.session_spawn(&spec.spawn_params).await {
-            Ok(res) => res.session,
-            Err(err) => {
-                eprintln!(
-                    "error: failed to revive member {} ({}): {err}",
-                    record.name.as_deref().unwrap_or(old_id.as_str()),
-                    old_id
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-
-        if let Err(err) = store.replace_member(&team.team_id, &old_id, spawned.id.clone(), is_lead)
-        {
-            eprintln!(
-                "error: revived {} but failed to update team store: {err}",
-                spawned.id
-            );
-            return ExitCode::FAILURE;
-        }
-
-        if is_lead {
-            effective_lead_id = Some(spawned.id.clone());
-        }
-        id_remap.insert(old_id, spawned.id.clone());
-
-        revived.push(RevivedMemberSummary {
-            resumed_from: spec.resumed_from,
-            used_native_hash: spec.used_native_hash,
-            command: spec.spawn_params.command,
-            session: spawned,
-        });
-    }
-
-    let updated_team = store.load(&team.team_id).ok().flatten().unwrap_or(team);
-
-    if as_json {
-        let revived_json: Vec<Value> = revived.iter().map(RevivedMemberSummary::to_json).collect();
-        let doc = json!({
-            "team": updated_team,
-            "revived": revived_json,
-            "skipped": skipped,
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&doc).expect("team revive JSON serialization")
-        );
-    } else {
-        println!(
-            "revived {} member(s) in team {} ({}) ({} already running skipped)",
-            revived.len(),
-            updated_team.name,
-            updated_team.team_id,
-            skipped.len()
-        );
-        for item in &revived {
-            let label = format_session_label(&item.session.id, item.session.name.as_deref());
-            let mode = if item.used_native_hash {
-                "native hash"
-            } else {
-                "re-run"
-            };
-            println!(
-                "  {} {} -> {label} [{mode}]",
-                item.session.meta.role, item.resumed_from
-            );
-        }
     }
     ExitCode::SUCCESS
 }

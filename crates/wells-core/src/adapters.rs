@@ -378,8 +378,18 @@ impl AgentRegistry {
             return command.to_vec();
         }
 
+        let binary = command
+            .first()
+            .filter(|first| {
+                first.contains('/')
+                    && Path::new(first.as_str())
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| adapter.matches_binary(name))
+            })
+            .unwrap_or(&adapter.cli_binary);
         let mut out = Vec::with_capacity(1 + adapter.resume_args.len());
-        out.push(adapter.cli_binary.clone());
+        out.push(binary.clone());
         for arg in &adapter.resume_args {
             out.push(arg.replace("{hash}", hash));
         }

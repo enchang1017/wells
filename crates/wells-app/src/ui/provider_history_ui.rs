@@ -4,13 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{ClipboardItem, Context, Task};
-use wells_core::now_epoch_ms;
 use wells_core::provider_history::{
     FolderFilter, HistoryFilter, HistoryRoots, HistoryRow, PREVIEW_LIMITS, Preview, Provider,
     ProviderHistoryIndex, RowKey, SourceFilter, filter_rows, forget_index, load_index,
     load_preview, merge_rows, rescan_enabled, resume_argv, resume_shell_line, save_index,
     set_source_enabled,
 };
+use wells_core::{SessionRecord, now_epoch_ms};
 
 use super::WellsAppView;
 use crate::closed_tabs::{ClosedSession, PaneRestore, RestoreContext, plan_session};
@@ -83,6 +83,21 @@ pub(super) const fn is_history_action(action: ShortcutAction) -> bool {
 }
 
 impl WellsAppView {
+    pub(super) fn imported_history_title(&self, record: &SessionRecord) -> Option<String> {
+        let provider = record
+            .meta
+            .agent_kind
+            .as_ref()
+            .and_then(Provider::from_agent_kind)?;
+        let hash = record.meta.agent_session_hash.as_deref()?.trim();
+        self.panels
+            .provider_history
+            .index
+            .find(provider, hash)?
+            .title
+            .clone()
+    }
+
     pub(super) fn merged_history_rows(&self) -> Vec<HistoryRow> {
         merge_rows(
             &self.state.history.sessions,

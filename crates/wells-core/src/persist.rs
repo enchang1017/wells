@@ -141,6 +141,9 @@ pub struct SessionRecord {
     /// Removal timestamp, if removed from the daemon registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed_at_ms: Option<u64>,
+    /// First meaningful submitted input line, used as a title when `name` is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_title: Option<String>,
     /// Chronological audit entries.
     pub events: Vec<AuditEntry>,
     /// Number of middle entries discarded to respect [`MAX_RECORD_EVENTS`].
@@ -176,6 +179,7 @@ impl SessionRecord {
             meta: session.meta.clone(),
             last_resume_command,
             removed_at_ms: None,
+            auto_title: None,
             events: vec![AuditEntry {
                 timestamp_ms,
                 kind: AuditKind::Spawned {
@@ -549,6 +553,26 @@ impl SessionStore {
             live.insert(id, next);
         }
         Ok(())
+    }
+
+    /// Persists `title` as the automatic title of live session `id` once; later calls, unknown
+    /// sessions, and blank titles are ignored. Returns `true` when the record was updated.
+    pub fn set_auto_title(&self, id: &SessionId, title: &str) -> Result<bool, CoreError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(false);
+        }
+        let mut live = self.live.lock().expect("session store mutex poisoned");
+        let Some(current) = live.get(id).filter(|record| record.auto_title.is_none()) else {
+            return Ok(false);
+        };
+        let next = SessionRecord {
+            auto_title: Some(title.to_owned()),
+            ..current.clone()
+        };
+        write_json_atomic(&record_path(&self.state_dir, id)?, &next)?;
+        live.insert(id.clone(), next);
+        Ok(true)
     }
 }
 

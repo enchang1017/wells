@@ -6,6 +6,10 @@ use wells_protocol::{AgentKind, ProcessState, SessionInfo, TeamRole};
 use super::session_state_badge;
 use crate::state::{AgentVisual, AppState};
 
+#[path = "team_ended.rs"]
+mod ended;
+pub(super) use ended::with_ended_members;
+
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub(super) enum Surface {
     #[default]
@@ -40,6 +44,7 @@ pub(super) struct Team<'a> {
     pub(super) needs_attention: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Member<'a> {
     pub(super) destination: Destination,
     pub(super) parent: Option<Destination>,
@@ -55,8 +60,10 @@ pub(super) struct Member<'a> {
     pub(super) started_ms: Option<u64>,
     pub(super) updated_ms: Option<u64>,
     elapsed_end: ElapsedEnd,
+    pub(super) ended: bool,
 }
 
+#[derive(Clone)]
 enum ElapsedEnd {
     Live,
     Observed(u64),
@@ -173,6 +180,7 @@ pub(super) fn teams<'a>(
                     ProcessState::Starting | ProcessState::Running { .. } => ElapsedEnd::Live,
                     ProcessState::Exited { exited_at_ms, .. } => ElapsedEnd::Observed(exited_at_ms),
                 },
+                ended: false,
             });
             if !session.process.is_exited()
                 && let Some(entries) = activity.get(sid)
@@ -205,6 +213,7 @@ pub(super) fn teams<'a>(
                             ActivityState::Completed => ElapsedEnd::Observed(item.updated_at_ms),
                             ActivityState::Created | ActivityState::Idle => ElapsedEnd::Unavailable,
                         },
+                        ended: false,
                     });
                 }
             }

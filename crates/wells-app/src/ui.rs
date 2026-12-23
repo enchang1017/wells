@@ -1425,6 +1425,9 @@ impl WellsAppView {
                     }
                 }
                 BackendEvent::DaemonEvent(daemon_event) => {
+                    if matches!(daemon_event.as_ref(), DaemonEvent::SessionRemoved { .. }) {
+                        self.backend.send(BackendCommand::RefreshHistory);
+                    }
                     let newly_spawned_id = match daemon_event.as_ref() {
                         DaemonEvent::SessionSpawned { session, .. } => {
                             Some(session.id.as_str().to_owned())
@@ -5436,15 +5439,15 @@ impl WellsAppView {
         let list_content: Vec<Div> = match active_tab {
             HistoryTab::All => vec![self.render_merged_history(cx)],
             HistoryTab::Sessions => {
-                let sessions = drawer.filtered_sessions(&self.state.registry);
+                let sessions = drawer
+                    .titled_sessions(&self.state.registry, |rec| self.imported_history_title(rec));
                 sessions
                     .into_iter()
                     .take(60)
-                    .map(|rec| {
+                    .map(|(rec, title)| {
                         let visual = self.state.agent_visual_for_record(rec);
                         let sid = rec.id.as_str().to_owned();
                         let revive_sid = sid.clone();
-                        let title = rec.name.clone().unwrap_or_else(|| short_session_id(&sid));
                         let team_badge = rec
                             .meta
                             .team_name

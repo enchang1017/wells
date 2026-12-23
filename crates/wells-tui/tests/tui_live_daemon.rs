@@ -582,7 +582,7 @@ async fn dashboard_controller_team_tree_quick_reply_inspector_and_history_revive
     assert!(updated_team.member_session_ids.contains(&revived_id));
     assert!(!updated_team.member_session_ids.contains(&worker_id));
 
-    // 6. Kill both members and test full Team Revive (`Action::ReviveTeam`)!
+    // 6. Kill both members; Team Revive leaves manually killed members down.
     controller
         .execute_action(Action::KillSession(lead_id.clone()))
         .await
@@ -599,28 +599,20 @@ async fn dashboard_controller_team_tree_quick_reply_inspector_and_history_revive
 
     let post_team = team_store
         .load(&team.team_id)
-        .expect("load revived team")
+        .expect("load team after revive")
         .expect("team exists");
-    let new_lead_id = post_team.lead_session_id.expect("team lead revived");
-    assert_ne!(new_lead_id, lead_id);
-    assert_eq!(post_team.member_session_ids.len(), 2);
-    let new_worker_id = post_team
-        .member_session_ids
-        .iter()
-        .find(|id| *id != &new_lead_id)
-        .expect("team worker revived")
-        .clone();
-    assert_ne!(new_worker_id, revived_id);
+    assert_eq!(post_team.lead_session_id.as_ref(), Some(&lead_id));
     assert_eq!(
+        post_team.member_session_ids,
+        updated_team.member_session_ids
+    );
+    assert!(
         controller
             .state()
-            .session_by_id(&new_worker_id)
-            .expect("new worker live")
-            .meta
-            .parent_session_id
-            .as_ref(),
-        Some(&new_lead_id),
-        "revived worker parent_session_id must remap to newly revived lead"
+            .banner()
+            .is_some_and(|b| b.ends_with("0 started, 2 skipped (manually stopped)")),
+        "manually killed members stay down: {:?}",
+        controller.state().banner()
     );
 
     // 7. Tear down cleanly and assert zero leaks.

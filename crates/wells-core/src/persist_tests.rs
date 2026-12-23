@@ -638,3 +638,25 @@ fn session_record_persists_address_and_labels_and_resolves_short_addresses() {
         "aaaa1111"
     );
 }
+
+#[test]
+fn set_auto_title_persists_once_and_survives_later_events() {
+    let tmp = TempDir::new("persist-title");
+    let (store, _) = SessionStore::open(tmp.path(), 1).expect("open");
+    let id = SessionId::new("aaaa0001");
+    assert!(!store.set_auto_title(&id, "fix login").expect("unknown"));
+
+    store
+        .record_event(&spawned("aaaa0001", None, 10))
+        .expect("spawn");
+    assert!(!store.set_auto_title(&id, "   ").expect("blank"));
+    assert!(store.set_auto_title(&id, "fix login").expect("first"));
+    assert!(!store.set_auto_title(&id, "second prompt").expect("second"));
+    store
+        .record_event(&exited("aaaa0001", Some(0), None, 20))
+        .expect("exit");
+
+    let scan = scan_records(tmp.path()).expect("scan");
+    assert_eq!(scan.records[0].auto_title.as_deref(), Some("fix login"));
+    assert_eq!(kinds(&scan.records[0]), vec!["spawned", "exited"]);
+}
