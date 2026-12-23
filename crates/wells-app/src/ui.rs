@@ -48,13 +48,13 @@ use crate::state::{
     AgentVisual, AppState, HistoryTab, NeedsYouItem, format_wait_duration, note_live_pane,
 };
 use crate::terminal::{
-    DEFAULT_BG_RGB, DetectedLink, ENV_WELLS_FONT_FAMILY, ImeCompositionState, LinkKind,
-    SelectionMode, TERMINAL_FONT_ZOOM_STEP_PX, TERMINAL_PADDING_PX, TermCellPos, TermSelection,
-    TerminalGrid, TerminalSearchState, apply_search_highlights, apply_selection_to_line,
+    DEFAULT_BG_RGB, ENV_WELLS_FONT_FAMILY, ImeCompositionState, SelectionMode,
+    TERMINAL_FONT_ZOOM_STEP_PX, TERMINAL_PADDING_PX, TermCellPos, TermSelection, TerminalGrid,
+    TerminalSearchState, apply_search_highlights, apply_selection_to_line,
     clamp_terminal_font_size, compute_scroll_offset_for_line, compute_scrollbar_thumb,
     encode_keystroke_with_shift, encode_mouse_wheel, encode_paste_for_mode, extract_selected_text,
-    fit_terminal_cells_with_metrics, link_at_column, pixel_to_cell, resolve_link_target,
-    segment_line_for_cell_grid, select_terminal_fonts, terminal_metrics_for_preferences,
+    fit_terminal_cells_with_metrics, pixel_to_cell, segment_line_for_cell_grid,
+    select_terminal_fonts, terminal_metrics_for_preferences,
 };
 use crate::theme::{ThemePalette, ThemePreset, remap_rendered_line};
 
@@ -148,6 +148,7 @@ mod team_header;
 mod team_model;
 mod team_sidebar;
 mod team_workspace;
+mod terminal_links;
 mod tool_popup;
 #[cfg(test)]
 mod tool_popup_tests;
@@ -327,6 +328,7 @@ pub struct WellsAppView {
     media_max_image_bytes: usize,
     pending_media_paste: Option<PendingMediaPaste>,
     media_paste_notice: Option<MediaPasteNotice>,
+    link_hover: terminal_links::LinkHoverState,
     #[cfg(test)]
     opened_links: Rc<RefCell<Vec<String>>>,
     #[cfg(test)]
@@ -742,6 +744,7 @@ impl WellsAppView {
             media_max_image_bytes: MAX_PASTED_IMAGE_BYTES,
             pending_media_paste: None,
             media_paste_notice: None,
+            link_hover: terminal_links::LinkHoverState::default(),
             #[cfg(test)]
             opened_links: Rc::new(RefCell::new(Vec::new())),
             #[cfg(test)]
@@ -2124,27 +2127,13 @@ impl WellsAppView {
         self.save_layout();
         self.request_inspector_refresh(false);
 
-        // Cmd+Click opens detected URLs, local `file:line`, or session addresses (`t1`, `local:t2`).
-        if event.modifiers.platform && event.click_count == 1 {
-            let cell = self.pane_cell_from_window_pos(pane_id, event.position, false);
-            let detected = self.panes.get(&pane_id).and_then(|rt| {
-                let lines = rt.grid.rendered_lines();
-                lines
-                    .get(cell.line)
-                    .and_then(|line| link_at_column(line, cell.col))
-            });
-            if let Some(link) = detected {
-                let cwd = self
-                    .state
-                    .layout
-                    .session_for_pane(pane_id)
-                    .and_then(|sid| self.state.session_by_id(sid))
-                    .map(|s| s.cwd.clone());
-                self.open_detected_link(&link, cwd.as_deref());
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
+        if event.modifiers.platform
+            && event.click_count == 1
+            && self.open_link_at(pane_id, event.position, cx)
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
 
         let mode = match event.click_count {
@@ -2498,23 +2487,6 @@ impl WellsAppView {
             self.recompute_terminal_search(true, false);
         }
         self.state.status_banner = Some("Cleared terminal scrollback".to_owned());
-    }
-
-    fn open_detected_link(&mut self, link: &DetectedLink, session_cwd: Option<&str>) {
-        if matches!(link.kind, LinkKind::SessionAddress { .. }) {
-            self.jump_to_session_address(&link.text);
-            return;
-        }
-        let target = resolve_link_target(link, session_cwd);
-        self.state.status_banner = Some(format!("Opened {}", link.text));
-        #[cfg(test)]
-        {
-            self.opened_links.borrow_mut().push(target);
-        }
-        #[cfg(not(test))]
-        {
-            let _ = std::process::Command::new("open").arg(&target).spawn();
-        }
     }
 
     pub(super) fn send_kill_session(&mut self, target: String) {
@@ -4802,6 +4774,8 @@ impl WellsAppView {
         {
             let rendered = rt.grid.rendered_lines();
             let wants_pty_wheel = rt.grid.wants_pty_wheel();
+            let link_hovered = self.hovered_link(pane_id).is_some();
+            let link_underlines = self.render_link_underlines(pane_id, chrome.accent);
             let selection_range = rt
                 .selection
                 .filter(|sel| !sel.is_empty())
@@ -4868,6 +4842,20 @@ impl WellsAppView {
                         .min_h(px(0.0))
                         .min_w(px(0.0))
                         .cursor_text()
+                        .when(link_hovered, |el| el.cursor(CursorStyle::PointingHand))
+                        .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                            view.update_link_hover(
+                                pane_id,
+                                event.position,
+                                event.modifiers.platform,
+                                cx,
+                            );
+                        }))
+                        .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                            if !hovered {
+                                view.clear_link_hover(pane_id, cx);
+                            }
+                        }))
                         .when(wants_pty_wheel, |el| el.overflow_hidden())
                         .when(!wants_pty_wheel, |el| el.overflow_y_scroll())
                         .track_scroll(&rt.scroll_handle)
@@ -4943,6 +4931,7 @@ impl WellsAppView {
                         ),
                     format!("term-scroll-{}", pane_id.0),
                 ))
+                .children(link_underlines)
                 .when_some(scrollbar_thumb, |wrap, (thumb_top, thumb_h)| {
                     wrap.child(
                         div()
@@ -6293,6 +6282,7 @@ impl Render for WellsAppView {
             .text_color(rgb(palette.text_primary))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_modifiers_changed(cx.listener(Self::handle_link_modifiers))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .child(

@@ -32,6 +32,7 @@ pub mod review;
 pub mod shared_layout;
 pub mod state;
 pub mod terminal;
+pub mod terminal_links;
 pub mod theme;
 pub mod tool_tab;
 pub mod ui;

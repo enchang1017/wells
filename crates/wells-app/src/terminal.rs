@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use wells_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
+use crate::terminal_links::{HyperlinkOverlay, LineLink, Osc8Event, Osc8Scanner};
+
 /// Scrollback history lines retained per terminal pane in `wells-app`.
 pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
 
@@ -175,6 +177,8 @@ pub struct StyledRun {
 pub struct RenderedLine {
     /// Ordered styled runs composing this terminal row.
     pub runs: Vec<StyledRun>,
+    pub wrapped: bool,
+    pub links: Vec<LineLink>,
 }
 
 /// Pure local VT100 terminal screen model backing a GPUI terminal pane.
@@ -184,6 +188,8 @@ pub struct TerminalGrid {
     rows: u16,
     history: VecDeque<RenderedLine>,
     last_window: Vec<RenderedLine>,
+    osc8: Osc8Scanner,
+    hyperlinks: HyperlinkOverlay,
 }
 
 impl Default for TerminalGrid {
@@ -203,6 +209,8 @@ impl TerminalGrid {
             rows: safe_rows,
             history: VecDeque::new(),
             last_window: Vec::new(),
+            osc8: Osc8Scanner::default(),
+            hyperlinks: HyperlinkOverlay::default(),
         }
     }
 
@@ -211,6 +219,8 @@ impl TerminalGrid {
         self.parser = vt100::Parser::new(self.rows, self.cols, TERMINAL_SCROLLBACK_LINES);
         self.history.clear();
         self.last_window.clear();
+        self.osc8 = Osc8Scanner::default();
+        self.hyperlinks.clear();
     }
 
     /// Clears both scrollback history and visible screen contents (`⌘K`), preserving grid size.
@@ -223,11 +233,30 @@ impl TerminalGrid {
         if bytes.is_empty() {
             return;
         }
+        for event in self.osc8.scan(bytes) {
+            match event {
+                Osc8Event::Text(text) => self.feed_text(&text),
+                Osc8Event::Open(uri) => self.hyperlinks.open(uri, self.parser.screen()),
+                Osc8Event::Close => self.hyperlinks.close(self.parser.screen()),
+            }
+        }
+    }
+
+    fn feed_text(&mut self, bytes: &[u8]) {
         let chunk = usize::from(self.rows).max(1);
         for piece in bytes.chunks(chunk) {
+            let was_alternate = self.parser.screen().alternate_screen();
             self.parser.process(piece);
+            if was_alternate != self.parser.screen().alternate_screen() {
+                self.hyperlinks.clear();
+            }
             self.capture_scrolled();
         }
+    }
+
+    fn decorate_viewport_row(&self, row: u16, mut line: RenderedLine) -> RenderedLine {
+        line.links = self.hyperlinks.row_links(usize::from(row)).to_vec();
+        line
     }
 
     /// Resizes the virtual terminal screen dimensions.
@@ -240,6 +269,7 @@ impl TerminalGrid {
         self.cols = safe_cols;
         self.rows = safe_rows;
         self.parser.set_size(safe_rows, safe_cols);
+        self.hyperlinks.resize(usize::from(safe_rows));
         self.reseed_scroll_window();
     }
 
@@ -319,7 +349,7 @@ impl TerminalGrid {
             lines.extend(self.history.iter().cloned());
         }
         for row in 0..self.parser.screen().size().0 {
-            lines.push(self.render_row(row, true));
+            lines.push(self.decorate_viewport_row(row, self.render_row(row, true)));
         }
         lines
     }
@@ -388,7 +418,10 @@ impl TerminalGrid {
         let window_n = after.min(usize::from(self.rows).max(1));
         let window = self.read_scrollback_window(window_n);
         if window != self.last_window {
-            for line in new_scroll_suffix(&self.last_window, &window) {
+            let scrolled = new_scroll_suffix(&self.last_window, &window);
+            let links = self.hyperlinks.scrolled(scrolled.len());
+            for (mut line, links) in scrolled.into_iter().zip(links) {
+                line.links = links;
                 self.push_history(line);
             }
             self.last_window = window;
@@ -447,8 +480,12 @@ impl TerminalGrid {
             }
         }
 
+        let wrapped = screen.row_wrapped(row);
         let Some(end_col) = last_visible_col else {
-            return RenderedLine::default();
+            return RenderedLine {
+                wrapped,
+                ..RenderedLine::default()
+            };
         };
 
         let mut runs: Vec<StyledRun> = Vec::new();
@@ -503,7 +540,11 @@ impl TerminalGrid {
             }
         }
 
-        RenderedLine { runs }
+        RenderedLine {
+            runs,
+            wrapped,
+            links: Vec::new(),
+        }
     }
 }
 
@@ -522,6 +563,8 @@ fn plain_rendered_line(text: &str) -> RenderedLine {
         return RenderedLine::default();
     }
     RenderedLine {
+        wrapped: false,
+        links: Vec::new(),
         runs: vec![StyledRun {
             text: text.to_owned(),
             fg: DEFAULT_FG_RGB,
@@ -1512,7 +1555,10 @@ pub fn apply_search_highlights(
         }
     }
 
-    RenderedLine { runs: out_runs }
+    RenderedLine {
+        runs: out_runs,
+        ..RenderedLine::default()
+    }
 }
 
 /// Pure IME preedit composition state backing GPUI's `EntityInputHandler`.
@@ -1677,7 +1723,7 @@ fn parse_link_token(raw_token: &str, token_start_col: usize) -> Option<DetectedL
             break;
         }
     }
-    let trimmed_front = &raw_token[start_bytes..];
+    let (trimmed_front, start_col) = skip_to_embedded_url(&raw_token[start_bytes..], start_col);
     if trimmed_front.is_empty() {
         return None;
     }
@@ -1691,6 +1737,7 @@ fn parse_link_token(raw_token: &str, token_start_col: usize) -> Option<DetectedL
         };
         let should_trim = match last_ch {
             '.' | ',' | ';' | '!' | '?' | '\'' | '"' | '`' | '>' => true,
+            c if is_box_drawing_char(c) => true,
             ':' => !slice.ends_with("://"),
             ')' => {
                 let opens = slice.chars().filter(|&c| c == '(').count();
@@ -1761,6 +1808,21 @@ fn parse_link_token(raw_token: &str, token_start_col: usize) -> Option<DetectedL
     }
 
     None
+}
+
+fn skip_to_embedded_url(token: &str, start_col: usize) -> (&str, usize) {
+    let embedded = ["https://", "http://"]
+        .iter()
+        .filter_map(|scheme| token.find(scheme))
+        .min()
+        .filter(|&idx| idx > 0);
+    match embedded {
+        Some(idx) => {
+            let skipped: usize = token[..idx].chars().map(char_display_width).sum();
+            (&token[idx..], start_col + skipped)
+        }
+        None => (token, start_col),
+    }
 }
 
 fn parse_file_line_reference(candidate: &str) -> Option<(String, u32, Option<u32>)> {
@@ -2046,7 +2108,10 @@ pub fn apply_selection_to_line(
         }
     }
 
-    RenderedLine { runs: out_runs }
+    RenderedLine {
+        runs: out_runs,
+        ..RenderedLine::default()
+    }
 }
 
 fn push_selection_subrun(

@@ -610,6 +610,7 @@ mod tests {
                     is_cursor: true,
                 },
             ],
+            ..RenderedLine::default()
         };
 
         assert_eq!(

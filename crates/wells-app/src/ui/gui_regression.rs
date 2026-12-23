@@ -3946,3 +3946,6 @@ fn gui_regression_f30_reconnect_deduplicates_notifications_and_preserves_read_st
 
 #[path = "pane_float_tests.rs"]
 mod pane_float_tests;
+
+#[path = "terminal_links_tests.rs"]
+mod terminal_links_tests;
