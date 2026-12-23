@@ -97,7 +97,7 @@ impl WellsAppView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.focus_handle.focus(window, cx);
-                            view.open_create_space_modal();
+                            view.open_create_space_modal(cx);
                             cx.notify();
                         })),
                 ),

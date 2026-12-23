@@ -416,7 +416,7 @@ impl WellsAppView {
         match action {
             ShortcutAction::NewSpace => {
                 let name = params.get("name")?;
-                self.open_create_space_modal();
+                self.open_create_space_modal(cx);
                 self.space_modal.name = name.clone();
                 self.space_modal.select_all = false;
                 self.submit_space_modal();

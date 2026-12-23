@@ -162,8 +162,8 @@ fn desktop_state_reports_remote_space_and_link(cx: &mut TestAppContext) {
 fn unknown_machine_space_is_rejected_by_the_space_dialog(cx: &mut TestAppContext) {
     let sandbox = TestSandbox::new().expect("sandbox");
     let (view, cx) = open_view(cx, &sandbox);
-    view.update(cx, |v, _| {
-        v.open_create_space_modal();
+    view.update(cx, |v, cx| {
+        v.open_create_space_modal(cx);
         v.space_modal.machine = "ghost".to_owned();
         v.space_modal.default_cwd = "/srv/app".to_owned();
         v.submit_space_modal();

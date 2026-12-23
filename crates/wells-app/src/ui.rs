@@ -103,6 +103,7 @@ mod layout_settings;
 mod layout_sync;
 #[cfg(test)]
 mod layout_tests;
+mod machine_center;
 mod pane_float;
 #[cfg(test)]
 mod panel_tests;
@@ -351,6 +352,7 @@ pub struct WellsAppView {
     settings_keymap_scroll: ScrollHandle,
     settings_page_scroll: ScrollHandle,
     space_modal: SpaceModalState,
+    machines: machine_center::MachineCenter,
     dragging_space: Option<usize>,
     archive_requested: HashSet<String>,
     closed_tabs: closed_tabs_ui::ClosedTabsUi,
@@ -767,6 +769,7 @@ impl WellsAppView {
             settings_keymap_scroll: ScrollHandle::new(),
             settings_page_scroll: ScrollHandle::new(),
             space_modal: SpaceModalState::default(),
+            machines: machine_center::MachineCenter::default(),
             dragging_space: None,
             archive_requested: HashSet::new(),
             closed_tabs,
@@ -1856,6 +1859,13 @@ impl WellsAppView {
             return;
         }
 
+        if self.settings_section == SettingsSection::Machines
+            && self.handle_machine_settings_key(event, cx)
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if key == "escape" || (cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("w")) {
             self.cancel_preferences_and_close(window);
             self.focus_handle.focus(window, cx);
@@ -2938,7 +2948,7 @@ impl WellsAppView {
                 self.request_inspector_refresh(true);
                 self.state.status_banner = Some("Refreshing sessions & history...".to_owned());
             }
-            ShortcutAction::NewSpace => self.open_create_space_modal(),
+            ShortcutAction::NewSpace => self.open_create_space_modal(cx),
             ShortcutAction::NewSession => self.open_launcher(None),
             ShortcutAction::NewTab => self.open_new_tab(),
             ShortcutAction::NewClaudeTab => self.open_new_tab_command(vec!["claude".to_owned()]),

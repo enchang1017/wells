@@ -11,6 +11,7 @@
 //! - `TestSandbox::{run_wells, start_wells_daemon, stop_wells_daemon}`: shared CLI/daemon setup.
 //! - [`FakeApp`] / [`FakeRelease`]: fake `Wells.app` bundles, release feeds and `codesign`.
 //! - [`FakeHttpServer`] / [`FakeJira`]: loopback HTTP and a stateful fake Jira site; [`write_fake_security`].
+//! - [`FakeSsh`]: fake `ssh` that records argv and runs the remote command locally (F78).
 //! - [`FakeDevTools`]: fake `kubectl`, `docker`, `lsof` and `open` that record argv (F57).
 //! - [`provider_fixtures`]: synthetic Claude Code and Codex transcripts for provider history.
 //! - [`asserts`]: Async polling and macOS socket path assertions.
@@ -21,6 +22,7 @@ pub mod fake_app;
 pub mod fake_devtools;
 pub mod fake_http;
 pub mod fake_jira;
+pub mod fake_ssh;
 pub mod mock_agents;
 pub mod mock_daemon;
 pub mod process;
@@ -38,6 +40,7 @@ pub use fake_app::{FakeApp, FakeRelease, installed_version, write_fake_codesign}
 pub use fake_devtools::{FAKE_SECRET, FAKE_TOKEN, FakeDevTools};
 pub use fake_http::{FakeHttpServer, FakeResponse, RecordedRequest, percent_decode};
 pub use fake_jira::{FAKE_JIRA_ME, FAKE_JIRA_TOKEN, FakeJira, JiraKnobs, write_fake_security};
+pub use fake_ssh::FakeSsh;
 pub use mock_agents::{MockAgentFactory, OscStep, OscTerminator};
 pub use mock_daemon::MockDaemon;
 pub use process::{ProcessGuard, is_process_alive, kill_process_group};

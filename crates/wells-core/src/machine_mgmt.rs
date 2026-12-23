@@ -787,7 +787,7 @@ impl SshExecOutput {
 }
 
 /// Terminates an entire process group (`-pid`) with `SIGTERM`, escalating to `SIGKILL` after grace.
-async fn terminate_process_group(pid: u32, grace: Duration) {
+pub(crate) async fn terminate_process_group(pid: u32, grace: Duration) {
     // SAFETY: The child was spawned with `process_group(0)`, so `-pid` targets only that child
     // and its descendants.
     let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };

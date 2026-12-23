@@ -7,6 +7,7 @@ pub mod adapters;
 pub mod client;
 pub mod delivery;
 pub mod desktop_control;
+pub mod dir_listing;
 pub mod distribution;
 pub mod error;
 pub mod extensions;

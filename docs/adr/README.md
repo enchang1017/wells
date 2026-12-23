@@ -67,3 +67,4 @@
 | [ADR-0053](./ADR-0053-team-membership-follows-spawn.md) | 在團隊裡開的 session 自動成為團隊成員（繼承 parent 的團隊並登記），Revive Team 帶回它們（F75） | Accepted | 2026-12-23 |
 | [ADR-0054](./ADR-0054-update-relaunch-and-state-restore.md) | 更新後自動重開 App 並以還原清單完整還原、逐項驗證狀態，daemon 不重啟（F76，修訂 ADR-0041） | Accepted | 2026-12-23 |
 | [ADR-0055](./ADR-0055-terminal-hyperlinks-and-cmd-hover.md) | 終端 OSC 8 超連結、跨行連結偵測與 ⌘ 懸停底線／點擊開啟（F77） | Accepted | 2026-12-23 |
+| [ADR-0056](./ADR-0056-space-machine-picker-and-remote-folder-listing.md) | New Space 先選機器再瀏覽資料夾：以固定 `sh` 腳本加 stdin 路徑經 SSH 列出遠端資料夾、相容性閘門、Settings › Machines（F78，延伸 ADR-0024、ADR-0033） | Accepted | 2026-12-23 |

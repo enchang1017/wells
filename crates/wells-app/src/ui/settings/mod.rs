@@ -1,5 +1,8 @@
 mod appearance;
 mod general;
+mod machines;
+#[cfg(test)]
+mod machines_tests;
 mod shortcuts;
 #[cfg(test)]
 pub(super) mod test_support;
@@ -32,6 +35,7 @@ pub(super) enum SettingsSection {
     Shortcuts,
     Skills,
     Layouts,
+    Machines,
     Extensions,
     DevTools,
     Import,
@@ -40,12 +44,13 @@ pub(super) enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
         Self::Skills,
         Self::Layouts,
+        Self::Machines,
         Self::Extensions,
         Self::DevTools,
         Self::Import,
@@ -60,6 +65,7 @@ impl SettingsSection {
             Self::Shortcuts => "shortcuts",
             Self::Skills => "skills",
             Self::Layouts => "layouts",
+            Self::Machines => "machines",
             Self::Extensions => "extensions",
             Self::DevTools => "devtools",
             Self::Import => "import",
@@ -75,6 +81,7 @@ impl SettingsSection {
             Self::Shortcuts => "Shortcuts",
             Self::Skills => "Skills",
             Self::Layouts => "Layouts",
+            Self::Machines => "Machines",
             Self::Extensions => "Extensions",
             Self::DevTools => "Dev Tools",
             Self::Import => "Import",
@@ -92,6 +99,9 @@ impl SettingsSection {
                 "Your skills, copied into each agent's skills folder. Folders you wrote by hand are never touched."
             }
             Self::Layouts => "Saved arrangements of docks and the panels inside them.",
+            Self::Machines => {
+                "Remote machines for Spaces: test, rename, remove or import from SSH config."
+            }
             Self::Extensions => "Sandboxed extensions run only after you approve them.",
             Self::DevTools => {
                 "A read-only view of your Kubernetes cluster and local Docker containers."
@@ -111,7 +121,9 @@ impl SettingsSection {
             Self::General | Self::Appearance | Self::Shortcuts | Self::Skills | Self::Layouts => {
                 "Workspace"
             }
-            Self::Extensions | Self::DevTools | Self::Import | Self::Usage => "Integrations",
+            Self::Machines | Self::Extensions | Self::DevTools | Self::Import | Self::Usage => {
+                "Integrations"
+            }
             Self::Updates => "App",
         }
     }
@@ -340,6 +352,9 @@ impl WellsAppView {
                 if section == SettingsSection::Skills {
                     view.refresh_skills(cx);
                 }
+                if section == SettingsSection::Machines {
+                    view.refresh_machines();
+                }
                 cx.notify();
             }));
         with_hit_target(
@@ -399,6 +414,7 @@ impl WellsAppView {
                 self.render_history_import_settings(cx).into_any_element(),
             ],
             SettingsSection::Usage => self.render_usage_page(p, cx),
+            SettingsSection::Machines => self.render_machines_page(p, cx),
             SettingsSection::Skills => self.render_skills_page(p, cx),
             SettingsSection::Updates => vec![self.render_update_settings(cx).into_any_element()],
             SettingsSection::Appearance | SettingsSection::Shortcuts => Vec::new(),
