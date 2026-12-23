@@ -129,6 +129,8 @@ mod radar_tests;
 mod radar_view;
 #[cfg(feature = "gui-visual")]
 mod radar_visual;
+mod relaunch_ui;
+mod relaunch_view;
 mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
@@ -361,6 +363,7 @@ pub struct WellsAppView {
     layouts: layout_docks::LayoutUi,
     extensions: extensions_ui::ExtensionsUi,
     updates: updates_ui::UpdatesUi,
+    relaunch: relaunch_ui::RelaunchUi,
     herdr_import: herdr_import::HerdrImportUi,
     skills: skills::SkillsUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
@@ -392,6 +395,7 @@ impl WellsAppView {
         let migrate_socket = paths.socket_path.clone();
         let migrate_state_dir = paths.state_dir.clone();
         let quota_state_dir = paths.state_dir.clone();
+        let relaunch_state_dir = paths.state_dir.clone();
         let skills_env = wells_core::skills::SkillsEnv::from_process(&paths.state_dir);
         let mut view = Self::new_with_backend(
             paths,
@@ -407,10 +411,22 @@ impl WellsAppView {
         view.enable_layout_profiles(crate::layout_profiles::resolve_layouts_dir(), cx);
         view.enable_extensions(wells_core::extensions::HostConfig::new(extension_paths), cx);
         view.enable_inbox(inbox_path);
-        match wells_core::update::UpdateEnv::from_process(update_state_dir) {
-            Ok(env) => view.enable_updates(env, cx),
-            Err(err) => view.updates_unavailable(err),
-        }
+        let relaunch_app = match wells_core::update::UpdateEnv::from_process(update_state_dir) {
+            Ok(env) => {
+                let exe = std::env::current_exe().ok();
+                let app = crate::relaunch::relaunch_target(&env.app, exe.as_deref());
+                view.enable_updates(env, cx);
+                app
+            }
+            Err(err) => {
+                view.updates_unavailable(err);
+                None
+            }
+        };
+        let relauncher: Rc<dyn crate::relaunch::Relauncher> =
+            Rc::new(crate::relaunch::SystemRelauncher);
+        view.enable_relaunch(relaunch_state_dir, relaunch_app, Some(relauncher));
+        view.begin_restore(cx);
         if let Ok(env) = wells_core::migrate::MigrateEnv::from_process(migrate_state_dir, None) {
             view.enable_herdr_import(env, Some(migrate_socket));
         }
@@ -608,6 +624,9 @@ impl WellsAppView {
                         if view.drain_layout_sync() {
                             cx.notify();
                         }
+                        if view.poll_restore() {
+                            cx.notify();
+                        }
                         view.reconcile_remote_links();
                         if view.drain_remote_events() {
                             cx.notify();
@@ -759,6 +778,7 @@ impl WellsAppView {
             layouts,
             extensions: extensions_ui::ExtensionsUi::default(),
             updates: updates_ui::UpdatesUi::default(),
+            relaunch: relaunch_ui::RelaunchUi::default(),
             herdr_import: herdr_import::HerdrImportUi::default(),
             skills: skills::SkillsUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
@@ -6188,6 +6208,7 @@ impl EntityInputHandler for WellsAppView {
 impl Render for WellsAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_is_focused = window.is_window_active();
+        self.note_window_bounds(window.window_bounds());
         if self.preferences_metrics_dirty {
             self.apply_active_preferences(window);
         }
@@ -6306,6 +6327,9 @@ impl Render for WellsAppView {
                     )
                     .when_some(self.updates.banner.clone(), |body, banner| {
                         body.child(self.render_update_banner(banner, cx))
+                    })
+                    .when_some(self.restore_report_text(), |body, text| {
+                        body.child(self.render_restore_report(text, cx))
                     })
                     .when_some(self.skills_upgrade_notice(), |body, notice| {
                         body.child(self.render_skills_update_banner(notice, cx))

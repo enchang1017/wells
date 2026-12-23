@@ -9,6 +9,7 @@ use crate::state::split_command_line;
 use folders::with_trailing_slash;
 
 mod folders;
+mod restore;
 mod workflow;
 #[cfg(test)]
 mod workflow_tests;

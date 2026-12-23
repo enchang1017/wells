@@ -45,9 +45,12 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let bounds =
+            wells_app::relaunch::restored_window_bounds(&paths.state_dir).unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1280.0), px(820.0)), cx))
+            });
         let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
                 title: Some("wells".into()),
                 appears_transparent: true,

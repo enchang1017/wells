@@ -175,9 +175,14 @@ impl WellsAppView {
         self.updates.busy = false;
         match result {
             Ok(Some(outcome)) => {
-                self.updates.banner = banner_for(&outcome)
+                let installed = outcome.plan == "apply" && outcome.installed.is_some();
+                let relaunch = installed && self.can_relaunch();
+                self.updates.banner = banner_for(&outcome, relaunch)
                     .or_else(|| (action == UpdateAction::Apply).then(|| failed(&outcome.message)));
                 self.set_update_notice(outcome.message, false);
+                if relaunch {
+                    self.update_installed(cx);
+                }
             }
             Ok(None) if action == UpdateAction::Rollback => {
                 self.set_update_notice(
@@ -229,12 +234,19 @@ fn perform(
     }
 }
 
-fn banner_for(outcome: &UpdateOutcome) -> Option<UpdateBanner> {
+fn banner_for(outcome: &UpdateOutcome, relaunch: bool) -> Option<UpdateBanner> {
     let version = outcome.offered.as_deref().unwrap_or("a new version");
     match outcome.plan.as_str() {
         "notify_only" | "available" => Some(UpdateBanner {
             text: format!("Wells {version} is available."),
             installable: true,
+        }),
+        "apply" if relaunch => Some(UpdateBanner {
+            text: format!(
+                "Wells {version} is installed. Restart Wells to finish the update; sessions keep \
+                 running."
+            ),
+            installable: false,
         }),
         "apply" => Some(UpdateBanner {
             text: format!(

@@ -87,6 +87,7 @@
 | **F73** | ⌘P 工具彈出視窗與釘選成分頁 | Phase 12 | F49, F52, F57, F58, F59, F67 | `done` | [F73-tool-popup-pin.md](./F73-tool-popup-pin.md) |
 | **F74** | 子工作回報直達父工作：done 通知與分段送出 | Phase 12 | F37, F38, F68 | `done` | [F74-child-report-delivery.md](./F74-child-report-delivery.md) |
 | **F75** | 團隊復原修正、死亡成員顯示與 History 自動命名 | Phase 12 | F16, F20, F22, F39, F59 | `done` | [F75-team-revive-and-history-names.md](./F75-team-revive-and-history-names.md) |
+| **F76** | 更新後自動重開並完整還原狀態 | Phase 12 | F50, F73 | `done` | [F76-update-relaunch.md](./F76-update-relaunch.md) |
 
 ---
 
@@ -213,6 +214,8 @@ flowchart LR
     F22 --> F75
     F39 --> F75
     F59 --> F75
+    F50 --> F76
+    F73 --> F76
     F39 --> F59
     F49 --> F59
     F17 --> F68

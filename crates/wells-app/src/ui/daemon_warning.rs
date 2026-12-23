@@ -14,6 +14,9 @@ impl WellsAppView {
         banner: UpdateBanner,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        if let Some(prompt) = self.relaunch.prompt.clone() {
+            return self.render_restart_banner(banner.text, prompt, cx);
+        }
         let row = self.render_top_warning("update-banner", "↑", banner.text);
         if !banner.installable {
             return row;

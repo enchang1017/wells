@@ -267,3 +267,133 @@ fn settings_describe_the_default_feed_and_background_checks() {
     };
     assert!(background_summary(&manual).contains("background checks off"));
 }
+
+#[derive(Default)]
+struct FakeRelauncher {
+    scheduled: std::cell::RefCell<Vec<(PathBuf, u32)>>,
+    quits: std::cell::Cell<usize>,
+}
+
+impl crate::relaunch::Relauncher for FakeRelauncher {
+    fn schedule(&self, app: &std::path::Path, pid: u32) -> Result<(), String> {
+        self.scheduled.borrow_mut().push((app.to_path_buf(), pid));
+        Ok(())
+    }
+
+    fn quit(&self, _cx: &mut gpui::App) {
+        self.quits.set(self.quits.get() + 1);
+    }
+}
+
+fn with_relauncher(
+    fixture: &Fixture,
+    view: &Entity<WellsAppView>,
+    cx: &mut VisualTestContext,
+) -> std::rc::Rc<FakeRelauncher> {
+    let fake = std::rc::Rc::new(FakeRelauncher::default());
+    let relauncher: std::rc::Rc<dyn crate::relaunch::Relauncher> = fake.clone();
+    let state_dir = fixture.env.state_dir.clone();
+    let app = fixture.env.app.clone();
+    view.update(cx, |v, _| {
+        v.enable_relaunch(state_dir, Some(app), Some(relauncher));
+    });
+    fake
+}
+
+#[gpui::test]
+fn installing_restarts_into_the_new_app_and_keeps_state(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (view, cx) = fixture.open(cx);
+    let fake = with_relauncher(&fixture, &view, cx);
+    view.update(cx, |v, _| {
+        v.state.history.query = "deploy".into();
+        v.folded_teams.insert("team-a".into());
+    });
+    click(&view, cx, "settings-update-apply");
+    wait_until(&view, cx, "relaunch", |_| fake.quits.get() == 1);
+    assert_eq!(
+        *fake.scheduled.borrow(),
+        vec![(fixture.env.app.clone(), std::process::id())]
+    );
+    let saved = crate::relaunch::load_manifest(&fixture.env.state_dir)
+        .expect("manifest")
+        .expect("present");
+    assert_eq!(saved.drafts.history_query, "deploy");
+    assert!(saved.ui.folded_teams.contains("team-a"));
+    assert_eq!(saved.ui.settings.as_deref(), Some("Updates"));
+    assert!(saved.window.is_some());
+}
+
+#[gpui::test]
+fn unsent_text_asks_before_restarting(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (view, cx) = fixture.open(cx);
+    let fake = with_relauncher(&fixture, &view, cx);
+    view.update(cx, |v, _| v.state.quick_reply = "half a reply".into());
+    click(&view, cx, "settings-update-apply");
+    wait_until(&view, cx, "confirm", |v| v.relaunch.prompt.is_some());
+    view.update(cx, |v, cx| {
+        v.close_overlays();
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("update-banner-later").is_some());
+    assert_eq!(fake.quits.get(), 0, "nothing restarts without an answer");
+
+    click(&view, cx, "update-banner-later");
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.relaunch.prompt,
+            Some(super::relaunch_ui::RestartPrompt::Later)
+        );
+    });
+    assert!(cx.debug_bounds("update-banner-later").is_none());
+    click(&view, cx, "update-banner-restart");
+    assert_eq!(fake.quits.get(), 1);
+    let saved = crate::relaunch::load_manifest(&fixture.env.state_dir)
+        .expect("manifest")
+        .expect("present");
+    assert_eq!(saved.drafts.quick_reply, "half a reply");
+}
+
+#[gpui::test]
+fn a_fresh_window_restores_the_manifest_and_lists_what_is_missing(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (before, vcx) = fixture.open(cx);
+    let manifest = before.update(vcx, |v, _| {
+        v.state.quick_reply = "carry me".into();
+        v.folded_teams.insert("team-b".into());
+        v.space_modal.open = true;
+        let mut m = v.capture_manifest();
+        m.window = None;
+        m
+    });
+    crate::relaunch::write_manifest(&fixture.env.state_dir, &manifest).expect("write");
+
+    let state_dir = fixture.env.state_dir.clone();
+    let (after, cx) = fixture.open(cx);
+    after.update(cx, |v, cx| {
+        v.close_overlays();
+        v.enable_relaunch(state_dir.clone(), None, None);
+        v.begin_restore(cx);
+    });
+    draw(cx);
+    after.read_with(cx, |v, _| {
+        assert_eq!(v.state.quick_reply, "carry me");
+        assert!(v.folded_teams.contains("team-b"));
+        assert!(v.settings_open);
+        let missing = crate::relaunch::missing_items(&manifest, &v.capture_manifest());
+        assert_eq!(missing, vec!["Space dialog".to_owned()]);
+    });
+    after.update(cx, |v, _| {
+        v.state.daemon_connected = true;
+        v.check_restore_now();
+        v.poll_restore();
+        assert_eq!(
+            v.restore_report_text().as_deref(),
+            Some("Wells restarted after the update, but could not restore: Space dialog")
+        );
+    });
+    assert!(!crate::relaunch::manifest_path(&state_dir).exists());
+    assert!(crate::relaunch::incomplete_manifest_path(&state_dir).exists());
+}

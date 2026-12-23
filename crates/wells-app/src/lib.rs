@@ -25,6 +25,7 @@ pub mod layout_sync_worker;
 pub mod media;
 pub mod panels;
 pub mod preferences;
+pub mod relaunch;
 pub mod remote;
 mod restore_spawn;
 pub mod review;
