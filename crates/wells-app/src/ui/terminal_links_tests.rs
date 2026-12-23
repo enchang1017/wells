@@ -151,6 +151,62 @@ fn cmd_hover_underlines_a_wrapped_url_and_cmd_click_opens_all_of_it(cx: &mut Tes
 }
 
 #[gpui::test]
+fn cmd_hover_and_click_join_a_claude_style_hard_wrapped_url(cx: &mut TestAppContext) {
+    let mut sandbox = TestSandbox::new().expect("test sandbox");
+    let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);
+    seed_populated_view(&view, cx);
+    feed_pane(&view, cx, b"");
+    let cols = view.read_with(cx, |v, _| {
+        usize::from(v.panes[&v.state.layout.focused_pane_id()].grid.size().0)
+    });
+    let head = "https://example.com/";
+    let first = format!("* Docs: {head}{}", "a".repeat(cols - 1 - 8 - head.len()));
+    let middle = format!("  {}", "b".repeat(cols - 1 - 2));
+    let url = format!(
+        "{head}{}{}tail",
+        "a".repeat(cols - 1 - 8 - head.len()),
+        "b".repeat(cols - 3)
+    );
+    let pane = feed_pane(
+        &view,
+        cx,
+        format!("top\r\n{first}\r\n{middle}\r\n  tail done\r\n").as_bytes(),
+    );
+    let row = line_of(&view, cx, pane, "* Docs: https://");
+    let on_middle = cell_point(&view, cx, pane, row + 1, cols / 2);
+
+    move_to(cx, on_middle, cmd());
+    assert_eq!(
+        hovered(&view, cx, pane),
+        Some(vec![
+            LinkSegment {
+                line: row,
+                start_col: 8,
+                end_col: cols - 1
+            },
+            LinkSegment {
+                line: row + 1,
+                start_col: 2,
+                end_col: cols - 1
+            },
+            LinkSegment {
+                line: row + 2,
+                start_col: 2,
+                end_col: 6
+            },
+        ])
+    );
+    cmd_click(cx, on_middle);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.opened_links.borrow().clone()),
+        vec![url]
+    );
+
+    drop(view);
+    sandbox.assert_no_leaks().expect("zero leaks");
+}
+
+#[gpui::test]
 fn cmd_click_on_an_osc8_link_opens_its_target_not_its_text(cx: &mut TestAppContext) {
     let mut sandbox = TestSandbox::new().expect("test sandbox");
     let (view, cx) = open_test_view(cx, sandbox_paths(&sandbox), None);

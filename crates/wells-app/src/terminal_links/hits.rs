@@ -5,6 +5,7 @@ use crate::terminal::{
 };
 
 const MAX_JOIN_LINES: usize = 32;
+const HARD_WRAP_SLACK: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkSegment {
@@ -199,7 +200,8 @@ fn join_after(lines: &[RenderedLine], cols: usize, idx: usize) -> Option<Join> {
     if lines[idx].wrapped {
         return Some(Join::Soft);
     }
-    (cols > 0 && trimmed_width(&lines[idx]) >= cols && trimmed_width(next) > indent_width(next))
+    let filled = trimmed_width(&lines[idx]) + HARD_WRAP_SLACK >= cols;
+    (cols > HARD_WRAP_SLACK && filled && trimmed_width(next) > indent_width(next))
         .then_some(Join::Hard)
 }
 
@@ -219,10 +221,10 @@ fn build_pieces(lines: &[RenderedLine], cols: usize, at: usize) -> Vec<Piece> {
             0
         };
         let join = join_after(lines, cols, idx).filter(|_| idx - first < 2 * MAX_JOIN_LINES);
-        let end = if join.is_some() {
-            cols.max(line_width(&lines[idx]))
-        } else {
-            line_width(&lines[idx])
+        let end = match join {
+            Some(Join::Soft) => cols.max(line_width(&lines[idx])),
+            Some(Join::Hard) => trimmed_width(&lines[idx]),
+            None => line_width(&lines[idx]),
         };
         let width = end.saturating_sub(start_col);
         pieces.push(Piece {

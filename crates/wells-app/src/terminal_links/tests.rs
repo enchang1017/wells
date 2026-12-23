@@ -204,6 +204,42 @@ fn hard_wrapped_url_at_the_right_edge_joins_the_indented_continuation() {
 }
 
 #[test]
+fn claude_style_hard_wrapped_url_one_column_short_of_the_edge_is_joined() {
+    let mut grid = TerminalGrid::new(30, 6);
+    grid.feed(b"* Docs: https://example.com/a\r\n  bcdefghijklmnopqrstuvwxyz12\r\n  345/end for details\r\n");
+    let url = "https://example.com/abcdefghijklmnopqrstuvwxyz12345/end";
+    let expected = vec![seg(0, 8, 29), seg(1, 2, 29), seg(2, 2, 9)];
+    for (line, col) in [(0, 10), (1, 2), (1, 28), (2, 5)] {
+        let found = hit(&grid, line, col).unwrap_or_else(|| panic!("hit at {line}:{col}"));
+        assert_eq!(found.link.text, url);
+        assert_eq!(found.segments, expected);
+    }
+    assert!(hit(&grid, 2, 12).is_none());
+}
+
+#[test]
+fn hard_wrapped_url_without_indent_spanning_three_full_rows_is_joined() {
+    let mut grid = TerminalGrid::new(16, 6);
+    grid.feed(b"https://ab.io/cd\r\nefghijklmnopqrst\r\nuvw done\r\n");
+    let found = hit(&grid, 2, 1).expect("last fragment");
+    assert_eq!(found.link.text, "https://ab.io/cdefghijklmnopqrstuvw");
+    assert_eq!(
+        found.segments,
+        vec![seg(0, 0, 16), seg(1, 0, 16), seg(2, 0, 3)]
+    );
+}
+
+#[test]
+fn url_ending_well_before_the_edge_is_not_glued_to_the_next_row() {
+    let mut grid = TerminalGrid::new(30, 4);
+    grid.feed(b"* see https://a.io/x\r\n  continues here\r\n");
+    let found = hit(&grid, 0, 8).expect("url");
+    assert_eq!(found.link.text, "https://a.io/x");
+    assert_eq!(found.segments, vec![seg(0, 6, 20)]);
+    assert!(hit(&grid, 1, 4).is_none());
+}
+
+#[test]
 fn hard_wrap_does_not_glue_file_paths_or_short_rows() {
     let mut grid = TerminalGrid::new(20, 5);
     grid.feed(b"xx src/main.rs:12 ab\r\ncdef\r\nhttps://a.io/x\r\nmore\r\n");
