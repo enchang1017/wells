@@ -83,6 +83,71 @@ impl WellsAppView {
         )
     }
 
+    fn install_note(&self, text: String) -> Div {
+        div()
+            .text_xs()
+            .text_color(rgb(self.workspace_chrome().text_muted))
+            .child(text)
+    }
+
+    fn render_space_install_confirm(&self, text: String, cx: &mut Context<Self>) -> Div {
+        let chrome = self.workspace_chrome();
+        let confirm = button(chrome, "space-machine-install-confirm", "Install")
+            .text_color(rgb(chrome.accent))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.confirm_wells_install(cx);
+                cx.notify();
+            }));
+        let cancel = button(chrome, "space-machine-install-cancel", "Cancel")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.cancel_wells_install();
+                cx.notify();
+            }));
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.install_note(text).flex_1())
+            .child(cancel.flex_none())
+            .child(confirm.flex_none())
+    }
+
+    fn render_space_install_steps(&self, alias: &str) -> Div {
+        let steps = self
+            .machines
+            .install_steps
+            .get(alias)
+            .cloned()
+            .unwrap_or_default();
+        let done = steps.len().saturating_sub(1);
+        let lines = steps.into_iter().enumerate().map(|(index, step)| {
+            self.install_note(format!("{} {step}", if index < done { "✓" } else { "…" }))
+        });
+        div().flex().flex_col().children(lines)
+    }
+
+    fn render_space_install(&self, alias: &str, cx: &mut Context<Self>) -> Option<Div> {
+        if let Some(text) = self.install_confirm_text(alias) {
+            return Some(self.render_space_install_confirm(text, cx));
+        }
+        if self.machines.is_installing(alias) {
+            return Some(self.render_space_install_steps(alias));
+        }
+        let action = self.wells_action_for(alias)?;
+        let target = alias.to_owned();
+        let chrome = self.workspace_chrome();
+        let start = button(chrome, "space-machine-install", action.label())
+            .text_color(rgb(chrome.accent))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.request_wells_install(&target);
+                cx.notify();
+            }));
+        Some(div().flex().justify_end().child(start))
+    }
+
     fn space_add_cell(&self, spec: InputSpec<'_>, cx: &mut Context<Self>) -> Div {
         div().flex_1().child(self.render_space_input(spec, cx))
     }
@@ -212,6 +277,12 @@ impl WellsAppView {
         } else if modal.focus == SpaceModalField::Machine {
             column = column.child(self.render_space_machine_list(cx));
         }
-        column.children(self.render_space_machine_status(cx))
+        let alias = modal.machine.trim().to_owned();
+        let install = (!alias.is_empty() && modal.add_form.is_none())
+            .then(|| self.render_space_install(&alias, cx))
+            .flatten();
+        column
+            .children(self.render_space_machine_status(cx))
+            .children(install)
     }
 }

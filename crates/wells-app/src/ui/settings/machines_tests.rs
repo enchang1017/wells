@@ -100,7 +100,7 @@ fn machines_page_tests_renames_and_removes_without_touching_remote_work(cx: &mut
     settle(cx);
     assert!(view.read_with(cx, |v, _| matches!(
         v.machines.states.get("gpu"),
-        Some(MachineState::Ready { note: Some(_) })
+        Some(MachineState::Outdated { .. })
     )));
 
     rename_gpu_to_trainer(&view, &fake, &sandbox, cx);
@@ -139,4 +139,73 @@ fn machines_page_imports_ssh_hosts_and_opens_a_space_on_one(cx: &mut TestAppCont
         assert_eq!(v.space_modal.machine, "lab");
     });
     assert!(fake.calls().contains(&"login lab".to_owned()));
+}
+
+#[gpui::test]
+fn machines_page_offers_update_for_an_older_remote_and_reuses_the_install_path(
+    cx: &mut TestAppContext,
+) {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    register(&sandbox, "dev@gpu.example.com", "gpu");
+    let fake = fake();
+    fake.set_compat(CompatibilityStatus::UpgradeRecommended, Some("0.4.0"));
+    let (view, cx) = open_view(cx, &sandbox, fake.clone(), None);
+    view.update(cx, |v, _| {
+        v.open_settings_section(SettingsSection::Machines);
+        v.refresh_machines();
+    });
+    click(cx, "settings-machine-test-gpu");
+    settle(cx);
+
+    click(cx, "settings-machine-install-gpu");
+    let prompt = view.read_with(cx, |v, _| v.install_confirm_text("gpu"));
+    let prompt = prompt.expect("asks first");
+    assert!(prompt.contains("restart"), "{prompt}");
+    cx.simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |v, _| v.settings_open
+        && v.machines.settings.confirm_install.is_none()));
+    assert!(!fake.calls().iter().any(|c| c.starts_with("install")));
+
+    click(cx, "settings-machine-install-gpu");
+    click(cx, "settings-machine-install-confirm");
+    settle(cx);
+    assert!(fake.calls().contains(&"install gpu restart".to_owned()));
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.machines.states.get("gpu"),
+            Some(&MachineState::Ready { note: None })
+        );
+        let (error, notice) = v.machines.settings.notice.clone().expect("notice");
+        assert!(!error && notice.contains("is running on gpu"), "{notice}");
+    });
+}
+
+#[gpui::test]
+fn opening_machines_checks_space_machines_so_an_older_remote_shows_update(cx: &mut TestAppContext) {
+    let sandbox = TestSandbox::new().expect("sandbox");
+    register(&sandbox, "dev@gpu.example.com", "gpu");
+    register(&sandbox, "dev@idle.example.com", "idle");
+    let fake = fake();
+    fake.set_compat(CompatibilityStatus::UpgradeRecommended, Some("0.4.0"));
+    let (view, cx) = open_view(cx, &sandbox, fake.clone(), None);
+    view.update(cx, |v, _| {
+        let _ = v
+            .state
+            .layout
+            .create_space(String::new(), Some("gpu".to_owned()), None);
+        v.open_settings_section(SettingsSection::General);
+    });
+    click(cx, "settings-tab-machines");
+    settle(cx);
+    let calls = fake.calls();
+    assert!(calls.contains(&"compat gpu".to_owned()), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.ends_with("idle")), "{calls:?}");
+    draw(cx);
+    click(cx, "settings-machine-install-gpu");
+    assert!(view.read_with(cx, |v, _| v.install_confirm_text("gpu").is_some()));
+    view.update(cx, |v, _| {
+        let id = v.state.layout.active_space().id.clone();
+        let _ = v.state.layout.delete_space(&id);
+        v.reconcile_remote_links();
+    });
 }

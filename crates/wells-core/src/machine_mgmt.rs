@@ -1327,7 +1327,12 @@ pub async fn check_machine_compatibility(
 
     // Probe SSH connectivity + remote CLI version before launching any tunnel supervisor.
     let connect_secs = timeout.as_secs().max(1);
-    let spec = build_ssh_exec_spec(config, false, connect_secs, &["wells", "--version"])?;
+    let spec = build_ssh_exec_spec(
+        config,
+        false,
+        connect_secs,
+        &[config.remote_wells_program(), "--version"],
+    )?;
     let probe_out = run_ssh_command_cancellable(&spec, false, timeout, cancel_rx).await?;
 
     let remote_cli_version = if probe_out.success() {

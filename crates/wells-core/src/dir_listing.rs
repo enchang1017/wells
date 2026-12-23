@@ -167,7 +167,7 @@ pub async fn list_remote_dirs(
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<DirListing, DirListError> {
     let request = encode_list_request(path)?;
-    let run = run_with_stdin(spec, request, timeout, cancel_rx)
+    let run = run_with_stdin(spec, request.into_bytes(), timeout, cancel_rx)
         .await
         .map_err(|err| DirListError::Io(format!("Cannot run ssh: {err}")))?;
     interpret_remote_run(&run, path)
@@ -195,9 +195,9 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> String
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-async fn run_with_stdin(
+pub(crate) async fn run_with_stdin(
     spec: &SshExecSpec,
-    input: String,
+    input: Vec<u8>,
     timeout: Duration,
     cancel_rx: watch::Receiver<bool>,
 ) -> std::io::Result<RemoteRun> {
@@ -212,7 +212,7 @@ async fn run_with_stdin(
     let pid = child.id();
     if let Some(mut stdin) = child.stdin.take() {
         tokio::spawn(async move {
-            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.write_all(&input).await;
             let _ = stdin.shutdown().await;
         });
     }

@@ -2,13 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wells_core::RuntimePaths;
 
-use crate::backend::{AppBackend, AppBackendConfig, BackendCommand, BackendEvent};
+use crate::backend::{AppBackend, BackendCommand, BackendEvent};
 
 use super::link::LinkStatus;
+use super::starter::{LinkStarter, default_starter};
 use super::tunnel::{RemoteLinkConfig, load_machine};
 
 const UNAVAILABLE_RECHECK: Duration = Duration::from_secs(5);
@@ -26,14 +28,24 @@ pub struct RemoteHub {
     local_paths: RuntimePaths,
     wells_bin: PathBuf,
     links: BTreeMap<String, RemoteLink>,
+    starter: Arc<dyn LinkStarter>,
 }
 
 impl RemoteHub {
     pub fn new(local_paths: RuntimePaths, wells_bin: PathBuf) -> Self {
+        Self::with_starter(local_paths, wells_bin, default_starter())
+    }
+
+    pub fn with_starter(
+        local_paths: RuntimePaths,
+        wells_bin: PathBuf,
+        starter: Arc<dyn LinkStarter>,
+    ) -> Self {
         Self {
             local_paths,
             wells_bin,
             links: BTreeMap::new(),
+            starter,
         }
     }
 
@@ -58,22 +70,18 @@ impl RemoteHub {
             return;
         }
         let now = Instant::now();
-        let link = match load_machine(&self.local_paths, alias) {
-            Ok(machine) => {
-                let remote = RemoteLinkConfig::new(
-                    machine,
-                    self.local_paths.clone(),
-                    self.wells_bin.clone(),
-                );
-                RemoteLink {
-                    backend: Some(AppBackend::start_with_config(AppBackendConfig::for_remote(
-                        remote,
-                    ))),
-                    status: LinkStatus::default(),
-                    checked_at: now,
-                    refreshed_at: now,
-                }
-            }
+        let started = load_machine(&self.local_paths, alias).and_then(|machine| {
+            let remote =
+                RemoteLinkConfig::new(machine, self.local_paths.clone(), self.wells_bin.clone());
+            self.starter.start(remote)
+        });
+        let link = match started {
+            Ok(backend) => RemoteLink {
+                backend: Some(backend),
+                status: LinkStatus::default(),
+                checked_at: now,
+                refreshed_at: now,
+            },
             Err(error) => RemoteLink {
                 backend: None,
                 status: LinkStatus::unavailable(&error),

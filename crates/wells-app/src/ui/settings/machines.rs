@@ -94,6 +94,9 @@ impl WellsAppView {
             _ if self.machines.settings.confirm_remove.as_deref() == Some(alias.as_str()) => {
                 self.remove_controls(p, &alias, cx)
             }
+            _ if self.install_confirm_text(&alias).is_some() => {
+                self.install_controls(p, &alias, cx)
+            }
             _ => self.machine_actions(p, &alias, cx),
         };
         row(
@@ -118,9 +121,17 @@ impl WellsAppView {
             alias.to_owned(),
             alias.to_owned(),
         );
+        let install = self.wells_action_for(alias).map(|wells| {
+            let target = alias.to_owned();
+            primary(p, id("install"), wells.label()).on_click(cx.listener(move |view, _, _, cx| {
+                view.request_wells_install(&target);
+                cx.notify();
+            }))
+        });
         div()
             .flex()
             .gap_1()
+            .children(install)
             .child(
                 action(p, id("test"), "Test").on_click(cx.listener(move |view, _, _, cx| {
                     view.check_machine(&test, cx);
@@ -220,6 +231,35 @@ impl WellsAppView {
             )
     }
 
+    fn install_controls(&self, p: ThemePalette, alias: &str, cx: &mut Context<Self>) -> Div {
+        let text = self.install_confirm_text(alias).unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .max_w(px(320.0))
+                    .child(status_text(p.text_muted, text)),
+            )
+            .child(
+                primary(p, "settings-machine-install-confirm", "Install").on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.confirm_wells_install(cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                action(p, "settings-machine-install-cancel", "Cancel").on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.cancel_wells_install();
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
     fn ssh_import_rows(&self, p: ThemePalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let hosts = self.machines.unregistered();
         if hosts.is_empty() {
@@ -289,6 +329,9 @@ impl WellsAppView {
         }
         let key = ks.key.as_str();
         if key == "escape" && self.machines.settings.confirm_remove.take().is_some() {
+            return true;
+        }
+        if key == "escape" && self.machines.settings.confirm_install.take().is_some() {
             return true;
         }
         let Some((_, draft)) = self.machines.settings.renaming.as_mut() else {

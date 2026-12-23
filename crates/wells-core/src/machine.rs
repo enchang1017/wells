@@ -479,6 +479,9 @@ pub struct MachineConfig {
     /// Optional trusted user-configured stdio transport command (`argv` vector, never via shell).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_command: Option<Vec<String>>,
+    /// Remote `wells` executable recorded by `wells machine install` (defaults to `wells` on PATH).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_wells_bin: Option<String>,
 }
 
 impl MachineConfig {
@@ -512,7 +515,16 @@ impl MachineConfig {
             ssh_bin: None,
             extra_ssh_args: Vec::new(),
             transport_command: None,
+            remote_wells_bin: None,
         })
+    }
+
+    /// Remote `wells` program used in SSH remote commands.
+    pub fn remote_wells_program(&self) -> &str {
+        self.remote_wells_bin
+            .as_deref()
+            .filter(|bin| crate::remote_install::is_safe_remote_bin(bin))
+            .unwrap_or("wells")
     }
 
     /// Attaches a validated trusted stdio transport command to this machine configuration.

@@ -5,6 +5,7 @@ pub mod input_policy;
 pub mod link;
 pub mod scope;
 pub mod sessions;
+pub mod starter;
 mod state_ext;
 pub mod tunnel;
 

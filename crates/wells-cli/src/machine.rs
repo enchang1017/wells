@@ -158,7 +158,7 @@ pub enum MachineCommand {
         #[arg(long)]
         dry_run: bool,
 
-        /// Custom validated remote upgrade command (defaults to restarting remote daemon).
+        /// Custom validated remote upgrade command (defaults to installing this Wells build).
         #[arg(long = "upgrade-cmd", value_name = "CMD")]
         upgrade_cmd: Option<String>,
 
@@ -169,6 +169,24 @@ pub enum MachineCommand {
         /// Command timeout in seconds (default 30).
         #[arg(long, value_name = "SECS", default_value_t = 30)]
         timeout: u64,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Copy this Wells build to ~/.local/bin/wells on an Apple Silicon Mac over SSH and start it.
+    Install {
+        /// Machine alias to install on.
+        alias: String,
+
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+
+        /// Print what would be copied without contacting the machine.
+        #[arg(long)]
+        dry_run: bool,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -270,13 +288,27 @@ async fn handle_machine_command(paths: RuntimePaths, action: MachineCommand) -> 
             handle_machine_upgrade(paths, alias, dry_run, upgrade_cmd, force, timeout, as_json)
                 .await
         }
+        MachineCommand::Install {
+            alias,
+            yes,
+            dry_run,
+            json: as_json,
+        } => {
+            let request = crate::machine_install::InstallRequest {
+                alias,
+                yes,
+                dry_run,
+                as_json,
+            };
+            crate::machine_install::handle_machine_install(paths, request).await
+        }
         MachineCommand::Connect { alias, daemonized } => {
             handle_machine_connect(paths, alias, daemonized).await
         }
     }
 }
 
-fn spawn_signal_cancel_channel() -> watch::Receiver<bool> {
+pub(crate) fn spawn_signal_cancel_channel() -> watch::Receiver<bool> {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     tokio::spawn(async move {
         let mut sigterm = signal(SignalKind::terminate()).ok();
@@ -837,8 +869,18 @@ async fn handle_machine_upgrade(
         return ExitCode::FAILURE;
     };
 
-    let exe_path = std::env::current_exe().ok();
     let cancel_rx = spawn_signal_cancel_channel();
+    if upgrade_cmd.is_none() {
+        let upgrade = crate::machine_install::BuiltinUpgrade {
+            config: &config,
+            dry_run,
+            force,
+            timeout: Duration::from_secs(timeout_secs.max(1)),
+            as_json,
+        };
+        return crate::machine_install::handle_builtin_upgrade(paths, upgrade, cancel_rx).await;
+    }
+    let exe_path = std::env::current_exe().ok();
     let options = UpgradeOptions {
         dry_run,
         force,

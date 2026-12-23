@@ -13,6 +13,7 @@ use crate::machines::{AddMachineForm, MachineEnv, MachineState, unregistered_hos
 pub(super) struct MachineSettingsUi {
     pub(super) renaming: Option<(String, String)>,
     pub(super) confirm_remove: Option<String>,
+    pub(super) confirm_install: Option<String>,
     pub(super) notice: Option<(bool, String)>,
 }
 
@@ -22,6 +23,7 @@ pub(super) struct MachineCenter {
     pub(super) discovered: Vec<SshConfigHost>,
     pub(super) load_error: Option<String>,
     pub(super) states: HashMap<String, MachineState>,
+    pub(super) install_steps: HashMap<String, Vec<String>>,
     checks: HashMap<String, u64>,
     pub(super) settings: MachineSettingsUi,
 }
@@ -48,6 +50,7 @@ impl MachineCenter {
             discovered: Vec::new(),
             load_error: None,
             states: HashMap::new(),
+            install_steps: HashMap::new(),
             checks: HashMap::new(),
             settings: MachineSettingsUi::default(),
         }
@@ -63,15 +66,25 @@ impl MachineCenter {
         unregistered_hosts(&self.registered, &self.discovered)
     }
 
-    fn begin_check(&mut self, alias: &str) -> u64 {
+    pub(super) fn begin(&mut self, alias: &str, state: MachineState) -> u64 {
         let generation = self.checks.get(alias).copied().unwrap_or(0) + 1;
         self.checks.insert(alias.to_owned(), generation);
-        self.states
-            .insert(alias.to_owned(), MachineState::Checking { ssh_ok: false });
+        self.states.insert(alias.to_owned(), state);
         generation
     }
 
-    fn is_current(&self, alias: &str, generation: u64) -> bool {
+    fn begin_check(&mut self, alias: &str) -> u64 {
+        self.begin(alias, MachineState::Checking { ssh_ok: false })
+    }
+
+    pub(super) fn is_installing(&self, alias: &str) -> bool {
+        matches!(
+            self.states.get(alias),
+            Some(MachineState::Installing { .. })
+        )
+    }
+
+    pub(super) fn is_current(&self, alias: &str, generation: u64) -> bool {
         self.checks.get(alias) == Some(&generation)
     }
 }
@@ -100,6 +113,9 @@ impl WellsAppView {
             return;
         };
         let alias = config.alias.clone();
+        if self.machines.is_installing(&alias) {
+            return;
+        }
         let generation = self.machines.begin_check(&alias);
         let ops = self.machines.env.ops.clone();
         let paths = self.backend.paths().clone();
@@ -155,7 +171,7 @@ impl WellsAppView {
         reachable
     }
 
-    fn apply_machine_compat(
+    pub(super) fn apply_machine_compat(
         &mut self,
         alias: &str,
         generation: u64,

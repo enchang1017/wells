@@ -100,10 +100,11 @@ impl WellsAppView {
         modal.folder.reset(home);
         self.space_modal.recent = self.recent_space_folders(alias.as_deref());
         if let Some(alias) = alias {
-            let ready = matches!(
-                self.machines.states.get(&alias),
-                Some(MachineState::Ready { .. })
-            );
+            let ready = self
+                .machines
+                .states
+                .get(&alias)
+                .is_some_and(MachineState::is_ready);
             if !ready {
                 self.check_machine(&alias, cx);
             }

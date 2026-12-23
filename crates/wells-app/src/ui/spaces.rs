@@ -1,6 +1,8 @@
 //! Project Spaces sidebar switcher and modal form (`F27`, ADR-0017).
 
 mod folder_field;
+#[cfg(test)]
+mod install_tests;
 mod keys;
 mod machine_field;
 mod machine_view;

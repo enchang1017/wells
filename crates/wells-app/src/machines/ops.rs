@@ -7,6 +7,9 @@ use tokio::sync::watch;
 use wells_core::dir_listing::{
     DirListing, build_remote_list_spec, list_local_dirs, list_remote_dirs,
 };
+use wells_core::remote_install::{
+    InstallMode, InstallOptions, InstallStep, inspect_local_binary, install_and_verify,
+};
 use wells_core::{
     CompatibilityReport, LoginOptions, LoginReport, MachineConfig, RuntimePaths,
     check_machine_compatibility, default_ssh_config_path, login_machine, stop_machine_tunnel,
@@ -37,6 +40,13 @@ pub trait MachineOps: Send + Sync {
         config: &MachineConfig,
     ) -> Result<CompatibilityReport, String>;
     fn stop_tunnel(&self, paths: &RuntimePaths, alias: &str);
+    fn install(
+        &self,
+        paths: &RuntimePaths,
+        config: &MachineConfig,
+        mode: InstallMode,
+        progress: &dyn Fn(InstallStep),
+    ) -> Result<CompatibilityReport, String>;
 }
 
 pub struct SystemMachineOps {
@@ -122,6 +132,28 @@ impl MachineOps for SystemMachineOps {
                 .map_err(|err| err.to_string())
         });
     }
+
+    fn install(
+        &self,
+        paths: &RuntimePaths,
+        config: &MachineConfig,
+        mode: InstallMode,
+        progress: &dyn Fn(InstallStep),
+    ) -> Result<CompatibilityReport, String> {
+        let source = self
+            .wells_bin
+            .as_deref()
+            .ok_or_else(|| "Cannot find the Wells command-line tool in this app.".to_owned())?;
+        let binary = inspect_local_binary(source).map_err(|err| err.message())?;
+        let options = InstallOptions::new(mode);
+        let (_tx, rx) = watch::channel(false);
+        block_on(async {
+            install_and_verify(Some(source), paths, config, &binary, &options, progress, rx)
+                .await
+                .map(|report| report.compatibility)
+                .map_err(|err| err.message())
+        })
+    }
 }
 
 pub struct UnavailableOps;
@@ -151,6 +183,16 @@ impl MachineOps for UnavailableOps {
     }
 
     fn stop_tunnel(&self, _: &RuntimePaths, _: &str) {}
+
+    fn install(
+        &self,
+        _: &RuntimePaths,
+        _: &MachineConfig,
+        _: InstallMode,
+        _: &dyn Fn(InstallStep),
+    ) -> Result<CompatibilityReport, String> {
+        Err(UNAVAILABLE.to_owned())
+    }
 }
 
 #[derive(Clone)]

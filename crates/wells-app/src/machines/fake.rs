@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use tokio::sync::watch;
 use wells_core::dir_listing::{DirListing, list_local_dirs};
+use wells_core::remote_install::{InstallMode, InstallStep};
 use wells_core::{
     CompatibilityReport, CompatibilityStatus, LoginOutcome, LoginReport, MachineConfig,
     RuntimePaths,
@@ -17,6 +18,7 @@ pub struct FakeMachineOps {
     pub login: Mutex<LoginOutcome>,
     pub compat: Mutex<(CompatibilityStatus, Option<String>)>,
     pub calls: Mutex<Vec<String>>,
+    pub install_error: Mutex<Option<String>>,
 }
 
 impl FakeMachineOps {
@@ -38,7 +40,12 @@ impl FakeMachineOps {
             }),
             compat: Mutex::new((CompatibilityStatus::Compatible, Some("0.4.1".to_owned()))),
             calls: Mutex::new(Vec::new()),
+            install_error: Mutex::new(None),
         }
+    }
+
+    pub fn fail_install(&self, message: &str) {
+        *self.install_error.lock().expect("install") = Some(message.to_owned());
     }
 
     pub fn set_login(&self, outcome: LoginOutcome) {
@@ -125,5 +132,23 @@ impl MachineOps for FakeMachineOps {
 
     fn stop_tunnel(&self, _: &RuntimePaths, alias: &str) {
         self.record(format!("stop {alias}"));
+    }
+
+    fn install(
+        &self,
+        paths: &RuntimePaths,
+        config: &MachineConfig,
+        mode: InstallMode,
+        progress: &dyn Fn(InstallStep),
+    ) -> Result<CompatibilityReport, String> {
+        self.record(format!("install {} {}", config.alias, mode.token()));
+        progress(InstallStep::CheckingPlatform);
+        if let Some(message) = self.install_error.lock().expect("install").clone() {
+            return Err(message);
+        }
+        progress(InstallStep::Uploading { bytes: 1_048_576 });
+        progress(InstallStep::CheckingCompatibility);
+        self.set_compat(CompatibilityStatus::Compatible, Some("0.4.1"));
+        self.compatibility(paths, config)
     }
 }

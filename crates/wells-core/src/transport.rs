@@ -549,7 +549,7 @@ pub fn build_machine_transport_command(
 
     argv.push("--".to_owned());
     argv.push(host);
-    argv.push("wells".to_owned());
+    argv.push(config.remote_wells_program().to_owned());
     argv.push("transport".to_owned());
     argv.push("stdio".to_owned());
 

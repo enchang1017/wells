@@ -12,6 +12,7 @@ mod jira;
 mod launchd;
 mod logs;
 mod machine;
+mod machine_install;
 mod member_spawn;
 mod migrate;
 mod provider_history;

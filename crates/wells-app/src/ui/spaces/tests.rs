@@ -13,7 +13,7 @@ use crate::machines::fake::FakeMachineOps;
 use crate::machines::registry::load_registered;
 use crate::remote::LinkStatus;
 
-fn remote_fake() -> Arc<FakeMachineOps> {
+pub(super) fn remote_fake() -> Arc<FakeMachineOps> {
     Arc::new(FakeMachineOps::new(
         "/home/dev",
         &[
@@ -27,7 +27,7 @@ fn input(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> String {
     view.read_with(cx, |v, _| v.space_modal.default_cwd.clone())
 }
 
-fn visible(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Vec<String> {
+pub(super) fn visible(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |v, _| {
         let input = v.space_modal.default_cwd.clone();
         v.space_modal
@@ -39,7 +39,7 @@ fn visible(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) -> Vec<Strin
     })
 }
 
-fn pick_gpu(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) {
+pub(super) fn pick_gpu(view: &Entity<WellsAppView>, cx: &mut VisualTestContext) {
     view.update(cx, |v, cx| v.open_create_space_modal(cx));
     cx.simulate_keystrokes("shift-tab");
     assert_eq!(
@@ -136,11 +136,8 @@ fn a_machine_without_wells_shows_the_next_step_and_blocks_create(cx: &mut TestAp
     cx.simulate_keystrokes("enter");
     view.read_with(cx, |v, _| {
         let error = v.space_modal.error.clone().expect("blocked");
-        assert!(
-            error.contains("Install Wells on dev@gpu.example.com"),
-            "{error}"
-        );
-        assert!(error.contains("`wells machine upgrade gpu`"), "{error}");
+        assert!(error.contains("Install Wells"), "{error}");
+        assert!(error.contains("`wells machine install gpu`"), "{error}");
         assert!(v.space_modal.open);
         assert_eq!(v.state.layout.spaces.len(), 1);
     });

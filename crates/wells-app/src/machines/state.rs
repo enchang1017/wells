@@ -1,4 +1,38 @@
+use wells_core::remote_install::{INSTALL_DESTINATION, InstallMode};
 use wells_core::{CompatibilityReport, CompatibilityStatus, LoginOutcome, MachineConfig};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WellsAction {
+    Install,
+    Update,
+}
+
+impl WellsAction {
+    pub fn mode(self) -> InstallMode {
+        match self {
+            Self::Install => InstallMode::Start,
+            Self::Update => InstallMode::Restart,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Install => "Install Wells",
+            Self::Update => "Update Wells",
+        }
+    }
+
+    pub fn confirm_text(self, alias: &str, version: &str) -> String {
+        match self {
+            Self::Install => format!(
+                "Copy Wells {version} to {INSTALL_DESTINATION} on {alias} and start it there?"
+            ),
+            Self::Update => format!(
+                "Replace Wells on {alias} with {version} at {INSTALL_DESTINATION} and restart it there? Sessions running there will end."
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -17,9 +51,16 @@ pub enum MachineState {
     Ready {
         note: Option<String>,
     },
+    Outdated {
+        note: String,
+    },
     NeedsWells {
         message: String,
         next_step: String,
+        action: WellsAction,
+    },
+    Installing {
+        step: String,
     },
     Offline {
         message: String,
@@ -86,30 +127,31 @@ impl MachineState {
 
     pub fn from_compat(report: &CompatibilityReport) -> Self {
         let alias = &report.alias;
-        let upgrade = format!("wells machine upgrade {alias}");
+        let install = format!("Use Install Wells, or run `wells machine install {alias}`.");
+        let update = format!("Use Update Wells, or run `wells machine upgrade {alias}`.");
         match report.status {
             CompatibilityStatus::Compatible => Self::Ready { note: None },
-            CompatibilityStatus::UpgradeRecommended => Self::Ready {
-                note: Some(format!(
-                    "Wells versions differ. Run `{upgrade}` when convenient."
-                )),
+            CompatibilityStatus::UpgradeRecommended => Self::Outdated {
+                note: format!("Wells there is a different version. {update}"),
             },
             CompatibilityStatus::IncompatibleProtocol => Self::NeedsWells {
                 message: report.message.clone(),
-                next_step: format!(
-                    "Install a matching Wells on {}, then run `{upgrade}`.",
-                    report.host
-                ),
+                next_step: update,
+                action: WellsAction::Update,
             },
             CompatibilityStatus::RemoteDaemonOffline if report.remote_cli_version.is_none() => {
                 Self::NeedsWells {
                     message: format!("Wells is not installed on {}.", report.host),
-                    next_step: format!("Install Wells on {}, then run `{upgrade}`.", report.host),
+                    next_step: install,
+                    action: WellsAction::Install,
                 }
             }
             CompatibilityStatus::RemoteDaemonOffline => Self::NeedsWells {
                 message: format!("Wells is installed on {} but not running.", report.host),
-                next_step: format!("Run `{upgrade}` to start it."),
+                next_step: format!(
+                    "Use Install Wells to start it, or run `wells machine install {alias}`."
+                ),
+                action: WellsAction::Install,
             },
             CompatibilityStatus::HostKeyChanged => Self::HostKeyChanged {
                 message: report.message.clone(),
@@ -125,7 +167,9 @@ impl MachineState {
         match self {
             Self::Checking { .. } => "Checking…",
             Self::Ready { .. } => "Connected",
+            Self::Outdated { .. } => "Update available",
             Self::NeedsWells { .. } => "Needs Wells",
+            Self::Installing { .. } => "Installing…",
             Self::Offline { .. } => "Offline",
             Self::AuthRequired { .. } => "Sign-in needed",
             Self::UnknownHostKey { .. } => "New host key",
@@ -136,11 +180,12 @@ impl MachineState {
 
     pub fn tone(&self) -> Tone {
         match self {
-            Self::Checking { .. } => Tone::Busy,
+            Self::Checking { .. } | Self::Installing { .. } => Tone::Busy,
             Self::Ready { note: None } => Tone::Good,
-            Self::Ready { .. } | Self::NeedsWells { .. } | Self::UnknownHostKey { .. } => {
-                Tone::Warn
-            }
+            Self::Ready { .. }
+            | Self::Outdated { .. }
+            | Self::NeedsWells { .. }
+            | Self::UnknownHostKey { .. } => Tone::Warn,
             Self::AuthRequired { .. } => Tone::Warn,
             Self::Offline { .. } | Self::HostKeyChanged { .. } | Self::Failed { .. } => Tone::Bad,
         }
@@ -149,8 +194,24 @@ impl MachineState {
     pub fn ssh_reachable(&self) -> bool {
         matches!(
             self,
-            Self::Checking { ssh_ok: true } | Self::Ready { .. } | Self::NeedsWells { .. }
+            Self::Checking { ssh_ok: true }
+                | Self::Ready { .. }
+                | Self::Outdated { .. }
+                | Self::NeedsWells { .. }
+                | Self::Installing { .. }
         )
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. } | Self::Outdated { .. })
+    }
+
+    pub fn wells_action(&self) -> Option<WellsAction> {
+        match self {
+            Self::NeedsWells { action, .. } => Some(*action),
+            Self::Outdated { .. } => Some(WellsAction::Update),
+            _ => None,
+        }
     }
 
     pub fn detail(&self) -> String {
@@ -162,7 +223,11 @@ impl MachineState {
             Self::Ready { note } => note
                 .clone()
                 .unwrap_or_else(|| "Wells is running there.".to_owned()),
-            Self::NeedsWells { message, next_step } => format!("{message} {next_step}"),
+            Self::Outdated { note } => note.clone(),
+            Self::NeedsWells {
+                message, next_step, ..
+            } => format!("{message} {next_step}"),
+            Self::Installing { step } => step.clone(),
             Self::Offline { message } => format!("Cannot reach the machine: {message}"),
             Self::AuthRequired { command, .. } => format!(
                 "SSH needs you to sign in. Run `{command}` once in a terminal (or set up an SSH key), then test again."
@@ -183,10 +248,13 @@ impl MachineState {
 
     pub fn create_blocker(&self, alias: &str) -> Option<String> {
         match self {
-            Self::Ready { .. } => None,
+            Self::Ready { .. } | Self::Outdated { .. } => None,
             Self::Checking { .. } => {
                 Some(format!("Still checking {alias}. Try again in a moment."))
             }
+            Self::Installing { .. } => Some(format!(
+                "Wells is being installed on {alias}. Try again when it finishes."
+            )),
             Self::NeedsWells { next_step, .. } => {
                 Some(format!("{alias} has no Wells running yet. {next_step}"))
             }
@@ -297,23 +365,31 @@ mod tests {
         ));
         assert_eq!(newer.create_blocker("gpu"), None);
         assert_eq!(newer.tone(), Tone::Warn);
+        assert_eq!(newer.wells_action(), Some(WellsAction::Update));
+        assert!(newer.is_ready());
         let missing =
             MachineState::from_compat(&compat(CompatibilityStatus::RemoteDaemonOffline, None));
         let blocker = missing.create_blocker("gpu").expect("blocked");
-        assert!(
-            blocker.contains("Install Wells on dev@gpu.example.com"),
-            "{blocker}"
-        );
-        assert!(blocker.contains("`wells machine upgrade gpu`"), "{blocker}");
+        assert!(blocker.contains("Install Wells"), "{blocker}");
+        assert!(blocker.contains("`wells machine install gpu`"), "{blocker}");
         assert!(missing.ssh_reachable());
+        assert_eq!(missing.wells_action(), Some(WellsAction::Install));
+        assert_eq!(ready.wells_action(), None);
         let stopped = MachineState::from_compat(&compat(
             CompatibilityStatus::RemoteDaemonOffline,
             Some("0.4.1"),
         ));
         assert!(stopped.detail().contains("not running"));
+        assert_eq!(stopped.wells_action(), Some(WellsAction::Install));
         let old =
             MachineState::from_compat(&compat(CompatibilityStatus::IncompatibleProtocol, None));
         assert!(old.create_blocker("gpu").is_some());
+        assert_eq!(old.wells_action(), Some(WellsAction::Update));
+        let installing = MachineState::Installing {
+            step: "Copying".into(),
+        };
+        assert!(installing.create_blocker("gpu").is_some());
+        assert_eq!(installing.tone(), Tone::Busy);
         let gone = MachineState::from_compat(&compat(CompatibilityStatus::Unreachable, None));
         assert!(!gone.ssh_reachable());
         assert!(
@@ -321,5 +397,16 @@ mod tests {
                 .create_blocker("gpu")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn install_confirmation_names_the_machine_destination_and_restart() {
+        let install = WellsAction::Install.confirm_text("gpu", "0.4.1");
+        assert!(install.contains("gpu") && install.contains("~/.local/bin/wells"));
+        assert!(!install.contains("restart"));
+        let update = WellsAction::Update.confirm_text("gpu", "0.4.1");
+        assert!(update.contains("restart") && update.contains("Sessions running there will end"));
+        assert_eq!(WellsAction::Update.mode(), InstallMode::Restart);
+        assert_eq!(WellsAction::Install.mode(), InstallMode::Start);
     }
 }

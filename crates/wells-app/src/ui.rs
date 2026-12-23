@@ -104,6 +104,7 @@ mod layout_sync;
 #[cfg(test)]
 mod layout_tests;
 mod machine_center;
+mod machine_install;
 mod pane_float;
 #[cfg(test)]
 mod panel_tests;

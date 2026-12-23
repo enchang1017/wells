@@ -354,6 +354,7 @@ impl WellsAppView {
                 }
                 if section == SettingsSection::Machines {
                     view.refresh_machines();
+                    view.check_space_machines(cx);
                 }
                 cx.notify();
             }));
