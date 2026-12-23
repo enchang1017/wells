@@ -5990,7 +5990,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wells-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -6011,7 +6011,7 @@ dependencies = [
 
 [[package]]
 name = "wells-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "clap",
  "crossterm",
@@ -6029,7 +6029,7 @@ dependencies = [
 
 [[package]]
 name = "wells-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "portable-pty",
@@ -6047,7 +6047,7 @@ dependencies = [
 
 [[package]]
 name = "wells-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -6056,7 +6056,7 @@ dependencies = [
 
 [[package]]
 name = "wells-test-harness"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -6067,7 +6067,7 @@ dependencies = [
 
 [[package]]
 name = "wells-tui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "crossterm",
  "ratatui",
