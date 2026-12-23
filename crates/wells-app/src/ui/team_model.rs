@@ -92,10 +92,10 @@ pub(super) fn teams<'a>(
 ) -> Vec<Team<'a>> {
     let mut groups = BTreeMap::<Option<&str>, Vec<&SessionInfo>>::new();
     for session in &state.sessions {
-        groups
-            .entry(session.meta.team_id.as_deref())
-            .or_default()
-            .push(session);
+        groups.entry(session.meta.team_id.as_deref()).or_default();
+        if session.meta.team_id.is_none() {
+            groups.entry(None).or_default().push(session);
+        }
     }
 
     for record in &state.history.teams {
@@ -105,11 +105,15 @@ pub(super) fn teams<'a>(
     }
 
     let mut result = Vec::with_capacity(groups.len());
-    for (id, sessions) in groups {
+    for (id, standalone) in groups {
         let record = id.and_then(|id| state.history.teams.iter().find(|team| team.team_id == id));
         if record.is_some_and(|record| record.archived_at_ms.is_some()) {
             continue;
         }
+        let sessions = match id {
+            Some(id) => state.team_member_sessions(id),
+            None => standalone,
+        };
         let name = record
             .map(|record| record.name.as_str())
             .or_else(|| sessions.iter().find_map(|s| s.meta.team_name.as_deref()))

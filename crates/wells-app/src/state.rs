@@ -846,6 +846,23 @@ impl AppState {
             .collect()
     }
 
+    /// Sessions the team views (Dashboard, Flow, sidebar) group under `team_id`; empty when the
+    /// team is archived.
+    pub fn team_member_sessions(&self, team_id: &str) -> Vec<&SessionInfo> {
+        let archived = self
+            .history
+            .teams
+            .iter()
+            .any(|record| record.team_id == team_id && record.archived_at_ms.is_some());
+        if archived {
+            return Vec::new();
+        }
+        self.sessions
+            .iter()
+            .filter(|s| s.meta.team_id.as_deref() == Some(team_id))
+            .collect()
+    }
+
     pub fn space_summaries(&self) -> Vec<SpaceSummary> {
         let mounted = self.layout.mounted_session_ids();
         let mut unpaned_children: HashMap<&str, Vec<&str>> = HashMap::new();

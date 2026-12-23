@@ -139,6 +139,28 @@ impl DaemonState {
         &self.sessions
     }
 
+    /// Records a freshly spawned session that carries a team ID as a member of that persisted
+    /// team, so Revive Team sees every session started inside the team (ADR-0053).
+    fn register_team_member(&self, session: &wells_protocol::SessionInfo) {
+        let (Some(store), Some(team_id)) = (&self.team_store, session.meta.team_id.as_deref())
+        else {
+            return;
+        };
+        match store.load(team_id) {
+            Ok(Some(team)) if team.member_session_ids.contains(&session.id) => {}
+            Ok(Some(_)) => {
+                if let Err(err) = store.add_member(team_id, session.id.clone(), false) {
+                    eprintln!(
+                        "wells: failed to add {} to team {team_id}: {err}",
+                        session.id
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("wells: failed to load team {team_id}: {err}"),
+        }
+    }
+
     /// Returns a shared handle to the managed PTY [`SessionManager`].
     pub fn sessions_arc(&self) -> Arc<SessionManager> {
         Arc::clone(&self.sessions)
@@ -269,8 +291,14 @@ impl DaemonState {
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
             method::SESSION_SPAWN => match req.parse_params::<SessionSpawnParams>() {
-                Ok(params) => match self.sessions.spawn(params) {
-                    Ok(result) => typed_ok_outcome(req.id, &result, false),
+                Ok(params) => match self
+                    .sessions
+                    .spawn(self.sessions.inherit_parent_team(params))
+                {
+                    Ok(result) => {
+                        self.register_team_member(&result.session);
+                        typed_ok_outcome(req.id, &result, false)
+                    }
                     Err(err) => error_outcome(req.id, err),
                 },
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),

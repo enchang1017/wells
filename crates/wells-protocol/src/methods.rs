@@ -253,13 +253,15 @@ pub struct SessionSpawnParams {
     /// Optional coding-agent kind (auto-detected from `command` if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_kind: Option<AgentKind>,
-    /// Optional team identifier grouping collaborating sessions.
+    /// Optional team identifier grouping collaborating sessions. When omitted and the parent
+    /// session belongs to a team, the daemon inherits the parent's team; the session is then
+    /// registered as a member of the persisted team.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<String>,
     /// Optional human-readable team name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_name: Option<String>,
-    /// Optional role within a team (`solo`, `lead`, or `worker`).
+    /// Optional role within a team (`solo`, `lead`, or `worker`; `worker` when inherited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TeamRole>,
     /// Optional parent session ID (e.g., Team Lead that spawned this worker).

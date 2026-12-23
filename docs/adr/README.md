@@ -64,4 +64,5 @@
 | [ADR-0050](./ADR-0050-tool-popup-and-pinned-tool-tabs.md) | ⌘P 工具彈出視窗與釘選成分頁的工具，取代 Git 整頁與 Git Changes 面板（F73） | Accepted | 2026-12-22 |
 | [ADR-0051](./ADR-0051-child-report-submission.md) | 子工作回報直達父工作：done/error 通知、文字與 Enter 分段送出並驗證、supervise 預設含 done（修訂 ADR-0021、ADR-0022） | Accepted | 2026-12-22 |
 | [ADR-0052](./ADR-0052-team-revive-selection-and-session-auto-titles.md) | 團隊復原只帶回非手動結束的成員、死亡成員留在團隊視圖、Session 自動標題（F75，修訂 ADR-0011、ADR-0012） | Accepted | 2026-12-23 |
+| [ADR-0053](./ADR-0053-team-membership-follows-spawn.md) | 在團隊裡開的 session 自動成為團隊成員（繼承 parent 的團隊並登記），Revive Team 帶回它們（F75） | Accepted | 2026-12-23 |
 | [ADR-0054](./ADR-0054-update-relaunch-and-state-restore.md) | 更新後自動重開 App 並以還原清單完整還原、逐項驗證狀態，daemon 不重啟（F76，修訂 ADR-0041） | Accepted | 2026-12-23 |

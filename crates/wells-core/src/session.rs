@@ -811,6 +811,35 @@ impl SessionManager {
         )
     }
 
+    /// Fills `team_id`, `team_name`, and a `Worker` role from the parent session when the spawn
+    /// names a parent that belongs to a team and no team was given (ADR-0053).
+    pub fn inherit_parent_team(&self, params: SessionSpawnParams) -> SessionSpawnParams {
+        if normalize_opt_string(params.team_id.clone()).is_some() {
+            return params;
+        }
+        let parent_meta = params
+            .parent_session_id
+            .as_ref()
+            .and_then(|parent| self.lookup_entry(parent.as_str()).ok())
+            .map(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .expect("session state mutex poisoned")
+                    .meta
+                    .clone()
+            });
+        let Some(meta) = parent_meta.filter(|meta| meta.team_id.is_some()) else {
+            return params;
+        };
+        SessionSpawnParams {
+            team_id: meta.team_id,
+            team_name: meta.team_name,
+            role: params.role.or(Some(TeamRole::Worker)),
+            ..params
+        }
+    }
+
     /// Resolves `target` by short address, exact name, exact ID, or unique ID prefix
     /// (with optional `local:` prefix), preferring live sessions over exited ones on name match.
     pub fn resolve_target(&self, target: &str) -> Result<SessionId, JsonRpcError> {

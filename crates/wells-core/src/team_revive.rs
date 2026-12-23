@@ -115,47 +115,165 @@ pub fn ordered_members(team: &TeamRecord) -> Vec<(SessionId, bool)> {
         .collect()
 }
 
+/// Window around the team's last recorded exit within which unregistered children count as
+/// having gone down with the team.
+pub const TEAM_DOWN_WINDOW_MS: u64 = 120_000;
+
+struct Lookup<'a> {
+    records: HashMap<&'a SessionId, &'a SessionRecord>,
+    recovery: HashMap<&'a SessionId, &'a RecoveryRecord>,
+    live: HashMap<&'a SessionId, &'a SessionInfo>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(inputs: &ReviveInputs<'a>) -> Self {
+        Self {
+            records: inputs.records.iter().map(|r| (&r.id, r)).collect(),
+            recovery: inputs.recovery.iter().map(|r| (&r.session_id, r)).collect(),
+            live: inputs.live.iter().map(|s| (&s.id, s)).collect(),
+        }
+    }
+
+    fn end(&self, record: &SessionRecord) -> MemberEnd {
+        classify_member_end(
+            record,
+            self.recovery.get(&record.id).copied(),
+            self.live.get(&record.id).copied(),
+        )
+    }
+}
+
 /// Builds the revive plan; `dir_exists` checks whether a working folder still exists.
+///
+/// Registered members come first (lead first). Sessions that were started inside the team but
+/// never registered (tagged with the team ID, or children of a team session) follow when they
+/// went down together with the team.
 pub fn plan_team_revive(
     inputs: &ReviveInputs<'_>,
     dir_exists: impl Fn(&str) -> bool,
 ) -> TeamRevivePlan {
-    let records: HashMap<&SessionId, &SessionRecord> =
-        inputs.records.iter().map(|r| (&r.id, r)).collect();
-    let recovery: HashMap<&SessionId, &RecoveryRecord> =
-        inputs.recovery.iter().map(|r| (&r.session_id, r)).collect();
-    let live: HashMap<&SessionId, &SessionInfo> = inputs.live.iter().map(|s| (&s.id, s)).collect();
+    let lookup = Lookup::new(inputs);
     let mut plan = TeamRevivePlan::default();
     for (old_id, is_lead) in ordered_members(inputs.team) {
-        let entry = live.get(&old_id).copied();
-        let Some(record) = records.get(&old_id).copied() else {
-            let reason = if entry.is_some_and(|s| !s.process.is_exited()) {
-                SkipReason::AlreadyRunning
-            } else {
-                SkipReason::NoRecord
-            };
-            plan.skipped.push((old_id, reason));
-            continue;
-        };
-        let reason = match classify_member_end(record, recovery.get(&old_id).copied(), entry) {
-            MemberEnd::Running => Some(SkipReason::AlreadyRunning),
-            MemberEnd::ManualStop => Some(SkipReason::ManuallyStopped),
-            _ if !dir_exists(&record.cwd) => Some(SkipReason::FolderMissing),
-            _ => None,
-        };
-        match reason {
-            Some(reason) => plan.skipped.push((old_id, reason)),
-            None => plan.revive.push(ReviveCandidate {
-                remove_exited_entry: entry.is_some(),
-                old_id,
-                is_lead,
-                record: record.clone(),
-                name: None,
-            }),
+        plan_member(&lookup, &mut plan, old_id, is_lead, &dir_exists);
+    }
+    for record in went_down_with_team(inputs, &lookup) {
+        if dir_exists(&record.cwd) {
+            plan.revive.push(candidate(&lookup, record, false));
         }
     }
     assign_names(&mut plan.revive, inputs.live);
     plan
+}
+
+fn candidate(lookup: &Lookup<'_>, record: &SessionRecord, is_lead: bool) -> ReviveCandidate {
+    ReviveCandidate {
+        remove_exited_entry: lookup.live.contains_key(&record.id),
+        old_id: record.id.clone(),
+        is_lead,
+        record: record.clone(),
+        name: None,
+    }
+}
+
+fn plan_member(
+    lookup: &Lookup<'_>,
+    plan: &mut TeamRevivePlan,
+    old_id: SessionId,
+    is_lead: bool,
+    dir_exists: &impl Fn(&str) -> bool,
+) {
+    let entry = lookup.live.get(&old_id).copied();
+    let Some(record) = lookup.records.get(&old_id).copied() else {
+        let reason = if entry.is_some_and(|s| !s.process.is_exited()) {
+            SkipReason::AlreadyRunning
+        } else {
+            SkipReason::NoRecord
+        };
+        plan.skipped.push((old_id, reason));
+        return;
+    };
+    let reason = match lookup.end(record) {
+        MemberEnd::Running => Some(SkipReason::AlreadyRunning),
+        MemberEnd::ManualStop => Some(SkipReason::ManuallyStopped),
+        _ if !dir_exists(&record.cwd) => Some(SkipReason::FolderMissing),
+        _ => None,
+    };
+    match reason {
+        Some(reason) => plan.skipped.push((old_id, reason)),
+        None => plan.revive.push(candidate(lookup, record, is_lead)),
+    }
+}
+
+/// Unregistered team sessions (tagged with the team, or descendants of a team session) that
+/// ended involuntarily within [`TEAM_DOWN_WINDOW_MS`] of the team's last recorded exit.
+pub fn unregistered_team_sessions<'a>(inputs: &ReviveInputs<'a>) -> Vec<&'a SessionRecord> {
+    let team = inputs.team;
+    let mut in_team: HashSet<&SessionId> = team
+        .member_session_ids
+        .iter()
+        .chain(team.lead_session_id.iter())
+        .collect();
+    let mut found = Vec::new();
+    for record in inputs.records {
+        let tagged = record.meta.team_id.as_deref() == Some(team.team_id.as_str());
+        let untagged_child = record.meta.team_id.is_none()
+            && record
+                .meta
+                .parent_session_id
+                .as_ref()
+                .is_some_and(|parent| in_team.contains(parent));
+        if !in_team.contains(&record.id) && (tagged || untagged_child) {
+            in_team.insert(&record.id);
+            found.push(record);
+        }
+    }
+    found
+}
+
+fn went_down_with_team<'a>(
+    inputs: &ReviveInputs<'a>,
+    lookup: &Lookup<'_>,
+) -> Vec<&'a SessionRecord> {
+    let found = unregistered_team_sessions(inputs);
+    let team_down_ms = ordered_members(inputs.team)
+        .iter()
+        .filter_map(|(id, _)| lookup.records.get(id).copied())
+        .chain(found.iter().copied())
+        .filter_map(exited_at_ms)
+        .max();
+    let Some(team_down_ms) = team_down_ms else {
+        return Vec::new();
+    };
+    found
+        .into_iter()
+        .filter(|record| {
+            let involuntary = match lookup.end(record) {
+                MemberEnd::Interrupted => true,
+                MemberEnd::Exited => ended_by_signal(record),
+                MemberEnd::Running | MemberEnd::ManualStop => false,
+            };
+            involuntary
+                && exited_at_ms(record).is_none_or(|at| at + TEAM_DOWN_WINDOW_MS >= team_down_ms)
+        })
+        .collect()
+}
+
+fn exited_at_ms(record: &SessionRecord) -> Option<u64> {
+    match record.process {
+        wells_protocol::ProcessState::Exited { exited_at_ms, .. } => Some(exited_at_ms),
+        _ => None,
+    }
+}
+
+fn ended_by_signal(record: &SessionRecord) -> bool {
+    matches!(
+        record.process,
+        wells_protocol::ProcessState::Exited {
+            signal: Some(_),
+            ..
+        }
+    )
 }
 
 fn assign_names(candidates: &mut [ReviveCandidate], live: &[SessionInfo]) {

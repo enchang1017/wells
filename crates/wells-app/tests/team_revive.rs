@@ -338,3 +338,109 @@ async fn revive_team_reports_missing_folders_and_renames_taken_names() {
     stop_daemon(&paths, daemon).await;
     sandbox.assert_no_leaks().expect("no leaks");
 }
+
+fn child(name: &str, cwd: &str, parent: &SessionId, team_id: Option<&str>) -> SessionSpawnParams {
+    SessionSpawnParams {
+        name: Some(name.to_owned()),
+        command: vec!["/bin/sleep".into(), "30".into()],
+        cwd: Some(cwd.to_owned()),
+        agent_kind: Some(AgentKind::Shell),
+        team_id: team_id.map(str::to_owned),
+        parent_session_id: Some(parent.clone()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revive_team_brings_back_children_started_inside_the_team_as_members() {
+    let mut sandbox = TestSandbox::new().expect("sandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let cwd = sandbox.root_dir().to_string_lossy().into_owned();
+    let daemon = start_daemon(&paths).await;
+    let store = TeamStore::open(&paths).expect("store");
+    let team = store.create_team("Crew", &cwd, None, None).expect("team");
+    let tid = team.team_id.as_str();
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("rpc");
+    let lead = join(
+        &mut rpc,
+        &store,
+        tid,
+        member(Some("lead"), &cwd, tid, TeamRole::Lead),
+    )
+    .await;
+    let old = join(
+        &mut rpc,
+        &store,
+        tid,
+        member(Some("old"), &cwd, tid, TeamRole::Worker),
+    )
+    .await;
+    rpc.session_kill(&SessionKillParams {
+        target: old.to_string(),
+        grace_ms: Some(100),
+        force: true,
+    })
+    .await
+    .expect("kill old member");
+    for (name, team) in [("run-child", None), ("run-team", Some(tid))] {
+        let spawned = rpc
+            .session_spawn(&child(name, &cwd, &lead, team))
+            .await
+            .expect("child spawn")
+            .session;
+        assert_eq!(
+            spawned.meta.team_id.as_deref(),
+            Some(tid),
+            "{name} joins the team"
+        );
+        if team.is_none() {
+            assert_eq!(spawned.meta.role, TeamRole::Worker);
+        }
+        let registered = store.load(tid).expect("load").expect("team");
+        assert!(
+            registered.member_session_ids.contains(&spawned.id),
+            "{name}"
+        );
+    }
+    drop(rpc);
+    stop_daemon(&paths, daemon).await;
+    let daemon = start_daemon(&paths).await;
+
+    let state = revive_with_app(&paths, tid, 3).await;
+    assert_eq!(
+        running_names(&state),
+        vec![
+            Some("lead".to_owned()),
+            Some("run-child".to_owned()),
+            Some("run-team".to_owned()),
+        ]
+    );
+    let new_lead = state
+        .sessions
+        .iter()
+        .find(|s| s.name.as_deref() == Some("lead"))
+        .expect("lead");
+    let members: Vec<&str> = state
+        .team_member_sessions(tid)
+        .into_iter()
+        .filter(|s| s.process.is_running())
+        .filter_map(|s| s.name.as_deref())
+        .collect();
+    assert_eq!(members.len(), 3, "dashboard members: {members:?}");
+    for session in state
+        .sessions
+        .iter()
+        .filter(|s| s.name.as_deref() != Some("lead"))
+    {
+        assert_eq!(session.meta.parent_session_id.as_ref(), Some(&new_lead.id));
+        assert_eq!(session.meta.role, TeamRole::Worker);
+    }
+    assert!(state.teams_to_archive().is_empty());
+    let saved = store.load(tid).expect("load").expect("team");
+    assert_eq!(saved.member_session_ids.len(), 4);
+
+    stop_daemon(&paths, daemon).await;
+    sandbox.assert_no_leaks().expect("no leaks");
+}

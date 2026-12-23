@@ -286,3 +286,89 @@ fn native_hash_revive_keeps_the_resolved_binary_path() {
     let wrapped = build_revive_spawn_params(&rec, &AgentRegistry::builtin(), None, None, None);
     assert_eq!(wrapped.spawn_params.command[0], "claude");
 }
+
+fn child_of(id: &str, parent: &str, team_id: Option<&str>, process: ProcessState) -> SessionRecord {
+    let mut rec = record(id, Some(id), process);
+    rec.meta.parent_session_id = Some(SessionId::new(parent));
+    rec.meta.team_id = team_id.map(str::to_owned);
+    rec
+}
+
+fn signal_exit(at: u64) -> ProcessState {
+    ProcessState::Exited {
+        exit_code: None,
+        signal: Some("SIGTERM".into()),
+        exited_at_ms: at,
+    }
+}
+
+#[test]
+fn unregistered_sessions_include_tagged_and_descendants_but_not_other_teams() {
+    let t = team("lead", &["lead"]);
+    let records = vec![
+        record("lead", Some("lead"), exited(Some(0), None)),
+        child_of("kid", "lead", None, exited(Some(0), None)),
+        child_of("grandkid", "kid", None, exited(Some(0), None)),
+        child_of(
+            "tagged",
+            "elsewhere",
+            Some("crew-000001"),
+            exited(Some(0), None),
+        ),
+        child_of(
+            "foreign",
+            "lead",
+            Some("other-000002"),
+            exited(Some(0), None),
+        ),
+        child_of("stranger", "nobody", None, exited(Some(0), None)),
+    ];
+    let inputs = ReviveInputs {
+        team: &t,
+        records: &records,
+        recovery: &[],
+        live: &[],
+    };
+    let ids: Vec<&str> = unregistered_team_sessions(&inputs)
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["kid", "grandkid", "tagged"]);
+}
+
+#[test]
+fn plan_revives_unregistered_children_that_went_down_with_the_team_only() {
+    let down = 1_000_000;
+    let t = team("lead", &["lead"]);
+    let records = vec![
+        record("lead", Some("lead"), signal_exit(down)),
+        child_of("alive", "lead", None, signal_exit(down + 5)),
+        child_of("lost", "lead", None, running()).mark_lost(down + 9, "restart"),
+        child_of("killed", "lead", None, signal_exit(down)),
+        child_of("finished", "lead", None, exited(Some(0), None)),
+        child_of(
+            "ancient",
+            "lead",
+            None,
+            signal_exit(down - TEAM_DOWN_WINDOW_MS - 1),
+        ),
+    ];
+    let recovery = vec![recovery("killed", true, false)];
+    let inputs = ReviveInputs {
+        team: &t,
+        records: &records,
+        recovery: &recovery,
+        live: &[],
+    };
+    let plan = plan_team_revive(&inputs, |_| true);
+    let revived: Vec<(&str, bool)> = plan
+        .revive
+        .iter()
+        .map(|c| (c.old_id.as_str(), c.is_lead))
+        .collect();
+    assert_eq!(
+        revived,
+        vec![("lead", true), ("alive", false), ("lost", false)]
+    );
+    assert!(plan.skipped.is_empty());
+}
