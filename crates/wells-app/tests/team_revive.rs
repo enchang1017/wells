@@ -110,7 +110,7 @@ async fn wait_state(
 fn member(name: Option<&str>, cwd: &str, team_id: &str, role: TeamRole) -> SessionSpawnParams {
     SessionSpawnParams {
         name: name.map(str::to_owned),
-        command: vec!["/bin/sleep".into(), "30".into()],
+        command: vec!["/bin/sh".into()],
         cwd: Some(cwd.to_owned()),
         agent_kind: Some(AgentKind::Shell),
         team_id: Some(team_id.to_owned()),
@@ -339,12 +339,25 @@ async fn revive_team_reports_missing_folders_and_renames_taken_names() {
     sandbox.assert_no_leaks().expect("no leaks");
 }
 
-fn child(name: &str, cwd: &str, parent: &SessionId, team_id: Option<&str>) -> SessionSpawnParams {
+struct Child<'a> {
+    name: &'a str,
+    team_id: Option<&'a str>,
+    kind: AgentKind,
+    command: &'a [&'a str],
+}
+
+fn child(spec: &Child<'_>, cwd: &str, parent: &SessionId) -> SessionSpawnParams {
+    let Child {
+        name,
+        team_id,
+        kind,
+        command,
+    } = spec;
     SessionSpawnParams {
-        name: Some(name.to_owned()),
-        command: vec!["/bin/sleep".into(), "30".into()],
+        name: Some((*name).to_owned()),
+        command: command.iter().map(|arg| (*arg).to_owned()).collect(),
         cwd: Some(cwd.to_owned()),
-        agent_kind: Some(AgentKind::Shell),
+        agent_kind: Some(kind.clone()),
         team_id: team_id.map(str::to_owned),
         parent_session_id: Some(parent.clone()),
         ..Default::default()
@@ -384,9 +397,30 @@ async fn revive_team_brings_back_children_started_inside_the_team_as_members() {
     })
     .await
     .expect("kill old member");
-    for (name, team) in [("run-child", None), ("run-team", Some(tid))] {
+    let children = [
+        Child {
+            name: "run-child",
+            team_id: None,
+            kind: AgentKind::Codex,
+            command: &["/bin/sh"],
+        },
+        Child {
+            name: "run-team",
+            team_id: Some(tid),
+            kind: AgentKind::Shell,
+            command: &["/bin/sh", "-l"],
+        },
+        Child {
+            name: "run-cmd",
+            team_id: None,
+            kind: AgentKind::Shell,
+            command: &["/bin/sleep", "30"],
+        },
+    ];
+    for spec in &children {
+        let (name, team) = (spec.name, spec.team_id);
         let spawned = rpc
-            .session_spawn(&child(name, &cwd, &lead, team))
+            .session_spawn(&child(spec, &cwd, &lead))
             .await
             .expect("child spawn")
             .session;
@@ -409,6 +443,13 @@ async fn revive_team_brings_back_children_started_inside_the_team_as_members() {
     let daemon = start_daemon(&paths).await;
 
     let state = revive_with_app(&paths, tid, 3).await;
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some(
+            "Revived team Crew: 3 started, 1 skipped (manually stopped), \
+             1 skipped (command, not an agent)"
+        )
+    );
     assert_eq!(
         running_names(&state),
         vec![
@@ -439,7 +480,7 @@ async fn revive_team_brings_back_children_started_inside_the_team_as_members() {
     }
     assert!(state.teams_to_archive().is_empty());
     let saved = store.load(tid).expect("load").expect("team");
-    assert_eq!(saved.member_session_ids.len(), 4);
+    assert_eq!(saved.member_session_ids.len(), 5);
 
     stop_daemon(&paths, daemon).await;
     sandbox.assert_no_leaks().expect("no leaks");

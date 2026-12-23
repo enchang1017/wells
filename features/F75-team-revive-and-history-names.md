@@ -28,7 +28,7 @@
 - `crates/wells-cli/src/main.rs` `Commands::Run` 只把 `WELLS_SESSION_ID` 當 parent，不帶團隊；這類子工作沒有 `meta.team_id`，Dashboard 歸為 Standalone，單獨 Revive 時也是 Standalone。
 - 團隊紀錄因此只剩早期加入、後來被關掉的成員，舊版 Revive Team 只帶回它們。
 
-修正見 ADR-0053：daemon spawn 繼承 parent 的團隊並登記成員；Revive Team 另外帶回未登記但與團隊一起倒下的 session。
+修正見 ADR-0053：daemon spawn 繼承 parent 的團隊並登記成員；Revive Team 另外帶回未登記但與團隊一起倒下的 session。Revive Team 只重新啟動 agent 與互動 shell，一般指令（`cargo build`、部署腳本）不重跑，摘要顯示「N skipped (command, not an agent)」。
 
 ## 範圍
 
@@ -41,7 +41,7 @@
 - [x] ADR-0052（Accepted）與 ADR 索引。
 - [x] 單元測試：`team_revive::tests`（結束原因分類、復原計畫、名稱避讓、parent 重新對應、摘要、原生 hash 保留絕對路徑）、`session_title::tests`（輸入重建、標題正規化、顯示順序）、`persist::tests::set_auto_title_persists_once_and_survives_later_events`、`provider_history::tests::merged_titles_use_auto_title_then_imported_prompt_then_agent_and_folder`、`state::tests::history_titles_use_auto_titles_and_search_matches_them`、`ui::team_model::ended::tests::dashboard_team_adds_dead_members_from_history_dimmed_with_titles`。
 - [x] 整合測試：`wells-app/tests/team_revive.rs`（`revive_team_after_daemon_restart_skips_members_the_user_killed`、`revive_team_reports_missing_folders_and_renames_taken_names`）、`wells-core/tests/session_auto_title.rs`（`daemon_persists_first_typed_or_sent_line_as_auto_title_once`）；`app_backend_loads_history_inspector_and_revives_session_and_team` 改為驗證手動 kill 的成員不會被 Revive Team 帶回。
-- [x] ADR-0053：spawn 繼承團隊與登記；單元測試 `unregistered_sessions_include_tagged_and_descendants_but_not_other_teams`、`plan_revives_unregistered_children_that_went_down_with_the_team_only`；整合測試 `revive_team_brings_back_children_started_inside_the_team_as_members`。
+- [x] ADR-0053：spawn 繼承團隊與登記；單元測試 `unregistered_sessions_include_tagged_and_descendants_but_not_other_teams`、`plan_revives_unregistered_children_that_went_down_with_the_team_only`、`interactive_shells_are_bare_shell_invocations_only`、`plan_skips_plain_commands_but_revives_agents_and_interactive_shells`；整合測試 `revive_team_brings_back_children_started_inside_the_team_as_members`。
 - [x] pre-commit（fmt、clippy、unit、integration）通過。
 
 ## 已知限制

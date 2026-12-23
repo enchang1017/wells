@@ -27,12 +27,13 @@ F75 第一版合併後，使用者在自己的機器上看到：Revive Team 會�
 - `SessionManager::inherit_parent_team`：`team_id` 缺省且 parent 可解析為帶團隊的 session → 套用 parent 的團隊與 `worker` 角色。想開獨立 session 的子工作可用 `wells run --no-parent`。
 - `DaemonState::register_team_member`：spawn 成功且 `meta.team_id` 對應到持久化團隊時呼叫 `add_member(..., set_as_lead = false)`。之後呼叫端的 `add_member`／`replace_member` 是冪等的（`replace_member` 會去重）。
 - 既有資料：`plan_team_revive` 在已登記成員之後，另外找出「未登記但屬於團隊」的紀錄（`meta.team_id` 等於該團隊，或沒有團隊但 parent 鏈接到團隊成員），只有在它們非手動結束（`Lost`、紀錄未結束、或以訊號結束且沒有 `manual_terminated`）且結束時間在團隊最後一筆結束時間的 `TEAM_DOWN_WINDOW_MS`（120 秒）內時才復原，以 `worker` 身分加入團隊，parent 改指向新的對應 session。正常結束（exit code）或更早結束的不帶回。
+- **只復原 agent 與互動 shell**（`team_revive::is_revivable_kind`）：agent kind 不是 `shell` 的 session（claude、codex、agy 等，可用 hash 續接或重新啟動）一律可復原；`shell` 只有在指令是單純的 shell（`sh`/`bash`/`zsh`/`fish`/`dash`/`ksh`/`tcsh`/`csh`/`nu`，參數只限 `-l`、`-i`、`-il`、`-li`、`--login`、`--interactive`）時才復原，等同在同一資料夾開新的 shell。其他指令（`cargo build`、部署腳本、`sh -c …`）在 daemon 重啟後自動重跑並不安全，一律不復原，摘要顯示「N skipped (command, not an agent)」。這條規則同時套用在已登記成員與未登記的團隊 session；它們仍會留在團隊 Dashboard／Flow 中。
 - `AppState::team_member_sessions` 是 Dashboard、Flow、側欄分組的共同來源（`team_model::teams` 使用它），整合測試直接用它驗證復原後的成員。
 
 ## Consequences
 
 - **Positive**：在團隊裡開的 agent 與指令都出現在團隊 Dashboard 下，並會在團隊倒下後被 Revive Team 帶回。
-- **Trade-offs / Risks**：lead 用 `wells run --bg` 開的一般指令（例如 `cargo build`）也會成為團隊成員，daemon 重啟後 Revive Team 會重跑它；不想要時用 `--no-parent` 或在 Wells 中移除。daemon 與客戶端都會寫團隊檔，沿用既有 read-modify-write，沒有跨程序鎖。
+- **Trade-offs / Risks**：lead 用 `wells run --bg` 開的一般指令（例如 `cargo build`）也會成為團隊成員並顯示在團隊下，但 Revive Team 不會重跑它；要重跑需使用者自己再執行。以 agent kind 判斷 agent，若有人把一般指令標成 agent kind，它會被當成 agent 重新啟動。daemon 與客戶端都會寫團隊檔，沿用既有 read-modify-write，沒有跨程序鎖。
 - **Verification**：
-  - Unit：`team_revive::tests::unregistered_sessions_include_tagged_and_descendants_but_not_other_teams`、`plan_revives_unregistered_children_that_went_down_with_the_team_only`。
-  - Integration：`wells-app/tests/team_revive.rs::revive_team_brings_back_children_started_inside_the_team_as_members`（spawn 時繼承與登記、daemon 重啟後只帶回當時活著的成員、經 `team_member_sessions` 確認都在團隊下、parent 指向新 lead）。
+  - Unit：`team_revive::tests::unregistered_sessions_include_tagged_and_descendants_but_not_other_teams`、`plan_revives_unregistered_children_that_went_down_with_the_team_only`、`interactive_shells_are_bare_shell_invocations_only`、`plan_skips_plain_commands_but_revives_agents_and_interactive_shells`。
+  - Integration：`wells-app/tests/team_revive.rs::revive_team_brings_back_children_started_inside_the_team_as_members`（spawn 時繼承與登記、daemon 重啟後只帶回當時活著的成員、經 `team_member_sessions` 確認都在團隊下、parent 指向新 lead、`sleep` 指令不被重跑並顯示在摘要中）。

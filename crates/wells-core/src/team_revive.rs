@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use wells_protocol::{SessionId, SessionInfo, TeamRole};
+use wells_protocol::{AgentKind, SessionId, SessionInfo, TeamRole};
 
 use crate::persist::{AuditKind, SessionRecord};
 use crate::recovery::RecoveryRecord;
@@ -31,6 +31,8 @@ pub enum SkipReason {
     ManuallyStopped,
     /// Working folder no longer exists.
     FolderMissing,
+    /// A plain command (not an agent or interactive shell) that must not re-run on its own.
+    NotAgent,
     /// No persisted session record.
     NoRecord,
 }
@@ -41,9 +43,46 @@ impl SkipReason {
             Self::AlreadyRunning => "already running",
             Self::ManuallyStopped => "skipped (manually stopped)",
             Self::FolderMissing => "skipped (folder missing)",
+            Self::NotAgent => "skipped (command, not an agent)",
             Self::NoRecord => "skipped (no record)",
         }
     }
+}
+
+const INTERACTIVE_SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
+];
+const INTERACTIVE_SHELL_FLAGS: &[&str] = &["-l", "-i", "-il", "-li", "--login", "--interactive"];
+
+/// `true` when `record` is safe to start again unattended: a coding agent (resumable or
+/// re-launched) or an interactive shell with no command of its own. Plain commands such as
+/// `cargo build` or deploy scripts are never re-run.
+pub fn is_revivable_kind(record: &SessionRecord) -> bool {
+    let kind = record
+        .meta
+        .agent_kind
+        .clone()
+        .unwrap_or_else(|| crate::adapters::detect_from_command(&record.command));
+    if kind != AgentKind::Shell {
+        return true;
+    }
+    is_interactive_shell(&record.command)
+}
+
+/// `true` for a bare shell invocation such as `/bin/zsh` or `zsh -l`.
+pub fn is_interactive_shell(command: &[String]) -> bool {
+    let Some((binary, args)) = command.split_first() else {
+        return false;
+    };
+    let name = std::path::Path::new(binary)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .trim_start_matches('-');
+    INTERACTIVE_SHELLS.contains(&name)
+        && args
+            .iter()
+            .all(|arg| INTERACTIVE_SHELL_FLAGS.contains(&arg.as_str()))
 }
 
 /// Classifies how `record` ended, preferring the recovery sidecar when present.
@@ -158,7 +197,9 @@ pub fn plan_team_revive(
         plan_member(&lookup, &mut plan, old_id, is_lead, &dir_exists);
     }
     for record in went_down_with_team(inputs, &lookup) {
-        if dir_exists(&record.cwd) {
+        if !is_revivable_kind(record) {
+            plan.skipped.push((record.id.clone(), SkipReason::NotAgent));
+        } else if dir_exists(&record.cwd) {
             plan.revive.push(candidate(&lookup, record, false));
         }
     }
@@ -196,6 +237,7 @@ fn plan_member(
     let reason = match lookup.end(record) {
         MemberEnd::Running => Some(SkipReason::AlreadyRunning),
         MemberEnd::ManualStop => Some(SkipReason::ManuallyStopped),
+        _ if !is_revivable_kind(record) => Some(SkipReason::NotAgent),
         _ if !dir_exists(&record.cwd) => Some(SkipReason::FolderMissing),
         _ => None,
     };

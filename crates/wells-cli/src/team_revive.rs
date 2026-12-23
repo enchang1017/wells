@@ -36,6 +36,7 @@ fn skip_reason_id(reason: SkipReason) -> &'static str {
         SkipReason::AlreadyRunning => "already_running",
         SkipReason::ManuallyStopped => "manually_stopped",
         SkipReason::FolderMissing => "folder_missing",
+        SkipReason::NotAgent => "command_not_agent",
         SkipReason::NoRecord => "no_record",
     }
 }

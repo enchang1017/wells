@@ -46,6 +46,7 @@ fn exited(code: Option<i32>, signal: Option<&str>) -> ProcessState {
 fn record(id: &str, name: Option<&str>, process: ProcessState) -> SessionRecord {
     let mut rec = SessionRecord::from_spawn(&info(id, name, running()), 1);
     rec.process = process;
+    rec.meta.agent_kind = Some(AgentKind::Claude);
     rec
 }
 
@@ -371,4 +372,77 @@ fn plan_revives_unregistered_children_that_went_down_with_the_team_only() {
         vec![("lead", true), ("alive", false), ("lost", false)]
     );
     assert!(plan.skipped.is_empty());
+}
+
+fn shell(id: &str, command: &[&str]) -> SessionRecord {
+    let mut rec = record(id, Some(id), running()).mark_lost(5, "restart");
+    rec.meta.agent_kind = Some(AgentKind::Shell);
+    rec.command = command.iter().map(|arg| (*arg).to_owned()).collect();
+    rec
+}
+
+#[test]
+fn interactive_shells_are_bare_shell_invocations_only() {
+    let argv = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    for ok in [
+        &["/bin/zsh"][..],
+        &["zsh", "-l"],
+        &["/opt/homebrew/bin/fish", "--login"],
+        &["-bash", "-il"],
+    ] {
+        assert!(is_interactive_shell(&argv(ok)), "{ok:?}");
+    }
+    for plain in [
+        &["/bin/sh", "-c", "cargo build"][..],
+        &["cargo", "build"],
+        &["./deploy.sh"],
+        &["/bin/sleep", "30"],
+        &["zsh", "script.zsh"],
+        &[],
+    ] {
+        assert!(!is_interactive_shell(&argv(plain)), "{plain:?}");
+    }
+}
+
+#[test]
+fn plan_skips_plain_commands_but_revives_agents_and_interactive_shells() {
+    let t = team("lead", &["lead", "login", "build"]);
+    let mut lead = record("lead", Some("lead"), running()).mark_lost(5, "restart");
+    lead.meta.agent_kind = None;
+    lead.command = vec!["/usr/local/bin/codex".into()];
+    let mut records = vec![
+        lead,
+        shell("login", &["/bin/zsh", "-l"]),
+        shell("build", &["cargo", "build"]),
+        child_of("deploy", "lead", None, signal_exit(5)),
+    ];
+    records[3].meta.agent_kind = Some(AgentKind::Shell);
+    records[3].command = vec!["./deploy.sh".into()];
+    let inputs = ReviveInputs {
+        team: &t,
+        records: &records,
+        recovery: &[],
+        live: &[],
+    };
+    let plan = plan_team_revive(&inputs, |_| true);
+    let revived: Vec<&str> = plan.revive.iter().map(|c| c.old_id.as_str()).collect();
+    assert_eq!(revived, vec!["lead", "login"]);
+    let skipped: Vec<(&str, SkipReason)> = plan
+        .skipped
+        .iter()
+        .map(|(id, reason)| (id.as_str(), *reason))
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![
+            ("build", SkipReason::NotAgent),
+            ("deploy", SkipReason::NotAgent)
+        ]
+    );
+    let mut summary = ReviveSummary::from_plan(&plan);
+    summary.started = 2;
+    assert_eq!(
+        summary.banner("Crew"),
+        "Revived team Crew: 2 started, 2 skipped (command, not an agent)"
+    );
 }
