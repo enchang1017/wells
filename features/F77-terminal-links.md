@@ -1,6 +1,6 @@
 # F77 — 終端連結：⌘ 懸停與點擊開啟
 
-- **Status**: `in_progress`
+- **Status**: `done`
 - **Dependencies**: F31（終端文字精度）、F35（終端位址）
 - **ADR**: [ADR-0055](../docs/adr/ADR-0055-terminal-hyperlinks-and-cmd-hover.md)
 

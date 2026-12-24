@@ -88,7 +88,7 @@
 | **F74** | 子工作回報直達父工作：done 通知與分段送出 | Phase 12 | F37, F38, F68 | `done` | [F74-child-report-delivery.md](./F74-child-report-delivery.md) |
 | **F75** | 團隊復原修正、死亡成員顯示與 History 自動命名 | Phase 12 | F16, F20, F22, F39, F59 | `done` | [F75-team-revive-and-history-names.md](./F75-team-revive-and-history-names.md) |
 | **F76** | 更新後自動重開並完整還原狀態 | Phase 12 | F50, F73 | `done` | [F76-update-relaunch.md](./F76-update-relaunch.md) |
-| **F77** | 終端連結：⌘ 懸停與點擊開啟 | Phase 12 | F31, F35 | `in_progress` | [F77-terminal-links.md](./F77-terminal-links.md) |
+| **F77** | 終端連結：⌘ 懸停與點擊開啟 | Phase 12 | F31, F35 | `done` | [F77-terminal-links.md](./F77-terminal-links.md) |
 | **F78** | New Space 機器選擇、遠端資料夾瀏覽與機器管理 | Phase 12 | F43, F44 | `done` | [F78-space-machine-picker.md](./F78-space-machine-picker.md) |
 | **F79** | 從 App 一鍵在遠端 Mac 安裝／更新 Wells | Phase 12 | F43, F76, F78 | `done` | [F79-remote-install.md](./F79-remote-install.md) |
 
