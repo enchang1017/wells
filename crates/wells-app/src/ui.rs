@@ -117,6 +117,8 @@ mod provider_history_ui;
 mod provider_history_view;
 mod quota_poll;
 #[cfg(test)]
+mod quota_table_tests;
+#[cfg(test)]
 mod quota_tests;
 mod quota_ui;
 mod quota_view;

@@ -42,6 +42,7 @@ impl WellsAppView {
             );
         }
         page.push(group(p, "On this Mac", self.usage_local_rows(p)).into_any_element());
+        page.push(group(p, "Show in sidebar", self.usage_sidebar_rows(p, cx)).into_any_element());
         page.push(
             group(
                 p,
@@ -92,6 +93,27 @@ impl WellsAppView {
                     provider.label(),
                     description,
                     super::super::with_hit_target(status_text(color, status), id),
+                )
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    fn usage_sidebar_rows(&self, p: ThemePalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        QuotaProvider::ALL
+            .into_iter()
+            .map(|provider| {
+                let on = self.quota.settings.shows_in_sidebar(provider);
+                let toggle = switch(p, format!("settings-usage-sidebar-{}", provider.id()), on)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_usage_sidebar(provider, !on);
+                        cx.notify();
+                    }));
+                row(
+                    p,
+                    provider.label(),
+                    "Listed in the sidebar's usage table once Wells has numbers for it.",
+                    toggle,
                 )
                 .into_any_element()
             })

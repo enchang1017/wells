@@ -10,15 +10,15 @@ use super::quota_ui::{UsageTone, settings_path, usage_rows};
 use super::settings::SettingsSection;
 use super::settings::test_support::{click_in_settings, target_bounds};
 
-const NOW: i64 = 1_766_400_000;
+pub(super) const NOW: i64 = 1_766_400_000;
 
-fn draw(cx: &mut VisualTestContext) {
+pub(super) fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
 }
 
-fn open<'a>(
+pub(super) fn open<'a>(
     sandbox: &TestSandbox,
     cx: &'a mut TestAppContext,
 ) -> (Entity<WellsAppView>, &'a mut VisualTestContext) {
@@ -38,7 +38,7 @@ fn open<'a>(
     (view, vcx)
 }
 
-fn window(kind: WindowKind, used: f64, resets_at: Option<i64>) -> QuotaWindow {
+pub(super) fn window(kind: WindowKind, used: f64, resets_at: Option<i64>) -> QuotaWindow {
     QuotaWindow {
         kind,
         used_percent: used,
@@ -46,7 +46,11 @@ fn window(kind: WindowKind, used: f64, resets_at: Option<i64>) -> QuotaWindow {
     }
 }
 
-fn snapshot(provider: QuotaProvider, windows: Vec<QuotaWindow>, age: i64) -> QuotaSnapshot {
+pub(super) fn snapshot(
+    provider: QuotaProvider,
+    windows: Vec<QuotaWindow>,
+    age: i64,
+) -> QuotaSnapshot {
     QuotaSnapshot {
         provider,
         windows,
@@ -56,7 +60,7 @@ fn snapshot(provider: QuotaProvider, windows: Vec<QuotaWindow>, age: i64) -> Quo
     }
 }
 
-fn fixture() -> (
+pub(super) fn fixture() -> (
     BTreeMap<QuotaProvider, QuotaSnapshot>,
     BTreeSet<QuotaProvider>,
 ) {
@@ -101,7 +105,7 @@ fn fixture() -> (
     (snapshots, installed)
 }
 
-fn seed(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, sandbox: &TestSandbox) {
+pub(super) fn seed(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, sandbox: &TestSandbox) {
     let (snapshots, installed) = fixture();
     let path = settings_path(&sandbox.root_dir().join("config"));
     view.update(cx, |v, cx| {
@@ -114,14 +118,14 @@ fn seed(view: &Entity<WellsAppView>, cx: &mut VisualTestContext, sandbox: &TestS
     draw(cx);
 }
 
-fn shown(selector: &str) -> bool {
+pub(super) fn shown(selector: &str) -> bool {
     target_bounds(selector).is_some()
 }
 
 #[test]
-fn rows_cover_installed_providers_and_providers_with_data() {
-    let (snapshots, installed) = fixture();
-    let rows = usage_rows(&snapshots, &installed, NOW);
+fn rows_cover_only_providers_with_data() {
+    let (snapshots, _) = fixture();
+    let rows = usage_rows(&snapshots, &BTreeMap::new(), &BTreeSet::new(), NOW);
     let order: Vec<_> = rows.iter().map(|r| r.provider).collect();
     assert_eq!(
         order,
@@ -129,7 +133,6 @@ fn rows_cover_installed_providers_and_providers_with_data() {
             QuotaProvider::Claude,
             QuotaProvider::Codex,
             QuotaProvider::Antigravity,
-            QuotaProvider::Gemini,
             QuotaProvider::Grok
         ]
     );
@@ -140,15 +143,13 @@ fn rows_cover_installed_providers_and_providers_with_data() {
             UsageTone::Exhausted,
             UsageTone::Low,
             UsageTone::Normal,
-            UsageTone::Muted,
             UsageTone::Muted
         ]
     );
     assert_eq!(rows[1].windows[0].countdown.as_deref(), Some("1h"));
     assert_eq!(rows[2].windows[0].countdown.as_deref(), Some("reset"));
-    assert_eq!(rows[3].age, None);
-    assert_eq!(rows[4].age.as_deref(), Some("2h ago"));
-    assert!(usage_rows(&BTreeMap::new(), &BTreeSet::new(), NOW).is_empty());
+    assert_eq!(rows[3].age.as_deref(), Some("2h ago"));
+    assert!(usage_rows(&BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), NOW).is_empty());
 }
 
 #[gpui::test]
@@ -166,11 +167,14 @@ fn the_usage_block_shows_each_state_with_its_tone(cx: &mut TestAppContext) {
         "sidebar-usage-claude-out",
         "sidebar-usage-grok-7d-muted",
         "sidebar-usage-grok-muted",
+        "sidebar-usage-grok-5h-none",
         "sidebar-usage-antigravity-5h-normal",
-        "sidebar-usage-gemini-muted",
+        "sidebar-usage-antigravity-7d-none",
+        "sidebar-usage-columns",
     ] {
         assert!(shown(selector), "{selector} is not rendered");
     }
+    assert!(!shown("sidebar-usage-gemini-muted"));
     assert!(!shown("sidebar-usage-cursor-muted"));
     let usage = target_bounds("sidebar-usage").expect("usage");
     let footer = target_bounds("workspace-skill").expect("footer");

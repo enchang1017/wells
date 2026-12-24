@@ -4,30 +4,39 @@ use gpui::{
 };
 use wells_core::quota::QuotaSource;
 
-use super::quota_ui::{UsageRow, UsageTone, UsageWindowRow};
-use super::team_workspace::ellipsis;
+use super::quota_ui::{UsageRow, UsageWindowRow};
 use super::{ThemePalette, WellsAppView, brand, with_hit_target};
 
-const ROW_INDENT_PX: f32 = 20.0;
 const SMALL_TEXT_PX: f32 = 11.0;
+const LEAD_W_PX: f32 = 28.0;
+const PERCENT_W_PX: f32 = 30.0;
+const MISSING: &str = "–";
 
-fn percent_text(remaining: f64) -> String {
+pub(super) fn percent_text(remaining: f64) -> String {
     format!("{:.0}%", remaining.clamp(0.0, 100.0))
 }
 
-fn window_line(p: ThemePalette, row: &UsageRow, window: &UsageWindowRow) -> Div {
-    let selector = format!(
-        "sidebar-usage-{}-{}-{}",
-        row.provider.id(),
-        window.label,
-        window.tone.id()
-    );
-    let color = window.tone.color(p);
-    let fill = (window.remaining / 100.0).clamp(0.0, 1.0) as f32;
-    let bar = div()
+pub(super) fn cell_text(window: Option<&UsageWindowRow>) -> String {
+    window.map_or_else(|| MISSING.to_owned(), |w| percent_text(w.remaining))
+}
+
+fn cell_selector(row: &UsageRow, slot: &str, window: Option<&UsageWindowRow>) -> String {
+    match window {
+        Some(w) => format!(
+            "sidebar-usage-{}-{}-{}",
+            row.provider.id(),
+            w.label,
+            w.tone.id()
+        ),
+        None => format!("sidebar-usage-{}-{slot}-none", row.provider.id()),
+    }
+}
+
+fn bar(p: ThemePalette, fill: f32, color: u32) -> Div {
+    div()
         .flex_1()
-        .min_w(px(24.0))
-        .h(px(4.0))
+        .min_w(px(16.0))
+        .h(px(3.0))
         .rounded_full()
         .bg(rgb(p.border))
         .child(
@@ -36,39 +45,73 @@ fn window_line(p: ThemePalette, row: &UsageRow, window: &UsageWindowRow) -> Div 
                 .w(relative(fill))
                 .rounded_full()
                 .bg(rgb(color)),
-        );
-    let line = div()
+        )
+}
+
+fn cell(p: ThemePalette, row: &UsageRow, slot: &str, window: Option<&UsageWindowRow>) -> Div {
+    let color = window.map_or(p.text_muted, |w| w.tone.color(p));
+    let fill = window.map_or(0.0, |w| (w.remaining / 100.0).clamp(0.0, 1.0) as f32);
+    let content = div()
+        .flex_1()
+        .min_w(px(0.0))
         .flex()
         .items_center()
-        .gap_1p5()
-        .pl(px(ROW_INDENT_PX))
-        .text_size(px(SMALL_TEXT_PX))
+        .gap_1()
+        .child(bar(p, fill, color))
         .child(
             div()
                 .flex_none()
-                .w(px(30.0))
-                .text_color(rgb(p.text_muted))
-                .child(window.label.clone()),
-        )
-        .child(bar)
-        .child(
-            div()
-                .flex_none()
-                .w(px(30.0))
+                .w(px(PERCENT_W_PX))
                 .text_right()
+                .text_size(px(SMALL_TEXT_PX))
                 .text_color(rgb(color))
-                .child(percent_text(window.remaining)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .w(px(44.0))
-                .text_right()
-                .whitespace_nowrap()
-                .text_color(rgb(p.text_muted))
-                .child(window.countdown.clone().unwrap_or_default()),
+                .child(cell_text(window)),
         );
-    with_hit_target(line, selector)
+    with_hit_target(content, cell_selector(row, slot, window))
+}
+
+fn lead(p: ThemePalette, row: &UsageRow) -> Div {
+    let marker = row.note.as_ref().map(|_| {
+        with_hit_target(
+            div()
+                .text_size(px(SMALL_TEXT_PX))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(p.accent_amber))
+                .child("!"),
+            format!("sidebar-usage-{}-warning", row.provider.id()),
+        )
+    });
+    div()
+        .flex_none()
+        .w(px(LEAD_W_PX))
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .opacity(if row.stale { 0.6 } else { 1.0 })
+        .child(brand::icon(&row.provider.agent_kind(), 14.0))
+        .children(marker)
+}
+
+fn column_headers(p: ThemePalette) -> Div {
+    let heading = |text: &'static str| {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .text_size(px(SMALL_TEXT_PX))
+            .text_color(rgb(p.text_muted))
+            .child(text)
+    };
+    with_hit_target(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_1p5()
+            .child(div().flex_none().w(px(LEAD_W_PX)))
+            .child(heading("5h"))
+            .child(heading("week")),
+        "sidebar-usage-columns",
+    )
 }
 
 fn source_text(row: &UsageRow) -> String {
@@ -79,8 +122,18 @@ fn source_text(row: &UsageRow) -> String {
     }
 }
 
-fn details(p: ThemePalette, row: &UsageRow) -> Div {
-    let mut lines = vec![format!("Source: {}", source_text(row))];
+fn window_detail(window: &UsageWindowRow) -> String {
+    let left = format!("{}: {} left", window.label, percent_text(window.remaining));
+    match &window.countdown {
+        Some(reset) if reset == "reset" => format!("{left} · reset"),
+        Some(countdown) => format!("{left} · resets in {countdown}"),
+        None => left,
+    }
+}
+
+fn detail_lines(row: &UsageRow) -> Vec<String> {
+    let mut lines: Vec<String> = row.windows.iter().map(window_detail).collect();
+    lines.push(format!("Source: {}", source_text(row)));
     if let Some(age) = &row.age {
         lines.push(format!("Updated {age}"));
     }
@@ -90,58 +143,33 @@ fn details(p: ThemePalette, row: &UsageRow) -> Div {
     if row.stale {
         lines.push("Stale: the CLI has not reported recently.".to_owned());
     }
-    if row.windows.is_empty() {
-        lines.push("Turn on official usage in Settings › Usage.".to_owned());
-    }
+    lines
+}
+
+fn details(p: ThemePalette, row: &UsageRow) -> Div {
     let selector = format!("sidebar-usage-{}-details", row.provider.id());
+    let error = row.note.as_ref().map(|note| {
+        div()
+            .text_color(rgb(p.accent_amber))
+            .child(format!("Error: {note}"))
+    });
     with_hit_target(
         div()
-            .pl(px(ROW_INDENT_PX))
+            .pl(px(LEAD_W_PX + 8.0))
             .pt(px(2.0))
             .flex()
             .flex_col()
             .text_size(px(SMALL_TEXT_PX))
             .text_color(rgb(p.text_muted))
-            .children(lines),
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(row.provider.label()),
+            )
+            .children(error)
+            .children(detail_lines(row)),
         selector,
     )
-}
-
-fn row_title(p: ThemePalette, row: &UsageRow) -> Div {
-    let trailing = match (&row.note, &row.age) {
-        (Some(note), _) => note.clone(),
-        (None, Some(age)) => age.clone(),
-        (None, None) => "No data".to_owned(),
-    };
-    let name_color = if row.tone() == UsageTone::Muted {
-        p.text_muted
-    } else {
-        p.text_secondary
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .min_w(px(0.0))
-        .child(brand::icon(&row.provider.agent_kind(), 14.0))
-        .child(
-            ellipsis(row.provider.label().to_owned())
-                .flex_1()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(name_color)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(SMALL_TEXT_PX))
-                .text_color(rgb(if row.note.is_some() {
-                    p.accent_amber
-                } else {
-                    p.text_muted
-                }))
-                .child(trailing),
-        )
 }
 
 fn collapsed_summary(p: ThemePalette, rows: &[UsageRow]) -> Div {
@@ -183,7 +211,7 @@ impl WellsAppView {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(1.0))
             .px_2()
             .pt_1p5()
             .pb_2()
@@ -192,7 +220,9 @@ impl WellsAppView {
             .child(self.usage_header(p, collapsed, cx))
             .when(collapsed, |block| block.child(collapsed_summary(p, &rows)))
             .when(!collapsed, |block| {
-                block.children(rows.iter().map(|row| self.usage_row(p, row, cx)))
+                block
+                    .child(column_headers(p))
+                    .children(rows.iter().map(|row| self.usage_row(p, row, cx)))
             });
         Some(with_hit_target(
             block,
@@ -249,6 +279,13 @@ impl WellsAppView {
         let provider = row.provider;
         let selector = format!("sidebar-usage-{}-{}", provider.id(), row.tone().id());
         let expanded = self.quota.expanded == Some(provider);
+        let line = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(lead(p, row))
+            .child(cell(p, row, "5h", row.short_window()))
+            .child(cell(p, row, "7d", row.long_window()));
         let item = div()
             .id(SharedString::from(format!(
                 "sidebar-usage-{}",
@@ -256,14 +293,13 @@ impl WellsAppView {
             )))
             .flex()
             .flex_col()
-            .gap(px(3.0))
             .px_1p5()
-            .py_1()
+            .py(px(3.0))
             .rounded_md()
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(p.bg_hover)))
-            .child(row_title(p, row))
-            .children(row.windows.iter().map(|w| window_line(p, row, w)))
+            .when(expanded, |item| item.bg(rgb(p.bg_hover)))
+            .child(line)
             .when(expanded, |item| item.child(details(p, row)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, _, cx| {

@@ -7,7 +7,7 @@ use gpui::Task;
 use serde::{Deserialize, Serialize};
 use wells_core::quota::fetch::FetchSettings;
 use wells_core::quota::{
-    LocalSources, QuotaLevel, QuotaProvider, QuotaSnapshot, QuotaSource, format_age,
+    LocalSources, QuotaLevel, QuotaProvider, QuotaSnapshot, QuotaSource, WindowKind, format_age,
     format_countdown, resolve,
 };
 
@@ -23,6 +23,22 @@ pub(super) struct QuotaSettings {
     pub(super) collapsed: bool,
     #[serde(default)]
     pub(super) fetch: FetchSettings,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) sidebar_hidden: BTreeSet<QuotaProvider>,
+}
+
+impl QuotaSettings {
+    pub(super) fn shows_in_sidebar(&self, provider: QuotaProvider) -> bool {
+        !self.sidebar_hidden.contains(&provider)
+    }
+
+    pub(super) fn set_sidebar(&mut self, provider: QuotaProvider, on: bool) {
+        if on {
+            self.sidebar_hidden.remove(&provider);
+        } else {
+            self.sidebar_hidden.insert(provider);
+        }
+    }
 }
 
 pub(super) fn settings_path(config_dir: &Path) -> PathBuf {
@@ -72,6 +88,7 @@ impl UsageTone {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct UsageWindowRow {
+    pub(super) kind: WindowKind,
     pub(super) label: String,
     pub(super) remaining: f64,
     pub(super) tone: UsageTone,
@@ -102,6 +119,25 @@ impl UsageRow {
         } else {
             UsageTone::Normal
         }
+    }
+
+    fn first_window(&self, kinds: &[WindowKind]) -> Option<&UsageWindowRow> {
+        kinds
+            .iter()
+            .find_map(|kind| self.windows.iter().find(|w| w.kind == *kind))
+    }
+
+    pub(super) fn short_window(&self) -> Option<&UsageWindowRow> {
+        self.first_window(&[WindowKind::FiveHour, WindowKind::Daily])
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .find(|w| matches!(w.kind, WindowKind::Minutes(_)))
+            })
+    }
+
+    pub(super) fn long_window(&self) -> Option<&UsageWindowRow> {
+        self.first_window(&[WindowKind::Weekly, WindowKind::BillingPeriod])
     }
 
     pub(super) fn lowest_remaining(&self) -> Option<f64> {
@@ -138,6 +174,7 @@ fn row_for(provider: QuotaProvider, snapshot: Option<&QuotaSnapshot>, now: i64) 
         .windows
         .iter()
         .map(|w| UsageWindowRow {
+            kind: w.kind,
             label: w.kind.label(),
             remaining: w.remaining_percent,
             tone: tone_for(w.level, resolved.stale),
@@ -161,13 +198,18 @@ fn row_for(provider: QuotaProvider, snapshot: Option<&QuotaSnapshot>, now: i64) 
 
 pub(super) fn usage_rows(
     snapshots: &BTreeMap<QuotaProvider, QuotaSnapshot>,
-    installed: &BTreeSet<QuotaProvider>,
+    notes: &BTreeMap<QuotaProvider, String>,
+    hidden: &BTreeSet<QuotaProvider>,
     now: i64,
 ) -> Vec<UsageRow> {
     QuotaProvider::ALL
         .into_iter()
-        .filter(|p| installed.contains(p) || snapshots.contains_key(p))
-        .map(|p| row_for(p, snapshots.get(&p), now))
+        .filter(|p| !hidden.contains(p))
+        .filter(|p| snapshots.contains_key(p) || notes.contains_key(p))
+        .map(|p| UsageRow {
+            note: notes.get(&p).cloned(),
+            ..row_for(p, snapshots.get(&p), now)
+        })
         .collect()
 }
 
@@ -213,13 +255,18 @@ impl QuotaUi {
     }
 
     pub(super) fn rows(&self) -> Vec<UsageRow> {
-        let mut rows = usage_rows(&self.merged(), &self.installed, self.now());
-        for row in &mut rows {
-            if self.settings.fetch.is_enabled(row.provider) {
-                row.note = self.fetch_errors.get(&row.provider).cloned();
-            }
-        }
-        rows
+        let notes = self
+            .fetch_errors
+            .iter()
+            .filter(|(provider, _)| self.settings.fetch.is_enabled(**provider))
+            .map(|(provider, error)| (*provider, error.clone()))
+            .collect();
+        usage_rows(
+            &self.merged(),
+            &notes,
+            &self.settings.sidebar_hidden,
+            self.now(),
+        )
     }
 
     pub(super) fn load(&mut self, settings_path: Option<PathBuf>) {
@@ -242,6 +289,14 @@ impl QuotaUi {
 impl WellsAppView {
     pub(super) fn toggle_usage_collapsed(&mut self) {
         self.quota.settings.collapsed = !self.quota.settings.collapsed;
+        self.quota.save();
+    }
+
+    pub(super) fn set_usage_sidebar(&mut self, provider: QuotaProvider, on: bool) {
+        self.quota.settings.set_sidebar(provider, on);
+        if !on && self.quota.expanded == Some(provider) {
+            self.quota.expanded = None;
+        }
         self.quota.save();
     }
 
