@@ -2,6 +2,7 @@ mod local;
 mod parse;
 mod parse_api;
 mod resolve;
+mod session_bind;
 mod statusline;
 
 pub mod fetch;
@@ -12,6 +13,8 @@ mod tests;
 mod tests_api;
 #[cfg(test)]
 mod tests_local;
+#[cfg(test)]
+mod tests_session_bind;
 
 use serde::{Deserialize, Serialize};
 use wells_protocol::AgentKind;
@@ -31,6 +34,10 @@ pub use parse_api::{
 pub use resolve::{
     LOW_REMAINING_PERCENT, QuotaLevel, ResolvedQuota, ResolvedWindow, STALE_AFTER_SECS, format_age,
     format_countdown, resolve,
+};
+pub use session_bind::{
+    CLAUDE_SESSION_MARKERS_DIR, marker_holds, save_marker, session_marker_path,
+    statusline_session_id,
 };
 pub use statusline::{
     ENV_WELLS_QUOTA_STATUSLINE, StatuslineHook, UserStatusLine, capture_statusline,

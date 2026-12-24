@@ -396,6 +396,8 @@ pub struct ReviveSummary {
     pub skipped: Vec<(SkipReason, usize)>,
     /// Failure messages (`label: error`).
     pub failures: Vec<String>,
+    /// Labels of resumable members revived without a saved conversation.
+    pub fresh: Vec<String>,
 }
 
 impl ReviveSummary {
@@ -407,8 +409,16 @@ impl ReviveSummary {
         }
         let mut skipped: Vec<(SkipReason, usize)> = counts.into_iter().collect();
         skipped.sort();
+        let registry = crate::adapters::AgentRegistry::builtin();
+        let fresh = plan
+            .revive
+            .iter()
+            .filter(|candidate| crate::resume_recovery::starts_fresh(&candidate.record, &registry))
+            .map(|candidate| member_label(&candidate.record))
+            .collect();
         Self {
             skipped,
+            fresh,
             ..Self::default()
         }
     }
@@ -432,7 +442,15 @@ impl ReviveSummary {
         if let Some(first) = self.failures.first() {
             parts.push(format!("{} failed ({first})", self.failures.len()));
         }
-        format!("Revived team {team_name}: {}", parts.join(", "))
+        let fresh = if self.fresh.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {}: no saved conversation, started fresh",
+                self.fresh.join(", ")
+            )
+        };
+        format!("Revived team {team_name}: {}{fresh}", parts.join(", "))
     }
 }
 

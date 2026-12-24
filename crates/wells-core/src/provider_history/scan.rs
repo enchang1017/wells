@@ -224,6 +224,32 @@ pub fn scan_source(provider: Provider, root: &Path, previous: &[ImportedSession]
     scan
 }
 
+#[must_use]
+pub fn scan_dir_files(provider: Provider, dir: &Path, min_mtime_ms: u64) -> Vec<ImportedSession> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(PathBuf, Metadata)> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| wanted(provider, n))
+        })
+        .filter_map(|entry| {
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            (meta.is_file() && mtime_ms(&meta) >= min_mtime_ms).then(|| (entry.path(), meta))
+        })
+        .collect();
+    files.sort_by_key(|(path, meta)| (std::cmp::Reverse(mtime_ms(meta)), path.clone()));
+    files.truncate(MAX_FILES_PER_SOURCE);
+    files
+        .into_iter()
+        .map(|(path, meta)| index_entry(provider, path, &meta))
+        .collect()
+}
+
 pub fn rescan_enabled(
     state_dir: &Path,
     roots: &HistoryRoots,

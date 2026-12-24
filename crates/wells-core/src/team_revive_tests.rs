@@ -443,6 +443,19 @@ fn plan_skips_plain_commands_but_revives_agents_and_interactive_shells() {
     summary.started = 2;
     assert_eq!(
         summary.banner("Crew"),
-        "Revived team Crew: 2 started, 2 skipped (command, not an agent)"
+        "Revived team Crew: 2 started, 2 skipped (command, not an agent); lead: no saved conversation, started fresh"
+    );
+}
+
+#[test]
+fn banner_groups_members_that_started_fresh() {
+    let summary = ReviveSummary {
+        started: 2,
+        fresh: vec!["planner".into(), "coder".into()],
+        ..ReviveSummary::default()
+    };
+    assert_eq!(
+        summary.banner("Crew"),
+        "Revived team Crew: 2 started; planner, coder: no saved conversation, started fresh"
     );
 }

@@ -32,6 +32,7 @@ pub mod provider_history;
 pub mod quota;
 pub mod recovery;
 pub mod remote_install;
+pub mod resume_recovery;
 pub mod server;
 pub mod session;
 pub mod session_title;

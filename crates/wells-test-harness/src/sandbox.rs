@@ -89,6 +89,11 @@ impl TestSandbox {
         &self.log_dir
     }
 
+    /// Sandbox-local Claude config directory exported as `CLAUDE_CONFIG_DIR`.
+    pub fn claude_config_dir(&self) -> PathBuf {
+        self.root_dir.join("claude-config")
+    }
+
     pub fn bin_dir(&self) -> &Path {
         &self.bin_dir
     }
@@ -115,6 +120,10 @@ impl TestSandbox {
         );
         env.insert("WELLS_DISABLE_NOTIFICATIONS".to_string(), "1".to_string());
         env.insert("WELLS_QUOTA_STATUSLINE".to_string(), "0".to_string());
+        env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            self.claude_config_dir().to_string_lossy().into_owned(),
+        );
         env
     }
 

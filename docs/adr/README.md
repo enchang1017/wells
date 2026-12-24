@@ -69,3 +69,4 @@
 | [ADR-0055](./ADR-0055-terminal-hyperlinks-and-cmd-hover.md) | 終端 OSC 8 超連結、跨行連結偵測與 ⌘ 懸停底線／點擊開啟（F77） | Accepted | 2026-12-23 |
 | [ADR-0056](./ADR-0056-space-machine-picker-and-remote-folder-listing.md) | New Space 先選機器再瀏覽資料夾：以固定 `sh` 腳本加 stdin 路徑經 SSH 列出遠端資料夾、相容性閘門、Settings › Machines（F78，延伸 ADR-0024、ADR-0033） | Accepted | 2026-12-23 |
 | [ADR-0057](./ADR-0057-remote-wells-install-over-ssh.md) | 經 SSH 在遠端 Mac 安裝／更新 Wells：固定 `sh` 腳本、執行檔走 stdin、遠端驗證 SHA-256 後原子替換到 `~/.local/bin`，只支援 macOS arm64（F79，延伸 ADR-0024、ADR-0056） | Accepted | 2026-12-23 |
+| [ADR-0058](./ADR-0058-claude-session-id-from-statusline.md) | 從 statusLine 取得 Claude 對話 ID 寫入 session 紀錄、去重標記，Revive Team 對舊成員以明確的 transcript 配對補回（F81） | Accepted | 2026-12-24 |

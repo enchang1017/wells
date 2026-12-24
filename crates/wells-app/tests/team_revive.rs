@@ -139,7 +139,14 @@ async fn revive_with_app(paths: &RuntimePaths, team_id: &str, running: usize) ->
         paths: paths.clone(),
         autostart_daemon: false,
         reconnect_interval: Duration::from_millis(50),
-        daemon_env: std::collections::BTreeMap::new(),
+        daemon_env: std::collections::BTreeMap::from([(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            paths
+                .state_dir
+                .join("claude-config")
+                .to_string_lossy()
+                .into_owned(),
+        )]),
         remote: None,
     });
     let mut state = AppState::default();
@@ -447,7 +454,7 @@ async fn revive_team_brings_back_children_started_inside_the_team_as_members() {
         state.status_banner.as_deref(),
         Some(
             "Revived team Crew: 3 started, 1 skipped (manually stopped), \
-             1 skipped (command, not an agent)"
+             1 skipped (command, not an agent); run-child: no saved conversation, started fresh"
         )
     );
     assert_eq!(

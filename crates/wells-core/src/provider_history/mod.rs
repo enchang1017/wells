@@ -28,7 +28,8 @@ pub use parse::{Transcript, TranscriptMessage, parse_transcript};
 pub use preview::{PREVIEW_LIMITS, Preview, PreviewLimits, load_preview};
 pub use redact::{REDACTED, redact_secrets};
 pub use scan::{
-    HEAD_BYTES, MAX_FILES_PER_SOURCE, RescanReport, SourceScan, rescan_enabled, scan_source,
+    HEAD_BYTES, MAX_FILES_PER_SOURCE, RescanReport, SourceScan, rescan_enabled, scan_dir_files,
+    scan_source,
 };
 pub(crate) use time::{civil_from_days, days_from_civil};
 pub use time::{format_utc_minutes, parse_rfc3339_ms};

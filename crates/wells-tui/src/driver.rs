@@ -6,9 +6,9 @@ use std::process::Command;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use wells_core::resume_recovery::{claude_projects_root, plan_team_revive_with_recovery};
 use wells_core::team_revive::{
-    ReviveInputs, ReviveSummary, TeamRevivePlan, member_label, plan_team_revive, revive_override,
-    revive_parent,
+    ReviveInputs, ReviveSummary, TeamRevivePlan, member_label, revive_override, revive_parent,
 };
 use wells_core::{
     AgentRegistry, CoreError, DaemonClient, HistoryFilter, RuntimePaths, SessionRecord, TeamRecord,
@@ -545,7 +545,8 @@ impl DashboardController {
             })
             .await?
             .sessions;
-        let plan = plan_team_revive(
+        let projects = claude_projects_root(|key| std::env::var(key).ok());
+        let plan = plan_team_revive_with_recovery(
             &ReviveInputs {
                 team: &team,
                 records: &records,
@@ -553,6 +554,7 @@ impl DashboardController {
                 live: &live,
             },
             |dir| Path::new(dir).is_dir(),
+            projects.as_deref(),
         );
         let mut summary = ReviveSummary::from_plan(&plan);
         let lead = self

@@ -92,6 +92,7 @@
 | **F78** | New Space 機器選擇、遠端資料夾瀏覽與機器管理 | Phase 12 | F43, F44 | `done` | [F78-space-machine-picker.md](./F78-space-machine-picker.md) |
 | **F79** | 從 App 一鍵在遠端 Mac 安裝／更新 Wells | Phase 12 | F43, F76, F78 | `done` | [F79-remote-install.md](./F79-remote-install.md) |
 | **F80** | 側邊欄用量精簡表格與顯示開關 | Phase 12 | F72 | `done` | [F80-usage-table.md](./F80-usage-table.md) |
+| **F81** | Revive 接續原本的 Claude 對話 | Phase 12 | F75 | `done` | [F81-claude-resume-id.md](./F81-claude-resume-id.md) |
 
 ---
 
@@ -228,6 +229,7 @@ flowchart LR
     F76 --> F79
     F78 --> F79
     F72 --> F80
+    F75 --> F81
     F39 --> F59
     F49 --> F59
     F17 --> F68

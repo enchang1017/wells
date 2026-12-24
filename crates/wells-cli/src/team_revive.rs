@@ -3,9 +3,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use wells_core::resume_recovery::{claude_projects_root, plan_team_revive_with_recovery};
 use wells_core::team_revive::{
     ReviveCandidate, ReviveInputs, ReviveSummary, SkipReason, TeamRevivePlan, member_label,
-    plan_team_revive, revive_override, revive_parent,
+    revive_override, revive_parent,
 };
 use wells_core::{
     AgentRegistry, DaemonClient, RuntimePaths, TeamRecord, TeamStore, build_revive_spawn_params,
@@ -71,7 +72,9 @@ async fn load_plan(
         recovery: &recovery,
         live: &live,
     };
-    let plan = plan_team_revive(&inputs, |dir| Path::new(dir).is_dir());
+    let projects = claude_projects_root(|key| std::env::var(key).ok());
+    let plan =
+        plan_team_revive_with_recovery(&inputs, |dir| Path::new(dir).is_dir(), projects.as_deref());
     Ok((store, team, plan, client))
 }
 
@@ -175,6 +178,7 @@ fn print_result(
             "skipped": running,
             "not_revived": not_revived,
             "failures": summary.failures,
+            "started_fresh": summary.fresh,
         });
         println!(
             "{}",
