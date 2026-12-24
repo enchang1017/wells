@@ -16,8 +16,9 @@ fn wells_bin() -> &'static str {
 
 const FAKE_AGENT: &str = r#"name=${0##*/}
 for last; do :; done
-printf '%s' "$PWD" > "${0%/*}/../log/$name.cwd"
-printf '%s' "$last" > "${0%/*}/../log/$name.last"
+log="${0%/*}/../log"
+printf '%s' "$PWD" > "$log/.$name.cwd.$$" && mv "$log/.$name.cwd.$$" "$log/$name.cwd"
+printf '%s' "$last" > "$log/.$name.last.$$" && mv "$log/.$name.last.$$" "$log/$name.last"
 exec sleep 30"#;
 
 struct Env {
