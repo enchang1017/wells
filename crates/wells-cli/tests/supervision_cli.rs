@@ -616,7 +616,7 @@ async fn parent_notification_on_protects_draft_and_refuses_blocked_parent() {
 
     let mid_output = read_plain_output(&sandbox, "parent-lead").await;
     assert!(
-        !mid_output.contains("[wells] child"),
+        !mid_output.contains("<wells from="),
         "parent notifications must NOT corrupt active user draft; output:\n{mid_output}"
     );
 
@@ -628,13 +628,13 @@ async fn parent_notification_on_protects_draft_and_refuses_blocked_parent() {
     wait_for_plain_contains(
         &sandbox,
         "parent-lead",
-        "GOT:[wells] child child-ask (t2) needs_you: Approve migration?",
+        r#"GOT:<wells from="t2 child-ask" event="needs_you">Approve migration?</wells>"#,
     )
     .await;
     wait_for_plain_contains(
         &sandbox,
         "parent-lead",
-        "GOT:[wells] child child-done (t3) exited (code=0)",
+        r#"GOT:<wells from="t3 child-done" event="exited">code=0</wells>"#,
     )
     .await;
 
@@ -757,7 +757,7 @@ async fn parent_notification_off_injects_zero_bytes_on_child_blocked_and_exit() 
 
     let final_output = read_plain_output(&sandbox, "parent-silent").await;
     assert!(
-        !final_output.contains("[wells] child"),
+        !final_output.contains("<wells from="),
         "parent notifications disabled must inject zero bytes; output:\n{final_output}"
     );
     assert!(

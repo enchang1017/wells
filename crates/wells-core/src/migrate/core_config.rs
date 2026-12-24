@@ -48,11 +48,11 @@ fn map_key(key: &str, value: &Value, source: &str) -> PlanItem {
         ),
         ("notes_quiet", _) => (
             ItemStatus::Unsupported,
-            "Wells waits for a fixed 1.5 s quiet pause before each delivery".to_owned(),
+            "Wells waits for a fixed 1.5 s quiet pause, then holds while you have a draft (`draft_wait_secs`)".to_owned(),
         ),
         ("draft_wait", _) => (
             ItemStatus::Unsupported,
-            "no global setting; pass `wells deliver --timeout-ms <ms>` (default 30000) per delivery"
+            "not imported; set `draft_wait_secs` in the Wells state folder's config.toml (default 60)"
                 .to_owned(),
         ),
         ("shell", _) => (

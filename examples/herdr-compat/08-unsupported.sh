@@ -26,7 +26,6 @@ rejects renamed "hc wait --children all|any" "wells supervise --parent <t> [--an
 rejects renamed "hc wait <t> --output X" "wells supervise <t> --match X" wait t1 --output ready
 rejects renamed "hc keep <t>" "wells preserve <t> --on" keep t1
 rejects renamed "hc templates" "wells template ls" templates
-rejects partial "hc get <t>" "wells ls --json or wells logs <t>" get t1
 rejects partial "hc interrupt <t>" "wells send <t> --keys ctrl-c, then wells wait <t>" interrupt t1
 rejects partial "hc send --wait <t> <text>" "wells send <t> <text>; wells wait <t>" send --wait t1 hi
 rejects partial "hc put <t> <file>" "wells file send <src> <dest> [--machine <alias>]" put t1 ./file

@@ -365,6 +365,8 @@ pub struct InspectorViewModel {
     pub timeline: Vec<TimelineEntry>,
     /// `true` when this session belongs to a team and is not already Team Lead.
     pub can_promote_lead: bool,
+    /// Warning shown when the session's first message (task) was not delivered.
+    pub first_message_warning: Option<String>,
 }
 
 /// Active tab inside the Agent History & Team Revive drawer.
@@ -1443,6 +1445,11 @@ impl AppState {
             git: cache.and_then(|c| c.git.clone()),
             timeline: cache.map(|c| c.timeline.clone()).unwrap_or_default(),
             can_promote_lead,
+            first_message_warning: wells_core::first_message_state(
+                &session.labels,
+                session.process.is_exited(),
+            )
+            .and_then(|state| state.warning()),
         })
     }
 

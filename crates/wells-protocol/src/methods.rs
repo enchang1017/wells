@@ -397,12 +397,15 @@ pub struct SessionDeliverParams {
     /// Maximum time in milliseconds to wait in queue while the user is actively typing (`0` = non-blocking queue).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Draft inactivity window in milliseconds before considering the user done typing (default `1500` ms).
+    /// Explicit draft hold window in milliseconds; omitted uses `max(1500, draft_wait_secs)` from the daemon config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_ms: Option<u64>,
     /// If `true`, permit delivery while the session is in `blocked` (`Needs You`) state (default `false`).
     #[serde(default)]
     pub allow_while_blocked: bool,
+    /// Optional agent-to-agent envelope; the daemon wraps `text` as `<wells from=... reply=...>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<crate::MessageEnvelope>,
 }
 
 /// Result for `session.deliver`.
@@ -1202,6 +1205,7 @@ mod tests {
                 timeout_ms: Some(2_500),
                 quiet_ms: Some(1_500),
                 allow_while_blocked: false,
+                envelope: None,
             },
             SessionDeliverResult {
                 session_id: session.id.clone(),

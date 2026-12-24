@@ -1180,20 +1180,6 @@ pub fn build_revive_spawn_params(
     }
 }
 
-/// Formats a direct or broadcast message injected into a team member's PTY stdin.
-pub fn format_team_message(
-    from_label: &str,
-    team_name: &str,
-    broadcast: bool,
-    message: &str,
-) -> String {
-    if broadcast {
-        format!("[WELLS TEAM:{team_name} BROADCAST from {from_label}] {message}")
-    } else {
-        format!("[WELLS TEAM:{team_name} from {from_label}] {message}")
-    }
-}
-
 /// Pure formatter synthesizing a structured handoff prompt from a source session's recent
 /// VT100 screen excerpt, optional operator note, and best-effort `git status --short`.
 pub fn build_handoff_payload(

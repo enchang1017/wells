@@ -1349,6 +1349,7 @@ async fn deliver_staged_path(
             timeout_ms: None,
             quiet_ms: None,
             allow_while_blocked: false,
+            envelope: None,
         })
         .await
         .map_err(|err| FileWorkflowError::Io {

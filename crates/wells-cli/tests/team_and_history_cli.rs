@@ -268,7 +268,7 @@ done
     wait_for_read_contains(
         &sandbox,
         "dev-claude",
-        "[WELLS TEAM:alpha from lead-agy] Implement endpoint",
+        r#"team="alpha" reply="wells send t1 \"...\"">Implement endpoint</wells>"#,
     )
     .await;
 
@@ -290,7 +290,7 @@ done
     wait_for_read_contains(
         &sandbox,
         "qa-codex",
-        "[WELLS TEAM:alpha BROADCAST from lead-agy] Freeze branch",
+        r#"to="all" team="alpha" reply="wells send t1 \"...\"">Freeze branch</wells>"#,
     )
     .await;
 

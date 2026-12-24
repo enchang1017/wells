@@ -93,6 +93,7 @@
 | **F79** | 從 App 一鍵在遠端 Mac 安裝／更新 Wells | Phase 12 | F43, F76, F78 | `done` | [F79-remote-install.md](./F79-remote-install.md) |
 | **F80** | 側邊欄用量精簡表格與顯示開關 | Phase 12 | F72 | `done` | [F80-usage-table.md](./F80-usage-table.md) |
 | **F81** | Revive 接續原本的 Claude 對話 | Phase 12 | F75 | `done` | [F81-claude-resume-id.md](./F81-claude-resume-id.md) |
+| **F82** | Agent 訊息信封、草稿等待、長訊息轉檔與首則訊息追蹤 | Phase 12 | F37, F74 | `done` | [F82-agent-messaging.md](./F82-agent-messaging.md) |
 
 ---
 
@@ -230,6 +231,8 @@ flowchart LR
     F78 --> F79
     F72 --> F80
     F75 --> F81
+    F37 --> F82
+    F74 --> F82
     F39 --> F59
     F49 --> F59
     F17 --> F68

@@ -29,11 +29,11 @@ use wells_protocol::{
 
 use crate::adapters::{AgentRegistry, extract_session_hash_from_line};
 use crate::delivery::{
-    BLOCKED_REFUSED_REASON, DEFAULT_DELIVERY_QUIET_MS, DEFAULT_DELIVERY_TIMEOUT_MS,
-    DUPLICATE_IGNORED_REASON, DeliveryResolution, DeliveryState, QueuedDelivery,
-    is_user_typing_draft, next_delivery_id,
+    BLOCKED_REFUSED_REASON, DEFAULT_DELIVERY_QUIET_MS, DUPLICATE_IGNORED_REASON,
+    DeliveryResolution, DeliveryState, QueuedDelivery, is_user_typing_draft, next_delivery_id,
 };
 use crate::error::CoreError;
+use crate::message_config::effective_wait_timeout;
 use crate::osc_recovery::{
     ENV_OSC7577_TOKEN, OscRecoveryEvent, OscRecoveryScanner, generate_osc7577_token,
     verify_osc7577_mac,
@@ -58,6 +58,8 @@ use crate::team::{TeamStore, validate_team_id};
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
+#[path = "session_message.rs"]
+mod session_message;
 #[path = "session_quick_reply.rs"]
 mod session_quick_reply;
 #[path = "session_submit.rs"]
@@ -338,7 +340,7 @@ struct SessionMutableState {
     labels: BTreeMap<String, String>,
     last_output_at: Instant,
     parent_notify_enabled: bool,
-    parent_notify_quiet_ms: u64,
+    parent_notify_quiet_ms: Option<u64>,
     last_cwd: String,
     preserved: bool,
     recovery_command: Option<String>,
@@ -1057,7 +1059,7 @@ impl SessionManager {
                 labels: params.labels,
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
-                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                parent_notify_quiet_ms: None,
                 last_cwd: cwd,
                 preserved: initial_preserved,
                 recovery_command: initial_recovery_command.clone(),
@@ -1497,7 +1499,7 @@ impl SessionManager {
         }
         let submit = !params.no_enter;
 
-        let idempotency_key = match params.idempotency_key {
+        let idempotency_key = match params.idempotency_key.as_deref() {
             Some(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
@@ -1510,9 +1512,9 @@ impl SessionManager {
             None => None,
         };
 
-        let quiet_window =
-            Duration::from_millis(params.quiet_ms.unwrap_or(DEFAULT_DELIVERY_QUIET_MS));
+        let quiet_window = self.delivery_hold_window(params.quiet_ms);
         let entry = self.lookup_entry_live(&params.target)?;
+        let text = self.compose_delivery_text(&entry, &params);
         let delivery_id = next_delivery_id();
         let now = Instant::now();
 
@@ -1585,7 +1587,7 @@ impl SessionManager {
                     // 4. Non-blocking queue mode: enqueue in background and return immediately.
                     inner.queue.push_back(QueuedDelivery {
                         delivery_id: delivery_id.clone(),
-                        text: params.text.clone(),
+                        text: text.clone(),
                         submit,
                         idempotency_key,
                         quiet_window,
@@ -1615,7 +1617,7 @@ impl SessionManager {
                     let (tx, rx) = oneshot::channel();
                     inner.queue.push_back(QueuedDelivery {
                         delivery_id: delivery_id.clone(),
-                        text: params.text.clone(),
+                        text: text.clone(),
                         submit,
                         idempotency_key,
                         quiet_window,
@@ -1627,9 +1629,7 @@ impl SessionManager {
                     if spawn_flusher {
                         inner.flusher_running = true;
                     }
-                    let wait_timeout = Duration::from_millis(
-                        params.timeout_ms.unwrap_or(DEFAULT_DELIVERY_TIMEOUT_MS),
-                    );
+                    let wait_timeout = effective_wait_timeout(params.timeout_ms, quiet_window);
                     EnqueueOutcome::Wait {
                         rx,
                         wait_timeout,
@@ -1642,7 +1642,7 @@ impl SessionManager {
         match outcome {
             EnqueueOutcome::Immediate(result) => Ok(result),
             EnqueueOutcome::SendNow => {
-                let outcome = session_submit::submit_to_entry(&entry, &params.text, submit).await?;
+                let outcome = session_submit::submit_to_entry(&entry, &text, submit).await?;
                 Ok(SessionDeliverResult {
                     session_id: entry.id.clone(),
                     delivery_id,
@@ -2496,9 +2496,14 @@ impl SessionManager {
                 state.parent_notify_enabled = flag;
             }
             if let Some(q) = params.quiet_ms {
-                state.parent_notify_quiet_ms = q;
+                state.parent_notify_quiet_ms = Some(q);
             }
-            (state.parent_notify_enabled, state.parent_notify_quiet_ms)
+            (
+                state.parent_notify_enabled,
+                state
+                    .parent_notify_quiet_ms
+                    .unwrap_or(DEFAULT_DELIVERY_QUIET_MS),
+            )
         };
         Ok(SessionParentNotifyResult {
             session_id: entry.id.clone(),
@@ -3761,7 +3766,7 @@ impl SessionManager {
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
-                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                parent_notify_quiet_ms: None,
                 last_cwd: "/tmp".to_owned(),
                 preserved: false,
                 recovery_command: None,
@@ -4694,7 +4699,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
-                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                parent_notify_quiet_ms: None,
                 last_cwd: "/tmp".to_owned(),
                 preserved: false,
                 recovery_command: None,
@@ -4786,7 +4791,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
-                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                parent_notify_quiet_ms: None,
                 last_cwd: "/tmp".to_owned(),
                 preserved: false,
                 recovery_command: None,
@@ -4923,7 +4928,7 @@ mod tests {
                     labels: BTreeMap::new(),
                     last_output_at: Instant::now(),
                     parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
-                    parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                    parent_notify_quiet_ms: None,
                     last_cwd: "/tmp".to_owned(),
                     preserved: false,
                     recovery_command: None,
@@ -5071,7 +5076,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 last_output_at: Instant::now(),
                 parent_notify_enabled: DEFAULT_PARENT_NOTIFY_ENABLED,
-                parent_notify_quiet_ms: DEFAULT_DELIVERY_QUIET_MS,
+                parent_notify_quiet_ms: None,
                 last_cwd: "/tmp".to_owned(),
                 preserved: false,
                 recovery_command: None,
@@ -6808,7 +6813,7 @@ mod tests {
         // User submits draft (`\r`) -> queued parent notification flushes cleanly right after `\r`!
         mgr.write_raw_input(&parent_id, b"\r")
             .expect("submit draft");
-        let expected = "draft\r[wells] child worker (t2) exited (code=0)\r";
+        let expected = "draft\r<wells from=\"t2 worker\" event=\"exited\">code=0</wells>\r";
         let flush_deadline = Instant::now() + Duration::from_secs(2);
         while written.lock().unwrap().len() < expected.len() && Instant::now() < flush_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -70,3 +70,4 @@
 | [ADR-0056](./ADR-0056-space-machine-picker-and-remote-folder-listing.md) | New Space 先選機器再瀏覽資料夾：以固定 `sh` 腳本加 stdin 路徑經 SSH 列出遠端資料夾、相容性閘門、Settings › Machines（F78，延伸 ADR-0024、ADR-0033） | Accepted | 2026-12-23 |
 | [ADR-0057](./ADR-0057-remote-wells-install-over-ssh.md) | 經 SSH 在遠端 Mac 安裝／更新 Wells：固定 `sh` 腳本、執行檔走 stdin、遠端驗證 SHA-256 後原子替換到 `~/.local/bin`，只支援 macOS arm64（F79，延伸 ADR-0024、ADR-0056） | Accepted | 2026-12-23 |
 | [ADR-0058](./ADR-0058-claude-session-id-from-statusline.md) | 從 statusLine 取得 Claude 對話 ID 寫入 session 紀錄、去重標記，Revive Team 對舊成員以明確的 transcript 配對補回（F81） | Accepted | 2026-12-24 |
+| [ADR-0059](./ADR-0059-agent-message-envelope-and-draft-hold.md) | Agent 之間的 `<wells from reply>` 信封、可設定的草稿等待上限（預設 60 s）、長訊息轉檔與首則訊息送達追蹤（F82，延伸 ADR-0020、ADR-0021、ADR-0051） | Accepted | 2026-12-25 |

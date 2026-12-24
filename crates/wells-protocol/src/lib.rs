@@ -6,6 +6,7 @@ pub mod error;
 pub mod events;
 pub mod jsonrpc;
 pub mod layout;
+pub mod message;
 pub mod methods;
 pub mod schema;
 pub mod types;
@@ -24,6 +25,7 @@ pub use layout::{
     LayoutUpdateParams, LayoutUpdateResult, LayoutWatchParams, LayoutWatchResult,
     MAX_LAYOUT_WATCH_TIMEOUT_MS,
 };
+pub use message::MessageEnvelope;
 pub use methods::{
     ALL_METHODS, ALL_NOTIFICATIONS, EventsNotification, EventsSubscribeParams,
     EventsSubscribeResult, METHOD_SESSION_DELIVER, METHOD_SESSION_DELIVER_CANCEL,

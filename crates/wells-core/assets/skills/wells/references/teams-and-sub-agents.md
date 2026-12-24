@@ -105,6 +105,7 @@ wells run --bg --name build --parent "$WELLS_SESSION_ID" --json -- cargo build
 wells template ls --json
 wells template show reviewer --task "Review src/x.rs"
 wells template run reviewer "Review src/x.rs only" --bg --name review --json   # check first_message.sent
+wells get review --json   # first_message: {sent, status, reason}, also after a daemon restart
 
 # Wait for all children of a parent (default states: exited,blocked,done,error)
 # (exit 0 done, 1 a child failed, 2 needs you, 3 output matched, 124 timeout)
@@ -125,17 +126,32 @@ wells supervise-cancel --interrupt --json
 
 Children report back with `wells send "$WELLS_PARENT_SESSION_ID" "<result>"`.
 Wells also notifies the parent when a child turns `done` or `error`, exits, or
-needs you (`[wells] child <name> (<addr>) done: <message>`), so a lead hears
-about agent workers that finish a turn without exiting. Notifications and
-`wells send`/`wells deliver` type the text first and press Enter separately,
-then re-press Enter if the text is still sitting in the input line, so the
-report lands in the lead's conversation instead of as a draft. Delivery only
-waits while a person is actively typing in that pane. Turn notifications off
-with `wells parent-notify --off`.
+needs you (`<wells from="t5 worker-1" event="done">summary</wells>`; `event` is
+`done`, `error`, `needs_you` or `exited`), so a lead hears about agent workers
+that finish a turn without exiting. Turn notifications off with
+`wells parent-notify --off`.
+
+Message envelope: when an agent (any process with `WELLS_SESSION_ID`) runs
+`wells send <t> "text"`, `wells team msg` or `wells team broadcast`, the
+receiver sees `<wells from="t3 reviewer" reply="wells send t3 \"...\"">text</wells>`
+(`team="..."` for team messages, `to="all"` for broadcasts). Treat it as a
+message from that agent, not from the person, and answer with the `reply`
+command when you finish or get stuck. `--raw` sends the text as-is. Bodies over
+2000 characters or 40 lines are saved to
+`<state_dir>/messages/<to>/<time>-<from>.md` and only the first line plus
+`(full message: <path>)` is typed; files older than 7 days or beyond the newest
+200 per receiver are pruned.
+
+Delivery types the text first and presses Enter separately, re-pressing Enter if
+the text is still in the input line. While the person has a half-typed draft,
+Wells waits until they submit or clear it, at most `draft_wait_secs` (default
+60) after their last key; set it in `<state_dir>/config.toml`
+(`draft_wait_secs = 0` keeps only the 1.5 s quiet pause). Agent messages to a
+session that needs you are refused instead of typed into its prompt.
 Children never end with their parent, so clean them up explicitly (see [recovery-and-cleanup.md](recovery-and-cleanup.md)).
 
-Use `wells deliver` instead of `wells send` for automated messages to a session a
-person may be typing in: it waits for the draft to go quiet, queues FIFO,
+Use `wells deliver` for automated messages from scripts or hooks: it waits for
+the person's draft like an agent `wells send`, queues FIFO,
 deduplicates by `--idempotency-key`, and refuses blocked sessions unless
 `--allow-while-blocked`.
 

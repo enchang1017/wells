@@ -29,7 +29,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | `hc run --bg --name` | `wells run --bg --name <n> --json -- <cmd>` | supported | JSON returns `session.address` (`t1`, `t2`, ...). | 01 |
 | `hc ls` | `wells ls --running` | supported | | 01 |
 | `hc ls --all` | `wells ls` | supported | Exited sessions stay listed until `wells rm`. | 01 |
-| `hc get <t>` | `wells ls --json`, `wells logs <t>` | partial | No single-session `get`; `wells logs` also works without the daemon. | 08 |
+| `hc get <t>` | `wells get <t> --json` | supported | Includes `first_message`; falls back to the saved record after a daemon restart. | 01 |
 | `hc label <t> k=v` | `wells label <t> set k=v` | supported | Filter with `wells ls -l k=v`. | 01 |
 | `hc read <t> --lines N` | `wells read <t> -n 50` | supported | `--raw` returns ring-buffer bytes. | 01 |
 | `hc send <t> <text>` | `wells send <t> <text>` | supported | `--no-enter` omits Enter. | 01 |
@@ -47,7 +47,7 @@ WELLS=$PWD/target/debug/wells sh examples/herdr-compat/run-all.sh
 | Herdr operation | Wells command | Status | Notes | Script |
 | --- | --- | --- | --- | --- |
 | `hc run --bg --parent <t>` | `wells run --bg --parent <t>` | supported | Accepts a name, short address or ID; defaults to `$WELLS_SESSION_ID`. | 02 |
-| `hc send $HC_TERMINAL_ID` | `wells send "$WELLS_PARENT_SESSION_ID" <text>` | supported | Wells injects `WELLS_SESSION_ID`, `WELLS_SESSION_ADDRESS` and `WELLS_PARENT_SESSION_ID`. | 02 |
+| `hc send $HC_TERMINAL_ID` | `wells send "$WELLS_PARENT_SESSION_ID" <text>` | supported | Wells injects `WELLS_SESSION_ID`, `WELLS_SESSION_ADDRESS` and `WELLS_PARENT_SESSION_ID`; from a session the text arrives as `<wells from="t2 name" reply="...">text</wells>` (`--raw` to skip). | 02 |
 | `hc wait <t>` | `wells wait <t> [--state exited] [--timeout 30]` | supported | Defaults to `blocked,done,error,exited`; exit 124 on timeout. | 02 |
 | `hc wait --children all` | `wells supervise --parent <t>` | supported | Exit 0 all completed, 1 a child failed, 2 needs you, 124 timeout. | 02 |
 | `hc wait --children any` | `wells supervise --parent <t> --any` | supported | Explicit targets also work: `wells supervise a b --any`. | 02 |
@@ -147,6 +147,6 @@ apply and undo need a Confirm click. The step-by-step check for your own machine
 
 | Status | Rows |
 | --- | --- |
-| supported | 50 |
-| partial | 19 |
+| supported | 51 |
+| partial | 18 |
 | unsupported | 9 |

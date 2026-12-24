@@ -152,6 +152,8 @@ pub enum FirstMessageStatus {
     SessionExitedBeforeReady,
     /// Single `session.send` attempt failed after ready; message was NOT retried.
     SendFailed,
+    /// Session was spawned and the `stdin` first message has not been delivered yet.
+    Pending,
 }
 
 impl FirstMessageStatus {
@@ -164,6 +166,7 @@ impl FirstMessageStatus {
             Self::TimedOut => "timed_out",
             Self::SessionExitedBeforeReady => "session_exited_before_ready",
             Self::SendFailed => "send_failed",
+            Self::Pending => "pending",
         }
     }
 }
@@ -195,6 +198,16 @@ impl FirstMessageOutcome {
             mode,
             sent: false,
             status: FirstMessageStatus::NotRequested,
+            detail: None,
+        }
+    }
+
+    /// Outcome recorded at spawn time before a `stdin` first message is delivered.
+    pub fn pending() -> Self {
+        Self {
+            mode: FirstMessageMode::Stdin,
+            sent: false,
+            status: FirstMessageStatus::Pending,
             detail: None,
         }
     }

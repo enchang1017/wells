@@ -1241,9 +1241,16 @@ pub async fn handle_federated_ls(
     }
 
     if as_json {
+        let mut value = serde_json::to_value(&list).expect("federated ls JSON serialization");
+        let infos: Vec<_> = list
+            .sessions
+            .iter()
+            .map(|item| item.session.clone())
+            .collect();
+        crate::session_view::add_first_message_fields(&mut value, &infos);
         println!(
             "{}",
-            serde_json::to_string_pretty(&list).expect("federated ls JSON serialization")
+            serde_json::to_string_pretty(&value).expect("federated ls JSON serialization")
         );
     } else {
         if list.sessions.is_empty() {

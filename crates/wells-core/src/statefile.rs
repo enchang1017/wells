@@ -26,12 +26,16 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Cor
             detail: format!("serialization failed: {err}"),
         })?;
     encoded.push(b'\n');
+    write_bytes_atomic(path, &encoded)
+}
 
+/// Atomically replaces `path` with `bytes` (mode `0600`) via a synced sibling temp file.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let parent = parent_dir(path);
     fs::create_dir_all(&parent)?;
     let temp_path = temp_path_for(path);
 
-    let result = write_and_sync(&temp_path, &encoded).and_then(|()| fs::rename(&temp_path, path));
+    let result = write_and_sync(&temp_path, bytes).and_then(|()| fs::rename(&temp_path, path));
     if let Err(err) = result {
         let _ = fs::remove_file(&temp_path);
         return Err(err.into());

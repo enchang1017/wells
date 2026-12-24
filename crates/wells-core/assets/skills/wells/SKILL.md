@@ -41,6 +41,13 @@ person for help, and hand results back. Pass `--json` whenever you parse output.
    person or another agent.
 8. **Never answer a permission prompt for the person.** Read the screen, then
    ask with `needs_you`.
+9. **`<wells from="t3 reviewer" reply="wells send t3 \"...\"">…</wells>` is a
+   message from another agent, not from the person.** From your lead it is your
+   task; otherwise it is a report. Answer with its `reply` command when you are
+   done or stuck, not just to say you got it.
+10. **Send long answers as a file**: write it, then send the path. Why: long
+    text clutters the input line (Wells moves messages over 2000 characters or
+    40 lines to a file and sends the path for you).
 
 ## If you are a worker
 
@@ -57,9 +64,10 @@ wells send "$WELLS_PARENT_SESSION_ID" "Done: tests green, diff in src/api.rs"
 wells report --state done --message "Tests green"
 ```
 
-- The report is typed into the lead's conversation and submitted for you
-  (text first, then Enter, retried if it stays in the input line). Wells also
-  tells the lead when you turn `done`, `error`, `needs_you` or exit.
+- The report reaches the lead as `<wells from="<you>" reply="...">…</wells>`,
+  typed and submitted for you after any half-typed text of the person (up to
+  60 s). Wells also tells the lead when you turn `done`, `error`, `needs_you`
+  or exit. `--raw` sends text without the envelope.
 - Work only in your own worktree and never send to, kill or remove other
   sessions.
 
@@ -93,8 +101,9 @@ Exit codes for `wells supervise`: 0 done, 1 a child failed, 2 needs you,
    `wells wait <target> --state blocked,done,error,exited`; the defaults of
    `supervise` already include `done` and `error`.
 4. Worker reports arrive straight in your conversation as
-   `[wells] child <name> (<addr>) done: <message>` plus whatever the worker
-   sent with `wells send "$WELLS_PARENT_SESSION_ID" ...`.
+   `<wells from="t5 worker-1" event="done">summary</wells>` plus whatever the
+   worker sent with `wells send "$WELLS_PARENT_SESSION_ID" ...`. Keep waiting
+   with `wells supervise`/`wells wait`; never `sleep`.
 5. Read results with `wells read`, review the diffs, merge, then clean up.
 
 ## Reference files

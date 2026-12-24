@@ -26,6 +26,18 @@ pub struct TestSandbox {
     keep_on_drop: bool,
 }
 
+/// Session identity variables inherited when tests run inside a Wells terminal; removed so
+/// sandboxed `wells` calls behave like a plain terminal unless a test sets them explicitly.
+pub const WELLS_SESSION_ENV: [&str; 7] = [
+    "WELLS_SESSION_ID",
+    "WELLS_SESSION_ADDRESS",
+    "WELLS_SESSION_NAME",
+    "WELLS_PARENT_SESSION_ID",
+    "WELLS_TEAM_ID",
+    "WELLS_TEAM_ROLE",
+    "WELLS_AGENT_KIND",
+];
+
 /// Repository-locating variables that git exports to hooks; they must not leak into tests.
 pub const GIT_REPO_ENV: [&str; 6] = [
     "GIT_DIR",
@@ -162,6 +174,9 @@ impl TestSandbox {
     /// Builds a [`Command`] pre-configured with this sandbox's isolated environment variables.
     pub fn command(&self, program: impl AsRef<Path>) -> Command {
         let mut cmd = Command::new(program.as_ref());
+        for var in WELLS_SESSION_ENV {
+            cmd.env_remove(var);
+        }
         cmd.envs(self.env_vars());
         cmd
     }

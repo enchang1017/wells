@@ -9,14 +9,14 @@ w run --bg --name kids-bad --parent kids-lead -- /bin/sh -c 'sleep 0.6; exit 4' 
 expect_contains "$(w ls --json)" '"parent_session_id"' "hc run --parent"
 ok "hc run --bg --parent <t> -> wells run --bg --parent <t> (name, address or ID)"
 
-wait_for_screen "$lead" "GOT:report from kids-ok"
+wait_for_screen "$lead" "report from kids-ok</wells>"
 ok "hc send \$HC_TERMINAL_ID -> wells send \"\$WELLS_PARENT_SESSION_ID\" <text>"
 
 expect_rc 1 "hc wait --children all" w supervise --parent "$lead" --timeout-ms 10000
 expect_contains "$(cat "$COMPAT_TMP/last.out")" "exit=4" "hc wait --children all"
 ok "hc wait --children all -> wells supervise --parent <t> (exit 1 when a child failed)"
 
-wait_for_screen "$lead" "child kids-bad"
+wait_for_screen "$lead" "kids-bad\" event=\"exited\">code=4"
 ok "hc parent notes -> wells parent-notify <t> --on (draft-safe, default on)"
 
 w run --bg --name kids-fast --parent "$lead" -- /bin/sh -c 'exit 0' >/dev/null

@@ -14,10 +14,12 @@ mod logs;
 mod machine;
 mod machine_install;
 mod member_spawn;
+mod messaging;
 mod migrate;
 mod provider_history;
 mod quota;
 mod recovery;
+mod session_view;
 mod skill;
 mod supervision;
 mod team;
@@ -190,6 +192,16 @@ enum Commands {
         json: bool,
     },
 
+    /// Show one session, including whether its first message was delivered.
+    Get {
+        /// Session short address (e.g., t1), name, exact ID, or unique ID prefix (optionally `<machine>:<target>`).
+        target: String,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Set or remove key=value labels on a session.
     Label {
         /// Session short address (e.g., t1), name, exact ID, or unique ID prefix (optionally `<machine>:<target>`).
@@ -246,6 +258,10 @@ enum Commands {
         #[arg(long = "keys", value_name = "KEY", value_delimiter = ',')]
         keys: Vec<String>,
 
+        /// Type TEXT as-is even when called from a Wells session (no `<wells from=...>` envelope, no draft wait).
+        #[arg(long)]
+        raw: bool,
+
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -267,7 +283,7 @@ enum Commands {
         #[arg(long, value_name = "MS")]
         timeout_ms: Option<u64>,
 
-        /// Draft inactivity window in milliseconds before flushing (default 1500).
+        /// Explicit draft hold window in milliseconds (default: max(1500, draft_wait_secs in <state_dir>/config.toml, 60 s)).
         #[arg(long, value_name = "MS")]
         quiet_ms: Option<u64>,
 
@@ -1062,6 +1078,14 @@ fn main() -> ExitCode {
         }) => run_client_command(cli.socket, autostart, move |paths| async move {
             machine::handle_federated_ls(paths, running, labels, json).await
         }),
+        Some(Commands::Get { target, json }) => machine::run_routed_client_command(
+            cli.socket,
+            autostart,
+            target,
+            move |resolved| async move {
+                session_view::handle_get(resolved.paths, resolved.session, json).await
+            },
+        ),
         Some(Commands::Label {
             target,
             set,
@@ -1103,13 +1127,31 @@ fn main() -> ExitCode {
             text,
             no_enter,
             keys,
+            raw,
             json,
         }) => machine::run_routed_client_command(
             cli.socket,
             autostart,
             target,
             move |resolved| async move {
-                handle_send(resolved.paths, resolved.session, text, no_enter, keys, json).await
+                let caller = messaging::caller_session_id().filter(|_| !raw && keys.is_empty());
+                match (caller, text) {
+                    (Some(caller), Some(text)) => {
+                        messaging::send_as_agent(
+                            resolved.paths,
+                            resolved.session,
+                            text,
+                            no_enter,
+                            &caller,
+                            json,
+                        )
+                        .await
+                    }
+                    (_, text) => {
+                        handle_send(resolved.paths, resolved.session, text, no_enter, keys, json)
+                            .await
+                    }
+                }
             },
         ),
         Some(Commands::Deliver {
@@ -1136,6 +1178,7 @@ fn main() -> ExitCode {
                         timeout_ms,
                         quiet_ms,
                         allow_while_blocked,
+                        envelope: None,
                     },
                     json,
                 )
@@ -3578,6 +3621,7 @@ mod tests {
                 text: Some(text),
                 no_enter: true,
                 keys,
+                raw: false,
                 json: true
             }) if target == "echo" && text == "hello world" && keys.is_empty()
         ));
@@ -3593,6 +3637,7 @@ mod tests {
                 text: None,
                 no_enter: false,
                 keys,
+                raw: false,
                 json: false
             }) if target == "sleeper" && keys == vec!["up", "enter", "ctrl-c"]
         ));

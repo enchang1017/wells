@@ -136,6 +136,7 @@ fn compat_terminals_map_run_ls_label_send_read_keys_events_rm() {
             "hc run --bg --name",
             "hc ls",
             "hc label <t> k=v",
+            "hc get <t>",
             "hc send <t> <text>",
             "hc read <t> --lines N",
             "hc keys <t> ctrl+c",
@@ -245,7 +246,7 @@ fn compat_desktop_reports_missing_app_and_lists_layout_gaps() {
 fn compat_unsupported_herdr_forms_are_rejected_by_the_cli() {
     let stdout = run_script("08-unsupported.sh");
     assert_eq!(lines_with_prefix(&stdout, "renamed ").len(), 5);
-    assert_eq!(lines_with_prefix(&stdout, "partial ").len(), 8);
+    assert_eq!(lines_with_prefix(&stdout, "partial ").len(), 7);
     assert_eq!(lines_with_prefix(&stdout, "unsupported ").len(), 3);
     assert_documented(&stdout);
 }

@@ -19,6 +19,8 @@ ok "hc ls -> wells ls --running"
 w label "$addr" set role=demo >/dev/null
 expect_contains "$(w ls -l role=demo --json)" "\"address\": \"$addr\"" "hc label"
 ok "hc label <t> k=v -> wells label <t> set k=v (filter: wells ls -l k=v)"
+expect_contains "$(w get "$addr" --json)" "\"name\": \"term-echo\"" "hc get"
+ok "hc get <t> -> wells get <t> --json"
 
 wait_for_screen "$addr" READY
 w send "$addr" "hello wells" >/dev/null

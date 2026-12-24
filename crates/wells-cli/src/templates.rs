@@ -355,8 +355,9 @@ async fn handle_template_run(paths: RuntimePaths, opts: TemplateRunOptions) -> E
         None
     };
 
-    if let Some(ref outcome) = immediate_outcome {
-        labels.extend(outcome.to_labels());
+    match immediate_outcome {
+        Some(ref outcome) => labels.extend(outcome.to_labels()),
+        None => labels.extend(FirstMessageOutcome::pending().to_labels()),
     }
 
     // Subscribe to daemon events BEFORE spawning when `stdin` delivery is needed so even
@@ -677,11 +678,17 @@ pub(crate) async fn deliver_first_message_stdin(
         Err(failure_outcome) => return failure_outcome,
     };
 
-    // Single, non-retried delivery attempt via `session.send`.
+    let text = match crate::messaging::caller_session_id() {
+        Some(caller) => {
+            let envelope = crate::messaging::caller_envelope(client, &caller).await;
+            wells_core::message::render_envelope(&envelope, message)
+        }
+        None => message.to_owned(),
+    };
     match client
         .session_send(&SessionSendParams {
             target: session_id.as_str().to_owned(),
-            text: Some(message.to_owned()),
+            text: Some(text),
             keys: Vec::new(),
             no_enter: false,
         })

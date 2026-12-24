@@ -9,10 +9,12 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use wells_protocol::{
     AgentState, AgentStatus, ChildInterruptResult, ChildJobStatus, DaemonEvent, InterruptReport,
-    JsonRpcError, OutputCondition, OutputMatchResult, ProcessState, SessionDeliverParams,
-    SessionId, SessionInfo, SuperviseMode, SuperviseProgressReport, SuperviseStatus, WaitCondition,
+    JsonRpcError, MessageEnvelope, OutputCondition, OutputMatchResult, ProcessState,
+    SessionDeliverParams, SessionId, SessionInfo, SuperviseMode, SuperviseProgressReport,
+    SuperviseStatus, WaitCondition,
 };
 
+use crate::message::{render_envelope, sender_label};
 use crate::session::{SessionManager, match_wait_conditions};
 
 /// Default watched conditions used by `session.supervise` when `params.states` is empty.
@@ -461,45 +463,50 @@ pub fn parent_notification_for_status_change(
     }
 }
 
-/// Formats a concise, single-line, control-character-free notification sent to the parent session
-/// via F37's draft-safe `session.deliver` pipeline.
+pub fn parent_notification_message(
+    child_id: &SessionId,
+    address: Option<&str>,
+    name: Option<&str>,
+    kind: &ParentNotificationKind,
+) -> (MessageEnvelope, String) {
+    let from = sanitize_single_line(&sender_label(address, name, child_id.as_str()), 80);
+    let (event, body) = match kind {
+        ParentNotificationKind::ChildExited { exit_code, signal } => {
+            let body = match (signal, exit_code) {
+                (Some(sig), _) => format!("signal={}", sanitize_single_line(sig, 32)),
+                (None, Some(code)) => format!("code={code}"),
+                (None, None) => String::new(),
+            };
+            ("exited", body)
+        }
+        ParentNotificationKind::ChildBlocked { message, .. } => ("needs_you", reason_text(message)),
+        ParentNotificationKind::ChildFinished { state, message, .. } => {
+            (agent_state_word(*state), reason_text(message))
+        }
+    };
+    let envelope = MessageEnvelope {
+        from,
+        event: Some(event.to_owned()),
+        ..MessageEnvelope::default()
+    };
+    (envelope, body)
+}
+
 pub fn format_parent_notification_text(
     child_id: &SessionId,
     address: Option<&str>,
     name: Option<&str>,
     kind: &ParentNotificationKind,
 ) -> String {
-    let label = sanitize_single_line(&format_child_label(child_id, address, name), 80);
-    match kind {
-        ParentNotificationKind::ChildExited { exit_code, signal } => {
-            if let Some(sig) = signal {
-                let clean_sig = sanitize_single_line(sig, 32);
-                format!("[wells] child {label} exited (signal={clean_sig})")
-            } else if let Some(code) = exit_code {
-                format!("[wells] child {label} exited (code={code})")
-            } else {
-                format!("[wells] child {label} exited")
-            }
-        }
-        ParentNotificationKind::ChildBlocked { message, .. } => {
-            with_reason(format!("[wells] child {label} needs_you"), message)
-        }
-        ParentNotificationKind::ChildFinished { state, message, .. } => with_reason(
-            format!("[wells] child {label} {}", agent_state_word(*state)),
-            message,
-        ),
-    }
+    let (envelope, body) = parent_notification_message(child_id, address, name, kind);
+    render_envelope(&envelope, &body)
 }
 
-fn with_reason(head: String, message: &Option<String>) -> String {
-    match message
+fn reason_text(message: &Option<String>) -> String {
+    message
         .as_deref()
         .map(|m| sanitize_single_line(m, MAX_PARENT_NOTIFY_REASON_CHARS))
-        .filter(|m| !m.is_empty())
-    {
-        Some(reason) => format!("{head}: {reason}"),
-        None => head,
-    }
+        .unwrap_or_default()
 }
 
 fn agent_state_word(state: AgentState) -> &'static str {
@@ -557,7 +564,7 @@ pub fn parent_notification_idempotency_key(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParentNotifyTarget {
     pub parent_id: SessionId,
-    pub quiet_ms: u64,
+    pub quiet_ms: Option<u64>,
     pub child_address: Option<String>,
     pub child_name: Option<String>,
 }
@@ -637,7 +644,7 @@ async fn handle_parent_notification_event(sessions: &SessionManager, event: Daem
     };
 
     let child_name = target.child_name.or(fallback_name);
-    let text = format_parent_notification_text(
+    let (envelope, text) = parent_notification_message(
         &child_id,
         target.child_address.as_deref(),
         child_name.as_deref(),
@@ -656,8 +663,9 @@ async fn handle_parent_notification_event(sessions: &SessionManager, event: Daem
             no_enter: false,
             idempotency_key: Some(idempotency_key),
             timeout_ms: Some(0),
-            quiet_ms: Some(target.quiet_ms),
+            quiet_ms: target.quiet_ms,
             allow_while_blocked: false,
+            envelope: Some(envelope),
         })
         .await;
 }
@@ -1072,7 +1080,10 @@ mod tests {
                 signal: None,
             },
         );
-        assert_eq!(exit_text, "[wells] child worker-1 (t2) exited (code=0)");
+        assert_eq!(
+            exit_text,
+            r#"<wells from="t2 worker-1" event="exited">code=0</wells>"#
+        );
 
         let sig_text = format_parent_notification_text(
             &sid,
@@ -1083,7 +1094,10 @@ mod tests {
                 signal: Some("SIGKILL".into()),
             },
         );
-        assert_eq!(sig_text, "[wells] child t2 exited (signal=SIGKILL)");
+        assert_eq!(
+            sig_text,
+            r#"<wells from="t2" event="exited">signal=SIGKILL</wells>"#
+        );
 
         let blocked_text = format_parent_notification_text(
             &sid,
@@ -1096,7 +1110,7 @@ mod tests {
         );
         assert_eq!(
             blocked_text,
-            "[wells] child deploy (t3) needs_you: Approve rm -rf?"
+            r#"<wells from="t3 deploy" event="needs_you">Approve rm -rf?</wells>"#
         );
         assert!(!blocked_text.contains('\n'));
         assert!(!blocked_text.contains('\x07'));
@@ -1198,7 +1212,7 @@ mod tests {
         );
         assert_eq!(
             format_parent_notification_text(&sid, Some("t2"), Some("worker"), &kind),
-            "[wells] child worker (t2) done: Refactor finished all tests green"
+            r#"<wells from="t2 worker" event="done">Refactor finished all tests green</wells>"#
         );
         assert_eq!(
             parent_notification_idempotency_key(&sid, &kind, 1),
@@ -1213,7 +1227,7 @@ mod tests {
             .expect("working -> error notifies");
         assert_eq!(
             format_parent_notification_text(&sid, Some("t2"), None, &err_kind),
-            "[wells] child t2 error"
+            r#"<wells from="t2" event="error"></wells>"#
         );
         assert_eq!(
             parent_notification_idempotency_key(&sid, &err_kind, 3),

@@ -148,6 +148,14 @@ impl WellsAppView {
                         .child(summary),
                 )
             })
+            .when_some(vm.first_message_warning.clone(), |c, warning| {
+                c.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(chrome.accent_red))
+                        .child(warning),
+                )
+            })
             .child(
                 div().flex().child(
                     self.apply_mono_font(

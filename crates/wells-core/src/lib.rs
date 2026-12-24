@@ -12,6 +12,7 @@ pub mod distribution;
 pub mod error;
 pub mod extensions;
 pub mod files;
+pub mod first_message;
 pub mod handshake;
 pub mod issues;
 pub mod jira;
@@ -21,6 +22,9 @@ pub mod layout_store;
 pub mod logrotate;
 pub mod machine;
 pub mod machine_mgmt;
+pub mod message;
+pub mod message_config;
+pub mod message_store;
 pub mod migrate;
 pub mod notify;
 pub mod osc7501;
@@ -80,6 +84,7 @@ pub use files::{
     sanitize_attachment_filename, shell_escape_path, shell_escape_str, validate_expected_sha256,
     validate_file_path,
 };
+pub use first_message::{FirstMessageState, first_message_state};
 pub use handshake::{
     BINARY_VERSION, DAEMON_RESTART_HINT, VersionCheck, VersionInfo, check_daemon_version,
     compare_versions, format_version_warning,
@@ -192,10 +197,9 @@ pub use team::{
     ReviveSpec, ReviveTeamOverride, TEAM_RECORD_SCHEMA_VERSION, TEAMS_DIR_NAME, TeamHierarchy,
     TeamMemberSnapshot, TeamMessage, TeamMessageKind, TeamRecipe, TeamRecipeMember, TeamRecord,
     TeamStore, build_handoff_payload, build_revive_spawn_params, create_git_worktree,
-    default_teams_config_dir, filter_history, format_team_message, generate_team_id,
-    git_status_short, load_team_recipe, load_team_recipe_from_dir, load_team_recipe_from_path,
-    now_epoch_ms, query_history, slugify_team_component, team_messages_path, team_record_path,
-    teams_dir, validate_team_id,
+    default_teams_config_dir, filter_history, generate_team_id, git_status_short, load_team_recipe,
+    load_team_recipe_from_dir, load_team_recipe_from_path, now_epoch_ms, query_history,
+    slugify_team_component, team_messages_path, team_record_path, teams_dir, validate_team_id,
 };
 pub use templates::{
     AgentTemplate, DEFAULT_TEMPLATE_READY_TIMEOUT_MS, ENV_WELLS_TEMPLATES_DIR, FirstMessageMode,

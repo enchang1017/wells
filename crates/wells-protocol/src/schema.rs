@@ -290,9 +290,20 @@ fn base_schema() -> Value {
                     param("text", true, "UTF-8 message text to deliver to PTY stdin.", json!({ "type": "string" })),
                     param("no_enter", false, "Suppress appending CR after text (default false).", json!({ "type": "boolean", "default": false })),
                     param("idempotency_key", false, "Optional deduplication key; duplicate queued or delivered keys return duplicate_ignored.", json!({ "type": "string" })),
-                    param("timeout_ms", false, "Maximum wait duration in ms while user is typing (0 = non-blocking queue).", json!({ "type": "integer", "minimum": 0 })),
-                    param("quiet_ms", false, "Draft inactivity window in ms before flushing (default 1500).", json!({ "type": "integer", "minimum": 0, "default": 1500 })),
-                    param("allow_while_blocked", false, "Permit automated delivery while session is blocked (default false).", json!({ "type": "boolean", "default": false }))
+                    param("timeout_ms", false, "Maximum wait duration in ms while user is typing (0 = non-blocking queue; default max(30000, hold + 5000)).", json!({ "type": "integer", "minimum": 0 })),
+                    param("quiet_ms", false, "Explicit draft hold window in ms; omitted = max(1500, draft_wait_secs from <state_dir>/config.toml, default 60 s).", json!({ "type": "integer", "minimum": 0 })),
+                    param("allow_while_blocked", false, "Permit automated delivery while session is blocked (default false).", json!({ "type": "boolean", "default": false })),
+                    param("envelope", false, "Agent-to-agent envelope; the daemon wraps text as <wells from=... reply=...> and moves long bodies to a file.", json!({
+                        "type": "object",
+                        "required": ["from"],
+                        "properties": {
+                            "from": { "type": "string" },
+                            "reply": { "type": "string" },
+                            "event": { "type": "string" },
+                            "team": { "type": "string" },
+                            "to": { "type": "string" }
+                        }
+                    }))
                 ]),
                 result_name: "deliverResult",
                 result_desc: "Structured delivery outcome (sent, queued, timed_out, cancelled, blocked_refused, or duplicate_ignored).",

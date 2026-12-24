@@ -33,8 +33,6 @@ use wells_protocol::{
     encode_ndjson_line, method, notification,
 };
 
-use crate::delivery::DEFAULT_DELIVERY_TIMEOUT_MS;
-
 use crate::error::CoreError;
 use crate::paths::{
     ENV_WELLS_LOG_DIR, ENV_WELLS_SOCKET, ENV_WELLS_STATE_DIR, RuntimePaths, validate_socket_path,
@@ -239,14 +237,16 @@ impl DaemonClient {
         self.call(method::SESSION_SEND, params).await
     }
 
-    /// Invokes `session.deliver` with an extended socket read timeout matching `params.timeout_ms`.
+    /// Invokes `session.deliver`; an explicit `timeout_ms` bounds the socket read, otherwise the
+    /// daemon's configured draft hold bounds the wait.
     pub async fn session_deliver(
         &mut self,
         params: &SessionDeliverParams,
     ) -> Result<SessionDeliverResult, CoreError> {
-        let wait_ms = params.timeout_ms.unwrap_or(DEFAULT_DELIVERY_TIMEOUT_MS);
-        let rpc_timeout = Duration::from_millis(wait_ms.saturating_add(5_000));
-        self.call_with_timeout(method::SESSION_DELIVER, params, Some(rpc_timeout))
+        let rpc_timeout = params
+            .timeout_ms
+            .map(|ms| Duration::from_millis(ms.saturating_add(5_000)));
+        self.call_with_timeout(method::SESSION_DELIVER, params, rpc_timeout)
             .await
     }
 

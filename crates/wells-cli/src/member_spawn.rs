@@ -40,11 +40,14 @@ impl MemberSpawn {
     ) -> Self {
         let mut labels = member.labels.clone();
         let stdin = match (&member.first_message, member.mode) {
-            (Some(message), FirstMessageMode::Stdin) => Some(StdinMessage {
-                message: message.clone(),
-                timeout_ms: member.ready_timeout_ms,
-                ready_pattern: member.ready_pattern.clone(),
-            }),
+            (Some(message), FirstMessageMode::Stdin) => {
+                labels.extend(FirstMessageOutcome::pending().to_labels());
+                Some(StdinMessage {
+                    message: message.clone(),
+                    timeout_ms: member.ready_timeout_ms,
+                    ready_pattern: member.ready_pattern.clone(),
+                })
+            }
             (Some(_), FirstMessageMode::Arg) => {
                 labels.extend(FirstMessageOutcome::passed_as_arg().to_labels());
                 None

@@ -123,9 +123,9 @@ async fn child_done_report_is_submitted_into_parent_conversation() {
         ],
     );
 
-    let lead = wait_for_screen(&sandbox, "lead", "SUBMITTED:[wells] child worker").await;
+    let lead = wait_for_screen(&sandbox, "lead", "SUBMITTED:<wells from=\"t2 worker\"").await;
     assert!(
-        lead.contains("SUBMITTED:[wells] child worker (t2) done: all green"),
+        lead.contains(r#"SUBMITTED:<wells from="t2 worker" event="done">all green</wells>"#),
         "{lead}"
     );
     assert_eq!(lead.matches("SUBMITTED:").count(), 1, "{lead}");

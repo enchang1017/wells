@@ -52,7 +52,7 @@ fn config_toml_keys_map_to_wells_or_explain_why_not() {
     assert!(
         status_of(&items, "config.toml:draft_wait")
             .reason
-            .contains("--timeout-ms")
+            .contains("draft_wait_secs")
     );
     assert!(
         status_of(&items, "config.toml:shell")

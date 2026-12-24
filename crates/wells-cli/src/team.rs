@@ -10,16 +10,18 @@ use wells_core::{
     AgentRegistry, DEFAULT_HANDOFF_LINES, DaemonClient, GitWorktreeOutcome, HistoryFilter,
     RuntimePaths, SessionRecord, TeamHierarchy, TeamMemberSnapshot, TeamMessage, TeamMessageKind,
     TeamRecipeMember, TeamRecord, TeamStore, build_handoff_payload, build_revive_spawn_params,
-    create_git_worktree, ensure_running, format_team_message, git_status_short, load_team_recipe,
-    now_epoch_ms, query_history, resolve_record, scan_records, sessions_dir,
+    create_git_worktree, ensure_running, git_status_short, load_team_recipe, now_epoch_ms,
+    query_history, resolve_record, scan_records, sessions_dir,
 };
 use wells_protocol::{
-    AgentKind, ProcessState, SessionId, SessionInfo, SessionListParams, SessionReadParams,
+    AgentKind, DeliveryStatus, MessageEnvelope, ProcessState, SessionDeliverParams,
+    SessionDeliverResult, SessionId, SessionInfo, SessionListParams, SessionReadParams,
     SessionRemoveParams, SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
 };
 
 use crate::logs::format_timestamp_utc;
 use crate::member_spawn::{MemberSpawn, spawn_member};
+use crate::messaging::team_envelope;
 use crate::warn_on_version_mismatch;
 
 #[derive(Debug, Subcommand)]
@@ -984,17 +986,22 @@ async fn handle_team_msg(
         return ExitCode::FAILURE;
     }
 
-    let (from_label, _) = resolve_sender(from, &live_sessions, &hierarchy);
-    let formatted = format_team_message(&from_label, &team.name, false, &message);
-
-    let send_res = match client
-        .session_send(&SessionSendParams {
-            target: recipient.session_id.to_string(),
-            text: Some(formatted),
-            no_enter: false,
-            keys: Vec::new(),
-        })
-        .await
+    let (from_label, sender_session_id) = resolve_sender(from, &live_sessions, &hierarchy);
+    let envelope = team_envelope(
+        &from_label,
+        sender_session_id.as_ref(),
+        &live_sessions,
+        &team.name,
+        false,
+    );
+    let send_res = match deliver_team_message(
+        &mut client,
+        recipient.session_id.to_string(),
+        &message,
+        envelope,
+        None,
+    )
+    .await
     {
         Ok(res) => res,
         Err(err) => {
@@ -1085,7 +1092,13 @@ async fn handle_team_broadcast(
     let hierarchy = TeamHierarchy::build(&team, &live_sessions, &persisted, &registry);
 
     let (from_label, sender_session_id) = resolve_sender(from, &live_sessions, &hierarchy);
-    let formatted = format_team_message(&from_label, &team.name, true, &message);
+    let envelope = team_envelope(
+        &from_label,
+        sender_session_id.as_ref(),
+        &live_sessions,
+        &team.name,
+        true,
+    );
 
     let mut delivered: Vec<BroadcastDelivery> = Vec::new();
     for member in hierarchy.all_members() {
@@ -1095,14 +1108,14 @@ async fn handle_team_broadcast(
         if sender_session_id.as_ref() == Some(&member.session_id) {
             continue;
         }
-        match client
-            .session_send(&SessionSendParams {
-                target: member.session_id.to_string(),
-                text: Some(formatted.clone()),
-                no_enter: false,
-                keys: Vec::new(),
-            })
-            .await
+        match deliver_team_message(
+            &mut client,
+            member.session_id.to_string(),
+            &message,
+            envelope.clone(),
+            Some(0),
+        )
+        .await
         {
             Ok(res) => delivered.push(BroadcastDelivery {
                 session_id: res.session_id,
@@ -1622,6 +1635,36 @@ fn resolve_member_command(
         .map(|a| a.cli_binary.clone())
         .unwrap_or_else(|| agent.as_str().to_owned());
     vec![binary]
+}
+
+async fn deliver_team_message(
+    client: &mut DaemonClient,
+    target: String,
+    message: &str,
+    envelope: MessageEnvelope,
+    timeout_ms: Option<u64>,
+) -> Result<SessionDeliverResult, String> {
+    let result = client
+        .session_deliver(&SessionDeliverParams {
+            target,
+            text: message.to_owned(),
+            timeout_ms,
+            envelope: Some(envelope),
+            ..SessionDeliverParams::default()
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+    match result.status {
+        DeliveryStatus::Sent | DeliveryStatus::Queued | DeliveryStatus::DuplicateIgnored => {
+            Ok(result)
+        }
+        status => Err(format!(
+            "message not delivered to {} ({}): {}",
+            result.session_id,
+            status.as_str(),
+            result.reason.as_deref().unwrap_or("no reason given")
+        )),
+    }
 }
 
 fn resolve_sender(
