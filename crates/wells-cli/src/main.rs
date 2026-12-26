@@ -3,6 +3,7 @@ mod attention;
 mod desktop;
 mod desktop_capture;
 mod desktop_output;
+mod discover;
 #[cfg(test)]
 mod doc_lint;
 mod extensions;
@@ -814,6 +815,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Show the CLI, daemon, agent CLIs and sessions an outside agent can use (read-only, never starts the daemon).
+    Discover(discover::DiscoverArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1644,6 +1648,7 @@ fn main() -> ExitCode {
         }) => run_client_command(cli.socket, autostart, move |paths| async move {
             team::handle_resume(paths, target, new_name, cwd, json).await
         }),
+        Some(Commands::Discover(args)) => discover::run(cli.socket, args),
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",
@@ -4135,6 +4140,7 @@ mod tests {
                     target: skill::SkillTarget::Codex,
                     dir: None,
                     json: true,
+                    ..
                 }
             })
         ));

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use super::builtin::WELLS_FILES;
+use super::builtin::{HERMES_EXTRA_FILES, HERMES_REFERENCE, WELLS_FILES};
 use super::test_support::{Fixture, write};
 use super::*;
 use crate::osc_recovery::sha256_hex;
@@ -84,7 +84,7 @@ fn main_skill_is_short_and_puts_rules_and_worker_section_first() {
 #[test]
 fn every_reference_is_linked_exists_and_has_no_frontmatter() {
     let refs = references();
-    assert!((4..=5).contains(&refs.len()), "{refs:?}");
+    assert!((4..=6).contains(&refs.len()), "{refs:?}");
     let linked = linked_paths(EMBEDDED_SKILL_MD);
     let wanted: BTreeSet<String> = refs.iter().map(|r| (*r).to_owned()).collect();
     assert_eq!(linked, wanted);
@@ -109,7 +109,13 @@ fn embedded_files_match_the_asset_folder_with_no_orphans() {
         .map(|(r, _)| (*r).to_owned())
         .collect();
     let bytes: BTreeSet<String> = WELLS_FILES.iter().map(|(r, _)| (*r).to_owned()).collect();
-    assert_eq!(on_disk, text);
+    let with_hermes: BTreeSet<String> = text
+        .iter()
+        .cloned()
+        .chain(HERMES_EXTRA_FILES.iter().map(|(rel, _)| (*rel).to_owned()))
+        .collect();
+    assert_eq!(on_disk, with_hermes);
+    assert!(!text.contains(HERMES_REFERENCE));
     assert_eq!(text, bytes);
     for (rel, data) in WELLS_FILES {
         assert_eq!(wells_skill_text(rel).map(str::as_bytes), Some(*data));

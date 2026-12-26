@@ -65,7 +65,9 @@ impl TestSandbox {
         let bin_dir = root_dir.join("bin");
         let socket_path = root_dir.join("d.sock");
 
-        for dir in [&root_dir, &state_dir, &log_dir, &bin_dir] {
+        let hermes_root = root_dir.join("hermes-root");
+
+        for dir in [&root_dir, &state_dir, &log_dir, &bin_dir, &hermes_root] {
             fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create sandbox dir {:?}", dir))?;
         }
@@ -111,6 +113,10 @@ impl TestSandbox {
         self.root_dir.join("codex-home")
     }
 
+    pub fn hermes_root(&self) -> PathBuf {
+        self.root_dir.join("hermes-root")
+    }
+
     pub fn bin_dir(&self) -> &Path {
         &self.bin_dir
     }
@@ -144,6 +150,10 @@ impl TestSandbox {
         env.insert(
             "CODEX_HOME".to_string(),
             self.codex_home().to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "WELLS_HERMES_ROOT".to_string(),
+            self.hermes_root().to_string_lossy().into_owned(),
         );
         env
     }

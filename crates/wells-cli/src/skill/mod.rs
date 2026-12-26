@@ -1,4 +1,5 @@
 pub(crate) mod context;
+mod hermes_cmd;
 mod legacy;
 mod list;
 mod manage;
@@ -18,6 +19,7 @@ pub enum SkillTarget {
     Claude,
     Codex,
     Agy,
+    Hermes,
     All,
 }
 
@@ -119,8 +121,10 @@ pub enum SkillCommand {
         dry_run: bool,
         #[arg(long)]
         force: bool,
-        #[arg(long, value_enum, value_name = "on|off")]
+        #[arg(long, value_enum, value_name = "on|off", conflicts_with_all = ["hermes_profile", "hermes_root"])]
         auto: Option<OnOff>,
+        #[command(flatten)]
+        hermes: hermes_cmd::HermesArgs,
         #[arg(long, value_name = "DIR")]
         cwd: Option<PathBuf>,
         #[arg(long)]
@@ -157,6 +161,22 @@ pub enum SkillCommand {
         target: SkillTarget,
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
+        #[command(flatten)]
+        hermes: hermes_cmd::HermesArgs,
+        #[arg(long)]
+        json: bool,
+    },
+
+    #[command(
+        about = "Remove the `wells` skill Wells wrote to a Hermes profile (edited copies are kept)."
+    )]
+    Uninstall {
+        #[arg(long, value_enum)]
+        target: SkillTarget,
+        #[command(flatten)]
+        hermes: hermes_cmd::HermesArgs,
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -182,29 +202,84 @@ pub fn run_skill_command(action: SkillCommand) -> ExitCode {
             json,
             ..
         } => sync_cmd::install(target, dry_run, json),
-        SkillCommand::Status { target, json, .. } => sync_cmd::status(target, json),
+        SkillCommand::Status {
+            target,
+            hermes,
+            json,
+            ..
+        } => status(target, &hermes, json),
+        SkillCommand::Uninstall {
+            target,
+            hermes,
+            dry_run,
+            json,
+        } => uninstall(target, &hermes, dry_run, json),
         SkillCommand::Sync {
             target,
             only,
             dry_run,
             force,
             auto,
+            hermes,
             cwd,
             json,
         } => match auto {
             Some(on) => manage::set_auto(on, json),
-            None => sync_cmd::sync(&sync_cmd::SyncArgs {
-                target,
-                only,
-                dry_run,
-                force,
-                cwd,
-                json,
-            }),
+            None => sync(
+                &sync_cmd::SyncArgs {
+                    target,
+                    only,
+                    dry_run,
+                    force,
+                    cwd,
+                    json,
+                },
+                &hermes,
+            ),
         },
         other => dispatch_catalog(other),
     };
     finish(result)
+}
+
+fn sync(args: &sync_cmd::SyncArgs, hermes: &hermes_cmd::HermesArgs) -> Result<bool, String> {
+    if !hermes.check_target(args.target)? {
+        return sync_cmd::sync(args);
+    }
+    let options = hermes_cmd::SyncOptions {
+        only: &args.only,
+        force: args.force,
+        dry_run: args.dry_run,
+        json: args.json,
+    };
+    hermes_cmd::sync(hermes, &options)
+}
+
+fn status(
+    target: SkillTarget,
+    hermes: &hermes_cmd::HermesArgs,
+    json: bool,
+) -> Result<bool, String> {
+    if hermes.check_target(target)? {
+        hermes_cmd::status(hermes, json)
+    } else {
+        sync_cmd::status(target, json)
+    }
+}
+
+fn uninstall(
+    target: SkillTarget,
+    hermes: &hermes_cmd::HermesArgs,
+    dry_run: bool,
+    json: bool,
+) -> Result<bool, String> {
+    if !hermes.check_target(target)? {
+        return Err(
+            "uninstall only supports --target hermes; use `wells skill disable <name>` and `wells skill sync` for the other agents"
+                .to_owned(),
+        );
+    }
+    hermes_cmd::uninstall(hermes, dry_run, json)
 }
 
 fn dispatch_catalog(action: SkillCommand) -> Result<bool, String> {

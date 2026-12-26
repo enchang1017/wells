@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::builtin::{BUILTIN_SKILLS, BuiltinSkill, builtin_file};
+use super::builtin::{BUILTIN_SKILLS, BuiltinFiles, BuiltinSkill, builtin_file};
 use super::frontmatter::parse_frontmatter;
 use super::tree::{TreeEntry, tree_sha256, walk_tree};
 use super::{Scope, SkillsEnv, validate_custom_name};
@@ -177,9 +177,17 @@ fn fill_source(source: &mut SkillSource, dir: &Path) -> Result<(), String> {
 }
 
 fn builtin_source(skill: &BuiltinSkill) -> SkillSource {
-    let files: Vec<TreeEntry> = skill
-        .files
+    embedded_source(skill.name, skill.files, &[])
+}
+
+pub(super) fn embedded_source(
+    name: &'static str,
+    base: BuiltinFiles,
+    extra: BuiltinFiles,
+) -> SkillSource {
+    let files: Vec<TreeEntry> = base
         .iter()
+        .chain(extra)
         .map(|(rel, bytes)| TreeEntry {
             rel: (*rel).to_owned(),
             sha256: sha256_hex(bytes),
@@ -187,9 +195,9 @@ fn builtin_source(skill: &BuiltinSkill) -> SkillSource {
             executable: false,
         })
         .collect();
-    let description = builtin_file(skill.name, SKILL_FILE)
+    let description = builtin_file(name, SKILL_FILE)
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| parse_frontmatter(text, skill.name).ok())
+        .and_then(|text| parse_frontmatter(text, name).ok())
         .map(|fm| fm.description)
         .unwrap_or_default();
     let kind = if files.iter().any(|f| f.rel == WORKFLOW_FILE) {
@@ -198,11 +206,11 @@ fn builtin_source(skill: &BuiltinSkill) -> SkillSource {
         SkillKind::Skill
     };
     SkillSource {
-        name: skill.name.to_owned(),
+        name: name.to_owned(),
         scope: Scope::Builtin,
         kind,
         description,
-        origin: PathBuf::from(format!("<built-in>/{}", skill.name)),
+        origin: PathBuf::from(format!("<built-in>/{}", name)),
         tree_sha256: tree_sha256(&files),
         files,
         version: BINARY_VERSION.to_owned(),
