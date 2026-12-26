@@ -3,7 +3,7 @@ use clap::error::ErrorKind;
 
 use crate::Cli;
 use wells_core::skills::WELLS_SKILL_FILES;
-use wells_core::skills::builtin::BUILTIN_SKILLS;
+use wells_core::skills::builtin::{BUILTIN_SKILLS, HERMES_EXTRA_FILES};
 
 const HERDR_MIGRATION_MD: &str = include_str!("../../../docs/herdr-migration.md");
 
@@ -280,6 +280,12 @@ mod tests {
                 );
                 linted += 1;
             }
+        }
+        for (rel, bytes) in HERMES_EXTRA_FILES {
+            let text = std::str::from_utf8(bytes).expect("Hermes files are UTF-8");
+            let failures = lint_markdown(text);
+            assert!(failures.is_empty(), "{rel} drift:\n{}", failures.join("\n"));
+            assert!(!wells_invocations(text).is_empty(), "{rel} has no commands");
         }
         assert!(linted >= WELLS_SKILL_FILES.len());
         let total: usize = WELLS_SKILL_FILES

@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
-use wells_core::skills::{Action, ApplyOutcome, ApplyReport, PlanItem, SyncPlan};
+use wells_core::skills::builtin::HERMES_REFERENCE;
+use wells_core::skills::{Action, ApplyOutcome, ApplyReport, PlanItem, SyncPlan, TargetId};
 
 use super::context::Ctx;
 
@@ -7,6 +8,9 @@ pub fn item_line(ctx: &Ctx, item: &PlanItem) -> String {
     let mut detail = match (&item.from_version, &item.to_version) {
         (Some(from), Some(to)) if item.action == Action::Update && from != to => {
             format!("{from} -> {to}")
+        }
+        (_, Some(to)) if item.action == Action::Create && item.target == Some(TargetId::Hermes) => {
+            format!("{to} (+ {HERMES_REFERENCE})")
         }
         _ => String::new(),
     };

@@ -74,6 +74,11 @@ fn install_entry(item: &PlanItem) -> Value {
 }
 
 pub fn install(target: SkillTarget, dry_run: bool, as_json: bool) -> Result<bool, String> {
+    if target == SkillTarget::Hermes {
+        return Err(
+            "use `wells skill sync --target hermes --hermes-profile <name>` for Hermes".to_owned(),
+        );
+    }
     let ctx = Ctx::resolve(None)?;
     let request = SyncRequest {
         project_root: None,

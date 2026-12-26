@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::collab::{COLLAB_EVENT_NOTIFICATION, collab_method};
 use crate::events::DaemonEvent;
 use crate::types::{
     AgentKind, AgentState, AgentStatus, ChildJobStatus, DeliveryStatus, InterruptReport,
@@ -106,8 +107,8 @@ pub const METHOD_SESSION_PRESERVE: &str = method::SESSION_PRESERVE;
 /// Top-level alias for [`method::SESSION_RECOVER`].
 pub const METHOD_SESSION_RECOVER: &str = method::SESSION_RECOVER;
 
-/// Complete list of all 29 RPC method names exposed by `wells-core`.
-pub const ALL_METHODS: [&str; 29] = [
+/// Complete list of all 41 RPC method names exposed by `wells-core`.
+pub const ALL_METHODS: [&str; 41] = [
     method::SERVER_PING,
     method::SERVER_STATUS,
     method::SERVER_SHUTDOWN,
@@ -137,6 +138,18 @@ pub const ALL_METHODS: [&str; 29] = [
     method::LAYOUT_GET,
     method::LAYOUT_UPDATE,
     method::LAYOUT_WATCH,
+    collab_method::REGISTER,
+    collab_method::LIST,
+    collab_method::DISPATCH,
+    collab_method::SEND,
+    collab_method::READ,
+    collab_method::TASK_GET,
+    collab_method::TASK_LIST,
+    collab_method::CLOSE,
+    collab_method::EVENTS,
+    collab_method::ACK,
+    collab_method::INBOX_POST,
+    collab_method::RESULT_SUBMIT,
 ];
 
 /// Streaming JSON-RPC 2.0 notification method names used by attach and event streams.
@@ -151,12 +164,13 @@ pub mod notification {
     pub const EVENTS_NOTIFICATION: &str = "events.notification";
 }
 
-/// Complete list of all 4 streaming notification method names.
-pub const ALL_NOTIFICATIONS: [&str; 4] = [
+/// Complete list of all 5 streaming notification method names.
+pub const ALL_NOTIFICATIONS: [&str; 5] = [
     notification::SESSION_INPUT,
     notification::SESSION_OUTPUT,
     notification::SESSION_SNAPSHOT,
     notification::EVENTS_NOTIFICATION,
+    COLLAB_EVENT_NOTIFICATION,
 ];
 
 fn default_true() -> bool {

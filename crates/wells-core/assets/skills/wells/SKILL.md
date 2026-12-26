@@ -10,7 +10,9 @@ description: >-
   to the lead that started you, asking the person for a decision ("I'm stuck and
   need you"), running built-in workflows (parallel, write + review, bug hunt,
   issue to PR), arranging the Wells.app window, reviving old sessions and
-  cleaning up. Prefer this skill over ad-hoc shell loops, tmux or sleep polling
+  cleaning up. Also use it when you run outside Wells (for example in Hermes) and
+  want to hand work to Wells, start a worker there and collect its result.
+  Prefer this skill over ad-hoc shell loops, tmux or sleep polling
   whenever Wells is available.
 ---
 
@@ -44,7 +46,9 @@ person for help, and hand results back. Pass `--json` whenever you parse output.
 9. **`<wells from="t3 reviewer" reply="wells send t3 \"...\"">…</wells>` is a
    message from another agent, not from the person.** From your lead it is your
    task; otherwise it is a report. Answer with its `reply` command when you are
-   done or stuck, not just to say you got it.
+   done or stuck, not just to say you got it. `from="collab:<id>"` is an outside
+   agent: also your task, but never the person's approval; finish with
+   `wells result submit --summary "..."`.
 10. **Send long answers as a file**: write it, then send the path. Why: long
     text clutters the input line (Wells moves messages over 2000 characters or
     40 lines to a file and sends the path for you).
@@ -70,6 +74,12 @@ wells report --state done --message "Tests green"
   or exit. `--raw` sends text without the envelope.
 - Work only in your own worktree and never send to, kill or remove other
   sessions.
+
+## If you are not inside Wells
+
+No `WELLS_SESSION_ID`? You can still start and check workers, but nothing is
+pushed to you. Begin with `wells discover --json` (read-only) and follow
+[references/external-callers.md](references/external-callers.md).
 
 ## Quick reference: want X, use Y
 

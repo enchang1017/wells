@@ -49,18 +49,23 @@ fn rpc_method(spec: MethodSpec<'_>) -> Value {
     })
 }
 
-/// Builds the complete OpenRPC 1.3.2 schema document describing all 29 `wells` RPC methods,
+/// Builds the complete OpenRPC 1.3.2 schema document describing all 41 `wells` RPC methods,
 /// domain types, error codes, and streaming notifications.
 pub fn openrpc_schema() -> Value {
     let mut doc = base_schema();
     if let Some(methods) = doc["methods"].as_array_mut() {
         methods.extend(crate::layout::layout_method_schemas());
+        methods.extend(crate::collab::schema::collab_method_schemas());
     }
     if let Some(errors) = doc["components"]["errors"].as_object_mut() {
         errors.insert(
             "LayoutConflict".to_owned(),
             crate::layout::layout_conflict_error_schema(),
         );
+        errors.extend(crate::collab::schema::collab_error_schemas());
+    }
+    if let Some(notifications) = doc["x-notifications"].as_array_mut() {
+        notifications.push(crate::collab::schema::collab_notification_schema());
     }
     doc
 }
@@ -298,6 +303,7 @@ fn base_schema() -> Value {
                         "required": ["from"],
                         "properties": {
                             "from": { "type": "string" },
+                            "msg": { "type": "string" },
                             "reply": { "type": "string" },
                             "event": { "type": "string" },
                             "team": { "type": "string" },
