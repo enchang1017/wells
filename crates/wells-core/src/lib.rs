@@ -6,6 +6,7 @@ pub mod activity;
 pub mod adapters;
 pub mod client;
 pub mod codex_rollout;
+pub mod collab;
 pub mod delivery;
 pub mod desktop_control;
 pub mod dir_listing;

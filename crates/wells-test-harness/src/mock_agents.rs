@@ -250,4 +250,55 @@ exec </dev/null >/dev/null 2>&1
         );
         self.write_executable(name, &script)
     }
+
+    pub fn write_collab_replier(&self, name: &str, wells_bin: &Path) -> Result<PathBuf> {
+        let script = COLLAB_REPLIER.replace("@WELLS_BIN@", &wells_bin.to_string_lossy());
+        self.write_executable(name, &script)
+    }
 }
+
+const COLLAB_REPLIER: &str = r#"#!/usr/bin/env python3
+import html, re, shlex, subprocess, sys
+
+WELLS = "@WELLS_BIN@"
+
+
+def show(text):
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
+def wells(args, detached=False):
+    done = subprocess.run(
+        [WELLS, *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=detached,
+        timeout=20,
+        check=False,
+    )
+    output = " ".join(done.stdout.decode("utf-8", "replace").split())
+    show(f"EXIT:{done.returncode}:{args[0]}:{output}")
+
+
+def handle(line):
+    found = re.search(r'<wells from="([^"]*)" msg="([^"]*)"[^>]*>(.*)</wells>', line)
+    if not found:
+        show("RAW:" + line)
+        return
+    sender, msg_id, body = found.group(1), found.group(2), html.unescape(found.group(3))
+    show(f"GOT:{msg_id}:{body}")
+    verb, _, rest = body.partition(" ")
+    if verb in ("reply", "reply-detached"):
+        wells(["send", sender, "--re", msg_id, rest], verb == "reply-detached")
+    elif verb in ("run", "run-detached"):
+        wells(shlex.split(rest), verb == "run-detached")
+
+
+show("READY")
+for argument in sys.argv[1:]:
+    handle(argument)
+for line in sys.stdin:
+    handle(line.rstrip("\n"))
+"#;

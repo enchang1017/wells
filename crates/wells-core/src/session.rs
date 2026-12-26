@@ -1499,6 +1499,23 @@ impl SessionManager {
         &self,
         params: SessionDeliverParams,
     ) -> Result<SessionDeliverResult, JsonRpcError> {
+        self.deliver_with_responder(params, None).await
+    }
+
+    pub(crate) async fn deliver_tracked(
+        &self,
+        params: SessionDeliverParams,
+    ) -> Result<(SessionDeliverResult, oneshot::Receiver<DeliveryResolution>), JsonRpcError> {
+        let (responder, receipt) = oneshot::channel();
+        let result = self.deliver_with_responder(params, Some(responder)).await?;
+        Ok((result, receipt))
+    }
+
+    async fn deliver_with_responder(
+        &self,
+        params: SessionDeliverParams,
+        responder: Option<oneshot::Sender<DeliveryResolution>>,
+    ) -> Result<SessionDeliverResult, JsonRpcError> {
         if params.no_enter && params.text.is_empty() {
             return Err(JsonRpcError::invalid_params(
                 "session.deliver requires non-empty text when no_enter is true",
@@ -1600,7 +1617,7 @@ impl SessionManager {
                         quiet_window,
                         allow_while_blocked: params.allow_while_blocked,
                         enqueued_at: now,
-                        responder: None,
+                        responder,
                     });
                     let queued_depth = inner.queue.len();
                     let spawn_flusher = !inner.flusher_running;

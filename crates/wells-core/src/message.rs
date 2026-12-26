@@ -41,6 +41,7 @@ pub fn envelope_from_session(
 pub fn render_envelope(envelope: &MessageEnvelope, body: &str) -> String {
     let mut open = format!("<{ENVELOPE_TAG}");
     push_attr(&mut open, "from", Some(&envelope.from));
+    push_attr(&mut open, "msg", envelope.msg.as_deref());
     push_attr(&mut open, "to", envelope.to.as_deref());
     push_attr(&mut open, "team", envelope.team.as_deref());
     push_attr(&mut open, "event", envelope.event.as_deref());

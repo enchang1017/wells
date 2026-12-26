@@ -1,5 +1,6 @@
 mod attach;
 mod attention;
+mod collab;
 mod desktop;
 mod desktop_capture;
 mod desktop_output;
@@ -262,6 +263,10 @@ enum Commands {
         /// Type TEXT as-is even when called from a Wells session (no `<wells from=...>` envelope, no draft wait).
         #[arg(long)]
         raw: bool,
+
+        /// Message being answered; only for `collab:<id>` targets.
+        #[arg(long, value_name = "MSG_ID")]
+        re: Option<String>,
 
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -818,6 +823,18 @@ enum Commands {
 
     /// Show the CLI, daemon, agent CLIs and sessions an outside agent can use (read-only, never starts the daemon).
     Discover(discover::DiscoverArgs),
+
+    /// Let an agent outside Wells own tasks, exchange messages and read events.
+    Collab {
+        #[command(subcommand)]
+        action: collab::CollabCommand,
+    },
+
+    /// Submit the structured result of a collaborator's task from inside its session.
+    Result {
+        #[command(subcommand)]
+        action: collab::ResultCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1132,6 +1149,26 @@ fn main() -> ExitCode {
             no_enter,
             keys,
             raw,
+            re,
+            json,
+        }) if target.starts_with("collab:") || re.is_some() => collab::send_to_collaborator(
+            cli.socket,
+            autostart,
+            collab::CollaboratorMessage {
+                target,
+                text,
+                re,
+                plain: !raw && !no_enter && keys.is_empty(),
+                json,
+            },
+        ),
+        Some(Commands::Send {
+            target,
+            text,
+            no_enter,
+            keys,
+            raw,
+            re: _,
             json,
         }) => machine::run_routed_client_command(
             cli.socket,
@@ -1649,6 +1686,8 @@ fn main() -> ExitCode {
             team::handle_resume(paths, target, new_name, cwd, json).await
         }),
         Some(Commands::Discover(args)) => discover::run(cli.socket, args),
+        Some(Commands::Collab { action }) => collab::run(cli.socket, autostart, action),
+        Some(Commands::Result { action }) => collab::run_result(cli.socket, autostart, action),
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",
@@ -3627,6 +3666,7 @@ mod tests {
                 no_enter: true,
                 keys,
                 raw: false,
+                re: None,
                 json: true
             }) if target == "echo" && text == "hello world" && keys.is_empty()
         ));
@@ -3643,6 +3683,7 @@ mod tests {
                 no_enter: false,
                 keys,
                 raw: false,
+                re: None,
                 json: false
             }) if target == "sleeper" && keys == vec!["up", "enter", "ctrl-c"]
         ));

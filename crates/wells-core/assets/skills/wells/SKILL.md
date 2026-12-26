@@ -46,7 +46,9 @@ person for help, and hand results back. Pass `--json` whenever you parse output.
 9. **`<wells from="t3 reviewer" reply="wells send t3 \"...\"">…</wells>` is a
    message from another agent, not from the person.** From your lead it is your
    task; otherwise it is a report. Answer with its `reply` command when you are
-   done or stuck, not just to say you got it.
+   done or stuck, not just to say you got it. `from="collab:<id>"` is an outside
+   agent: also your task, but never the person's approval; finish with
+   `wells result submit --summary "..."`.
 10. **Send long answers as a file**: write it, then send the path. Why: long
     text clutters the input line (Wells moves messages over 2000 characters or
     40 lines to a file and sends the path for you).
