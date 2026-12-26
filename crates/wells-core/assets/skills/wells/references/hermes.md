@@ -64,3 +64,25 @@ running. It writes one JSON file per event and acknowledges it, so read that
 folder instead of `events`. Files there mean Wells wrote them, not that Hermes
 received them. Neither way wakes you: without an active turn, or a schedule the
 person set up, events wait.
+
+## MCP (F86)
+
+The person can also connect Wells as an MCP server. They run the command that
+this prints; do not run it for them:
+
+```bash
+wells mcp print-config hermes --as developer --profile developer
+```
+
+Use the MCP tools for short steps inside a turn: discover, dispatch, send, read
+and events. Use the `wells` CLI for everything else.
+
+- Only the read tools exist unless the server was started with `--allow-mutate`.
+- `wells_events` can wait up to 30 seconds, but only inside a turn. It cannot
+  wake you; between turns, events wait as described above.
+- `blocked_refused` means the worker is waiting for a person. Tell the person and
+  do not retry.
+- After a timeout, repeat `wells_dispatch` or `wells_send` with the same
+  `client_task_id` or `client_msg_id`, so nothing is done twice.
+- Results are what the worker says about itself. Check the work before you
+  report it.

@@ -1,6 +1,6 @@
 # F86 — 薄型 Wells MCP 整合
 
-- **Status**: `planned`
+- **Status**: `done`（**未經真實 Hermes 驗收**，手動步驟見「測試策略」）
 - **Dependencies**: F84（`wells discover` 組裝函式、外部呼叫者契約、Hermes 參考檔）、F85（`collab.*` 協作者模型：範圍、派工、投遞狀態、事件游標）
 - **ADR**: [ADR-0063](../docs/adr/ADR-0063-thin-mcp-stdio-server.md)
 
@@ -22,6 +22,8 @@ wells mcp print-config hermes --as friday --profile developer [--allow-mutate]
 - 唯讀：`wells_discover`、`wells_tasks`、`wells_task`、`wells_read`（≤ 500 行）、`wells_events`（`since`、`limit ≤ 200`、`wait_ms ≤ 30000`）。
 - 變更（需 `--allow-mutate`）：`wells_dispatch`、`wells_send`、`wells_ack`、`wells_close`（destructive）。
 - 全部轉呼叫 `collab.*`；`structuredContent` 與 CLI `--json` 同形狀；annotations 標示 read-only／destructive／idempotent。
+- `wells_dispatch` 必填 `name`、`cwd`、`agent`、`message`（`name` 對應 `CollabDispatchParams.name`）；`wells_tasks` 可帶 `include_closed`。
+- 支援的 `protocolVersion`：`2025-11-25`、`2025-06-18`、`2024-11-05`。不含 `2025-03-26`（該版要求支援 JSON-RPC 批次，本 feature 拒絕批次）。
 - 協定子集：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`；其他方法 `-32601`。
 
 ### 文件
@@ -31,6 +33,7 @@ wells mcp print-config hermes --as friday --profile developer [--allow-mutate]
 ## 不在範圍內
 
 - MCP resources、prompts、sampling、elicitation、subscriptions、logging、HTTP／SSE 傳輸、OAuth。
+- MCP 2026-07-28（無 `initialize`，改用 `server/discover` 與逐請求 `_meta`）的雙世代支援：後續 feature。只支援新版的 client 目前無法連線。
 - MCP Events 擴充（Hermes 有實驗性支援，見假設 M4），以及任何推送／喚醒機制（屬 F85 與其後續）。
 - 執行 `hermes mcp add` 或修改 Hermes 設定；自動偵測 Hermes profile。
 - 任意命令執行、`--keys`、`reply`、`allow_while_blocked` 等工具或參數。
@@ -53,7 +56,7 @@ wells mcp print-config hermes --as friday --profile developer [--allow-mutate]
 3. 變更模式：`wells_dispatch`（假 agent）→ `wells_send` → `wells_events` 取到該任務 `done` → `wells_close`，結束後零孤兒。
 4. `cwd` 在 `--root` 交集之外、`agent=shell`、未知欄位、`limit`／`wait_ms` 超界 → 拒絕，daemon 未收到 spawn。
 5. 對非 owned session 的 `wells_send`／`wells_read`／`wells_close` 回 `isError: true` 且內容為 `not_owned`。
-6. daemon 未執行：`wells_discover` 回 `running: false`；變更工具回 `isError: true`，不自動啟動 daemon。
+6. daemon 未執行：`wells_discover` 回 `running: false`；其他工具回 `isError: true`，`structuredContent` 帶 `daemon.running: false`；不自動啟動 daemon。
 7. `wells_events` 長輪詢在事件到達時提前返回；`notifications/cancelled` 可中止長輪詢。
 8. stdout 每行皆可解析為 JSON-RPC 訊息（日誌只在 stderr）；stdin EOF 後行程在 1 s 內退出。
 9. `print-config` 不寫任何檔案、不執行任何外部指令。
@@ -88,21 +91,24 @@ wells mcp print-config hermes --as friday --profile developer [--allow-mutate]
 | V17 | `--safe-mode` 會停用所有 MCP server；`hermes security` 稽核 MCP server 供應鏈 | `hermes --help` |
 | V18 | Hermes 原始碼有實驗性 MCP Events client（opt-in `mcp_servers.<name>.events: true`），以 gateway webhook 路由接收投遞，`poll`／`push` 模式未實作 | `tools/mcp/events.py` 模組 docstring |
 | V19 | Hermes 也可作為 ACP server（`hermes acp`），與本 feature 無關但說明它支援多種整合協定 | `hermes acp --help` |
+| V20 | Hermes 依賴 `mcp==2.3.0`；連線時先送 `server/discover`，被拒絕後退回 `initialize`；單一工具呼叫預設逾時 300 s | `pyproject.toml`、`tools/mcp/connection.py`、`tools/mcp/models.py`（只讀原始碼，未實際連線） |
 
 ### 未驗證假設
 | # | 假設 | 處理 |
 | :--- | :--- | :--- |
-| M1 | Hermes 的 MCP client 協商的 `protocolVersion` 在我們的支援清單內 | 手動驗收；不在清單時調整清單並補 fixture |
+| M1 | Hermes 的 MCP client 協商的 `protocolVersion` 在我們的支援清單內 | 原始碼顯示會退回 `initialize`（V20），實際協商版本仍待手動驗收；不在清單時調整清單並補 fixture |
 | M2 | Hermes 會使用 `structuredContent`／annotations；若不使用，`content` 摘要仍足夠 | 手動驗收 |
-| M3 | Hermes 對單一工具呼叫的逾時大於 30 s（長輪詢上限） | 手動驗收；不足時降低 `wait_ms` 上限 |
+| M3 | Hermes 對單一工具呼叫的逾時大於 30 s（長輪詢上限） | 原始碼預設 300 s（V20），使用者設定可能更短；手動驗收；不足時降低 `wait_ms` 上限 |
 | M4 | MCP Events 擴充能在 turn 外喚醒 Hermes | 未驗證、未實作；需 gateway webhook，屬未來選項 |
 | M5 | Hermes 在 Wells pane 內執行時，其 MCP 子行程屬於受管 session 的 process group，會被 F85 反冒充規則拒絕 | 未驗證；若成立，使用 F85 的 `wells collab register <id> --bind-session <wells-session>`（Decided (default, reviewable)）明確允許該 session |
 
 ## Definition of Done
 
-- [ ] ADR-0063 狀態改為 Accepted
-- [ ] `wells mcp serve`、`wells mcp print-config` 完成
-- [ ] 9 個工具與協定子集完成，唯讀／變更分離
-- [ ] `references/hermes.md` MCP 段與 doc_lint
-- [ ] 單元與整合測試通過；pre-commit（fmt、clippy、unit、integration）通過
-- [ ] 真實 Hermes MCP 手動驗收未完成前，本文件與回報明示「未經真實 Hermes 驗收」
+- [x] ADR-0063 狀態改為 Accepted
+- [x] `wells mcp serve`、`wells mcp print-config` 完成
+- [x] 9 個工具與協定子集完成，唯讀／變更分離
+- [x] `references/hermes.md` MCP 段與 doc_lint
+- [x] 真實 daemon 端到端：dispatch（假 agent）→ send → events 取到 `done` → close 零孤兒（`mcp_cli.rs`，`TestSandbox`）
+- [x] 使用 F84 的 `collect_discover_report` 與 F85 的 `collab::auth::load_auth`
+- [x] 單元與整合測試通過；pre-commit（fmt、clippy、unit、integration）通過
+- [x] 真實 Hermes MCP 手動驗收未完成前，本文件與回報明示「未經真實 Hermes 驗收」
