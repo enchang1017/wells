@@ -58,7 +58,10 @@ Run the full test suite in the integration worktree after each merge.
 
 ## 6. Finish
 - Tell the team: `wells team broadcast <team> "Integration done, stopping."`
-- Remove each worker worktree: `git worktree remove .worktrees/wells-<team>-w1`.
+- Close each worker so its tab goes away: `wells rm --force w1` (workers only,
+  never yourself or sessions the user started). `wells kill` would leave it
+  listed as Exited.
+- Then remove each worker worktree: `git worktree remove .worktrees/wells-<team>-w1`.
 - Report the integration branch and one line per worker:
   `wells report --state done --message "wells/<team>/integration ready: <summary>"`.
 

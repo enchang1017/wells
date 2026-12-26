@@ -82,6 +82,12 @@ wells kill --all                    # end every running session on this daemon (
 wells ls --running --json           # confirm what is still alive
 ```
 
+When you are done with a child (its result read, its work merged), close it
+with `wells rm --force <target>`: the session and its tab disappear. Use
+`wells kill <target>` only when the person should still be able to read or
+revive it; it stays listed as Exited. Close a worker before deleting its
+worktree.
+
 Only kill or remove sessions you started. Prefer `wells kill <target>` over
 `--all`. Teams: when the last member of a team exits, Wells.app archives the
 team (it disappears from the sidebar and `wells team ls`; History can revive

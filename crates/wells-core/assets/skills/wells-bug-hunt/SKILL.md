@@ -31,8 +31,10 @@ You are the team lead. The symptom and inputs are listed under "## Inputs" below
    Read each report with `wells read h1 --lines 80`.
 5. Compare the evidence. Declare the root cause only when one report confirms it
    with reproducible evidence; otherwise form new hypotheses and repeat.
-6. Remove the investigator worktrees (`git worktree remove .worktrees/wells-<team>-h1`),
-   then report and ask before fixing anything:
+6. Close each investigator so its tab goes away (`wells rm --force h1`; only the
+   investigators you started), then remove their worktrees
+   (`git worktree remove .worktrees/wells-<team>-h1`), then report and ask
+   before fixing anything:
    `wells report --state needs_you --message "Root cause: <cause>. Fix it?" --choice yes --choice no`.
 
 Investigators never fix the bug. Never push or open a pull request.

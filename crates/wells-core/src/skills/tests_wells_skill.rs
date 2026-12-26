@@ -213,3 +213,42 @@ fn skill_notice_shows_only_for_outdated_copies_not_dismissed_for_this_version() 
         Some("Wells skill is out of date in 1 agent folder: run wells skill sync --only wells")
     );
 }
+
+fn builtin_skill_md(name: &str) -> &'static str {
+    let skill = super::builtin::BUILTIN_SKILLS
+        .iter()
+        .find(|s| s.name == name)
+        .expect("builtin skill");
+    let (_, bytes) = skill
+        .files
+        .iter()
+        .find(|(rel, _)| *rel == "SKILL.md")
+        .expect("SKILL.md");
+    std::str::from_utf8(bytes).expect("utf8")
+}
+
+#[test]
+fn multi_agent_workflows_close_workers_before_removing_worktrees() {
+    for (name, worker) in [
+        ("wells-parallel", "w1"),
+        ("wells-write-review", "reviewer"),
+        ("wells-bug-hunt", "h1"),
+    ] {
+        let text = builtin_skill_md(name);
+        let close = text
+            .find(&format!("wells rm --force {worker}"))
+            .unwrap_or_else(|| panic!("{name} never closes {worker}"));
+        if let Some(remove) = text.find("git worktree remove") {
+            assert!(close < remove, "{name} removes worktrees before closing");
+        }
+    }
+    assert!(builtin_skill_md("wells-issue-to-pr").contains("wells rm --force"));
+}
+
+#[test]
+fn cleanup_guidance_prefers_rm_force_for_finished_children() {
+    assert!(EMBEDDED_SKILL_MD.contains("wells rm --force <worker>"));
+    let cleanup = wells_skill_text("references/recovery-and-cleanup.md").expect("cleanup");
+    assert!(cleanup.contains("close it\nwith `wells rm --force <target>`"));
+    assert!(cleanup.contains("stays listed as Exited"));
+}

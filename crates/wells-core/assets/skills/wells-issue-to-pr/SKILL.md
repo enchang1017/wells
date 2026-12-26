@@ -20,7 +20,8 @@ You are the lead. The issue (key, title, status, description) is under
    This only opens the confirmation panel in the app; the user reviews and
    creates the pull request there. If the app is not running, ask the user to
    open the Git view and press Create PR….
-5. Report: `wells report --state done --message "<KEY> committed; PR waiting for your confirmation"`.
+5. If you started helper sessions, close each with `wells rm --force <name>`.
+   Then report: `wells report --state done --message "<KEY> committed; PR waiting for your confirmation"`.
 
 You must never run `git push`, `gh pr create`, `glab mr create`, or change the
 Jira issue (status, assignee or comments). Those writes happen only after the

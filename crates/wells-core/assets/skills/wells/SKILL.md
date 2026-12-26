@@ -36,9 +36,9 @@ person for help, and hand results back. Pass `--json` whenever you parse output.
    like progress.
 6. **Parse `--json`**, not human tables. Why: table layout changes between
    versions.
-7. **Only touch sessions you started**; clean them up with `wells kill` /
-   `wells rm` once you have their results. Why: other sessions belong to the
-   person or another agent.
+7. **Only touch sessions you started**; close them with `wells rm --force`
+   once you have their results. Why: other sessions belong to the person or
+   another agent, and `wells kill` alone leaves an Exited tab behind.
 8. **Never answer a permission prompt for the person.** Read the screen, then
    ask with `needs_you`.
 9. **`<wells from="t3 reviewer" reply="wells send t3 \"...\"">…</wells>` is a
@@ -88,7 +88,7 @@ wells report --state done --message "Tests green"
 | See who needs the person | `wells attention --json` |
 | Answer a session that needs input | `wells reply <target> "apply"` |
 | Run a built-in multi-agent workflow | `wells workflow run wells-write-review --task "Add retry" --dry-run` |
-| Stop a session you started | `wells kill <target>` then `wells rm <target>` |
+| Close a session you started (tab goes away) | `wells rm --force <target>` (`wells kill` keeps it listed as Exited) |
 
 Exit codes for `wells supervise`: 0 done, 1 a child failed, 2 needs you,
 3 output matched, 124 timeout. `wells wait` exits 124 on timeout.
@@ -104,7 +104,9 @@ Exit codes for `wells supervise`: 0 done, 1 a child failed, 2 needs you,
    `<wells from="t5 worker-1" event="done">summary</wells>` plus whatever the
    worker sent with `wells send "$WELLS_PARENT_SESSION_ID" ...`. Keep waiting
    with `wells supervise`/`wells wait`; never `sleep`.
-5. Read results with `wells read`, review the diffs, merge, then clean up.
+5. Read results with `wells read`, review the diffs, merge, then close each
+   worker with `wells rm --force <worker>` before removing its worktree
+   (`wells kill` leaves an Exited tab).
 
 ## Reference files
 
