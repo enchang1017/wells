@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use wells_core::resume_recovery::{RecoveryRoots, recover_record};
 use wells_core::{
     AgentRegistry, AttachEvent, AttachWriter, CoreError, DaemonClient, RuntimePaths, SessionRecord,
     TeamRecord, TeamStore, build_revive_spawn_params, git_status_short, read_json, record_path,
@@ -1766,12 +1767,17 @@ async fn handle_revive_session(
 ) -> Dispatch {
     let state_dir = config.paths.state_dir.clone();
     let target_lookup = session_id.clone();
+    let daemon_env = config.daemon_env.clone();
     let record_res = tokio::task::spawn_blocking(move || {
         let scan = scan_records(&state_dir)?;
-        let found = resolve_record(&scan.records, &target_lookup)
-            .cloned()
-            .map_err(CoreError::RpcError)?;
-        Ok::<SessionRecord, CoreError>(found)
+        let found = resolve_record(&scan.records, &target_lookup).map_err(CoreError::RpcError)?;
+        let roots = RecoveryRoots::from_lookup(|key| {
+            daemon_env
+                .get(key)
+                .cloned()
+                .or_else(|| std::env::var(key).ok())
+        });
+        Ok::<SessionRecord, CoreError>(recover_record(found, &scan.records, &roots))
     })
     .await;
 

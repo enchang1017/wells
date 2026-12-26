@@ -290,13 +290,24 @@ fn projects_root_respects_claude_config_dir() {
 }
 
 #[test]
-fn needs_recovery_only_for_unhashed_claude() {
+fn needs_recovery_only_for_unhashed_claude_and_codex() {
     let me = rec("s1", CWD, 1, 2);
     assert!(needs_recovery(&me));
     assert!(!needs_recovery(&hashed(me.clone(), ID_A)));
-    let mut codex = me;
+    let mut codex = me.clone();
     codex.meta.agent_kind = Some(AgentKind::Codex);
-    assert!(!needs_recovery(&codex));
+    assert!(needs_recovery(&codex));
+    assert!(!needs_recovery(&hashed(codex, ID_A)));
+    let mut shell = me;
+    shell.meta.agent_kind = Some(AgentKind::Shell);
+    assert!(!needs_recovery(&shell));
+}
+
+fn claude_only(root: &Path) -> RecoveryRoots {
+    RecoveryRoots {
+        claude_projects: Some(root.to_path_buf()),
+        codex_sessions: None,
+    }
 }
 
 fn write_transcript(root: &Path, cwd: &str, id: &str, day_clock: &[&str]) {
@@ -351,7 +362,7 @@ fn recover_missing_hashes_reads_the_project_dir() {
         skipped: Vec::new(),
     };
     let records = [me, codex];
-    let out = recover_missing_hashes(plan, &records, Some(&root));
+    let out = recover_missing_hashes(plan, &records, &claude_only(&root));
     assert_eq!(
         out.revive[0].record.meta.agent_session_hash.as_deref(),
         Some(ID_A)
@@ -368,9 +379,12 @@ fn recover_missing_hashes_without_root_or_dir_keeps_plan() {
         revive: vec![candidate(me.clone())],
         skipped: Vec::new(),
     };
-    assert_eq!(recover_missing_hashes(plan.clone(), &[], None), plan);
+    assert_eq!(
+        recover_missing_hashes(plan.clone(), &[], &RecoveryRoots::default()),
+        plan
+    );
     let sandbox = wells_test_harness::TestSandbox::new().expect("sandbox");
-    let out = recover_missing_hashes(plan.clone(), &[], Some(sandbox.root_dir()));
+    let out = recover_missing_hashes(plan.clone(), &[], &claude_only(sandbox.root_dir()));
     assert_eq!(out, plan);
     assert!(
         ReviveSummary::from_plan(&out)

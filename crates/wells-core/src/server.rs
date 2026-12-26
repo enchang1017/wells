@@ -41,7 +41,10 @@ use crate::pid::{
     PidStatus, inspect_pid_file, read_pid_file, remove_pid_file, remove_pid_file_if_matches,
     write_pid_file,
 };
-use crate::session::{AttachSession, SessionManager, event_matches_filter};
+use crate::session::{
+    AttachSession, SessionManager, codex_id_sweep_from_env, event_matches_filter,
+    spawn_codex_id_sweep_task,
+};
 use crate::stuck::{stuck_threshold_from_env, sweep_interval_for_threshold};
 use crate::supervision::ParentNotificationDispatcher;
 use crate::team::TeamStore;
@@ -723,6 +726,8 @@ impl DaemonServer {
                 self.shutdown_rx.clone(),
             )
         });
+        let codex_id_task = codex_id_sweep_from_env()
+            .map(|interval| spawn_codex_id_sweep_task(self.state.sessions_arc(), interval));
 
         loop {
             let mut sender_dropped = false;
@@ -795,6 +800,9 @@ impl DaemonServer {
         }
 
         log_rotation_task.abort();
+        if let Some(task) = codex_id_task {
+            task.abort();
+        }
         if let Some(mut sweep_task) = stuck_sweep_task
             && tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut sweep_task)
                 .await

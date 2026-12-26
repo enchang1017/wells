@@ -58,12 +58,19 @@ use crate::team::{TeamStore, validate_team_id};
 use crate::vt::TerminalScreen;
 pub use crate::vt::{RAW_RING_BUFFER_CAPACITY, RawRingBuffer};
 
+#[path = "session_codex_id.rs"]
+mod session_codex_id;
 #[path = "session_message.rs"]
 mod session_message;
 #[path = "session_quick_reply.rs"]
 mod session_quick_reply;
 #[path = "session_submit.rs"]
 mod session_submit;
+
+pub use session_codex_id::{
+    DEFAULT_CODEX_ID_SWEEP_MS, ENV_CODEX_ID_SWEEP_MS, codex_id_sweep_from_env,
+    parse_codex_id_sweep, spawn_codex_id_sweep_task,
+};
 
 /// Default grace period (in milliseconds) between `SIGTERM` and `SIGKILL` escalation.
 pub const DEFAULT_KILL_GRACE_MS: u64 = 2_000;

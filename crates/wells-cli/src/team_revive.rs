@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
-use wells_core::resume_recovery::{claude_projects_root, plan_team_revive_with_recovery};
+use wells_core::resume_recovery::{RecoveryRoots, plan_team_revive_with_recovery};
 use wells_core::team_revive::{
     ReviveCandidate, ReviveInputs, ReviveSummary, SkipReason, TeamRevivePlan, member_label,
     revive_override, revive_parent,
@@ -72,9 +72,8 @@ async fn load_plan(
         recovery: &recovery,
         live: &live,
     };
-    let projects = claude_projects_root(|key| std::env::var(key).ok());
-    let plan =
-        plan_team_revive_with_recovery(&inputs, |dir| Path::new(dir).is_dir(), projects.as_deref());
+    let roots = RecoveryRoots::from_env();
+    let plan = plan_team_revive_with_recovery(&inputs, |dir| Path::new(dir).is_dir(), &roots);
     Ok((store, team, plan, client))
 }
 

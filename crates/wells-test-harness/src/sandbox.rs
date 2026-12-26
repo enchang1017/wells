@@ -106,6 +106,11 @@ impl TestSandbox {
         self.root_dir.join("claude-config")
     }
 
+    /// Sandbox-local Codex home directory exported as `CODEX_HOME`.
+    pub fn codex_home(&self) -> PathBuf {
+        self.root_dir.join("codex-home")
+    }
+
     pub fn bin_dir(&self) -> &Path {
         &self.bin_dir
     }
@@ -135,6 +140,10 @@ impl TestSandbox {
         env.insert(
             "CLAUDE_CONFIG_DIR".to_string(),
             self.claude_config_dir().to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CODEX_HOME".to_string(),
+            self.codex_home().to_string_lossy().into_owned(),
         );
         env
     }

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::mpsc as std_mpsc;
 
 use tokio::sync::watch;
-use wells_core::resume_recovery::{claude_projects_root, plan_team_revive_with_recovery};
+use wells_core::resume_recovery::{RecoveryRoots, plan_team_revive_with_recovery};
 use wells_core::team_revive::{
     ReviveCandidate, ReviveInputs, ReviveSummary, TeamRevivePlan, member_label, revive_override,
     revive_parent,
@@ -65,7 +65,7 @@ pub(super) async fn handle_revive_team(
         Ok(live) => live,
         Err(halt) => return run.halted(halt, &banner),
     };
-    let projects = claude_projects_root(|key| {
+    let roots = RecoveryRoots::from_lookup(|key| {
         config
             .daemon_env
             .get(key)
@@ -80,7 +80,7 @@ pub(super) async fn handle_revive_team(
             live: &live,
         },
         |dir| Path::new(dir).is_dir(),
-        projects.as_deref(),
+        &roots,
     );
     let mut summary = ReviveSummary::from_plan(&plan);
     if let Err(halt) = run.revive_all(&data.team, &plan, &mut summary).await {

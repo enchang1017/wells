@@ -6,7 +6,7 @@ use std::process::Command;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use wells_core::resume_recovery::{claude_projects_root, plan_team_revive_with_recovery};
+use wells_core::resume_recovery::{RecoveryRoots, plan_team_revive_with_recovery, recover_record};
 use wells_core::team_revive::{
     ReviveInputs, ReviveSummary, TeamRevivePlan, member_label, revive_override, revive_parent,
 };
@@ -467,7 +467,12 @@ impl DashboardController {
     }
 
     async fn revive_session(&mut self, session_id: &SessionId) -> Result<(), CoreError> {
-        let record = self.load_history_record(session_id)?;
+        let records = scan_records(&self.paths.state_dir)?.records;
+        let record = recover_record(
+            &self.load_history_record(session_id)?,
+            &records,
+            &RecoveryRoots::from_env(),
+        );
         let spec = build_revive_spawn_params(&record, self.state.registry(), None, None, None);
 
         // If an exited entry for the original ID lingers in the daemon, remove it first so the
@@ -545,7 +550,7 @@ impl DashboardController {
             })
             .await?
             .sessions;
-        let projects = claude_projects_root(|key| std::env::var(key).ok());
+        let roots = RecoveryRoots::from_env();
         let plan = plan_team_revive_with_recovery(
             &ReviveInputs {
                 team: &team,
@@ -554,7 +559,7 @@ impl DashboardController {
                 live: &live,
             },
             |dir| Path::new(dir).is_dir(),
-            projects.as_deref(),
+            &roots,
         );
         let mut summary = ReviveSummary::from_plan(&plan);
         let lead = self

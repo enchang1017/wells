@@ -1,5 +1,5 @@
-//! Recovers a missing Claude conversation ID for a revived session from Claude's own transcript
-//! files, only when the match is unambiguous (ADR-0058).
+//! Recovers a missing Claude or Codex conversation ID for a revived session from the agent's own
+//! transcript or rollout files, only when the match is unambiguous (ADR-0058, ADR-0060).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use wells_protocol::{AgentKind, ProcessState};
 
 use crate::adapters::{AgentRegistry, is_valid_session_hash};
+use crate::codex_rollout::{codex_sessions_root, day_dirs};
 use crate::persist::{AuditKind, SessionRecord};
 use crate::provider_history::{ImportedSession, Provider, scan_dir_files};
 use crate::team_revive::{ReviveInputs, TeamRevivePlan, plan_team_revive};
@@ -106,6 +107,26 @@ pub fn claude_projects_root(lookup: impl Fn(&str) -> Option<String>) -> Option<P
         .map(PathBuf::from)
         .or_else(|| get("HOME").map(|home| Path::new(&home).join(".claude")))
         .map(|dir| dir.join("projects"))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryRoots {
+    pub claude_projects: Option<PathBuf>,
+    pub codex_sessions: Option<PathBuf>,
+}
+
+impl RecoveryRoots {
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            claude_projects: claude_projects_root(&lookup),
+            codex_sessions: codex_sessions_root(&lookup),
+        }
+    }
+
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
 }
 
 fn same_dir(a: &str, b: &str) -> bool {
@@ -216,8 +237,26 @@ pub fn claude_transcripts(projects_root: &Path, record: &SessionRecord) -> Vec<T
 }
 
 #[must_use]
+pub fn codex_transcripts(sessions_root: &Path, record: &SessionRecord) -> Vec<TranscriptSpan> {
+    let life = session_lifetime(record);
+    let min_mtime = life.start_ms.saturating_sub(LIFETIME_SLACK_MS);
+    let spellings = cwd_spellings(&record.cwd);
+    let known_cwd = |cwd: &str| spellings.iter().any(|known| same_dir(known, cwd));
+    day_dirs(sessions_root, life.start_ms, life.end_ms)
+        .iter()
+        .flat_map(|dir| scan_dir_files(Provider::Codex, dir, min_mtime))
+        .map(|entry| TranscriptSpan::from_imported(&entry))
+        .filter(|span| span.cwd.as_deref().is_some_and(known_cwd))
+        .map(|span| TranscriptSpan {
+            cwd: Some(record.cwd.clone()),
+            ..span
+        })
+        .collect()
+}
+
+#[must_use]
 pub fn needs_recovery(record: &SessionRecord) -> bool {
-    record_kind(record) == AgentKind::Claude && !has_session_hash(record)
+    matches!(record_kind(record), AgentKind::Claude | AgentKind::Codex) && !has_session_hash(record)
 }
 
 #[must_use]
@@ -227,6 +266,31 @@ pub fn recover_claude_hash(
     projects_root: &Path,
 ) -> Recovery {
     pick_transcript(record, records, &claude_transcripts(projects_root, record))
+}
+
+#[must_use]
+pub fn recover_hash(
+    record: &SessionRecord,
+    records: &[SessionRecord],
+    roots: &RecoveryRoots,
+) -> Recovery {
+    if !needs_recovery(record) {
+        return Recovery::NotFound;
+    }
+    let spans = match record_kind(record) {
+        AgentKind::Claude => roots
+            .claude_projects
+            .as_deref()
+            .map(|root| claude_transcripts(root, record)),
+        AgentKind::Codex => roots
+            .codex_sessions
+            .as_deref()
+            .map(|root| codex_transcripts(root, record)),
+        _ => None,
+    };
+    spans.map_or(Recovery::NotFound, |spans| {
+        pick_transcript(record, records, &spans)
+    })
 }
 
 fn with_hash(record: &SessionRecord, hash: String) -> SessionRecord {
@@ -239,28 +303,29 @@ fn with_hash(record: &SessionRecord, hash: String) -> SessionRecord {
 }
 
 #[must_use]
+pub fn recover_record(
+    record: &SessionRecord,
+    records: &[SessionRecord],
+    roots: &RecoveryRoots,
+) -> SessionRecord {
+    match recover_hash(record, records, roots) {
+        Recovery::Found(hash) => with_hash(record, hash),
+        Recovery::Ambiguous | Recovery::NotFound => record.clone(),
+    }
+}
+
+#[must_use]
 pub fn recover_missing_hashes(
     plan: TeamRevivePlan,
     records: &[SessionRecord],
-    projects_root: Option<&Path>,
+    roots: &RecoveryRoots,
 ) -> TeamRevivePlan {
-    let Some(root) = projects_root else {
-        return plan;
-    };
     let revive = plan
         .revive
         .into_iter()
-        .map(|candidate| {
-            if !needs_recovery(&candidate.record) {
-                return candidate;
-            }
-            match recover_claude_hash(&candidate.record, records, root) {
-                Recovery::Found(hash) => crate::team_revive::ReviveCandidate {
-                    record: with_hash(&candidate.record, hash),
-                    ..candidate
-                },
-                Recovery::Ambiguous | Recovery::NotFound => candidate,
-            }
+        .map(|candidate| crate::team_revive::ReviveCandidate {
+            record: recover_record(&candidate.record, records, roots),
+            ..candidate
         })
         .collect();
     TeamRevivePlan { revive, ..plan }
@@ -270,13 +335,9 @@ pub fn recover_missing_hashes(
 pub fn plan_team_revive_with_recovery(
     inputs: &ReviveInputs<'_>,
     dir_exists: impl Fn(&str) -> bool,
-    projects_root: Option<&Path>,
+    roots: &RecoveryRoots,
 ) -> TeamRevivePlan {
-    recover_missing_hashes(
-        plan_team_revive(inputs, dir_exists),
-        inputs.records,
-        projects_root,
-    )
+    recover_missing_hashes(plan_team_revive(inputs, dir_exists), inputs.records, roots)
 }
 
 #[must_use]
@@ -290,3 +351,7 @@ pub fn starts_fresh(record: &SessionRecord, registry: &AgentRegistry) -> bool {
 #[cfg(test)]
 #[path = "resume_recovery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "resume_recovery_codex_tests.rs"]
+mod codex_tests;

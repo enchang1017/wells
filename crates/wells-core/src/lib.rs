@@ -5,6 +5,7 @@
 pub mod activity;
 pub mod adapters;
 pub mod client;
+pub mod codex_rollout;
 pub mod delivery;
 pub mod desktop_control;
 pub mod dir_listing;
@@ -32,6 +33,7 @@ pub mod osc_recovery;
 pub mod paths;
 pub mod persist;
 pub mod pid;
+pub mod proc_open_files;
 pub mod provider_history;
 pub mod quota;
 pub mod recovery;

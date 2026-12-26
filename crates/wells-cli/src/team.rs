@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use serde_json::{Value, json};
 use wells_core::default_personal_templates_dir;
+use wells_core::resume_recovery::{RecoveryRoots, recover_record};
 use wells_core::skills::workflow::plan_recipe_member;
 use wells_core::{
     AgentRegistry, DEFAULT_HANDOFF_LINES, DaemonClient, GitWorktreeOutcome, HistoryFilter,
@@ -442,7 +443,7 @@ pub async fn handle_resume(
         }
     };
     let record = match resolve_record(&scan.records, &target) {
-        Ok(record) => record.clone(),
+        Ok(record) => recover_record(record, &scan.records, &RecoveryRoots::from_env()),
         Err(err) => {
             eprintln!(
                 "error: {} (searched {})",
