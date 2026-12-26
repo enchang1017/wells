@@ -15,6 +15,7 @@ mod launchd;
 mod logs;
 mod machine;
 mod machine_install;
+mod mcp;
 mod member_spawn;
 mod messaging;
 mod migrate;
@@ -834,6 +835,12 @@ enum Commands {
     Result {
         #[command(subcommand)]
         action: collab::ResultCommand,
+    },
+
+    /// Offer a small set of Wells tools to MCP clients over stdio.
+    Mcp {
+        #[command(subcommand)]
+        action: mcp::McpCommand,
     },
 }
 
@@ -1688,6 +1695,7 @@ fn main() -> ExitCode {
         Some(Commands::Discover(args)) => discover::run(cli.socket, args),
         Some(Commands::Collab { action }) => collab::run(cli.socket, autostart, action),
         Some(Commands::Result { action }) => collab::run_result(cli.socket, autostart, action),
+        Some(Commands::Mcp { action }) => mcp::run(cli.socket, action),
         None => {
             println!(
                 "wells {} (protocol {}) — run `wells --help` or `wells schema`.",

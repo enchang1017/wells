@@ -1,6 +1,6 @@
 # ADR-0063: 薄型 Wells MCP 伺服器：`wells mcp serve` stdio、只轉呼叫 `collab.*`、唯讀與變更分離、不引入 MCP SDK（F86，延伸 ADR-0061、ADR-0062）
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-27
 - **Related Features**: `F86`（建立在 ADR-0061 的外部呼叫者契約與 ADR-0062 的協作者模型之上）
 
@@ -28,12 +28,15 @@ Hermes 是 MCP client：`hermes mcp --help` 列出 `add/remove/list/get/test/con
 
 - 指令：`wells mcp serve --as <collaborator> [--allow-mutate] [--root <dir>]…`。由 MCP client 以子行程啟動；stdin／stdout 為換行分隔的 JSON-RPC 2.0（MCP stdio 傳輸），**stdout 只輸出協定訊息**，日誌一律寫 stderr。
 - 程式放在 `crates/wells-cli/src/mcp/`（`protocol.rs` 框架與協商、`tools.rs` 工具定義與參數驗證、`serve.rs` 迴圈）。不新增 crate、不進 daemon；每個工具呼叫經 `wells-core::client` 送 `collab.*` RPC。
-- 不自動啟動 daemon：daemon 未執行時，唯讀工具回傳 `daemon.running: false`，變更工具回傳工具錯誤（`isError: true`）並提示使用者啟動 Wells。
+- 不自動啟動 daemon：daemon 未執行時，`wells_discover` 回傳 `daemon.running: false`，其他工具回傳工具錯誤（`isError: true`，`structuredContent` 帶 `daemon.running: false`）並提示使用者啟動 Wells。
 
 ### 協定子集（自行實作，不引入 SDK）
 
 - 支援：`initialize`（協商 `protocolVersion`：client 要求的版本若在支援清單內即採用，否則回覆我們支援的最新版；`capabilities` 只宣告 `tools`，`listChanged: false`）、`notifications/initialized`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`（取消進行中的長輪詢）。
 - 不支援：resources、prompts、sampling、elicitation、logging、subscriptions、HTTP 傳輸、OAuth；收到時回 `-32601 Method not found`。
+- 支援 `2025-11-25`、`2025-06-18`、`2024-11-05`；不支援 `2025-03-26`（該版要求批次）。MCP 2026-07-28 移除 `initialize`，改以 `server/discover` 與逐請求 `_meta` 協商；雙世代支援留待後續，目前對 `server/discover` 回 `-32601`，讓同時支援新舊版的 client 退回 `initialize`。
+- 取消：進行中的唯讀呼叫會中止；變更呼叫已送出後不中止，只不再回覆，避免結果不明。
+- 參數驗證失敗回 `isError: true`（`invalid_arguments`），讓模型可自行修正。
 - 支援的 `protocolVersion` 清單與 JSON 形狀以 fixture 測試鎖定；若日後需要 resources／訂閱／HTTP，另開 ADR 重新評估改用 SDK。
 
 ### 工具（小而語意明確）
@@ -41,11 +44,11 @@ Hermes 是 MCP client：`hermes mcp --help` 列出 `add/remove/list/get/test/con
 | 工具 | 類型 | 對應 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `wells_discover` | 唯讀 | `wells discover` 的同一組裝函式 | CLI／daemon／版本／可用 agent |
-| `wells_tasks` | 唯讀 | `collab.task_get`（列表） | 只列此協作者的任務 |
+| `wells_tasks` | 唯讀 | `collab.task_list` | 只列此協作者的任務 |
 | `wells_task` | 唯讀 | `collab.task_get` | 狀態、`last_result`、訊息投遞狀態 |
 | `wells_read` | 唯讀 | `collab.read` | owned 任務輸出，行數上限 500 |
 | `wells_events` | 唯讀 | `collab.events`（非跟隨） | `since`（seq 或 `acked`）、`limit ≤ 200`、`wait_ms ≤ 30000` 長輪詢 |
-| `wells_dispatch` | 變更 | `collab.dispatch` | `cwd`、`agent`（列舉 adapter，排除 `shell`）、`message`、`client_task_id` |
+| `wells_dispatch` | 變更 | `collab.dispatch` | `name`、`cwd`、`agent`（列舉 adapter，排除 `shell`）、`message`、`client_task_id` |
 | `wells_send` | 變更 | `collab.send` | owned 任務、`text`、`client_msg_id` |
 | `wells_ack` | 變更 | `collab.ack` | 推進伺服器端游標 |
 | `wells_close` | 變更（destructive） | `collab.close` | owned 任務 |

@@ -97,7 +97,7 @@
 | **F83** | Revive 接續原本的 Codex 對話 | Phase 12 | F81 | `done` | [F83-codex-resume-id.md](./F83-codex-resume-id.md) |
 | **F84** | Wells × Hermes：外部呼叫者 CLI 流程與指名 profile 的 Skill 安裝／同步 | Phase 13 (External) | F68, F70, F82 | `done` | [F84-hermes-cli-skill.md](./F84-hermes-cli-skill.md) |
 | **F85** | 外部協作者信箱與事件橋接（附 Hermes adapter） | Phase 13 (External) | F38, F74, F82, F84 | `done` | [F85-external-collaborator-mailbox.md](./F85-external-collaborator-mailbox.md) |
-| **F86** | 薄型 Wells MCP 整合 | Phase 13 (External) | F84, F85 | `planned` | [F86-thin-mcp.md](./F86-thin-mcp.md) |
+| **F86** | 薄型 Wells MCP 整合 | Phase 13 (External) | F84, F85 | `done` | [F86-thin-mcp.md](./F86-thin-mcp.md) |
 
 ---
 
