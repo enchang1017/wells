@@ -95,6 +95,9 @@
 | **F81** | Revive 接續原本的 Claude 對話 | Phase 12 | F75 | `done` | [F81-claude-resume-id.md](./F81-claude-resume-id.md) |
 | **F82** | Agent 訊息信封、草稿等待、長訊息轉檔與首則訊息追蹤 | Phase 12 | F37, F74 | `done` | [F82-agent-messaging.md](./F82-agent-messaging.md) |
 | **F83** | Revive 接續原本的 Codex 對話 | Phase 12 | F81 | `done` | [F83-codex-resume-id.md](./F83-codex-resume-id.md) |
+| **F84** | Wells × Hermes：外部呼叫者 CLI 流程與指名 profile 的 Skill 安裝／同步 | Phase 13 (External) | F68, F70, F82 | `planned` | [F84-hermes-cli-skill.md](./F84-hermes-cli-skill.md) |
+| **F85** | 外部協作者信箱與事件橋接（附 Hermes adapter） | Phase 13 (External) | F38, F74, F82, F84 | `planned` | [F85-external-collaborator-mailbox.md](./F85-external-collaborator-mailbox.md) |
+| **F86** | 薄型 Wells MCP 整合 | Phase 13 (External) | F84, F85 | `planned` | [F86-thin-mcp.md](./F86-thin-mcp.md) |
 
 ---
 
@@ -235,6 +238,15 @@ flowchart LR
     F37 --> F82
     F74 --> F82
     F81 --> F83
+    F68 --> F84
+    F70 --> F84
+    F82 --> F84
+    F38 --> F85
+    F74 --> F85
+    F82 --> F85
+    F84 --> F85
+    F84 --> F86
+    F85 --> F86
     F39 --> F59
     F49 --> F59
     F17 --> F68
@@ -267,3 +279,14 @@ F55–F59 補上本機 Herdr 設定使用的復原分頁、開發工具、工作
 ## Skill 三層（F68–F70）
 
 依 [ADR-0047](../docs/adr/ADR-0047-skills-workflows-and-sync.md) 規劃：Wells Skill（內建）、Workflow Skill（內建多 agent 工作流）、Custom Skill（使用者自己的，由 Wells 同步到各 agent 的 skills 目錄）。F68 原本排在 ⌘P 工具彈出視窗／釘選之後；該工作已由 F73 完成，F68 依依賴圖即可開工。順序為 ADR-0047 → F68 → F69 → F70：F68 建立目錄、同步帳本、信任與 Settings › Skills，F69 的 workflow 是放在同一套目錄裡的 skill，F70 的拆分與升級提示需要 F68 的多檔同步與版本狀態，並把 F69 的 workflow 寫進參考檔。
+
+## 外部協作者與 Hermes（F84–F86）
+
+依 [ADR-0061](../docs/adr/ADR-0061-external-callers-and-hermes-skill-target.md)、[ADR-0062](../docs/adr/ADR-0062-external-collaborator-mailbox-and-event-log.md)、[ADR-0063](../docs/adr/ADR-0063-thin-mcp-stdio-server.md) 規劃，讓不在 Wells PTY 裡的 agent（第一個對象是 Hermes）使用 Wells。順序為 F84 → F85 → F86，不並行：
+
+- F84 先建立外部呼叫者契約（`wells discover`、`references/external-callers.md`）與只寫入指名 profile 的 Hermes skill 目標。
+- F85 在 daemon 加入協作者身分、任務歸屬、信箱與可續傳事件；它的 Hermes adapter 指引寫進 F84 建立的 `references/hermes.md`，而且兩者都改 `wells-cli` 的指令表與內建 skill，並行會產生合併衝突，也違反共用 target 目錄一次只跑一個編譯 agent 的紀律。F85 的 daemon 核心本身不需要 F84 的程式碼。
+- F86 的 MCP 工具只轉呼叫 F84 的 `discover` 組裝函式與 F85 的 `collab.*`，必須最後做。
+
+三者在真實 Hermes 端到端手動驗收完成前，都必須明示「未經真實 Hermes 驗收」。Hermes 的收件／喚醒（webhook、api_server）尚未驗證，第一版只提供檔案與 NDJSON 消費者。
+
