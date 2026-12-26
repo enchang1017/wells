@@ -1,6 +1,6 @@
 # F85 — 外部協作者信箱與事件橋接（附 Hermes adapter）
 
-- **Status**: `planned`
+- **Status**: `done`
 - **Dependencies**: F82（`session.deliver` 信封、草稿等待、長訊息轉檔、首則訊息追蹤；ADR-0059）、F74（done／error 通知與分段送出驗證；ADR-0051）、F38（監督與冪等鍵）、F84（外部呼叫者契約與 Hermes 參考檔，作為 Hermes adapter 指引的落點）
 - **ADR**: [ADR-0062](../docs/adr/ADR-0062-external-collaborator-mailbox-and-event-log.md)
 - **後續**: F86（薄型 MCP 以此為核心）；Hermes webhook sink（需先完成手動驗證，另開 feature 與 ADR）
@@ -131,11 +131,33 @@ wells result submit --status done --summary "…" --branch feat/x --commit 1a2b3
 
 ## Definition of Done
 
-- [ ] ADR-0062 狀態改為 Accepted
-- [ ] `wells-protocol::collab` 型別、OpenRPC schema、版本握手更新
-- [ ] `wells-core::collab`（身分、授權、範圍、任務、信箱、事件紀錄、保留）完成
-- [ ] `wells collab …`、`wells send collab:<id>`、`wells result submit` 完成
-- [ ] `bridge` 的 `stdout`／`file:` sink 完成
-- [ ] 內建 skill 與 `references/hermes.md` 更新，doc_lint 通過
-- [ ] 單元與整合測試通過；pre-commit（fmt、clippy、unit、integration）通過
-- [ ] 真實 Hermes 端到端未完成前，本文件與回報明示「未經真實 Hermes 驗收」
+- [x] ADR-0062 狀態改為 Accepted
+- [x] `wells-protocol::collab` 型別、OpenRPC schema、版本握手更新
+- [x] `wells-core::collab`（身分、授權、範圍、任務、信箱、事件紀錄、保留）完成
+- [x] `wells collab …`、`wells send collab:<id>`、`wells result submit` 完成
+- [x] `bridge` 的 `stdout`／`file:` sink 完成
+- [x] 內建 skill 與 `references/hermes.md` 更新，doc_lint 通過
+- [x] 單元與整合測試通過；pre-commit（fmt、clippy、unit、integration）通過
+- [x] 真實 Hermes 端到端未完成前，本文件與回報明示「未經真實 Hermes 驗收」
+
+## 驗收結果（2026-12-27）
+
+**未經真實 Hermes 驗收**：本 feature 只以假 agent 與 `stdout`／`file:` sink 驗證；H1–H5 仍未驗證，沒有任何測試執行過 `hermes`。
+
+| 驗收 | 測試 |
+| :--- | :--- |
+| 1 | `tokens_stay_private_and_bad_launches_start_nothing`、`sessions_cannot_act_as_a_collaborator_unless_bound`、`registration_survives_reopen_with_private_files` |
+| 2 | `tokens_stay_private_and_bad_launches_start_nothing`、`a_dispatched_worker_answers_and_repeats_are_ignored` |
+| 3 | `foreign_and_waiting_sessions_receive_nothing` |
+| 4 | `a_message_waits_for_the_human_draft` |
+| 5 | `a_dispatched_worker_answers_and_repeats_are_ignored`、`a_detached_child_of_the_worker_may_reply` |
+| 6、7 | `events_survive_disconnects_restarts_and_expiry` |
+| 8 | `foreign_and_waiting_sessions_receive_nothing`、`worker_calls_must_come_from_the_claimed_session` |
+| 9、10 | `results_are_checked_and_closing_leaves_no_process` |
+| 11 | `the_file_sink_resumes_after_kill_and_daemon_restart` |
+
+已知限制：
+
+- `forwarded` 一律為空；凍結的 RPC 沒有讓 bridge 回報 sink 的方法。
+- daemon 重啟後以 `wells recover` 復原的 session 會有新 id，不再屬於原任務。
+- 雙重 fork 後由 launchd 收養的行程認不出所屬 session（ADR-0062 已載明）。

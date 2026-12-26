@@ -44,3 +44,23 @@ wells ls -l wells.owner=developer --json
 Wells wrote this folder and updates it only when the person runs
 `wells skill sync --target hermes --hermes-profile <name>`. Do not edit it: an
 edited copy is no longer updated.
+
+## With a collaborator identity
+
+If the person registered your profile (`wells collab ls --json` lists it), use
+`wells collab` as described in [external-callers.md](external-callers.md) instead
+of `wells run`, `wells send` and `wells rm`. At the start of every turn, collect
+what happened since the last one, handle it, then acknowledge it:
+
+```bash
+wells collab events --as developer --since acked --json
+wells collab ack --as developer <seq>
+```
+
+Use the `next_since` value of the reply as `<seq>`.
+
+The person may also keep `wells collab bridge --as developer --sink file:<dir>`
+running. It writes one JSON file per event and acknowledges it, so read that
+folder instead of `events`. Files there mean Wells wrote them, not that Hermes
+received them. Neither way wakes you: without an active turn, or a schedule the
+person set up, events wait.

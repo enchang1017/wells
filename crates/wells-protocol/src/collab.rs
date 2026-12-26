@@ -513,6 +513,9 @@ pub struct CollabResultSubmitParams {
     pub blockers: Vec<String>,
 }
 
+#[path = "collab_schema.rs"]
+pub(crate) mod schema;
+
 #[cfg(test)]
 #[path = "collab_tests.rs"]
 mod tests;

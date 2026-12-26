@@ -1,6 +1,6 @@
 # ADR-0062: 外部協作者身分、任務歸屬、信箱與可續傳事件紀錄（F85，延伸 ADR-0051、ADR-0059）
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-27
 - **Related Features**: `F85`（延伸 ADR-0021、ADR-0022、ADR-0051、ADR-0059；以 ADR-0061 的外部呼叫者契約為前提）
 
@@ -32,13 +32,13 @@ F84 讓外部 agent（Hermes）能以 CLI 開 worker、`wells wait` 等待、讀
 - 授權分三層，誠實標示能力上限：
   1. **既有邊界**：socket `0600`／`0700`。新增 `getpeereid` 檢查連線對端 euid 等於 daemon euid（縱深防禦）。
   2. **協作者 token**：所有 `collab.*` 方法帶 token，daemon 比對雜湊。目的：避免不同外部 agent 互相混用身分、避免意外操作；**不是**對抗同 uid 惡意行程的安全邊界（同 uid 可讀 token 檔），文件明寫。Keychain 保管 token 不在範圍內，留待可能的未來 ADR。
-  3. **反冒充**：以 `LOCAL_PEERPID` 取得對端 pid，若其 process group 屬於任何受管 session（`killpg` 用的 pgid），拒絕以協作者身分呼叫（`-32010 collaborator_call_from_session`）。這讓 Wells 裡的 worker 無法以 `--as` 冒充派工者；以 `setsid` 刻意脫離仍可繞過，屬同 uid 信任範圍內的已知限制。例外（Decided (default, reviewable)）：`wells collab register <id> --bind-session <wells-session>` 可明確綁定一個受管 session（例如在 Wells pane 內執行的 Hermes），其 process group 的呼叫可代表該協作者；綁定記錄 session ID 與 pgid，session 結束即失效。
+  3. **反冒充**：以 `LOCAL_PEERPID` 取得對端 pid，若該 pid 或其任一祖先行程（最多 64 層）的 pgid 或 sid 等於任何受管 session 的 pgid，拒絕以協作者身分呼叫（`-32010 collaborator_call_from_session`）。這讓 Wells 裡的 worker 無法以 `--as` 冒充派工者；單純 `setsid` 會由祖先鏈認出；但雙重 fork 後改由 launchd 收養的行程認不出來，屬同 uid 信任範圍內的已知限制。例外（Decided (default, reviewable)）：`wells collab register <id> --bind-session <wells-session>` 可明確綁定一個受管 session（例如在 Wells pane 內執行的 Hermes），其 process group 的呼叫可代表該協作者；綁定記錄 session ID 與 pgid，session 結束即失效。
 - 訊息內容永遠不構成授權：daemon 不解析訊息文字來決定任何權限；`collab.*` 不提供 `allow_while_blocked`，不呼叫 `session.quick_reply`，不送 `--keys`。
 
 ### 任務歸屬與範圍
 
 - `collab.dispatch { as, token, name, cwd, agent, args, first_message, client_task_id? }`：檢查 `cwd` 在 `allowed_roots` 內且存在、`agent` 為已註冊 adapter（不接受任意 shell 指令；`shell` kind 拒絕），然後呼叫既有 spawn 路徑，加標籤 `wells.owner=collab:<id>`、`wells.task=<task_id>`，建立 `TaskRecord { task_id, owner, session_id, cwd, created_at_ms, state, last_result? }`（持久化於 `<state_dir>/collab/<id>/tasks/<task_id>.json`）。`client_task_id` 去重：同值重送回傳原任務。
-- 範圍規則（daemon 強制）：`collab.send`／`collab.read`／`collab.close` 只接受 `wells.owner == collab:<id>` 的 session（及其以 `--parent` 開出的子孫）；其他目標回 `-32011 not_owned`。`collab.close` = kill（ADR 既有 `killpg` 流程）+ remove。協作者永遠無法對使用者的其他 session 送字、讀取或關閉。
+- 範圍規則（daemon 強制）：`collab.send`／`collab.read`／`collab.close` 只接受該協作者持久化且未關閉的 `TaskRecord` 所屬 session（及其以 `--parent` 開出的子孫）；`wells.owner` 標籤只供顯示，改標籤不會改變範圍。其他目標回 `-32011 not_owned`。`collab.close` = kill（ADR 既有 `killpg` 流程）+ remove。協作者永遠無法對使用者的其他 session 送字、讀取或關閉。
 - 一般 CLI（`wells send`、`wells rm`）行為不變；這些範圍規則只在 `collab.*` 路徑強制。外部協作者的 skill（F84 參考檔更新）要求只用 `wells collab …`。
 
 ### 信箱與訊息
@@ -48,7 +48,7 @@ F84 讓外部 agent（Hermes）能以 CLI 開 worker、`wells wait` 等待、讀
   <wells from="collab:friday" msg="m-1767…" reply="wells send collab:friday --re m-1767… \"...\"">body</wells>
   ```
   `idempotency_key = collab:<id>:<client_msg_id 或 msg_id>`，沿用 F37 去重；草稿等待、`needs_you` 拒送、長訊息轉檔全部沿用 ADR-0059。
-- **worker → 協作者**：新目標語法 `wells send collab:<id> [--re <msg_id>] "text"`，只接受有 `WELLS_SESSION_ID` 且屬於該協作者任務（或其子孫）的呼叫者；daemon 寫入 `<state_dir>/collab/<id>/inbox/<msg_id>.json`（`0600`；超過 ADR-0059 門檻的內容另存檔並只帶路徑），發出 `message` 事件。非歸屬 session 呼叫回 `not_owned`。
+- **worker → 協作者**：新目標語法 `wells send collab:<id> [--re <msg_id>] "text"`，只接受有 `WELLS_SESSION_ID` 且屬於該協作者任務（或其子孫）的呼叫者；內文隨 `message` 事件寫入 `events.jsonl`；超過 ADR-0059 門檻的內容改存 `<state_dir>/collab/<id>/inbox/<msg_id>.md`（`0600`），事件只帶路徑。非歸屬 session 呼叫回 `not_owned`。
 - **投遞狀態**（`MessageRecord.state`，單調前進，每次轉換發 `delivery` 事件）：
   - 協作者 → worker：`accepted`（已指派 id 並持久化）→ `queued`（在草稿等待佇列）→ `typed`（`DeliveryStatus::Sent`：位元組寫入 PTY 且 Enter 經 F74 驗證）→ `replied`（收到 `--re` 該 id 的 worker 訊息）；終止失敗 `timed_out`、`blocked_refused`、`cancelled`、`duplicate_ignored`。`typed` 明確**不**代表 agent 已讀或理解。
   - worker → 協作者：`stored`（寫入信箱）→ `fetched`（消費者讀到該事件序號）→ `acked`（消費者 `collab.ack` 超過該序號）。bridge 另記 `forwarded:<sink>`（sink 回報成功，例如檔案原子寫入完成），**不**等同「Hermes agent 已收到」。
@@ -76,6 +76,19 @@ F84 讓外部 agent（Hermes）能以 CLI 開 worker、`wells wait` 等待、讀
   - `file:<dir>`：每筆事件原子寫入 `<dir>/<seq:020>-<type>.json`（`0600`），並更新 `<dir>/cursor`；目錄必須由使用者指定且已存在。這是 **Hermes adapter 的預設**：Hermes 在自己的 turn 中（或使用者自行設定的 `hermes cron` 工作中）讀取。
 - **Hermes webhook sink 不在第一版**（預留後續 feature F87，Decided (default, reviewable)）：Hermes gateway 的 webhook 平台（`gateway/platforms/webhook.py`，HMAC generic V2、預設 port 8644、路由由 `hermes webhook subscribe` 建立）與 `api_server` 的非同步 run 已在原始碼中確認存在，但簽章格式、路由啟用與「POST 後確實開啟一個 agent turn」尚未在本機端到端驗證，且需要新增 HTTP client 依賴。待手動驗證紀錄完成後另開 ADR。
 - Wells 永不執行 `hermes` 指令、不修改 Hermes 設定、不讀 Hermes 憑證。
+
+### 實作決定（2026-12-27，F85）
+
+- 介面以 `docs/plan/F84-F86-interfaces.md` 凍結版為準；`collab.dispatch` 不接受 `args`／`env`／`command`。
+- `dispatch` 的首則訊息是 agent 的啟動參數，不經 PTY，因此停在 `accepted` 並附原因，直到 worker 回覆才轉 `replied`，不標為 `typed`。
+- `session.deliver` 回報 `sent` 但帶有未送出原因時記為 `timed_out`，不記為 `typed`。
+- `collab.send` 的即時結果由回應帶回；只有之後的轉換才寫 `delivery` 事件。`client_msg_id` 以任務為範圍去重，`blocked_refused` 與 `cancelled` 可用同一 id 重試。
+- daemon 重啟時未定案的訊息轉為 `timed_out`（結果未知）；已不存在的 session 補記一筆 `exited`。
+- 狀態事件只記任務本身的 session，不含子孫。已關閉的任務保留 14 天。
+- `gap` 檔名以 `to_seq` 編號，避免多筆 `gap` 互相覆寫。
+- 游標與跟隨在 CLI 以長輪詢實作（每次新連線），RPC 的 `follow` 串流另行提供。
+- euid 檢查只套用於 `collab.*`。
+- `forwarded` 目前一律為空：凍結的 RPC 沒有讓 bridge 回報 sink 的方法。
 
 ## Consequences
 

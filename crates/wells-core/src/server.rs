@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
+use wells_protocol::collab::ALL_COLLAB_METHODS;
 use wells_protocol::{
     DaemonEvent, EventsNotification, EventsSubscribeParams, EventsSubscribeResult, JsonRpcError,
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, LayoutGetParams,
@@ -30,6 +32,10 @@ use wells_protocol::{
 };
 
 use crate::client::{probe_daemon, probe_ping};
+use crate::collab::{
+    CollabReply, CollabService, FollowSpec, PeerIdentity, spawn_collab_listener,
+    stream_collab_events,
+};
 use crate::error::CoreError;
 use crate::handshake::BINARY_VERSION;
 use crate::layout_store::LayoutStore;
@@ -85,6 +91,7 @@ struct EventStreamSpec {
 enum ConnectionUpgrade {
     Events(EventStreamSpec),
     Attach(Box<AttachSession>),
+    Collab(FollowSpec),
 }
 
 /// Shared runtime state backing the JSON-RPC 2.0 dispatcher.
@@ -95,6 +102,7 @@ pub struct DaemonState {
     server_version: String,
     sessions: Arc<SessionManager>,
     team_store: Option<TeamStore>,
+    collab: Option<Arc<CollabService>>,
     layout: Arc<LayoutStore>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_force: AtomicBool,
@@ -122,7 +130,9 @@ impl DaemonState {
             .as_ref()
             .and_then(|store| TeamStore::open_at(store.state_dir()).ok());
         let layout = Arc::new(open_layout_store(store.as_deref()));
+        let state_dir = store.as_ref().map(|store| store.state_dir().to_path_buf());
         let sessions = Arc::new(SessionManager::with_store(socket_path.clone(), store));
+        let collab = state_dir.and_then(|dir| open_collab_service(&dir, &sessions));
         let state = Self {
             started_at: Instant::now(),
             pid,
@@ -130,6 +140,7 @@ impl DaemonState {
             server_version: server_version.into(),
             sessions,
             team_store,
+            collab,
             layout,
             shutdown_tx,
             shutdown_force: AtomicBool::new(false),
@@ -198,12 +209,13 @@ impl DaemonState {
 
     /// Parses and dispatches a single NDJSON frame according to JSON-RPC 2.0 rules.
     pub async fn dispatch_line(&self, line: &str) -> DispatchOutcome {
-        self.dispatch_line_internal(line).await.0
+        self.dispatch_line_internal(line, None).await.0
     }
 
     async fn dispatch_line_internal(
         &self,
         line: &str,
+        peer: Option<PeerIdentity>,
     ) -> (DispatchOutcome, Option<ConnectionUpgrade>) {
         let message = match decode_ndjson_line(line) {
             Ok(msg) => msg,
@@ -219,7 +231,7 @@ impl DaemonState {
         };
 
         match message {
-            JsonRpcMessage::Request(req) => self.dispatch_request_internal(req).await,
+            JsonRpcMessage::Request(req) => self.dispatch_request_internal(req, peer).await,
             JsonRpcMessage::Notification(_) => (
                 DispatchOutcome {
                     response: None,
@@ -244,12 +256,13 @@ impl DaemonState {
 
     /// Dispatches a validated JSON-RPC 2.0 request.
     pub async fn dispatch_request(&self, req: JsonRpcRequest) -> DispatchOutcome {
-        self.dispatch_request_internal(req).await.0
+        self.dispatch_request_internal(req, None).await.0
     }
 
     async fn dispatch_request_internal(
         &self,
         req: JsonRpcRequest,
+        peer: Option<PeerIdentity>,
     ) -> (DispatchOutcome, Option<ConnectionUpgrade>) {
         let outcome = match req.method.as_str() {
             method::SERVER_PING => match req.parse_params::<ServerPingParams>() {
@@ -516,9 +529,53 @@ impl DaemonState {
                 }
                 Err(err) => error_outcome(req.id, err.to_jsonrpc_error()),
             },
+            collab if ALL_COLLAB_METHODS.contains(&collab) => {
+                return self.dispatch_collab(req, peer).await;
+            }
             unknown => error_outcome(req.id, JsonRpcError::method_not_found(unknown)),
         };
         (outcome, None)
+    }
+
+    async fn dispatch_collab(
+        &self,
+        req: JsonRpcRequest,
+        peer: Option<PeerIdentity>,
+    ) -> (DispatchOutcome, Option<ConnectionUpgrade>) {
+        let Some(collab) = &self.collab else {
+            let err = JsonRpcError::internal_error("collaborator storage is unavailable");
+            return (error_outcome(req.id, err), None);
+        };
+        match collab.handle(&req, peer).await {
+            Ok(CollabReply::Value(value)) => (typed_ok_outcome(req.id, &value, false), None),
+            Ok(CollabReply::Follow(value, spec)) => (
+                typed_ok_outcome(req.id, &value, false),
+                Some(ConnectionUpgrade::Collab(spec)),
+            ),
+            Err(err) => (error_outcome(req.id, err), None),
+        }
+    }
+
+    fn spawn_collab_listener(
+        &self,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.collab
+            .as_ref()
+            .map(|collab| spawn_collab_listener(Arc::clone(collab), shutdown))
+    }
+}
+
+fn open_collab_service(
+    state_dir: &std::path::Path,
+    sessions: &Arc<SessionManager>,
+) -> Option<Arc<CollabService>> {
+    match CollabService::open(state_dir, Arc::clone(sessions)) {
+        Ok(service) => Some(Arc::new(service)),
+        Err(err) => {
+            eprintln!("wells: collaborators disabled; cannot open {state_dir:?}: {err}");
+            None
+        }
     }
 }
 
@@ -705,6 +762,10 @@ impl DaemonServer {
         // Automatically recover explicitly preserved sessions interrupted by a previous daemon
         // crash or restart before accepting client connections (F39, ADR-0023).
         self.state.sessions().recover_on_startup();
+        let mut collab_task = self.state.spawn_collab_listener(self.shutdown_rx.clone());
+        if let Some(collab) = &self.state.collab {
+            collab.recover_after_restart();
+        }
 
         let mut active_tasks: JoinSet<()> = JoinSet::new();
         let mut notification_task = self
@@ -782,6 +843,10 @@ impl DaemonServer {
                         self.state.sessions_arc(),
                         self.shutdown_rx.clone(),
                     );
+                    if let Some(task) = collab_task.take() {
+                        task.abort();
+                    }
+                    collab_task = self.state.spawn_collab_listener(self.shutdown_rx.clone());
                     if let Some(task) = stuck_sweep_task.take() {
                         task.abort();
                     }
@@ -829,6 +894,10 @@ impl DaemonServer {
             .is_err()
         {
             parent_notify_task.abort();
+        }
+
+        if let Some(task) = collab_task {
+            task.abort();
         }
 
         // Explicit drop order: close listener before unlinking socket & PID files.
@@ -966,6 +1035,7 @@ async fn handle_connection(
     state: Arc<DaemonState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let peer = PeerIdentity::of_socket(stream.as_raw_fd()).ok();
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -1000,7 +1070,7 @@ async fn handle_connection(
                 }
                 continue;
             }
-            res = state.dispatch_line_internal(&line) => res,
+            res = state.dispatch_line_internal(&line, peer) => res,
         };
         let (outcome, upgrade) = dispatch_res;
 
@@ -1022,6 +1092,10 @@ async fn handle_connection(
             match upgrade {
                 ConnectionUpgrade::Events(spec) => {
                     stream_events(spec, &mut reader, &mut write_half, &mut shutdown_rx).await;
+                }
+                ConnectionUpgrade::Collab(spec) => {
+                    stream_collab_events(spec, &mut reader, &mut write_half, &mut shutdown_rx)
+                        .await;
                 }
                 ConnectionUpgrade::Attach(attach) => {
                     stream_attach(
