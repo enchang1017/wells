@@ -137,6 +137,7 @@ pub enum MessageDirection { ToWorker, ToCollaborator }
 pub enum MessageState {
     // ToWorker
     Accepted, Queued, Typed, Replied, TimedOut, BlockedRefused, Cancelled, DuplicateIgnored,
+    // typed = 位元組寫入且 F74 已驗證 Enter；session.deliver 回 Sent 但帶「卡住」reason 時一律記為 TimedOut（附 reason），絕不記為 Typed
     // ToCollaborator
     Stored, Fetched, Acked,
 }
@@ -227,7 +228,7 @@ pub mod collab_error {
 | `collab.register` | `CollabRegisterParams { id, roots: Vec<String>, display?, bind_session?: String, replace: bool }` | `CollabRegisterResult { collaborator: CollaboratorInfo, token_path: String, created: bool }`（daemon 產生 token、寫 `0600` 檔，**永不**回傳 token 本身；`replace=false` 且已存在 → `INVALID_PARAMS`） |
 | `collab.list` | `CollabListParams {}`（不需 auth） | `CollabListResult { collaborators: Vec<CollaboratorInfo> }` |
 | `collab.dispatch` | `CollabDispatchParams { as_id("as"), token, name, cwd, agent, message?, client_task_id? }`（v1 **不接受** `args`、`env`、`command`） | `TaskInfo` |
-| `collab.send` | `CollabSendParams { as_id("as"), token, task, text, client_msg_id? }`（`task` = task_id、或 owned session 的名稱／位址／ID） | `MessageInfo`（**非阻塞**：內部 `session.deliver` 帶 `timeout_ms = 0`，回傳時狀態為 `typed`／`queued`／`blocked_refused`／`duplicate_ignored`；之後的轉換以 `delivery` 事件通知） |
+| `collab.send` | `CollabSendParams { as_id("as"), token, task, text, client_msg_id? }`（`task` = task_id、或 owned session 的名稱／位址／ID；owned 依 §2.4 的 `TaskRecord` 判定） | `MessageInfo`（**非阻塞**：內部 `session.deliver` 帶 `timeout_ms = 0`，回傳時狀態為 `typed`／`queued`／`timed_out`（`Sent` 但帶卡住 reason）／`blocked_refused`／`duplicate_ignored`；之後的轉換以 `delivery` 事件通知） |
 | `collab.read` | `CollabReadParams { as_id("as"), token, task, lines?: u32 }` | `CollabReadResult { task_id, session_id, content: String, lines: u32 }` |
 | `collab.task_get` | `CollabTaskGetParams { as_id("as"), token, task }` | `TaskInfo`（含 `messages`） |
 | `collab.task_list` | `CollabTaskListParams { as_id("as"), token, include_closed: bool }` | `CollabTaskListResult { tasks: Vec<TaskInfo> }` |
@@ -239,7 +240,11 @@ pub mod collab_error {
 
 `EventCursor`（`#[serde(untagged)]`）：`Seq(u64)` 或字串 `"acked"`（以 `Acked` 單元變體 + 自訂反序列化實作，Phase 0 鎖測試）。`since` 語意為「回傳 `seq > since`」。`wait_ms` 只在沒有新事件時阻塞，最多 `EVENTS_WAIT_MS_MAX`；`follow=true` 時忽略 `limit`／`wait_ms`。MCP 只用 `follow=false`（`MockDaemon` 不支援串流，這也讓 F86 可在 F85 合併前測試）。
 
-授權順序（daemon，每個協作者側方法）：`getpeereid` euid → `UNKNOWN_COLLABORATOR` → `BAD_TOKEN` → `CALL_FROM_SESSION`（bound session 例外）→ 方法特定範圍檢查。worker 側方法：euid → 對端 pgid 必須等於 `session_id` 的 pgid（否則 `SESSION_MISMATCH`）→ 該 session（或其祖先）有 `wells.owner = collab:<id>` 標籤（否則 `NOT_OWNED`）。
+授權順序（daemon，每個協作者側方法）：`getpeereid` euid → `UNKNOWN_COLLABORATOR` → `BAD_TOKEN` → `CALL_FROM_SESSION`（bound session 例外）→ 方法特定範圍檢查。worker 側方法：euid → 對端必須「屬於」`session_id`（否則 `SESSION_MISMATCH`）→ 該 session 或其祖先有屬於此協作者的開啟中 `TaskRecord`（否則 `NOT_OWNED`）。
+
+- **對端屬於 session 的判定**（`CALL_FROM_SESSION` 與 `SESSION_MISMATCH` 共用）：對端 pid（`LOCAL_PEERPID`）本身或其任一祖先（沿 ppid 往上走到 pid 1，最多 64 層）的 pgid **或** sid 等於該 session 的 pgid。
+- **歸屬來源**：只認 `collab.dispatch` 建立並持久化的開啟中 `TaskRecord`（該 session 本身，或沿 `parent_session_id` 往上的祖先）。`wells.owner` 標籤只供顯示（`wells ls`、`discover`），**永不**授予任何範圍。
+- **`collab.send` 的投遞對應**：`session.deliver` 回 `Sent` 但帶「卡住」reason（F74 的 Enter 驗證失敗）時，`MessageState` 記為 `timed_out` 並帶該 reason，絕不記為 `typed`。
 
 ### 2.5 事件紀錄
 
@@ -359,4 +364,6 @@ JSON 範例（磁碟 `events.jsonl` 每行與線上格式相同，`gap` 除外�
 | 日期 | 變更 | 核准 |
 | :--- | :--- | :--- |
 | 2026-12-27 | 初版凍結 | — |
-| 2026-12-27 | Phase 0 改落在 `plan/hermes-integration`（非 main）；協作者 params 的 `as`／`token` 由 flatten 改為直接欄位（JSON 不變，serde 限制）；`collect_discover_report` 明確歸 F84 | Phase 0 作者提出，待 lead 確認 |
+| 2026-12-27 | F85 釐清（DTO／JSON／錯誤碼不變）：(1) 對端屬於 session = 對端或其祖先（ppid 走到 pid 1，上限 64 層）的 pgid 或 sid 等於 session pgid，適用 `CALL_FROM_SESSION` 與 `SESSION_MISMATCH`；(2) 歸屬只來自 `collab.dispatch` 建立的持久化開啟中 `TaskRecord`（session 本身或沿 `parent_session_id` 的祖先），`wells.owner` 標籤只供顯示、不授予範圍；(3) `session.deliver` 回 `Sent` 但帶卡住 reason 時記為 `timed_out`（附 reason），絕不記為 `typed`（`typed` = Enter 已驗證） | lead |
+| 2026-12-27 | Phase 0 改落在 `plan/hermes-integration`（非 main）；協作者 params 的 `as`／`token` 由 flatten 改為直接欄位（JSON 不變，serde 限制）；`collect_discover_report` 明確歸 F84 | lead |
+| 2026-12-27 | F86 釐清（DTO 不變）：(1) MCP 依 ADR-0063 走 `initialize` 協商，2026-07-28 的 `server/discover` 雙版本支援列為後續；(2) 不支援 `2025-03-26`（需 batch，F86 拒絕 batch），改提供 `2025-11-25`；(3) `wells_dispatch` 必填 `name`（對齊 `CollabDispatchParams.name`）；(4) daemon 未啟動時，`wells_discover` 回 `daemon.running: false`，其他唯讀工具回 `isError: true` 且 structured content 帶 `daemon.running: false`；(5) `wells_discover` 與 CLI 一致列出所有 session 名稱（同 euid 本機資訊，不授予範圍） | lead |
