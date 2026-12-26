@@ -42,7 +42,7 @@ impl AppState {
         let Some(removed) = self.remote_sessions.apply_event(alias, event) else {
             return Vec::new();
         };
-        let cleared = self.layout.remove_session_panes_in(&removed);
+        let cleared = self.layout.close_session_panes_in(&removed);
         self.forget_live(&cleared);
         cleared
     }
@@ -120,6 +120,37 @@ mod tests {
         assert_eq!(cleared, vec![local_pane]);
         assert_eq!(state.layout.session_for_pane(remote_pane), Some("same0001"));
         assert!(state.live_panes.contains_key(&remote_pane));
+    }
+
+    #[test]
+    fn exited_session_keeps_its_tab_until_removed() {
+        let (mut state, local_pane, _) = state_with_twin_sessions();
+        state.layout.focus_pane(local_pane);
+        let (_, worker) = state.layout.open_session_in_new_tab("w1");
+        state.apply_sessions(vec![
+            session("same0001", "worker", "t1"),
+            session("w1", "w1", "t2"),
+        ]);
+        let tabs_before = state.layout.tabs().len();
+        state.apply_event(&DaemonEvent::SessionExited {
+            session_id: SessionId::new("w1"),
+            name: None,
+            exit_code: Some(0),
+            signal: None,
+            timestamp_ms: 5,
+        });
+        assert_eq!(state.layout.session_for_pane(worker), Some("w1"));
+        assert_eq!(state.layout.tabs().len(), tabs_before);
+
+        let cleared = state.apply_event(&DaemonEvent::SessionRemoved {
+            session_id: SessionId::new("w1"),
+            name: None,
+            timestamp_ms: 6,
+        });
+        assert_eq!(cleared, vec![worker]);
+        assert!(!state.layout.contains_pane(worker));
+        assert_eq!(state.layout.tabs().len(), tabs_before - 1);
+        assert_eq!(state.layout.session_for_pane(local_pane), Some("same0001"));
     }
 
     #[test]

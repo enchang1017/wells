@@ -17,6 +17,7 @@
 - 超過 2000 字元或 40 行的內容寫入 `<state_dir>/messages/<to>/`，信封只帶摘要與路徑；自動清理。
 - 首則訊息 `pending` 狀態、`first_message` JSON 欄位、`wells get`、App Inspector 警示。
 - 更新內建 `wells` skill 與團隊參考檔。
+- Workflow lead 收尾時以 `wells rm --force` 關閉 worker；App 收到 `SessionRemoved` 時關閉該 session 的 pane／分頁（最後一個或釘選分頁保留空 pane），Exited 不受影響。
 - 不含：`wells wait`／`supervise` 收到訊息時喚醒（列為後續）。
 
 ## Definition of Done

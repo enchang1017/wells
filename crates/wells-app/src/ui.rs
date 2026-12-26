@@ -1104,6 +1104,20 @@ impl WellsAppView {
         self.request_inspector_refresh(false);
     }
 
+    fn drop_closed_panes(&mut self, affected: &[PaneId]) {
+        let closed: Vec<PaneId> = affected
+            .iter()
+            .copied()
+            .filter(|pane_id| !self.state.layout.contains_pane(*pane_id))
+            .collect();
+        if closed.is_empty() {
+            return;
+        }
+        self.cleanup_detached_panes(closed);
+        self.save_layout();
+        self.request_inspector_refresh(false);
+    }
+
     fn cleanup_detached_panes(&mut self, detached: Vec<PaneId>) {
         for pane_id in detached {
             self.panes.remove(&pane_id);
@@ -1469,7 +1483,7 @@ impl WellsAppView {
                         .active_local_session_id()
                         .is_some_and(|id| id == daemon_event.session_id().as_str());
                     let (cleared, alert) = self.state.apply_event_with_alert(&daemon_event);
-                    for pane_id in cleared {
+                    for &pane_id in &cleared {
                         if let Some(rt) = self.panes.get_mut(&pane_id) {
                             rt.grid.reset();
                             rt.pending_attach = None;
@@ -1478,6 +1492,7 @@ impl WellsAppView {
                         self.state.live_panes.remove(&pane_id);
                         self.backend.send(BackendCommand::DetachPane { pane_id });
                     }
+                    self.drop_closed_panes(&cleared);
                     if let Some(alert) = alert {
                         self.dispatch_attention_alert(alert);
                     }

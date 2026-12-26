@@ -11,7 +11,7 @@ use wells_protocol::{
 
 use crate::attention::{AttentionAlert, AttentionTracker};
 use crate::layout::{PaneId, SessionFilter, SpaceId, WorkspaceLayout};
-use crate::remote::{RemoteSessions, SessionKey};
+use crate::remote::{MachineScope, RemoteSessions, SessionKey};
 
 /// Default fallback brand accent RGB when a custom adapter specifies no/invalid hex color.
 pub const DEFAULT_AGENT_ACCENT_RGB: u32 = 0x64748B;
@@ -1605,7 +1605,10 @@ impl AppState {
             DaemonEvent::SessionRemoved { session_id, .. } => {
                 self.sessions.retain(|s| &s.id != session_id);
                 self.attention.on_session_removed(session_id.as_str());
-                cleared = self.layout.remove_session_panes(session_id.as_str());
+                cleared = self.layout.close_session_panes_in(&SessionKey::new(
+                    MachineScope::Local,
+                    session_id.as_str(),
+                ));
                 for pane_id in &cleared {
                     self.live_panes.remove(pane_id);
                 }

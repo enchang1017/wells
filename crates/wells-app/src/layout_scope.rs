@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::layout::{PaneId, WorkspaceLayout, WorkspaceSpace};
+use crate::layout::{ClosePaneOutcome, PaneId, WorkspaceLayout, WorkspaceSpace};
 use crate::remote::{MachineScope, SessionKey};
 
 impl WorkspaceSpace {
@@ -28,6 +28,24 @@ impl WorkspaceLayout {
 
     pub fn find_pane_by_key(&self, key: &SessionKey) -> Option<PaneId> {
         self.find_pane_by_session_in(&key.scope, &key.id)
+    }
+
+    /// Closes every pane bound to a removed session: the leaf goes away, an emptied tab closes,
+    /// and a pinned or last tab keeps an empty pane instead. Returns every affected pane.
+    pub fn close_session_panes_in(&mut self, key: &SessionKey) -> Vec<PaneId> {
+        let mut affected = Vec::new();
+        while let Some(pane_id) = self.find_pane_by_key(key) {
+            affected.push(pane_id);
+            if let ClosePaneOutcome::PinnedTabProtected | ClosePaneOutcome::CloseWindow =
+                self.close_pane(pane_id)
+            {
+                self.assign_session_to_pane(pane_id, None);
+            }
+            if self.session_for_pane(pane_id) == Some(key.id.as_str()) {
+                self.assign_session_to_pane(pane_id, None);
+            }
+        }
+        affected
     }
 
     pub fn remove_session_panes_in(&mut self, key: &SessionKey) -> Vec<PaneId> {
@@ -151,5 +169,90 @@ mod tests {
             crate::layout::MoveTabOutcome::MachineMismatch
         );
         assert_eq!(layout.spaces[0].tabs.len(), 1);
+    }
+
+    fn local(id: &str) -> SessionKey {
+        SessionKey::new(MachineScope::Local, id)
+    }
+
+    #[test]
+    fn removed_session_in_its_own_tab_closes_the_tab() {
+        let mut layout = WorkspaceLayout::default();
+        let first = layout.focused_pane_id();
+        layout.assign_session_to_pane(first, Some("lead".into()));
+        let (_, worker) = layout.open_session_in_new_tab("w1");
+        assert_eq!(layout.tabs().len(), 2);
+
+        let affected = layout.close_session_panes_in(&local("w1"));
+        assert_eq!(affected, vec![worker]);
+        assert_eq!(layout.tabs().len(), 1);
+        assert!(!layout.contains_pane(worker));
+        assert_eq!(layout.active_tab_index(), 0);
+        assert_eq!(layout.session_for_pane(first), Some("lead"));
+    }
+
+    #[test]
+    fn removed_session_in_a_split_collapses_to_its_sibling() {
+        let mut layout = WorkspaceLayout::default();
+        let first = layout.focused_pane_id();
+        layout.assign_session_to_pane(first, Some("lead".into()));
+        let second = layout.split_focused(crate::layout::SplitAxis::Horizontal);
+        layout.assign_session_to_pane(second, Some("w1".into()));
+
+        assert_eq!(layout.close_session_panes_in(&local("w1")), vec![second]);
+        assert_eq!(layout.tabs().len(), 1);
+        assert_eq!(layout.tabs()[0].pane_count(), 1);
+        assert!(!layout.contains_pane(second));
+        assert_eq!(layout.session_for_pane(first), Some("lead"));
+        assert_eq!(layout.focused_pane_id(), first);
+    }
+
+    #[test]
+    fn removed_session_in_the_last_tab_leaves_an_empty_pane() {
+        let mut layout = WorkspaceLayout::default();
+        let only = layout.focused_pane_id();
+        layout.assign_session_to_pane(only, Some("w1".into()));
+
+        assert_eq!(layout.close_session_panes_in(&local("w1")), vec![only]);
+        assert_eq!(layout.tabs().len(), 1);
+        assert!(layout.contains_pane(only));
+        assert_eq!(layout.session_for_pane(only), None);
+    }
+
+    #[test]
+    fn removed_session_in_a_pinned_tab_keeps_the_tab_and_every_copy_is_handled() {
+        let mut layout = WorkspaceLayout::default();
+        let first = layout.focused_pane_id();
+        layout.assign_session_to_pane(first, Some("lead".into()));
+        let (pinned_tab, pinned) = layout.open_session_in_new_tab("w1");
+        layout.toggle_pin_tab(pinned_tab);
+        let (_, copy) = layout.open_session_in_new_tab("w1");
+
+        let affected = layout.close_session_panes_in(&local("w1"));
+        assert_eq!(affected.len(), 2);
+        assert!(affected.contains(&pinned) && affected.contains(&copy));
+        assert_eq!(layout.tabs().len(), 2);
+        assert_eq!(layout.session_for_pane(pinned), None);
+        assert!(!layout.contains_pane(copy));
+        assert_eq!(layout.session_for_pane(first), Some("lead"));
+    }
+
+    #[test]
+    fn removing_an_unmounted_session_changes_nothing() {
+        let mut layout = WorkspaceLayout::default();
+        let first = layout.focused_pane_id();
+        layout.assign_session_to_pane(first, Some("lead".into()));
+        assert!(layout.close_session_panes_in(&local("ghost")).is_empty());
+        assert_eq!(layout.session_for_pane(first), Some("lead"));
+    }
+
+    #[test]
+    fn local_removal_never_closes_a_remote_twin() {
+        let (mut layout, local_pane, remote_pane) = layout_with_remote_space();
+        assert_eq!(
+            layout.close_session_panes_in(&local("same0001")),
+            vec![local_pane]
+        );
+        assert_eq!(layout.session_for_pane(remote_pane), Some("same0001"));
     }
 }

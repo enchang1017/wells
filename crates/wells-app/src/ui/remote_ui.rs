@@ -355,7 +355,7 @@ impl WellsAppView {
     }
 
     fn reset_cleared_panes(&mut self, scope: &MachineScope, cleared: Vec<PaneId>) {
-        for pane_id in cleared {
+        for &pane_id in &cleared {
             if let Some(rt) = self.panes.get_mut(&pane_id) {
                 rt.grid.reset();
                 rt.pending_attach = None;
@@ -363,6 +363,7 @@ impl WellsAppView {
             self.clear_pane_interaction(pane_id);
             self.send_to_scope(scope, BackendCommand::DetachPane { pane_id });
         }
+        self.drop_closed_panes(&cleared);
     }
 
     /// Spawns a shell into `pane_id` on the daemon of the pane's Space.
