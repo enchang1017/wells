@@ -19,7 +19,7 @@ jobs:
   verify:
     name: Verify on macOS (fmt, clippy, unit, integration, build)
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
