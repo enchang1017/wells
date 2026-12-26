@@ -1,6 +1,6 @@
 # F84 — Wells × Hermes：外部呼叫者 CLI 流程與指名 profile 的 Skill 安裝／同步
 
-- **Status**: `planned`
+- **Status**: `done`（未經真實 Hermes 驗收，見「手動驗收紀錄」）
 - **Dependencies**: F68（自訂 Skill 管理與同步：plan/apply、標記、帳本、`--force` 備份）、F70（Wells Skill 拆分與參考檔、doc_lint）、F82（信封語意：外部呼叫者不套信封）
 - **ADR**: [ADR-0061](../docs/adr/ADR-0061-external-callers-and-hermes-skill-target.md)（延伸 ADR-0047）
 - **後續**: F85（外部協作者信箱與事件）、F86（薄型 MCP）
@@ -127,9 +127,25 @@ next (manual, optional): hermes -p developer curator lock wells
 
 ## Definition of Done
 
-- [ ] ADR-0061 狀態改為 Accepted
-- [ ] `wells discover [--json]` 完成
-- [ ] `references/external-callers.md`、`references/hermes.md` 與主檔「If you are not inside Wells」段落；description 擴充；doc_lint 涵蓋
-- [ ] `TargetId::Hermes` 與 `--hermes-profile`／`--hermes-root`、`skill sync|status|uninstall` 完成，衝突保護與 dry-run 符合驗收 2–6、9
-- [ ] 單元與 `TestSandbox` 整合測試通過；pre-commit（fmt、clippy、unit、integration）通過
-- [ ] 手動驗收清單交給使用者；未完成真實 Hermes 端到端前，本文件明示「未經真實 Hermes 驗收」
+- [x] ADR-0061 狀態改為 Accepted
+- [x] `wells discover [--json]` 完成
+- [x] `references/external-callers.md`、`references/hermes.md` 與主檔「If you are not inside Wells」段落；description 擴充；doc_lint 涵蓋
+- [x] `TargetId::Hermes` 與 `--hermes-profile`／`--hermes-root`、`skill sync|status|uninstall` 完成，衝突保護與 dry-run 符合驗收 2–6、9
+- [x] 單元與 `TestSandbox` 整合測試通過；pre-commit（fmt、clippy、unit、integration）通過
+- [x] 手動驗收清單交給使用者；未完成真實 Hermes 端到端前，本文件明示「未經真實 Hermes 驗收」
+
+## 實作紀錄
+
+- `wells discover --json` 的欄位以 `docs/plan/F84-F86-interfaces.md` §1 為準：session 帶 `owner`（來自 `wells.owner` 標籤）而不是整個 `labels`；agent 另帶 `binary`。
+- `compatible: true` 但只有 build 不同時仍會帶 `hint`；daemon 連得上但列不出 session 時，`hint` 說明原因、`sessions` 為空。
+- 比 ADR 初稿更嚴格的安全細節記在 ADR-0061「實作時確定的細節」。
+
+## 手動驗收紀錄
+
+**未經真實 Hermes 驗收。** 以下步驟需使用者同意後在自己的機器執行，結果記錄在此：
+
+1. `wells skill sync --only wells --target hermes --hermes-profile <profile> --dry-run`，確認路徑是想要的 profile。
+2. 去掉 `--dry-run` 再執行一次；`wells skill status --target hermes --hermes-profile <profile>` 顯示為最新。
+3. `hermes -p <profile> skills list` 出現 `wells`，沒有同名或 supporting file 警告（假設 A1、A3）。
+4. 開新的 Hermes 對話，請它「用 Wells 開一個 worker 做 X」，確認它載入 skill、先跑 `wells discover`，並照外部流程等待、讀回、驗證、收尾（假設 A2、A4）。
+5. `wells skill uninstall --target hermes --hermes-profile <profile>` 後，profile 其他內容不變。

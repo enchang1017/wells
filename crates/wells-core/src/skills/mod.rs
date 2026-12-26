@@ -6,6 +6,8 @@ mod config;
 mod env;
 mod frontmatter;
 mod fsio;
+mod hermes;
+mod hermes_scan;
 mod ledger;
 mod marker;
 mod notice;
@@ -25,6 +27,8 @@ mod test_support;
 mod tests_apply;
 #[cfg(test)]
 mod tests_catalog;
+#[cfg(test)]
+mod tests_hermes;
 #[cfg(test)]
 mod tests_plan;
 #[cfg(test)]
@@ -49,6 +53,11 @@ pub use catalog::{
 pub use config::{SkillsConfig, load_config, save_config};
 pub use env::{ENV_WELLS_SKILLS_DIR, SkillsEnv, project_root_for};
 pub use frontmatter::{Frontmatter, parse_frontmatter};
+pub use hermes::{
+    DEFAULT_HERMES_PROFILE, ENV_WELLS_HERMES_ROOT, HermesOutcome, HermesTarget,
+    default_hermes_root, plan_hermes_sync, resolve_hermes_profile, run_hermes_sync,
+    run_hermes_uninstall,
+};
 pub use ledger::{Ledger, LedgerEntry, load_ledger, save_ledger};
 pub use marker::{MARKER_FILE, Marker};
 pub use notice::{
@@ -111,6 +120,7 @@ pub enum TargetId {
     Claude,
     Codex,
     Agy,
+    Hermes,
 }
 
 impl TargetId {
@@ -122,6 +132,7 @@ impl TargetId {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Agy => "agy",
+            Self::Hermes => "hermes",
         }
     }
 
@@ -131,6 +142,7 @@ impl TargetId {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::Agy => "Antigravity",
+            Self::Hermes => "Hermes",
         }
     }
 
@@ -140,6 +152,7 @@ impl TargetId {
             Self::Claude => ".claude/skills",
             Self::Codex => ".codex/skills",
             Self::Agy => ".gemini/antigravity/skills",
+            Self::Hermes => ".hermes/skills",
         }
     }
 
@@ -149,6 +162,7 @@ impl TargetId {
             Self::Claude => Some(".claude/skills"),
             Self::Codex => None,
             Self::Agy => None,
+            Self::Hermes => None,
         }
     }
 

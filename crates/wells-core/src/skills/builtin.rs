@@ -30,6 +30,7 @@ macro_rules! wells_text {
 pub const WELLS_SKILL_FILES: &[(&str, &str)] = &[
     ("SKILL.md", EMBEDDED_SKILL_MD),
     wells_text!("references/api.md"),
+    wells_text!("references/external-callers.md"),
     wells_text!("references/layout-and-desktop.md"),
     wells_text!("references/recovery-and-cleanup.md"),
     wells_text!("references/teams-and-sub-agents.md"),
@@ -39,11 +40,16 @@ pub const WELLS_SKILL_FILES: &[(&str, &str)] = &[
 pub const WELLS_FILES: BuiltinFiles = &[
     asset!("wells", "SKILL.md"),
     asset!("wells", "references/api.md"),
+    asset!("wells", "references/external-callers.md"),
     asset!("wells", "references/layout-and-desktop.md"),
     asset!("wells", "references/recovery-and-cleanup.md"),
     asset!("wells", "references/teams-and-sub-agents.md"),
     asset!("wells", "references/workflows.md"),
 ];
+
+pub const HERMES_REFERENCE: &str = "references/hermes.md";
+
+pub const HERMES_EXTRA_FILES: BuiltinFiles = &[asset!("wells", "references/hermes.md")];
 
 pub const PARALLEL_FILES: BuiltinFiles = &[
     asset!("wells-parallel", "SKILL.md"),
@@ -122,9 +128,15 @@ pub fn builtin(name: &str) -> Option<&'static BuiltinSkill> {
 }
 
 pub fn builtin_file(name: &str, rel: &str) -> Option<&'static [u8]> {
+    let extra: BuiltinFiles = if name == WELLS_SKILL_NAME {
+        HERMES_EXTRA_FILES
+    } else {
+        &[]
+    };
     builtin(name)?
         .files
         .iter()
+        .chain(extra)
         .find(|(path, _)| *path == rel)
         .map(|(_, bytes)| *bytes)
 }

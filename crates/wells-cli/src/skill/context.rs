@@ -61,6 +61,7 @@ pub fn targets(target: SkillTarget) -> BTreeSet<TargetId> {
         SkillTarget::Claude => [TargetId::Claude].into_iter().collect(),
         SkillTarget::Codex => [TargetId::Codex].into_iter().collect(),
         SkillTarget::Agy => [TargetId::Agy].into_iter().collect(),
+        SkillTarget::Hermes => [TargetId::Hermes].into_iter().collect(),
     }
 }
 

@@ -206,3 +206,27 @@ fn blocked_state_uses_protocol_word() {
     let report = assemble_discover_report(data);
     assert_eq!(report.sessions[0].state, "blocked");
 }
+
+#[test]
+fn registry_agents_check_the_given_path_only() {
+    let registry = AgentRegistry::builtin();
+    let none = registry_agents(&registry, Some("/nonexistent-wells-bin"));
+    assert!(none.iter().any(|a| a.kind == "claude" && !a.on_path));
+    assert!(none.iter().any(|a| a.kind == "codex" && !a.on_path));
+    let report = assemble_discover_report(DiscoverInput {
+        agents: none,
+        ..input(Err("down".into()), None)
+    });
+    assert!(report.agents.iter().all(|a| a.kind != "shell"));
+}
+
+#[tokio::test]
+async fn an_unreachable_socket_becomes_a_reason_instead_of_an_error() {
+    let socket = Path::new("/tmp/wells-discover-test-no-such-dir/d.sock");
+    let view = query_daemon(socket).await;
+    let reason = view.status.expect_err("no daemon");
+    assert!(reason.contains("not running"), "{reason}");
+    assert!(view.sessions.is_empty());
+    assert_eq!(view.list_error, None);
+    assert!(!socket.parent().expect("parent").exists());
+}

@@ -72,6 +72,6 @@
 | [ADR-0058](./ADR-0058-claude-session-id-from-statusline.md) | 從 statusLine 取得 Claude 對話 ID 寫入 session 紀錄、去重標記，Revive Team 對舊成員以明確的 transcript 配對補回（F81） | Accepted | 2026-12-24 |
 | [ADR-0059](./ADR-0059-agent-message-envelope-and-draft-hold.md) | Agent 之間的 `<wells from reply>` 信封、可設定的草稿等待上限（預設 60 s）、長訊息轉檔與首則訊息送達追蹤（F82，延伸 ADR-0020、ADR-0021、ADR-0051） | Accepted | 2026-12-25 |
 | [ADR-0060](./ADR-0060-codex-session-id-from-open-rollout.md) | 從 Codex 行程群組開著的 rollout 檔即時取得對話 ID，Revive 與單一 session 還原對舊成員以明確的 rollout 配對補回（F83，延伸 ADR-0058） | Accepted | 2026-12-25 |
-| [ADR-0061](./ADR-0061-external-callers-and-hermes-skill-target.md) | 外部呼叫者（無 `WELLS_SESSION_ID`）的 CLI 契約與只寫入指名 Hermes profile 的 Skill 目標（F84，延伸 ADR-0047） | Proposed | 2026-12-27 |
+| [ADR-0061](./ADR-0061-external-callers-and-hermes-skill-target.md) | 外部呼叫者（無 `WELLS_SESSION_ID`）的 CLI 契約與只寫入指名 Hermes profile 的 Skill 目標（F84，延伸 ADR-0047） | Accepted | 2026-12-27 |
 | [ADR-0062](./ADR-0062-external-collaborator-mailbox-and-event-log.md) | 外部協作者身分、任務歸屬、信箱與可續傳事件紀錄（F85，延伸 ADR-0051、ADR-0059） | Proposed | 2026-12-27 |
 | [ADR-0063](./ADR-0063-thin-mcp-stdio-server.md) | 薄型 Wells MCP 伺服器：`wells mcp serve` stdio、只轉呼叫 `collab.*`、唯讀與變更分離、不引入 MCP SDK（F86） | Proposed | 2026-12-27 |

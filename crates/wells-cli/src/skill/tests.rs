@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
+use super::hermes_cmd::{HermesArgs, check_only, next_steps};
 use super::legacy::{DirState, dir_status, install_into_dir, print_payload};
 use super::{OnOff, ScopeArg, SkillCommand, SkillTarget};
 
@@ -144,7 +145,8 @@ fn install_and_status_keep_their_flags() {
         SkillCommand::Status {
             target: SkillTarget::Codex,
             dir: None,
-            json: true
+            json: true,
+            ..
         }
     ));
     assert!(matches!(
@@ -225,4 +227,83 @@ fn print_payload_serves_main_one_reference_or_everything_and_rejects_escapes() {
         assert!(all.contains(text), "{rel}");
     }
     assert!(all.contains("<!-- wells skill file: references/workflows.md -->"));
+}
+
+fn hermes_args(profile: &str) -> HermesArgs {
+    HermesArgs {
+        hermes_profile: Some(profile.to_owned()),
+        hermes_root: None,
+    }
+}
+
+#[test]
+fn parses_hermes_target_flags() {
+    assert!(matches!(
+        parse(&["sync", "--only", "wells", "--target", "hermes", "--hermes-profile", "dev", "--dry-run"]),
+        SkillCommand::Sync { target: SkillTarget::Hermes, hermes, dry_run: true, .. } if hermes == hermes_args("dev")
+    ));
+    assert!(matches!(
+        parse(&["status", "--target", "hermes", "--hermes-profile", "dev", "--hermes-root", "/h", "--json"]),
+        SkillCommand::Status { hermes, json: true, .. } if hermes.hermes_root.as_deref() == Some(Path::new("/h"))
+    ));
+    assert!(matches!(
+        parse(&[
+            "uninstall",
+            "--target",
+            "hermes",
+            "--hermes-profile",
+            "dev",
+            "--dry-run"
+        ]),
+        SkillCommand::Uninstall {
+            target: SkillTarget::Hermes,
+            dry_run: true,
+            json: false,
+            ..
+        }
+    ));
+    assert!(fails(&["uninstall", "--hermes-profile", "dev"]));
+    assert!(fails(&[
+        "sync",
+        "--auto",
+        "on",
+        "--target",
+        "hermes",
+        "--hermes-profile",
+        "dev"
+    ]));
+}
+
+#[test]
+fn hermes_flags_need_the_hermes_target() {
+    let named = hermes_args("dev");
+    assert_eq!(named.check_target(SkillTarget::Hermes), Ok(true));
+    assert_eq!(
+        HermesArgs::default().check_target(SkillTarget::All),
+        Ok(false)
+    );
+    for target in [SkillTarget::All, SkillTarget::Claude] {
+        assert!(named.check_target(target).is_err());
+    }
+    let root_only = HermesArgs {
+        hermes_profile: None,
+        hermes_root: Some(PathBuf::from("/h")),
+    };
+    assert!(root_only.check_target(SkillTarget::Codex).is_err());
+}
+
+#[test]
+fn only_the_builtin_wells_skill_goes_to_hermes() {
+    assert_eq!(check_only(&[]), Ok(()));
+    assert_eq!(check_only(&["wells".to_owned()]), Ok(()));
+    let err = check_only(&["wells".to_owned(), "deploy".to_owned()]).expect_err("custom");
+    assert!(err.contains("`deploy`"), "{err}");
+}
+
+#[test]
+fn next_steps_name_the_profile() {
+    let named = next_steps("developer");
+    assert!(named.contains("hermes -p developer curator lock wells"));
+    assert!(named.contains("hermes -p developer skills list"));
+    assert!(next_steps("default").contains(": hermes curator lock wells"));
 }

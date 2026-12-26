@@ -1,6 +1,6 @@
 # ADR-0061: 外部呼叫者（無 `WELLS_SESSION_ID`）的 CLI 契約與只寫入指名 Hermes profile 的 Skill 目標（F84，延伸 ADR-0047）
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-27
 - **Related Features**: `F84`（延伸 ADR-0047、ADR-0059；F85／F86 以此為基礎）
 
@@ -47,6 +47,15 @@ Hermes Agent（本機 `hermes` v1.1.1，NousResearch hermes-agent，git 安裝�
   - `<profile>/skills/.bundled_manifest` 或 `<profile>/skills/.hub/` 中出現 `wells`（只比對名稱，不解析其他欄位）→ `blocked`。
   - 受管副本被手改 → `modified`，沿用 F68：預設跳過，`--force` 先備份再覆寫。
 - 不讀、不寫 profile 內除 `skills/wells/` 以外的任何檔案；不讀 `config.yaml`、`.env`、`auth.json`、`.usage.json` 內容；不執行任何 `hermes` 指令。同步完成後只**印出**建議：`hermes curator lock wells`（防止 Hermes agent 改寫）與手動驗證指令 `hermes -p <profile> skills list`（或預設 profile 的 `hermes skills list`），由使用者自行決定。
+
+實作時確定的細節（比上文更嚴格或更精確）：
+
+- 帳本沿用 F68 的 `target_root` 鍵，值為解析後的 `<profile>/skills` 路徑，因此各 profile 自然分開；沒有另加 `hermes:` 前綴。
+- profile 與 `skills` 路徑 `canonicalize` 後必須與指名的路徑**完全相同**；任何 symlink（包含指向同一 root 內其他 profile）一律拒絕。
+- 沒有標記的舊版單檔 `wells` 副本在 Hermes 目標視為 `conflict`，不自動升級。
+- `.hub/lock.json` 無法讀取或不是合法 JSON 時拒絕同步，不猜測。
+- 指名的 `skills` 資料夾若同時是其他 agent 目標或 personal skills 資料夾則拒絕。
+- `uninstall` 保留使用者自行加入受管資料夾的檔案並顯示警告。
 
 ### 外部呼叫者契約
 
