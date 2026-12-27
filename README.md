@@ -270,6 +270,7 @@ For Claude Code, inspect `wells hooks print claude` before opting in with `wells
 | **Needs You** | `wells attention [--team <team>] [--json]`, `wells reply <target> <text> [--no-enter]` |
 | **History &amp; Hashes** | `wells history [--agent] [--team] [--cwd] [--limit]`, `wells history sources\|scan\|merged\|show\|forget`, `wells resume <target>`, `wells session bind-hash <target> <hash>`, `wells logs <target>`, `wells agents ls` |
 | **Skills &amp; Hooks** | `wells skill ls \| show \| add \| remove \| enable \| disable \| trust \| untrust \| sync \| status \| print \| install`, `wells hooks print \| install \| test \| ingest` |
+| **External Agents (Hermes, MCP)** | `wells discover [--json]`, `wells collab register \| ls \| dispatch \| send \| read \| task \| tasks \| events \| ack \| close \| bridge`, `wells result`, `wells skill sync --target hermes --hermes-profile <name>`, `wells mcp serve --as <id> [--allow-mutate] \| print-config` |
 | **Daemon &amp; Remote** | `wells server start \| stop \| status \| launchd install \| uninstall`, `wells machine add \| ls \| rm`, `wells ui`, `wells schema` |
 | **Desktop App** | `wells desktop windows`, `wells desktop state [--window ID]`, `wells desktop actions [--available]`, `wells desktop run <action-id> [-p K=V]`, `wells desktop screenshot <path.png> [--redact]`, `wells desktop diagnose` (all `--json`) |
 
