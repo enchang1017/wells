@@ -65,6 +65,9 @@ mod builtin_panels;
 mod closed_tabs_tests;
 mod closed_tabs_ui;
 mod closed_tabs_view;
+#[cfg(test)]
+mod daemon_restart_tests;
+mod daemon_restart_view;
 mod daemon_warning;
 mod desktop_control;
 #[cfg(test)]
@@ -371,6 +374,7 @@ pub struct WellsAppView {
     extensions: extensions_ui::ExtensionsUi,
     updates: updates_ui::UpdatesUi,
     relaunch: relaunch_ui::RelaunchUi,
+    daemon_restart: crate::daemon_restart::DaemonRestartUi,
     herdr_import: herdr_import::HerdrImportUi,
     skills: skills::SkillsUi,
     diagnostic_log: crate::desktop_diagnostics::DiagnosticLog,
@@ -788,6 +792,7 @@ impl WellsAppView {
             extensions: extensions_ui::ExtensionsUi::default(),
             updates: updates_ui::UpdatesUi::default(),
             relaunch: relaunch_ui::RelaunchUi::default(),
+            daemon_restart: crate::daemon_restart::DaemonRestartUi::default(),
             herdr_import: herdr_import::HerdrImportUi::default(),
             skills: skills::SkillsUi::default(),
             diagnostic_log: crate::desktop_diagnostics::DiagnosticLog::default(),
@@ -1597,6 +1602,7 @@ impl WellsAppView {
                 BackendEvent::DaemonVersionChecked(warning) => {
                     self.state.daemon_version_warning = warning;
                 }
+                BackendEvent::DaemonRestart(event) => self.apply_daemon_restart_event(event),
             }
         }
         if changed {
@@ -1723,6 +1729,7 @@ impl WellsAppView {
         self.settings_recording_action = None;
         self.space_modal.close();
         self.tab_rename_modal.close();
+        self.daemon_restart.cancel();
         self.panels.issues.close();
         self.panels.devtools.close();
         if self.launcher.can_dismiss() {
@@ -6341,8 +6348,11 @@ impl Render for WellsAppView {
                     .child(self.render_workspace_tabs_bar(cx))
                     .when_some(
                         self.state.daemon_version_warning.clone(),
-                        |body, warning| body.child(self.render_daemon_version_warning(warning)),
+                        |body, warning| body.child(self.render_daemon_version_warning(warning, cx)),
                     )
+                    .when_some(self.daemon_restart.result.clone(), |body, text| {
+                        body.child(self.render_daemon_restart_result(text, cx))
+                    })
                     .when_some(self.updates.banner.clone(), |body, banner| {
                         body.child(self.render_update_banner(banner, cx))
                     })
@@ -6376,6 +6386,15 @@ impl Render for WellsAppView {
             .when(self.space_modal.open, |root| {
                 root.child(workspace_overlay("space-overlay").child(self.render_space_modal(cx)))
             })
+            .when_some(
+                self.daemon_restart.selection().cloned(),
+                |root, selection| {
+                    root.child(
+                        workspace_overlay("daemon-restart-overlay")
+                            .child(self.render_daemon_restart_modal(&selection, cx)),
+                    )
+                },
+            )
             .when(self.tab_rename_modal.open, |root| {
                 root.child(
                     workspace_overlay("tab-rename-overlay").child(self.render_tab_rename_modal(cx)),

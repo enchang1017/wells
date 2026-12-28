@@ -5,10 +5,6 @@ use super::team_workspace::button;
 use super::updates_ui::{UpdateAction, UpdateBanner};
 
 impl WellsAppView {
-    pub(super) fn render_daemon_version_warning(&self, warning: String) -> Stateful<Div> {
-        self.render_top_warning("daemon-version-warning", "⚠", warning)
-    }
-
     pub(super) fn render_update_banner(
         &self,
         banner: UpdateBanner,

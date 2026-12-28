@@ -7,6 +7,7 @@ pub mod address;
 pub mod attention;
 pub mod backend;
 pub mod closed_tabs;
+pub mod daemon_restart;
 pub mod daemon_version;
 pub mod desktop_actions;
 pub mod desktop_diagnostics;
