@@ -13,7 +13,8 @@ use wells_core::{
     TeamStore, pid_path_for_socket,
 };
 use wells_protocol::{
-    AgentKind, AgentState, SessionKillParams, SessionListParams, SessionSpawnParams, TeamRole,
+    AgentKind, AgentState, DaemonEvent, SessionKillParams, SessionListParams, SessionRemoveParams,
+    SessionSpawnParams, TeamRole,
 };
 use wells_test_harness::{TestSandbox, wait_until};
 
@@ -3537,6 +3538,84 @@ async fn workflow_launch_starts_the_lead_in_a_pane_and_workers_under_it() {
             .await;
     }
     drop(backend);
+    stop_sandbox_daemon(&paths, server_task).await;
+    sandbox.assert_no_leaks().expect("zero process leaks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attaching_a_removed_session_reports_it_missing() {
+    let mut sandbox = TestSandbox::new().expect("create TestSandbox");
+    let paths = runtime_paths_for(&sandbox);
+    let server_task = start_sandbox_daemon(&paths).await;
+    let mut rpc = DaemonClient::connect(&paths.socket_path)
+        .await
+        .expect("connect rpc");
+    let id = rpc
+        .session_spawn(&SessionSpawnParams {
+            command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("spawn")
+        .session
+        .id;
+    let backend = AppBackend::start_with_config(AppBackendConfig {
+        paths: paths.clone(),
+        autostart_daemon: false,
+        reconnect_interval: Duration::from_millis(50),
+        daemon_env: std::collections::BTreeMap::new(),
+        remote: None,
+    });
+    let mut state = AppState::default();
+    let mut grid = TerminalGrid::default();
+    let mut seen = false;
+    wait_for(
+        &backend,
+        &mut state,
+        &mut grid,
+        &mut seen,
+        "exited session listed",
+        |state, _, _| state.sessions.iter().any(|s| s.process.is_exited()),
+    )
+    .await;
+    rpc.session_remove(&SessionRemoveParams {
+        target: id.as_str().to_owned(),
+        force: false,
+    })
+    .await
+    .expect("remove exited session");
+    assert!(backend.send(BackendCommand::AttachPane {
+        pane_id: PaneId(1),
+        target: id.as_str().to_owned(),
+    }));
+    let mut events = Vec::new();
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "removal and failed attach",
+        || {
+            events.extend(drain_into_state(&backend, &mut state, &mut grid, &mut seen));
+            let removed = events.iter().any(|ev| {
+                matches!(ev, BackendEvent::DaemonEvent(ev)
+                    if matches!(ev.as_ref(), DaemonEvent::SessionRemoved { .. }))
+            });
+            let missing = events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    BackendEvent::AttachFailed {
+                        session_missing: true,
+                        ..
+                    }
+                )
+            });
+            async move { (removed && missing).then_some(()) }
+        },
+    )
+    .await
+    .expect("missing session reported");
+
+    drop(backend);
+    drop(rpc);
     stop_sandbox_daemon(&paths, server_task).await;
     sandbox.assert_no_leaks().expect("zero process leaks");
 }

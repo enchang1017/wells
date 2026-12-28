@@ -52,6 +52,32 @@ impl WorkspaceLayout {
         self.retain_sessions_in(&key.scope, |bound| bound != key.id)
     }
 
+    /// Keys of the sessions bound in one tab of the active Space.
+    pub fn session_keys_in_tab(&self, index: usize) -> Vec<SessionKey> {
+        let scope = self.active_space().scope();
+        self.session_ids_in_tab(index)
+            .into_iter()
+            .map(|id| SessionKey::new(scope.clone(), id))
+            .collect()
+    }
+
+    /// Removes dismissals of `scope` whose session `keep` rejects; other machines are untouched.
+    pub fn retain_dismissed_sessions_in(
+        &mut self,
+        scope: &MachineScope,
+        keep: impl Fn(&str) -> bool,
+    ) -> bool {
+        let before = self.dismissed_sidebar_sessions.len();
+        self.dismissed_sidebar_sessions.retain(|entry| {
+            let (machine, id) = match entry.split_once(':') {
+                Some((alias, id)) => (Some(alias), id),
+                None => (None, entry.as_str()),
+            };
+            !scope.owns_space_machine(machine) || keep(id)
+        });
+        before != self.dismissed_sidebar_sessions.len()
+    }
+
     /// Session bound to the focused pane only when the active Space is local.
     pub fn active_local_session_id(&self) -> Option<&str> {
         if self.active_space().scope().is_local() {
@@ -254,5 +280,21 @@ mod tests {
             vec![local_pane]
         );
         assert_eq!(layout.session_for_pane(remote_pane), Some("same0001"));
+    }
+
+    #[test]
+    fn dismissals_are_pruned_per_machine() {
+        let mut layout = WorkspaceLayout::default();
+        let keys = [
+            SessionKey::local("same0001"),
+            SessionKey::remote("gpu", "same0001"),
+            SessionKey::remote("build", "same0001"),
+        ];
+        layout.dismiss_unreferenced_sessions(keys.clone());
+        assert!(!layout.retain_dismissed_sessions(|_| true));
+        assert!(layout.retain_dismissed_sessions(|_| false));
+        assert!(layout.retain_dismissed_sessions_in(&MachineScope::remote("GPU"), |_| false));
+        let left = keys.map(|key| layout.is_sidebar_session_dismissed(&key.qualified()));
+        assert_eq!(left, [false, false, true]);
     }
 }

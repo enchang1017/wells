@@ -193,9 +193,7 @@ impl WellsAppView {
         }
         let already_live = self.state.live_panes.get(&pane_id) == Some(&key.id)
             && self.state.layout.session_for_pane(pane_id) == Some(key.id.as_str());
-        if key.scope.is_local() {
-            self.state.layout.restore_sidebar_session(&key.id);
-        }
+        self.state.layout.restore_sidebar_session(&key.qualified());
         self.spawning_panes.remove(&pane_id);
         self.state
             .layout
@@ -233,6 +231,8 @@ impl WellsAppView {
             match key.scope {
                 MachineScope::Local => self.send_kill_session(key.id),
                 MachineScope::Remote(_) => {
+                    #[cfg(test)]
+                    self.sent_remote_kills.borrow_mut().push(key.clone());
                     let scope = key.scope.clone();
                     self.send_to_scope(&scope, BackendCommand::Kill { target: key.id });
                 }
@@ -300,7 +300,11 @@ impl WellsAppView {
                 ));
             }
             BackendEvent::SessionsReplaced(sessions) => {
+                let dismissed = self.state.layout.dismissed_sidebar_sessions.len();
                 let cleared = self.state.apply_remote_sessions(alias, sessions);
+                if dismissed != self.state.layout.dismissed_sidebar_sessions.len() {
+                    self.save_layout();
+                }
                 self.reset_cleared_panes(&scope, cleared);
                 self.sync_pane_attachments();
             }
@@ -340,7 +344,18 @@ impl WellsAppView {
                 pane_id,
                 target,
                 message,
-            } => self.apply_attach_failed(pane_id, target, format!("{alias}: {message}")),
+                session_missing,
+            } => {
+                let live = self.state.live_panes.contains_key(&pane_id);
+                let key = SessionKey::remote(alias, &target);
+                let bound = self.state.layout.session_key_for_pane(pane_id).as_ref() == Some(&key);
+                if session_missing && bound && !live {
+                    let cleared = self.state.drop_remote_session(&key);
+                    self.reset_cleared_panes(&key.scope, cleared);
+                } else {
+                    self.apply_attach_failed(pane_id, target, format!("{alias}: {message}"));
+                }
+            }
             BackendEvent::InputDropped { pane_id, message } => {
                 self.note_input_dropped(pane_id, message);
             }
@@ -355,6 +370,9 @@ impl WellsAppView {
     }
 
     fn reset_cleared_panes(&mut self, scope: &MachineScope, cleared: Vec<PaneId>) {
+        if cleared.is_empty() {
+            return;
+        }
         for &pane_id in &cleared {
             if let Some(rt) = self.panes.get_mut(&pane_id) {
                 rt.grid.reset();
@@ -364,6 +382,7 @@ impl WellsAppView {
             self.send_to_scope(scope, BackendCommand::DetachPane { pane_id });
         }
         self.drop_closed_panes(&cleared);
+        self.save_layout();
     }
 
     /// Spawns a shell into `pane_id` on the daemon of the pane's Space.

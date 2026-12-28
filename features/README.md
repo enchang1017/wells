@@ -99,6 +99,7 @@
 | **F85** | 外部協作者信箱與事件橋接（附 Hermes adapter） | Phase 13 (External) | F38, F74, F82, F84 | `done` | [F85-external-collaborator-mailbox.md](./F85-external-collaborator-mailbox.md) |
 | **F86** | 薄型 Wells MCP 整合 | Phase 13 (External) | F84, F85 | `done` | [F86-thin-mcp.md](./F86-thin-mcp.md) |
 | **F88** | 版本不符警告上的一鍵「Restart daemon」與 session 保留 | Phase 12 | F39, F50 | `done` | [F88-daemon-restart-button.md](./F88-daemon-restart-button.md) |
+| **F89** | 遠端分頁關閉與失效 session 綁定修正 | Phase 12 | F44, F60 | `in_progress` | [F89-remote-tab-close.md](./F89-remote-tab-close.md) |
 
 ---
 
@@ -250,6 +251,8 @@ flowchart LR
     F85 --> F86
     F39 --> F88
     F50 --> F88
+    F44 --> F89
+    F60 --> F89
     F39 --> F59
     F49 --> F59
     F17 --> F68

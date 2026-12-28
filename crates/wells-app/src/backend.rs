@@ -21,7 +21,7 @@ use wells_protocol::{
     AgentKind, DEFAULT_COLS, DEFAULT_ROWS, DaemonEvent, EventsNotification, EventsSubscribeParams,
     SessionAdoptParams, SessionAttachParams, SessionId, SessionInfo, SessionKillParams,
     SessionListParams, SessionQuickReplyParams, SessionReadParams, SessionRemoveParams,
-    SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
+    SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, TeamRole, error_code,
 };
 
 use crate::daemon_restart::DaemonRestartCommand;
@@ -332,6 +332,8 @@ pub enum BackendEvent {
         target: String,
         /// Human-readable failure.
         message: String,
+        /// The daemon answered that the target session does not exist.
+        session_missing: bool,
     },
     /// Informational or error status message for the UI status bar.
     Banner(String),
@@ -1106,11 +1108,7 @@ async fn reattach_desired(
             }
             Ok(Err(err)) if is_connection_broken(&err) => return false,
             Ok(Err(err)) => {
-                let _ = event_tx.send(BackendEvent::AttachFailed {
-                    pane_id,
-                    target,
-                    message: format!("Attach failed: {err}"),
-                });
+                let _ = event_tx.send(attach_failed(pane_id, target, &err));
             }
         }
     }
@@ -1435,11 +1433,7 @@ async fn dispatch_command(
                     Dispatch::Disconnected(Some(BackendCommand::AttachPane { pane_id, target }))
                 }
                 Ok(Err(err)) => {
-                    let _ = event_tx.send(BackendEvent::AttachFailed {
-                        pane_id,
-                        target,
-                        message: format!("Attach failed: {err}"),
-                    });
+                    let _ = event_tx.send(attach_failed(pane_id, target, &err));
                     Dispatch::Done
                 }
             }
@@ -1591,11 +1585,7 @@ async fn dispatch_command(
                     Dispatch::Disconnected(Some(BackendCommand::AttachPane { pane_id, target }))
                 }
                 Ok(Err(err)) => {
-                    let _ = event_tx.send(BackendEvent::AttachFailed {
-                        pane_id,
-                        target,
-                        message: format!("Attach failed: {err}"),
-                    });
+                    let _ = event_tx.send(attach_failed(pane_id, target, &err));
                     Dispatch::Done
                 }
             }
@@ -2392,6 +2382,7 @@ async fn handle_pane_msg(
                     pane_id,
                     target,
                     message: "Attach stream failed".to_owned(),
+                    session_missing: false,
                 });
                 return Dispatch::Done;
             }
@@ -2419,11 +2410,7 @@ async fn handle_pane_msg(
                 Ok(Ok(())) => Dispatch::Done,
                 Ok(Err(err)) if is_connection_broken(&err) => Dispatch::Disconnected(None),
                 Ok(Err(err)) => {
-                    let _ = event_tx.send(BackendEvent::AttachFailed {
-                        pane_id,
-                        target,
-                        message: format!("Attach failed: {err}"),
-                    });
+                    let _ = event_tx.send(attach_failed(pane_id, target, &err));
                     Dispatch::Done
                 }
             }
@@ -2797,6 +2784,18 @@ fn is_current_generation(
 fn teardown_all_panes(active_panes: &mut HashMap<PaneId, ActivePane>) {
     for (_, active) in active_panes.drain() {
         active.reader_task.abort();
+    }
+}
+
+fn attach_failed(pane_id: PaneId, target: String, err: &CoreError) -> BackendEvent {
+    BackendEvent::AttachFailed {
+        pane_id,
+        target,
+        message: format!("Attach failed: {err}"),
+        session_missing: matches!(
+            err,
+            CoreError::RpcError(rpc) if rpc.code == error_code::SESSION_NOT_FOUND
+        ),
     }
 }
 

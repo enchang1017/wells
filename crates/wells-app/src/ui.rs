@@ -138,6 +138,8 @@ mod radar_view;
 mod radar_visual;
 mod relaunch_ui;
 mod relaunch_view;
+#[cfg(test)]
+mod remote_tab_close_tests;
 mod remote_ui;
 #[cfg(test)]
 mod remote_ui_tests;
@@ -342,6 +344,8 @@ pub struct WellsAppView {
     sent_raw_inputs: RecordedRawInputs,
     #[cfg(test)]
     sent_kill_targets: Rc<RefCell<Vec<String>>>,
+    #[cfg(test)]
+    sent_remote_kills: Rc<RefCell<Vec<SessionKey>>>,
     last_inspected_id: Option<String>,
     focus_handle: FocusHandle,
     surface: Surface,
@@ -760,6 +764,8 @@ impl WellsAppView {
             sent_raw_inputs: Rc::new(RefCell::new(Vec::new())),
             #[cfg(test)]
             sent_kill_targets: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(test)]
+            sent_remote_kills: Rc::new(RefCell::new(Vec::new())),
             last_inspected_id: None,
             focus_handle,
             surface: Surface::Terminal,
@@ -1240,6 +1246,11 @@ impl WellsAppView {
                 Some(key) => {
                     self.remember_closed(closed);
                     self.state.layout.remove_session_panes_in(&key);
+                    if !key.scope.is_local() {
+                        self.state
+                            .layout
+                            .dismiss_unreferenced_sessions([key.clone()]);
+                    }
                     self.kill_unreferenced_keys(vec![key]);
                     if let Some(rt) = self.panes.get_mut(&pane_id) {
                         rt.grid.reset();
@@ -1582,6 +1593,7 @@ impl WellsAppView {
                     pane_id,
                     target,
                     message,
+                    ..
                 } => {
                     self.apply_attach_failed(pane_id, target, message);
                 }
@@ -1693,6 +1705,15 @@ impl WellsAppView {
     }
 
     fn apply_attach_failed(&mut self, pane_id: PaneId, target: String, message: String) {
+        let bound = self.state.layout.session_for_pane(pane_id) == Some(target.as_str());
+        let pending = self
+            .panes
+            .get(&pane_id)
+            .and_then(|rt| rt.pending_attach.as_deref())
+            == Some(target.as_str());
+        if !bound && !pending {
+            return;
+        }
         self.state.status_banner = Some(message);
         if self.state.layout.contains_pane(pane_id) {
             if let Some(live) = self.state.live_panes.get(&pane_id).cloned() {
@@ -1705,13 +1726,7 @@ impl WellsAppView {
                         .assign_session_to_pane(pane_id, Some(live));
                     self.save_layout();
                 }
-            } else if self.state.layout.session_for_pane(pane_id) == Some(target.as_str())
-                || self
-                    .panes
-                    .get(&pane_id)
-                    .and_then(|rt| rt.pending_attach.as_deref())
-                    == Some(target.as_str())
-            {
+            } else {
                 self.pane_runtime_mut(pane_id).pending_attach = Some(target);
             }
         }
