@@ -33,6 +33,9 @@ impl AppState {
         let cleared = self.layout.retain_sessions_in(&scope, |id| {
             present.contains(&SessionKey::new(scope.clone(), id))
         });
+        self.layout.retain_dismissed_sessions_in(&scope, |id| {
+            present.contains(&SessionKey::new(scope.clone(), id))
+        });
         self.forget_live(&cleared);
         cleared
     }
@@ -42,9 +45,29 @@ impl AppState {
         let Some(removed) = self.remote_sessions.apply_event(alias, event) else {
             return Vec::new();
         };
-        let cleared = self.layout.close_session_panes_in(&removed);
+        self.drop_remote_session(&removed)
+    }
+
+    /// Forgets a session its daemon no longer has; returns that machine's panes it was bound to.
+    pub fn drop_remote_session(&mut self, key: &SessionKey) -> Vec<PaneId> {
+        self.remote_sessions.remove(key);
+        let cleared = self.layout.close_session_panes_in(key);
         self.forget_live(&cleared);
         cleared
+    }
+
+    /// Sessions listed for `alias`, without exited ones the user already closed.
+    pub fn visible_remote_sessions(&self, alias: &str) -> Vec<&SessionInfo> {
+        self.remote_sessions
+            .sessions(alias)
+            .iter()
+            .filter(|session| {
+                let key = SessionKey::remote(alias, session.id.as_str());
+                !session.process.is_exited()
+                    || !self.layout.is_sidebar_session_dismissed(&key.qualified())
+                    || self.layout.find_pane_by_key(&key).is_some()
+            })
+            .collect()
     }
 
     /// Marks every pane of `scope` as no longer streaming (its link went down).

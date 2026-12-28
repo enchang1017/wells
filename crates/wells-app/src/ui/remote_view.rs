@@ -88,7 +88,7 @@ impl WellsAppView {
     pub(super) fn render_remote_sessions(&self, alias: &str, cx: &mut Context<Self>) -> Div {
         let chrome = self.workspace_chrome();
         let status = self.remote.status(alias);
-        let sessions = self.state.remote_sessions.sessions(alias);
+        let sessions = self.state.visible_remote_sessions(alias);
         let header = div()
             .px_2()
             .py_2()

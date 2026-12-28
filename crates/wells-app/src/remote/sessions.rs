@@ -62,6 +62,12 @@ impl RemoteSessions {
         }
     }
 
+    pub fn remove(&mut self, key: &SessionKey) {
+        if let Some(list) = key.scope.alias().and_then(|a| self.machines.get_mut(a)) {
+            list.retain(|s| s.id.as_str() != key.id);
+        }
+    }
+
     /// Applies a live daemon event; returns the key of a removed session.
     pub fn apply_event(&mut self, alias: &str, event: &DaemonEvent) -> Option<SessionKey> {
         match event {
@@ -70,14 +76,9 @@ impl RemoteSessions {
                 None
             }
             DaemonEvent::SessionRemoved { session_id, .. } => {
-                self.machines
-                    .entry(normalize(alias))
-                    .or_default()
-                    .retain(|s| &s.id != session_id);
-                Some(SessionKey::new(
-                    MachineScope::remote(alias),
-                    session_id.as_str(),
-                ))
+                let key = SessionKey::remote(alias, session_id.as_str());
+                self.remove(&key);
+                Some(key)
             }
             other => {
                 let list = self.machines.entry(normalize(alias)).or_default();

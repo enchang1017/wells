@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::layout_ids;
-use crate::remote::MachineScope;
+use crate::remote::{MachineScope, SessionKey};
 
 /// Default sidebar width in logical pixels.
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.0;
@@ -1253,11 +1253,9 @@ impl WorkspaceLayout {
         self.dismissed_sidebar_sessions.remove(session_id)
     }
 
-    /// Removes dismissals for IDs absent from an authoritative session list.
+    /// Removes local dismissals for IDs absent from an authoritative session list.
     pub fn retain_dismissed_sessions(&mut self, keep: impl Fn(&str) -> bool) -> bool {
-        let before = self.dismissed_sidebar_sessions.len();
-        self.dismissed_sidebar_sessions.retain(|id| keep(id));
-        before != self.dismissed_sidebar_sessions.len()
+        self.retain_dismissed_sessions_in(&MachineScope::Local, keep)
     }
 
     /// Returns whether a session row is explicitly dismissed from the sidebar.
@@ -1265,63 +1263,63 @@ impl WorkspaceLayout {
         self.dismissed_sidebar_sessions.contains(session_id)
     }
 
-    /// Dismisses IDs that no longer have an open pane reference.
-    pub fn dismiss_unreferenced_sessions(&mut self, session_ids: impl IntoIterator<Item = String>) {
-        for session_id in session_ids {
-            if self.find_pane_by_session(&session_id).is_none() {
-                self.dismiss_sidebar_session(session_id);
+    /// Dismisses keys that no longer have an open pane reference on their machine.
+    pub fn dismiss_unreferenced_sessions(&mut self, keys: impl IntoIterator<Item = SessionKey>) {
+        for key in keys {
+            if self.find_pane_by_key(&key).is_none() {
+                self.dismiss_sidebar_session(key.qualified());
             }
         }
     }
 
     /// Closes a pane and dismisses its session from the sidebar only if no pane still uses it.
     pub fn close_pane_dismissing_sidebar(&mut self, pane_id: PaneId) -> ClosePaneOutcome {
-        let session_id = self.session_for_pane(pane_id).map(str::to_owned);
+        let key = self.session_key_for_pane(pane_id);
         let outcome = self.close_pane(pane_id);
         if matches!(
             outcome,
             ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
         ) {
-            self.dismiss_unreferenced_sessions(session_id);
+            self.dismiss_unreferenced_sessions(key);
         }
         outcome
     }
 
     /// Force-closes a pane (bypassing pinned-tab protection) and dismisses its unreferenced session.
     pub fn force_close_pane_dismissing_sidebar(&mut self, pane_id: PaneId) -> ClosePaneOutcome {
-        let session_id = self.session_for_pane(pane_id).map(str::to_owned);
+        let key = self.session_key_for_pane(pane_id);
         let outcome = self.close_pane_inner(pane_id, true);
         if matches!(
             outcome,
             ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
         ) {
-            self.dismiss_unreferenced_sessions(session_id);
+            self.dismiss_unreferenced_sessions(key);
         }
         outcome
     }
 
     /// Closes a tab and dismisses its sessions only when no other tab references them.
     pub fn close_tab_dismissing_sidebar(&mut self, index: usize) -> ClosePaneOutcome {
-        let session_ids = self.session_ids_in_tab(index);
+        let keys = self.session_keys_in_tab(index);
         let outcome = self.close_tab(index);
         if matches!(
             outcome,
             ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
         ) {
-            self.dismiss_unreferenced_sessions(session_ids);
+            self.dismiss_unreferenced_sessions(keys);
         }
         outcome
     }
 
     /// Force-closes a tab (even if pinned) and dismisses its unreferenced sessions from the sidebar.
     pub fn force_close_tab_dismissing_sidebar(&mut self, index: usize) -> ClosePaneOutcome {
-        let session_ids = self.session_ids_in_tab(index);
+        let keys = self.session_keys_in_tab(index);
         let outcome = self.force_close_tab(index);
         if matches!(
             outcome,
             ClosePaneOutcome::ClosedPane { .. } | ClosePaneOutcome::ClosedTab { .. }
         ) {
-            self.dismiss_unreferenced_sessions(session_ids);
+            self.dismiss_unreferenced_sessions(keys);
         }
         outcome
     }
