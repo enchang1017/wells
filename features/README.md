@@ -99,6 +99,7 @@
 | **F85** | 外部協作者信箱與事件橋接（附 Hermes adapter） | Phase 13 (External) | F38, F74, F82, F84 | `done` | [F85-external-collaborator-mailbox.md](./F85-external-collaborator-mailbox.md) |
 | **F86** | 薄型 Wells MCP 整合 | Phase 13 (External) | F84, F85 | `done` | [F86-thin-mcp.md](./F86-thin-mcp.md) |
 | **F88** | 版本不符警告上的一鍵「Restart daemon」與 session 保留 | Phase 12 | F39, F50 | `done` | [F88-daemon-restart-button.md](./F88-daemon-restart-button.md) |
+| **F90** | 復原 Team Lead 後團隊綁定與父子關係跟隨新 session | Phase 12 | F39, F75, F88 | `done` | [F90-lead-recovery-binding.md](./F90-lead-recovery-binding.md) |
 
 ---
 
@@ -250,6 +251,9 @@ flowchart LR
     F85 --> F86
     F39 --> F88
     F50 --> F88
+    F39 --> F90
+    F75 --> F90
+    F88 --> F90
     F39 --> F59
     F49 --> F59
     F17 --> F68

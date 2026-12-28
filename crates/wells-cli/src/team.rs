@@ -8,16 +8,17 @@ use wells_core::default_personal_templates_dir;
 use wells_core::resume_recovery::{RecoveryRoots, recover_record};
 use wells_core::skills::workflow::plan_recipe_member;
 use wells_core::{
-    AgentRegistry, DEFAULT_HANDOFF_LINES, DaemonClient, GitWorktreeOutcome, HistoryFilter,
-    RuntimePaths, SessionRecord, TeamHierarchy, TeamMemberSnapshot, TeamMessage, TeamMessageKind,
-    TeamRecipeMember, TeamRecord, TeamStore, build_handoff_payload, build_revive_spawn_params,
-    create_git_worktree, ensure_running, git_status_short, load_team_recipe, now_epoch_ms,
-    query_history, resolve_record, scan_records, sessions_dir,
+    AgentRegistry, CoreError, DEFAULT_HANDOFF_LINES, DaemonClient, GitWorktreeOutcome,
+    HistoryFilter, RuntimePaths, SessionRecord, TeamHierarchy, TeamMemberSnapshot, TeamMessage,
+    TeamMessageKind, TeamRecipeMember, TeamRecord, TeamStore, build_handoff_payload,
+    build_revive_spawn_params, create_git_worktree, ensure_running, git_status_short,
+    load_team_recipe, now_epoch_ms, query_history, resolve_record, scan_records, sessions_dir,
 };
 use wells_protocol::{
     AgentKind, DeliveryStatus, MessageEnvelope, ProcessState, SessionDeliverParams,
     SessionDeliverResult, SessionId, SessionInfo, SessionListParams, SessionReadParams,
     SessionRemoveParams, SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
+    error_code,
 };
 
 use crate::logs::format_timestamp_utc;
@@ -835,6 +836,10 @@ async fn handle_team_spawn(
         }
     };
 
+    if let Some(parent) = &parent_session_id {
+        warn_if_lead_not_running(&mut client, &team, parent).await;
+    }
+
     let spawn_params = SessionSpawnParams {
         name,
         command: resolved_command,
@@ -922,6 +927,28 @@ async fn handle_team_spawn(
         }
     }
     ExitCode::SUCCESS
+}
+
+async fn warn_if_lead_not_running(
+    client: &mut DaemonClient,
+    team: &TeamRecord,
+    parent: &SessionId,
+) {
+    if team.lead_session_id.as_ref() != Some(parent) {
+        return;
+    }
+    let ended = match client.session_get(parent.as_str()).await {
+        Ok(found) => found.session.process.is_exited(),
+        Err(CoreError::RpcError(err)) => err.code == error_code::SESSION_NOT_FOUND,
+        Err(_) => false,
+    };
+    if ended {
+        eprintln!(
+            "warning: the lead of team {} ({parent}) is not running, so the new member cannot \
+             report to it; run `wells team promote {} <session>` to set the current lead",
+            team.name, team.team_id
+        );
+    }
 }
 
 async fn handle_team_msg(

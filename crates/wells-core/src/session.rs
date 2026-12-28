@@ -46,6 +46,7 @@ use crate::recovery::{
     auto_recovery_disabled_from_env, is_valid_recovery_hash, parse_command_tokens,
     resolve_executable_in_path, resolve_recovery_record, validate_recovery_plan,
 };
+use crate::recovery_lineage::{RecoveryLineage, load_team, rebind_team, recovered_role};
 use crate::session_title::AutoTitleSlot;
 use crate::stuck::{STUCK_TRAILING_LINES, should_infer_needs_you};
 use crate::supervision::{
@@ -2708,6 +2709,14 @@ impl SessionManager {
                 path.display()
             ));
         }
+        let mut lineage = RecoveryLineage::from_records(&scan.records);
+        let teams = TeamStore::open_at(rstore.state_dir())
+            .map_err(|err| {
+                result
+                    .warnings
+                    .push(format!("failed to open team store: {err}"));
+            })
+            .ok();
 
         let candidates: Vec<RecoveryRecord> = match params.target.as_deref() {
             Some(target) => {
@@ -2740,7 +2749,7 @@ impl SessionManager {
                     vec![resolve_recovery_record(&scan.records, target)?.clone()]
                 }
             }
-            None => scan.records,
+            None => lineage.parents_first(scan.records),
         };
 
         // Snapshot currently active session IDs and active recovered source IDs to guarantee
@@ -2804,6 +2813,12 @@ impl SessionManager {
 
                     let resolved_name =
                         self.resolve_recovered_name(plan.name.as_deref(), &mut plan.warnings);
+                    let identity = lineage.identity(&record.session_id);
+                    let team = load_team(
+                        teams.as_ref(),
+                        record.meta.team_id.as_deref(),
+                        &mut plan.warnings,
+                    );
                     let spawn_params = SessionSpawnParams {
                         name: resolved_name.clone(),
                         command: plan.command.clone(),
@@ -2814,8 +2829,11 @@ impl SessionManager {
                         agent_kind: record.meta.agent_kind.clone(),
                         team_id: record.meta.team_id.clone(),
                         team_name: record.meta.team_name.clone(),
-                        role: Some(record.meta.role),
-                        parent_session_id: record.meta.parent_session_id.clone(),
+                        role: Some(recovered_role(team.as_ref(), &identity, record.meta.role)),
+                        parent_session_id: lineage.live_parent(
+                            record.meta.parent_session_id.as_ref(),
+                            &active_session_ids,
+                        ),
                         agent_session_hash: record.meta.agent_session_hash.clone(),
                         task_summary: record.meta.task_summary.clone(),
                         worktree_path: record.meta.worktree_path.clone(),
@@ -2838,6 +2856,16 @@ impl SessionManager {
                             });
                             active_session_ids.insert(new_id.clone());
                             active_recovered_sources.insert(record.session_id.clone());
+                            lineage.record(&record.session_id, &new_id);
+                            if let (Some(store), Some(team)) = (&teams, &team)
+                                && let Err(err) =
+                                    rebind_team(store, &team.team_id, &identity, &new_id)
+                            {
+                                plan.warnings.push(format!(
+                                    "recovered {} as {new_id}, but team {} was not updated: {err}",
+                                    record.session_id, team.name
+                                ));
+                            }
 
                             result.warnings.extend(plan.warnings.iter().cloned());
                             result.recovered.push(RecoveredSessionInfo {

@@ -39,6 +39,7 @@ pub mod proc_open_files;
 pub mod provider_history;
 pub mod quota;
 pub mod recovery;
+mod recovery_lineage;
 pub mod remote_install;
 pub mod resume_recovery;
 pub mod server;
