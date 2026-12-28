@@ -11,18 +11,34 @@ pub fn daemon_version_warning(status: &ServerStatusResult) -> Option<String> {
     format_app_version_warning(&check_daemon_version(status))
 }
 
+/// Like [`daemon_version_warning`] for the local daemon, pointing at the in-app restart button.
+pub fn local_daemon_version_warning(status: &ServerStatusResult) -> Option<String> {
+    format_local_version_warning(&check_daemon_version(status))
+}
+
 /// Formats the app-facing mismatch warning for a version comparison.
 pub fn format_app_version_warning(check: &VersionCheck) -> Option<String> {
+    describe_mismatch(check)
+        .map(|text| format!("{text} Run `{DAEMON_RESTART_COMMAND}` and reopen Wells."))
+}
+
+/// Formats the local mismatch warning shown next to the Restart daemon button (F88).
+pub fn format_local_version_warning(check: &VersionCheck) -> Option<String> {
+    describe_mismatch(check).map(|text| {
+        format!("{text} Click Restart daemon, or run `{DAEMON_RESTART_COMMAND}` and reopen Wells.")
+    })
+}
+
+fn describe_mismatch(check: &VersionCheck) -> Option<String> {
     match check {
         VersionCheck::Compatible => None,
         VersionCheck::BinaryMismatch { cli, daemon } => Some(format!(
             "Daemon is a different build ({}) than this app ({}). Teams and new features may \
-             misbehave — run `{DAEMON_RESTART_COMMAND}` and reopen Wells.",
+             misbehave.",
             daemon.binary, cli.binary
         )),
         VersionCheck::ProtocolMismatch { cli, daemon } => Some(format!(
-            "Daemon protocol {} does not match this app's protocol {} (daemon {}, app {}). \
-             Run `{DAEMON_RESTART_COMMAND}` and reopen Wells.",
+            "Daemon protocol {} does not match this app's protocol {} (daemon {}, app {}).",
             daemon.protocol, cli.protocol, daemon.binary, cli.binary
         )),
     }
@@ -78,5 +94,20 @@ mod tests {
         };
         let warning = format_app_version_warning(&check).expect("protocol mismatch must warn");
         assert!(warning.contains("0.9.0") && warning.contains("1.0.0"));
+    }
+
+    #[test]
+    fn local_warning_mentions_the_button_and_keeps_the_cli_fallback() {
+        let warning = local_daemon_version_warning(&status(PROTOCOL_VERSION, "0.1.0+0000000000"))
+            .expect("binary mismatch must warn");
+        assert!(warning.contains("Click Restart daemon"));
+        assert!(warning.contains(DAEMON_RESTART_COMMAND));
+        let remote = daemon_version_warning(&status(PROTOCOL_VERSION, "0.1.0+0000000000"))
+            .expect("binary mismatch must warn");
+        assert!(!remote.contains("Restart daemon"));
+        assert_eq!(
+            local_daemon_version_warning(&status(PROTOCOL_VERSION, BINARY_VERSION)),
+            None
+        );
     }
 }

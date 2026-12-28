@@ -717,8 +717,7 @@ pub async fn spawn_detached_daemon_with_env(
                 && ping.pong
                 && let Ok(status) = client.status().await
             {
-                // Leave the detached child running in its own process group.
-                drop(child);
+                reap_when_exited(child);
                 return Ok(status);
             }
         }
@@ -746,6 +745,16 @@ pub async fn spawn_detached_daemon_with_env(
 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Waits for a detached daemon child on a background thread so a long-lived parent (the app)
+/// never keeps an exited daemon as a zombie that still looks alive to `kill(pid, 0)`.
+fn reap_when_exited(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        if let Err(err) = child.wait() {
+            eprintln!("wells: could not reap daemon process {}: {err}", child.id());
+        }
+    });
 }
 
 /// Ensures a daemon is running on `paths.socket_path` (idempotent).

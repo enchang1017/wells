@@ -24,6 +24,7 @@ use wells_protocol::{
     SessionSendParams, SessionSpawnParams, SessionUpdateMetaParams, TeamRole,
 };
 
+use crate::daemon_restart::DaemonRestartCommand;
 use crate::launch::{AutostartGate, daemon_launch_env, resolve_spawn_cwd};
 use crate::layout::PaneId;
 use crate::remote::{
@@ -35,6 +36,8 @@ use crate::restore_spawn::{ResumePrep, ResumeSpawn};
 use crate::state::{GitSummary, InspectorData, TimelineEntry};
 use crate::terminal::TERMINAL_SCROLLBACK_LINES;
 
+#[path = "backend_daemon_restart.rs"]
+mod restart_io;
 #[path = "backend_team_revive.rs"]
 mod team_revive;
 
@@ -128,7 +131,9 @@ pub enum BackendCommand {
         preferred_team: Option<String>,
     },
     /// Archive a team whose members have all exited.
-    ArchiveTeam { team_id: String },
+    ArchiveTeam {
+        team_id: String,
+    },
     /// Start a folder session and attach its pane.
     LaunchIntoPane {
         pane_id: PaneId,
@@ -236,6 +241,7 @@ pub enum BackendCommand {
         /// Whether to force-kill if still running.
         force: bool,
     },
+    DaemonRestart(crate::daemon_restart::DaemonRestartCommand),
     /// Cleanly stop the client worker thread (never stops the daemon or any sessions).
     Shutdown,
 }
@@ -247,6 +253,7 @@ pub enum BackendEvent {
     Connected(bool),
     /// Build comparison against the connected daemon (`None` when builds match).
     DaemonVersionChecked(Option<String>),
+    DaemonRestart(crate::daemon_restart::DaemonRestartEvent),
     /// Full session list snapshot from `session.list`.
     SessionsReplaced(Vec<SessionInfo>),
     /// Incremental live event from `events.subscribe`.
@@ -588,6 +595,8 @@ async fn run_backend_loop(
     let (pane_tx, mut pane_rx) = tokio_mpsc::unbounded_channel::<PaneStreamMsg>();
     let mut autostart = AutostartGate::default();
     let mut saw_daemon = false;
+    let mut restart: Option<restart_io::PendingRestart> = None;
+    let mut last_warning: Option<String>;
     let mut queued: VecDeque<BackendCommand> = VecDeque::new();
     let mut retry = config.retry_delay();
 
@@ -660,6 +669,7 @@ async fn run_backend_loop(
                         }
                     }
                     Ok(Err(err)) => {
+                        restart_io::autostart_failed(&mut restart, &event_tx, &err.to_string());
                         let _ = event_tx.send(BackendEvent::Banner(format!(
                             "Daemon auto-start unavailable ({}): {err}",
                             wells_bin.display()
@@ -705,6 +715,7 @@ async fn run_backend_loop(
         match with_shutdown(&mut shutdown_rx, verify_link(&config, &mut conn)).await {
             Err(()) => break,
             Ok(Ok(warning)) => {
+                last_warning = warning.clone();
                 let _ = event_tx.send(BackendEvent::DaemonVersionChecked(warning));
             }
             Ok(Err(message)) => {
@@ -744,6 +755,19 @@ async fn run_backend_loop(
         {
             Err(()) => break,
             Ok(Ok(listed)) => {
+                if let Some(pending) = restart.take() {
+                    let warning = last_warning.clone();
+                    let sessions = &listed.sessions;
+                    restart_io::finish(
+                        &mut conn,
+                        pending,
+                        sessions,
+                        warning,
+                        &mut desired_panes,
+                        &event_tx,
+                    )
+                    .await;
+                }
                 let _ = event_tx.send(BackendEvent::SessionsReplaced(listed.sessions));
             }
             Ok(Err(err)) => {
@@ -859,6 +883,16 @@ async fn run_backend_loop(
                         stop_worker = true;
                         break;
                     };
+                    if let BackendCommand::DaemonRestart(DaemonRestartCommand::Run(request)) = cmd {
+                        restart = restart_io::run(&config, &mut conn, request, &event_tx).await;
+                        if restart.is_some() {
+                            saw_daemon = false;
+                            autostart = AutostartGate::default();
+                            disconnected = true;
+                            break;
+                        }
+                        continue;
+                    }
                     match dispatch_command(
                         cmd,
                         &config,
@@ -1099,6 +1133,10 @@ async fn dispatch_command(
 ) -> Dispatch {
     match cmd {
         BackendCommand::Shutdown => Dispatch::Shutdown,
+        BackendCommand::DaemonRestart(command) => {
+            restart_io::dispatch(command, conn, event_tx).await;
+            Dispatch::Done
+        }
         BackendCommand::RefreshHistory => {
             spawn_refresh_history(config.paths.clone(), event_tx.clone());
             Dispatch::Done
@@ -2582,6 +2620,7 @@ async fn wait_offline(
                     Some(BackendCommand::ArchiveTeam { team_id }) => {
                         archive_team(paths, event_tx, &team_id);
                     }
+                    Some(BackendCommand::DaemonRestart(_)) => restart_io::offline(event_tx),
                     Some(BackendCommand::InspectLaunchFolder { request_id, cwd, preferred_team }) => {
                         inspect_launch_folder(paths.clone(), event_tx.clone(), request_id, cwd, preferred_team);
                     }
@@ -2741,7 +2780,7 @@ async fn verify_link(
             check_remote_protocol(remote.alias(), &status)?;
             warning.map(|w| format!("{}: {w}", remote.alias()))
         }
-        None => warning,
+        None => crate::daemon_version::local_daemon_version_warning(&status),
     })
 }
 
